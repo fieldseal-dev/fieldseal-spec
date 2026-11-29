@@ -169,6 +169,11 @@ class Encrypted(models.Field):
         #: Building indexes (spec §7.8's rebuild, #315, #327): derived and
         #: written on every write of this column, never queried. A tuple,
         #: so a declaration cannot be changed in place after the fact.
+        if isinstance(building, BlindIndex):
+            raise FieldsealConfigurationError(
+                "Encrypted(building=...) takes a list of BlindIndex "
+                "declarations; got a single BlindIndex. Write "
+                "building=[BlindIndex(...)].")
         self.building: tuple[BlindIndex, ...] = tuple(building or ())
         for decl in (index, *self.building):
             if decl is not None and not isinstance(decl, BlindIndex):

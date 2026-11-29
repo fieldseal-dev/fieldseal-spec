@@ -331,12 +331,22 @@ def check_fieldseal(app_configs: Any = None, apps: Any = None,
                     else "building BlindIndex")
             columns = stores.get(decl.index_id, [])
             if not columns:
-                kwarg = ("" if decl is field.index
+                # A building index gets a column name of its own, so two
+                # hints on one field never name the same attribute; and the
+                # serving hint states its index_id when the field also has
+                # building indexes, because an unstated one would follow
+                # the switch to the next serving index (the walk refuses
+                # that, `operations._scan_migration`).
+                serving = decl is field.index
+                attr = (f"{field.name}_bidx" if serving else
+                        f"{field.name}_bidx_"
+                        f"{decl.index_id.replace('-', '_')}")
+                kwarg = ("" if serving and not field.building
                          else f', index_id="{decl.index_id}"')
                 issues.append(Error(
                     f"{model._meta.label}.{field.name} declares a {role} "
                     f"({decl.index_id!r}) but no index column stores it.",
-                    hint=f'Add `{field.name}_bidx = Encrypted.index_column('
+                    hint=f'Add `{attr} = Encrypted.index_column('
                          f'"{field.name}"{kwarg})` below it.',
                     obj=field, id="fieldseal.E001"))
             elif len(columns) > 1:

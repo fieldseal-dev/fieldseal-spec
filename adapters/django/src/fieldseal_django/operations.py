@@ -162,7 +162,10 @@ from typing import Any
 from django.db import connections
 from django.db.migrations.operations import (
     AlterField,
+    DeleteModel,
+    RemoveField,
     RenameField,
+    RenameModel,
     SeparateDatabaseAndState,
 )
 from django.db.models import NOT_PROVIDED
@@ -600,14 +603,20 @@ def _scan_migration(migration: Any, state: Any, connection: Any,
                      backwards, refused)
     after = _stored_indexes(state, app_label)
     escaped = _state_only_names(migration.operations)
+    # Follow each column through the migration's renames, so a column
+    # renamed (or on a model renamed) beside the switch is still compared,
+    # and drop the ones the migration removes: a column added again under
+    # the same name is new and empty, and holds nothing to repoint.
+    moved = _follow(migration.operations, set(before))
     for key, (old_id, source, _) in before.items():
-        if key not in after:
+        now = moved.get(key)
+        if now is None or now not in after:
             continue
-        new_id, new_source, field = after[key]
+        new_id, new_source, field = after[now]
         if old_id is None or new_id is None or old_id == new_id:
             continue
-        model_name, name = key
-        involved = {(model_name, name), (model_name, source),
+        model_name, name = now
+        involved = {key, (key[0], source), (model_name, name),
                     (model_name, new_source)}
         # Escaped, or already refused as the source's own change of its
         # serving index (#303): one fault, one message.
@@ -618,6 +627,41 @@ def _scan_migration(migration: Any, state: Any, connection: Any,
             continue
         yield _repoint_message(migration, model_name, name, new_source,
                                field, old_id, new_id, backwards)
+
+
+def _follow(operations: list[Any], keys: set[tuple[str, str]]
+            ) -> dict[tuple[str, str], tuple[str, str] | None]:
+    """Where each (model, field) in `keys` is after `operations`, as the
+    state moves: through `RenameField` and `RenameModel` (also in a
+    `SeparateDatabaseAndState`'s `state_operations`, which are what move the
+    state), or None once a `RemoveField` or `DeleteModel` removed it."""
+    where: dict[tuple[str, str], tuple[str, str] | None] = {
+        k: k for k in keys}
+
+    def walk(ops: list[Any]) -> None:
+        for op in ops:
+            if isinstance(op, SeparateDatabaseAndState):
+                walk(op.state_operations)
+                continue
+            for k, now in where.items():
+                if now is None:
+                    continue
+                model, name = now
+                if isinstance(op, RenameField):
+                    if (model, name) == (op.model_name_lower, op.old_name):
+                        where[k] = (model, op.new_name)
+                elif isinstance(op, RenameModel):
+                    if model == op.old_name_lower:
+                        where[k] = (op.new_name_lower, name)
+                elif isinstance(op, RemoveField):
+                    if (model, name) == (op.model_name_lower, op.name):
+                        where[k] = None
+                elif isinstance(op, DeleteModel):
+                    if model == op.name_lower:
+                        where[k] = None
+
+    walk(operations)
+    return where
 
 
 def _stored_indexes(state: Any, app_label: str
@@ -842,8 +886,8 @@ def _check(migration: Any, op: AlterField, state: Any, connection: Any,
     if changes:
         problems.append(_identity_message(
             migration, op, changes, backwards,
-            indexed=bool(getattr(old, "index", None)
-                         or getattr(new, "index", None))))
+            indexed=bool(getattr(old, "indexes", None)
+                         or getattr(new, "indexes", None))))
     if index_changes:
         problems.append(_index_message(migration, op, index_changes,
                                        backwards))

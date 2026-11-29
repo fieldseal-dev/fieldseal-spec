@@ -106,6 +106,13 @@ class TestDeclaration:
             assert (detector.deep_deconstruct(ns["field"])
                     == detector.deep_deconstruct(field))
 
+    def test_a_single_building_declaration_is_a_configuration_error(self):
+        """Review finding 2: not a bare TypeError from `tuple()`."""
+        with pytest.raises(FieldsealConfigurationError,
+                           match=r"building=\[BlindIndex"):
+            Encrypted(models.EmailField(), column_uuid=COL_BUILDING_FIRST_EMAIL,
+                      building=_hmac("exact2", 14))
+
     def test_a_building_entry_must_be_a_blind_index(self):
         with pytest.raises(FieldsealConfigurationError, match="BlindIndex"):
             Encrypted(models.EmailField(), column_uuid=COL_BUILDING_FIRST_EMAIL,
@@ -311,6 +318,27 @@ class TestChecks:
 
             msgs = _errors(_run(apps), "fieldseal.E001")
         assert any("building BlindIndex ('exact2')" in m for m in msgs)
+
+    def test_each_missing_column_hint_names_its_own_attribute(self):
+        """Review finding 3: two hints on one field never name the same
+        attribute, and the serving hint states index_id when the field has
+        building indexes."""
+        with isolate_apps("tests") as apps:
+            class Bad(models.Model):
+                email = Encrypted(models.EmailField(),
+                                  column_uuid=COL_BUILDING_FIRST_EMAIL,
+                                  index=_hmac(), building=[_hmac("exact2", 14)])
+
+                fieldseal = FieldsealMeta(table_uuid=TABLE_PATIENT)
+
+            hints = sorted(i.hint for i in _run(apps)
+                           if i.id == "fieldseal.E001")
+        assert hints == [
+            'Add `email_bidx = Encrypted.index_column("email", '
+            'index_id="exact")` below it.',
+            'Add `email_bidx_exact2 = Encrypted.index_column("email", '
+            'index_id="exact2")` below it.',
+        ]
 
     def test_a_column_naming_an_undeclared_index_is_E001(self):
         with isolate_apps("tests") as apps:
@@ -575,6 +603,64 @@ class TestMigrateWalk:
         msg = str(e.value)
         assert "index_id from exact to exact2" in msg
         assert "moves v_bidx" not in msg
+
+
+    # -- PR #334 review ---------------------------------------------------
+
+    def test_a_column_renamed_beside_the_switch_is_still_refused(self, case):
+        """Review finding 1: the comparison follows the column through the
+        migration's `RenameField`, so a rename does not hide the repoint."""
+        c = case(graph=_graph(BUILDING, COLUMNS, textwrap.dedent(f"""\
+            [{_alter_v(SWITCHED)},
+             migrations.RenameField(model_name="thing", old_name="v_bidx",
+                                    new_name="v_bidx_old")]""")))
+        c.migrate("0001")
+        with pytest.raises(FieldsealNotSupported) as e:
+            c.migrate("0002")
+        assert ("moves v_bidx_old on thing from the blind index 'exact' of "
+                "v to 'exact2'") in str(e.value)
+
+    def test_a_model_renamed_beside_the_switch_is_still_refused(self, case):
+        c = case(graph=_graph(BUILDING, COLUMNS, textwrap.dedent(f"""\
+            [{_alter_v(SWITCHED)},
+             migrations.RenameModel(old_name="Thing", new_name="Item")]""")))
+        c.migrate("0001")
+        with pytest.raises(FieldsealNotSupported) as e:
+            c.migrate("0002")
+        assert ("moves v_bidx on item from the blind index 'exact' of v to "
+                "'exact2'") in str(e.value)
+
+    def test_a_renamed_column_that_states_its_id_passes(self, case):
+        c = case(graph=_graph(BUILDING, COLUMNS_STATED, textwrap.dedent(f"""\
+            [{_alter_v(SWITCHED)},
+             migrations.RenameField(model_name="thing", old_name="v_bidx",
+                                    new_name="v_bidx_old")]""")))
+        c.migrate("0002")
+        assert "0002_change" in c.applied()
+
+    def test_a_column_dropped_and_added_again_is_not_a_repoint(self, case):
+        """Review finding 5: the re-added column is new and empty."""
+        c = case(graph=_graph(BUILDING, COLUMNS, textwrap.dedent(f"""\
+            [{_alter_v(SWITCHED)},
+             migrations.RemoveField(model_name="thing", name="v_bidx"),
+             migrations.AddField(model_name="thing", name="v_bidx",
+                 field=fieldseal_django.fields.EncryptedIndex(
+                     source="v", index_id="exact2"))]""")))
+        c.migrate("0002")
+        assert "0002_change" in c.applied()
+
+    def test_an_identity_change_names_a_building_index_too(self, case):
+        """Review finding 4: building indexes are derived under the same
+        column_uuid, so a field with only building indexes gets the index
+        note in the identity refusal."""
+        other = _v(None, [NEXT]).replace(UUID_V, UUID_V[:-1] + "2")
+        c = case(graph=_graph(_v(None, [NEXT]), _bidx("v_next", "exact2"),
+                              f"[{_alter_v(other)}]"))
+        c.migrate("0001")
+        with pytest.raises(FieldsealNotSupported) as e:
+            c.migrate("0002")
+        assert "blind index is derived under the same column_uuid" in str(
+            e.value)
 
 
 @pytest.mark.django_db(transaction=True)
