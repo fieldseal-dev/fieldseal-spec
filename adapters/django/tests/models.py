@@ -207,11 +207,11 @@ COL_TWO_EMAIL = "018f3c2e-0000-7000-8000-000000000041"
 
 
 class TwoIndexColumns(models.Model):
-    """Two index columns over one source (#242 review).
+    """Two index columns over one source (#242 review), each storing its own
+    declaration since #327: the serving index and a building one.
 
-    No system check forbids it, and `pre_save` derives each column on its
-    own, so every path that writes the index outside `pre_save` has to write
-    both as well.
+    `pre_save` derives each column under its own declaration, so every path
+    that writes the index outside `pre_save` has to write both as well.
     """
 
     email = Encrypted(
@@ -225,9 +225,17 @@ class TwoIndexColumns(models.Model):
             truncate_bits=15,
             projected_population=100_000,
         ),
+        building=[BlindIndex(
+            suite_id=0xFF01,
+            index_id="exact2",
+            idf="hmac-sha512",
+            normalize="nfc-casefold-v1",
+            truncate_bits=14,
+            projected_population=100_000,
+        )],
     )
-    email_bidx = Encrypted.index_column("email")
-    email_bidx2 = Encrypted.index_column("email")
+    email_bidx = Encrypted.index_column("email", index_id="exact")
+    email_bidx2 = Encrypted.index_column("email", index_id="exact2")
 
     fieldseal = FieldsealMeta(table_uuid=TABLE_TWO_INDEXES)
 
@@ -504,3 +512,56 @@ class TenantMixed(models.Model):
     b_bidx = Encrypted.index_column("b")
 
     fieldseal = FieldsealMeta(table_uuid=TABLE_TENANT_MIXED)
+
+
+# -- building indexes (#327; spec §7.8's rebuild, PROCEDURE §13) --------------
+
+TABLE_BUILDING_FIRST = "018f3c2e-0000-7000-8000-000000327001"
+COL_BUILDING_FIRST_EMAIL = "018f3c2e-0000-7000-8000-000000327002"
+TABLE_BUILDING_ONLY = "018f3c2e-0000-7000-8000-000000327003"
+COL_BUILDING_ONLY_HANDLE = "018f3c2e-0000-7000-8000-000000327004"
+
+
+def _hmac_index(index_id: str, truncate_bits: int) -> BlindIndex:
+    return BlindIndex(
+        suite_id=0xFF01,
+        index_id=index_id,
+        idf="hmac-sha512",
+        normalize="nfc-casefold-v1",
+        truncate_bits=truncate_bits,
+        projected_population=100_000,
+    )
+
+
+class BuildingFirst(models.Model):
+    """A serving index and a building one, with the building index's column
+    declared first: a lookup must still compile onto the serving column
+    (spec §7.5, one equality per column). The serving column states no
+    `index_id`, the form every model written before #327 has."""
+
+    email = Encrypted(
+        models.EmailField(),
+        column_uuid=COL_BUILDING_FIRST_EMAIL,
+        null=True,
+        index=_hmac_index("exact", 15),
+        building=[_hmac_index("exact2", 14)],
+    )
+    email_next = Encrypted.index_column("email", index_id="exact2")
+    email_bidx = Encrypted.index_column("email")
+
+    fieldseal = FieldsealMeta(table_uuid=TABLE_BUILDING_FIRST)
+
+
+class BuildingOnly(models.Model):
+    """A first index on a column that already holds envelopes: building only,
+    so it is written and never queried until the switch."""
+
+    handle = Encrypted(
+        models.CharField(max_length=100),
+        column_uuid=COL_BUILDING_ONLY_HANDLE,
+        null=True,
+        building=[_hmac_index("exact2", 14)],
+    )
+    handle_next = Encrypted.index_column("handle", index_id="exact2")
+
+    fieldseal = FieldsealMeta(table_uuid=TABLE_BUILDING_ONLY)

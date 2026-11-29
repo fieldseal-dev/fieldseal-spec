@@ -48,7 +48,15 @@ way to supply its own `USING` expression.
     declaration (#303): between two `Encrypted` declarations that both carry
     a `BlindIndex`, its `index_id`, `idf`, `normalize` or `truncate_bits`,
     its `time_cost` or `memory_kib` under Argon2id, or its `suite_id` when
-    both sides state one; between two `EncryptedIndex` fields, `source`;
+    both sides state one; between two `EncryptedIndex` fields, `source`.
+    Since #327 the comparison is per `index_id` across `index=` and
+    `building=`: adding or removing a building index and the switch (a
+    serving index replaced by one already declared building) pass, a
+    building declaration changed under the same id does not. Per migration,
+    the walk also compares the declaration each `EncryptedIndex` column
+    stores (its stated `index_id`, or the serving index when it states none)
+    and refuses a migration that moves one, which is what an unstated
+    `index_id` does across the switch;
   - on every backend, an `AlterField` (a `ConvertToEncrypted` included) that
     takes the column out of `Encrypted` in the direction it runs (#319):
     forwards from `Encrypted` to a plain field, or unapplying a change from a
@@ -552,8 +560,8 @@ def _unsafe_alter_fields(plan: list[Any],
                 state = state.clone()
                 _advance(migration.app_label, migration.operations, state)
                 to_run.remove(migration)
-                yield from _scan(migration, migration.operations, before,
-                                 connection, backwards)
+                yield from _scan_migration(migration, before, connection,
+                                           backwards)
             elif migration in applied:
                 _advance(migration.app_label, migration.operations, state)
         return
@@ -568,8 +576,124 @@ def _unsafe_alter_fields(plan: list[Any],
             break
         if migration in to_run:
             to_run.remove(migration)
-            yield from _scan(migration, migration.operations, state,
-                             connection, backwards)
+            yield from _scan_migration(migration, state, connection,
+                                       backwards)
+
+
+def _scan_migration(migration: Any, state: Any, connection: Any,
+                    backwards: bool) -> Iterator[str]:
+    """`_scan` one migration from `state`, advancing it, then compare which
+    index each `EncryptedIndex` of the migration's app stores before and
+    after it (#327).
+
+    Per migration rather than per operation, because which index a column
+    that states no `index_id` stores depends on another field, its
+    source's `index=`, and `makemigrations` writes the source's
+    `AlterField` (the switch) and the column's own (stating the id) as two
+    operations, source first. Compared per operation, the switch would be
+    refused in the very migration that also makes the column say which
+    index it keeps."""
+    app_label = migration.app_label
+    before = _stored_indexes(state, app_label)
+    refused: set[tuple[str, str]] = set()
+    yield from _scan(migration, migration.operations, state, connection,
+                     backwards, refused)
+    after = _stored_indexes(state, app_label)
+    escaped = _state_only_names(migration.operations)
+    for key, (old_id, source, _) in before.items():
+        if key not in after:
+            continue
+        new_id, new_source, field = after[key]
+        if old_id is None or new_id is None or old_id == new_id:
+            continue
+        model_name, name = key
+        involved = {(model_name, name), (model_name, source),
+                    (model_name, new_source)}
+        # Escaped, or already refused as the source's own change of its
+        # serving index (#303): one fault, one message.
+        if involved & (escaped | refused):
+            continue
+        op = AlterField(model_name, name, field)
+        if not _allowed(op, app_label, state, connection):
+            continue
+        yield _repoint_message(migration, model_name, name, new_source,
+                               field, old_id, new_id, backwards)
+
+
+def _stored_indexes(state: Any, app_label: str
+                    ) -> dict[tuple[str, str], tuple[str | None, str, Any]]:
+    """Each `EncryptedIndex` of `app_label` in `state`, keyed by (model,
+    field), as (the index id it stores, its source's name, the field)."""
+    from .fields import EncryptedIndex, resolved_index_id
+
+    out = {}
+    for (app, model_name), model_state in state.models.items():
+        if app != app_label:
+            continue
+        for name, field in model_state.fields.items():
+            if not isinstance(field, EncryptedIndex):
+                continue
+            source = model_state.fields.get(field.source)
+            stored = (resolved_index_id(field, source)
+                      if _is_encrypted(source) else None)
+            out[(model_name, name)] = (stored, field.source, field)
+    return out
+
+
+def _state_only_names(operations: list[Any]) -> set[tuple[str, str]]:
+    """(model, field) for each field operation a `SeparateDatabaseAndState`
+    carries in its `state_operations`: the escape hatch, the operator's
+    statement that the column holds what the new state says."""
+    out: set[tuple[str, str]] = set()
+    for op in operations:
+        if not isinstance(op, SeparateDatabaseAndState):
+            continue
+        for inner in op.state_operations:
+            model = getattr(inner, "model_name_lower", None)
+            name = getattr(inner, "name", None)
+            if model is not None and isinstance(name, str):
+                out.add((model, name))
+            if isinstance(inner, RenameField):
+                out.add((inner.model_name_lower, inner.new_name))
+        out |= _state_only_names(op.state_operations)
+    return out
+
+
+def _repoint_message(migration: Any, model_name: str, name: str,
+                     source: str, field: Any, old_id: str, new_id: str,
+                     backwards: bool) -> str:
+    where = (f"{migration.app_label}.{migration.name}: "
+             f"{'unapplying it ' if backwards else ''}moves {name} on "
+             f"{model_name}")
+    if backwards:
+        old_id, new_id = new_id, old_id
+    unstated = field.index_id is None
+    why = (
+        f"{name} states no index_id, so it stores whichever index is "
+        f"{source}'s index= (the serving one), and this migration changes "
+        "that. "
+        if unstated else "")
+    fix = (
+        f"If this is the switch (an index moved from building= to index=), "
+        f"keep {name} on the index it holds: state "
+        f"index_id={old_id!r} on it, in this migration or an earlier one, "
+        f"and point the new serving index's own column at {new_id!r}. "
+        if unstated else "")
+    return (
+        f"{where} from the blind index {old_id!r} of {source} to "
+        f"{new_id!r}. {why}The column holds values derived under "
+        f"{old_id!r}; nothing rebuilds them, so from here every write "
+        f"derives {new_id!r} into it beside them, and a lookup served from "
+        "it misses the rows written before, with no error: the silent "
+        "empty result spec §10.2 says the adapter MUST refuse, and spec "
+        "§7.8 says an index's key-derivation context (its index_id, §7.2) "
+        f"MUST NOT change once written. {fix}If the column was rebuilt "
+        f"under {new_id!r} by other means, record the change in a "
+        "SeparateDatabaseAndState whose state_operations carry it, which "
+        "is your statement that it was; the supported rebuild is a new "
+        "column in building=[...] filled by the reindex job "
+        "(tools/backfill/PROCEDURE.md §13). Nothing has run: migrate "
+        f"refused the plan before any DDL ({_ISSUE_303}).")
 
 
 def _advance(app_label: str, operations: list[Any], state: Any) -> None:
@@ -609,16 +733,17 @@ def _advance(app_label: str, operations: list[Any], state: Any) -> None:
 
 
 def _scan(migration: Any, operations: list[Any], state: Any,
-          connection: Any, backwards: bool) -> Iterator[str]:
+          connection: Any, backwards: bool,
+          refused: set[tuple[str, str]] | None = None) -> Iterator[str]:
     """Check each operation against `state`, advancing it as `_advance`
-    does."""
+    does. Each (model, field) refused is added to `refused`."""
     app_label = migration.app_label
     for op in operations:
         if isinstance(op, SeparateDatabaseAndState):
             # The database operations run against a copy of the state, and
             # only the state operations move the real one.
             yield from _scan(migration, op.database_operations,
-                             state.clone(), connection, backwards)
+                             state.clone(), connection, backwards, refused)
             _advance(app_label, op.state_operations, state)
             continue
         problem = None
@@ -628,6 +753,8 @@ def _scan(migration: Any, operations: list[Any], state: Any,
         elif isinstance(op, AlterField):
             problem = _check(migration, op, state, connection, backwards)
         if problem:
+            if refused is not None:
+                refused.add((op.model_name_lower, op.name))
             yield problem
         _advance(app_label, [op], state)
 
@@ -862,14 +989,52 @@ def _index_changes(old: Any, new: Any) -> list[tuple[str, str, str]]:
     from .fields import EncryptedIndex
 
     if isinstance(old, EncryptedIndex) and isinstance(new, EncryptedIndex):
+        # Which index the column stores (`index_id`) is compared per
+        # migration (`_scan_migration`), because it can depend on the
+        # source's declaration (#327).
         if old.source != new.source:
             return [("source", old.source, new.source)]
         return []
     if not (_is_encrypted(old) and _is_encrypted(new)):
         return []
+    changes = []
+    # #327: compared per `index_id` across `index=` and `building=`. Moving
+    # an index between the two (the switch) is no change of it, and adding
+    # or removing a building index changes no index that was written.
+    before_all = {d.index_id: d for d in _declared_indexes(old)}
+    after_all = {d.index_id: d for d in _declared_indexes(new)}
+    serving = (old.index is not None and new.index is not None
+               and old.index.index_id == new.index.index_id)
+    for index_id in sorted(before_all.keys() & after_all.keys()):
+        if serving and index_id == old.index.index_id:
+            continue  # compared below, with today's wording
+        for attribute, a, b in _declaration_changes(
+                before_all[index_id], after_all[index_id]):
+            changes.append((f"index {index_id!r}'s {attribute}", a, b))
     before, after = old.index, new.index
     if before is None or after is None:
-        return []
+        return changes
+    if not serving and after.index_id in before_all:
+        # The serving index is now one that was declared already: the
+        # switch, compared above under its own id.
+        return changes
+    return [*_declaration_changes(before, after), *changes]
+
+
+def _declared_indexes(field: Any) -> tuple[Any, ...]:
+    """A field's indexes, serving first. A field of a migration state is a
+    reconstructed `Encrypted`, so it has `indexes`; `getattr` keeps a field
+    pickled by another version of this package readable."""
+    indexes = getattr(field, "indexes", None)
+    if indexes is not None:
+        return tuple(indexes)
+    return () if field.index is None else (field.index,)
+
+
+def _declaration_changes(before: Any, after: Any
+                         ) -> list[tuple[str, str, str]]:
+    """What differs between two `BlindIndex` declarations, of what spec
+    §7.8 says MUST NOT change once an index is written (#303)."""
     changes = []
     for attribute in ("index_id", "idf", "normalize", "truncate_bits"):
         a, b = getattr(before, attribute), getattr(after, attribute)

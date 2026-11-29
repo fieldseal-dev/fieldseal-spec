@@ -1389,7 +1389,15 @@ def _procedure_worked_example():
     return example, digest
 
 
-WORKED_EXAMPLE, WORKED_HASH = _procedure_worked_example()
+#: PROCEDURE.md's example is version 4's since #326 (#315). This frontend
+#: is still version 3 until #328, and §4 says version 3's example is the
+#: same document with `procedure_version` 3, under the hash it names, so
+#: the version-3 example is derived from the published one and pinned by
+#: that hash, as version 2's is below.
+V4_WORKED_EXAMPLE, V4_WORKED_HASH = _procedure_worked_example()
+WORKED_EXAMPLE = V4_WORKED_EXAMPLE.replace('"procedure_version":4',
+                                           '"procedure_version":3')
+WORKED_HASH = hashlib.sha256(WORKED_EXAMPLE.encode("ascii")).hexdigest()
 
 #: Version 1's example, which a version-3 frontend does not reproduce
 #: (§4, §12).
@@ -1406,6 +1414,10 @@ V1_WORKED_EXAMPLE = (
 def test_bf17_the_worked_example():
     # The pins are literal as well, so that a change to the document that
     # moves the example and its hash together cannot pass unseen.
+    assert V4_WORKED_HASH == (
+        "7c44c153a6041f1d793bc859e3ac4f59990e9cfba0f17eb427a23c9f57847b9b")
+    assert hashlib.sha256(V4_WORKED_EXAMPLE.encode("ascii")).hexdigest() \
+        == V4_WORKED_HASH
     assert WORKED_HASH == (
         "2e58854bc411b68fb134d81996fd9a7f94966f4d1898e816a0067d26888e6408")
     assert '"procedure_version":3' in WORKED_EXAMPLE

@@ -558,6 +558,13 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         a shape that is refused with the index too -- so the *message* is
         what carries the fact.
         """
+        if field.index is None and field.building:
+            return (
+                f"{field.model.__name__}.{field.name} has only building "
+                "indexes, which are written on every write but never "
+                "queried until the switch moves one into index= (spec §7.8), "
+                "so there is no index column to compare against"
+            )
         if field.index is None:
             # `field.model`, not `self.model`: `resolve_path` follows
             # relations, and this check deliberately runs *ahead* of the
@@ -758,6 +765,15 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         from .codec import to_bytes
 
         decl = field.index
+        if decl is None and field.building:
+            raise FieldsealNotSupported(
+                f"`{key}` is not available: {self.model.__name__}."
+                f"{field.name} has only building indexes, which are written "
+                "on every write but never queried until the switch moves one "
+                "into index= (spec §7.8; tools/backfill/PROCEDURE.md §13). "
+                "Filter in Python after fetching, or finish the reindex and "
+                "switch."
+            )
         if decl is None:
             raise FieldsealNotSupported(
                 f"`{key}` is not available: {self.model.__name__}."

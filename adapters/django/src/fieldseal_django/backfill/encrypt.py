@@ -158,7 +158,9 @@ def _plan(model: Any, columns: list[str] | None, sources: dict[str, str],
             f"--source names {', '.join(stray)}, which this run does not "
             "cover.")
 
-    indexed = sorted(c for c in names if encrypted[c].index is not None)
+    # A building index counts (#327): the job's `bulk_update` derives it
+    # like the serving one, and only the manager does.
+    indexed = sorted(c for c in names if encrypted[c].indexes)
     if indexed and not isinstance(model._default_manager, FieldsealManager):
         raise BackfillError(
             f"{name}'s default manager is a "
