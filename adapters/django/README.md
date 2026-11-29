@@ -221,10 +221,17 @@ output for a plain `AlterField` by hand. Nor is a cast done outside an
 `AlterField`: a `RunPython` that calls `schema_editor.alter_field`, a
 third-party operation, or `MigrationExecutor.migrate()` called directly.
 
-Unapplying `ConvertToEncrypted` turns the bytes back into text, so it works
-only while nothing has written to the column through the field: an encrypted
-value is not UTF-8 text, and the rollback fails and leaves the column
-`bytea`.
+`migrate` refuses a migration that takes a column out of `Encrypted`, on
+every backend: an `AlterField` from `Encrypted(...)` to a plain field (often
+an `Encrypted` wrapper lost in a refactor, then `makemigrations`), and
+unapplying one into `Encrypted`, `ConvertToEncrypted` included. Nothing
+decrypts the column, so reads would return each envelope as the value and
+writes would store plaintext beside them. Rolling back a conversion is
+refused too, even when nothing has been encrypted yet, because `migrate`
+cannot see the rows. If the column holds no envelope, or you decrypted its
+values some other way, record the change in a `SeparateDatabaseAndState`
+whose `state_operations` carry it, with any column change your database
+needs as `RunSQL` in its `database_operations` (#319).
 
 ## Blind indexes
 
