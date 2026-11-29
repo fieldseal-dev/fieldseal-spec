@@ -105,8 +105,10 @@ rebuilt by other means.
 field leaves the stored envelopes where they are, and the field stops
 decrypting them: reads return the envelope (its bytes, its base64 text, or on
 PostgreSQL a cast's text form of it) as the value with no error, and writes
-store plaintext beside them (measured on SQLite and PostgreSQL 17 in
-`tests/test_alter_field_out_of_encrypted.py`). The likeliest way there is an
+store plaintext beside them. Measured for the bytes, from
+`Encrypted(BinaryField())` to `BinaryField`, on SQLite and PostgreSQL 17
+(`tests/test_alter_field_out_of_encrypted.py`); the base64 and cast forms
+follow from the column types and were not measured. The likeliest way there is an
 `Encrypted(...)` wrapper lost in a refactor or a merge, then `makemigrations`.
 Refused in the direction the plan runs, by the same walk and with the same
 escape hatch (a `SeparateDatabaseAndState` whose `state_operations` carry
@@ -117,7 +119,12 @@ included, even before any value was encrypted: the walk cannot see the
 rows. Going into `Encrypted` passes, and so does unapplying a change out of
 it: a legacy value is then read as plaintext only in `permissive`, and
 `strict` raises `NOT_CIPHERTEXT`; it is also how a project that applied such
-a change before #319 gets back. The Prisma adapter refuses the equivalent at
+a change before #319 gets back. On PostgreSQL a string column out of
+`binary` storage (refused forwards by #252 already, so applied only past it)
+cannot go back that way as written: the unapply would cast `varchar` into
+`bytea`, #252's refusal. Rewrite that migration's `AlterField` as
+`ConvertToEncrypted` (same arguments) first; unapplying it then converts the
+text with `convert_to`. The Prisma adapter refuses the equivalent at
 `prisma generate` (#317).
 
 The walk starts for a plan with any `AlterField` in it, on every backend
@@ -467,7 +474,16 @@ def refuse_unsafe_alter_fields(sender: Any, *, using: str = "default",
     # Every problem in the plan, not only the first: fixing one and running
     # again to meet the next is a slow way to learn a plan's faults, and a
     # rollback across merged branches can hold more than one (#319).
-    problems = list(_unsafe_alter_fields(plan, connection))
+    problems: list[str] = []
+    try:
+        problems.extend(_unsafe_alter_fields(plan, connection))
+    except Exception as e:
+        # A later operation's error must not lose a refusal already found:
+        # before the plan was walked to the end, the first one was raised
+        # before anything after it was looked at.
+        if not problems:
+            raise
+        raise FieldsealNotSupported("\n\n".join(problems)) from e
     if problems:
         raise FieldsealNotSupported("\n\n".join(problems))
 
@@ -961,15 +977,16 @@ def _exit_message(migration: Any, op: AlterField, before: Any,
               else "the envelope bytes (or, where the column's type "
               "changes, a text form of them)")
     if kind == "ConvertToEncrypted":
-        # Out of Encrypted it runs convert_from on PostgreSQL, which fails
-        # on an envelope that is not UTF-8 rather than misreading it.
+        # What it would do out of Encrypted depends on the backend and the
+        # column (convert_from, a plain AlterField, or its own refusal); none
+        # of it decrypts, which is all the message needs to say.
         what = (
-            "ConvertToEncrypted does not decrypt either: on PostgreSQL its "
-            "convert_from fails the migration on an envelope that is not "
-            "UTF-8 text and keeps one that is as text, and elsewhere it is "
-            f"a plain AlterField, after which reads return {stored} as the "
-            "value with no error. Either way writes through the plain field "
-            "store plaintext beside the envelopes")
+            "ConvertToEncrypted does not decrypt either: where it converts a "
+            "string column on PostgreSQL, its convert_from fails the "
+            "migration on an envelope that is not UTF-8 text and keeps one "
+            "that is as text, and once the column is plain, reads return "
+            "each envelope as the value and writes store plaintext beside "
+            "them")
     else:
         what = (f"Nothing decrypts the stored values: reads return {stored} "
                 "as the value with no error, and writes store plaintext "
@@ -982,9 +999,11 @@ def _exit_message(migration: Any, op: AlterField, before: Any,
         f"MUST throw. migrate --fake would {fake} without running anything, "
         "and is refused too. To decrypt the column on purpose, use the "
         "two-column shape in reverse (docs/12 §7): add a plain column, copy "
-        "the decrypted values into it with RunPython, then remove the "
-        "Encrypted field. If the column holds no envelope (nothing was ever "
-        "written through the Encrypted field), or its values were decrypted "
+        "the decrypted values into it through your app's model (a "
+        "RunPython's historical model carries no FieldsealMeta and cannot "
+        "decrypt), then remove the Encrypted field. If the column holds no "
+        "envelope (nothing was ever written through the Encrypted field), "
+        "or its values were decrypted "
         f"by other means, edit {migration.name} so that a "
         "SeparateDatabaseAndState carries the operation in its "
         "state_operations, which is your statement that they were, with any "

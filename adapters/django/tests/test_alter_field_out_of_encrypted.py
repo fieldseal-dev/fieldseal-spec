@@ -262,6 +262,24 @@ def test_every_exit_in_the_plan_is_in_one_refusal(case):
     assert "AlterField x on thing takes the column out" in msg
 
 
+def test_a_later_error_does_not_lose_a_refusal_already_found(
+        case, monkeypatch):
+    """The walk goes on past a refusal now, so an error further on must
+    not replace it; the error is kept as the refusal's cause."""
+    from fieldseal_django import operations as ops
+
+    def walk(plan, connection):
+        yield "app252.0002_change: the refusal already found"
+        raise LookupError("a later operation's state")
+
+    monkeypatch.setattr(ops, "_unsafe_alter_fields", walk)
+    c = case(enc("models.BinaryField()"), alter(BINARY))
+    with pytest.raises(FieldsealNotSupported,
+                       match="the refusal already found") as e:
+        c.migrate("0002")
+    assert isinstance(e.value.__cause__, LookupError)
+
+
 class _RoutedAway:
     def allow_migrate(self, db, app_label, model_name=None, **hints):
         model = hints.get("model")
@@ -277,6 +295,22 @@ def test_a_model_routed_away_is_not_refused(case):
         c.migrate("0002")
         assert "0002_change" in c.applied()
         c.migrate("zero")
+
+
+def test_an_exit_rewritten_as_a_conversion_goes_back_into_encrypted(case):
+    """The route the docs give a string column that left binary storage
+    past the refusals: its `AlterField` rewritten as `ConvertToEncrypted`,
+    whose unapply goes into Encrypted and converts the text (on PostgreSQL
+    with `convert_to`, where the plain `AlterField` would cast)."""
+    c = case(enc(), convert(CHAR))
+    with guard_off():
+        c.migrate("0002")
+    c.insert("ada@example.com")
+    c.migrate("0001")
+    assert "0002_change" not in c.applied()
+    assert c.values() == [b"ada@example.com"
+                          if connection.vendor == "postgresql"
+                          else "ada@example.com"]
 
 
 def test_the_escape_hatch_rolls_back_a_conversion(case):
