@@ -153,6 +153,8 @@ Under dual-layer binding (§6.3) a context mismatch and a key confusion are indi
 
 **What closes it:** sign-off on the timing posture (constant-time comparisons, early exit) and on whether the diagnostic re-derivation is abusable as an oracle. If it is, saying so kills a feature, which is a fine outcome.
 
+**One step the proposal leaves out: the context.** The three cores refuse a bad field context on `decrypt` at three different points, measured on 2026-11-29 ([#279](https://github.com/fieldseal-dev/fieldseal-spec/issues/279)): TypeScript first, Java after the allow-list, and Python not until record-key derivation, after the key provider has been asked. Two answer `INVALID_ARGUMENT` and Python `CONFIGURATION_ERROR`. The table is in `docs/issues/G05-error-precedence.md`. Picking one position, and whether a bad context is an argument or a configuration error, is part of this question.
+
 <a id="q6"></a>
 ### Q6 — What is XChaCha20-Poly1305's normative source?
 
