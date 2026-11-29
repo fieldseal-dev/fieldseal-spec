@@ -118,7 +118,7 @@ def check_fieldseal(app_configs: Any = None, apps: Any = None,
                     admin_registry: Any = None,
                     **kwargs: Any) -> list[Any]:
     from .apps import build_client, get_settings, iter_encrypted_fields
-    from .fields import Encrypted, EncryptedIndex
+    from .fields import Encrypted, EncryptedIndex, resolved_index_id
     from .query import FieldsealManager
 
     issues: list[Any] = []
@@ -190,7 +190,9 @@ def check_fieldseal(app_configs: Any = None, apps: Any = None,
     # the adapter deliberately will not touch, because replacing a manager
     # somebody wrote on purpose would be a silent behaviour change.
     for model, field in pairs:
-        if field.index is None:
+        # A building index counts (#327): only the manager derives it on
+        # `update()` and `bulk_update()`, and on a plain one they raise.
+        if not field.indexes:
             continue
         if isinstance(model._default_manager, FieldsealManager):
             continue
@@ -280,26 +282,84 @@ def check_fieldseal(app_configs: Any = None, apps: Any = None,
                          "free. Move the index column below its source.",
                     obj=f, id="fieldseal.E001"))
             source = model._meta.get_field(f.source)
-            if isinstance(source, Encrypted) and source.index is None:
+            if not isinstance(source, Encrypted):
+                continue
+            if not source.indexes:
                 issues.append(Error(
                     f"{model._meta.label}.{f.name} indexes {f.source!r}, "
                     "which declares no BlindIndex(...).",
                     obj=f, id="fieldseal.E001"))
+            elif source.index_declaration(f.index_id) is None:
+                # #327: the column names an index its source does not
+                # declare, so nothing could derive it.
+                named = ("states no index_id, which means the serving index "
+                         "(index=), and the field declares only building "
+                         "indexes" if f.index_id is None else
+                         f"names index_id {f.index_id!r}, which is neither "
+                         "the field's index= nor one of its building=[...]")
+                ids = ", ".join(repr(d.index_id) for d in source.indexes)
+                issues.append(Error(
+                    f"{model._meta.label}.{f.name} indexes {f.source!r} but "
+                    f"{named}.",
+                    hint=f"{f.source!r} declares index_id {ids}. Name one "
+                         "of them: EncryptedIndex(source=..., "
+                         "index_id=...).",
+                    obj=f, id="fieldseal.E001"))
 
     # An Encrypted field declaring an index with no sibling column is the
-    # mirror failure: the declaration promises L2 and nothing stores it.
+    # mirror failure: the declaration promises L2, or a rebuild, and nothing
+    # stores it. Each declared index, serving or building, needs exactly one
+    # column (#327): with none its values are written nowhere, and with two
+    # the same declaration is stored twice, which no lookup or reindex
+    # reads as one index.
     for model, field in pairs:
-        if field.index is None:
+        if not field.indexes:
             continue
         siblings = [f for f in model._meta.fields
                     if isinstance(f, EncryptedIndex) and f.source == field.name]
-        if not siblings:
-            issues.append(Error(
-                f"{model._meta.label}.{field.name} declares a BlindIndex but "
-                "no index column stores it.",
-                hint=f'Add `{field.name}_bidx = '
-                     f'Encrypted.index_column("{field.name}")` below it.',
-                obj=field, id="fieldseal.E001"))
+        stores: dict[str, list[str]] = {}
+        for f in siblings:
+            resolved = resolved_index_id(f, field)
+            if resolved is not None:
+                stores.setdefault(resolved, []).append(f.name)
+        seen_ids: set[str] = set()
+        for decl in field.indexes:
+            if decl.index_id in seen_ids:
+                continue  # two declarations of one id are E003's
+            seen_ids.add(decl.index_id)
+            role = ("BlindIndex" if decl is field.index
+                    else "building BlindIndex")
+            columns = stores.get(decl.index_id, [])
+            if not columns:
+                # A building index gets a column name of its own, so two
+                # hints on one field never name the same attribute; and the
+                # serving hint states its index_id when the field also has
+                # building indexes, because an unstated one would follow
+                # the switch to the next serving index (the walk refuses
+                # that, `operations._scan_migration`).
+                serving = decl is field.index
+                attr = (f"{field.name}_bidx" if serving else
+                        f"{field.name}_bidx_"
+                        f"{decl.index_id.replace('-', '_')}")
+                kwarg = ("" if serving and not field.building
+                         else f', index_id="{decl.index_id}"')
+                issues.append(Error(
+                    f"{model._meta.label}.{field.name} declares a {role} "
+                    f"({decl.index_id!r}) but no index column stores it.",
+                    hint=f'Add `{attr} = Encrypted.index_column('
+                         f'"{field.name}"{kwarg})` below it.',
+                    obj=field, id="fieldseal.E001"))
+            elif len(columns) > 1:
+                issues.append(Error(
+                    f"{model._meta.label}.{field.name}'s {role} "
+                    f"({decl.index_id!r}) is stored by more than one index "
+                    f"column: {', '.join(columns)}.",
+                    hint="Each declared index has exactly one column. To "
+                         "build a second index beside this one, declare it "
+                         "under its own index_id in building=[...] and name "
+                         "that id on the second column: "
+                         "EncryptedIndex(source=..., index_id=...).",
+                    obj=field, id="fieldseal.E001"))
 
     # W001 -- an encrypted field in ModelAdmin.search_fields compiles to
     # `icontains`, which `Encrypted.get_lookup` refuses at runtime. `docs/12`
