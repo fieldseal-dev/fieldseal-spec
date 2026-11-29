@@ -1,5 +1,6 @@
 package dev.fieldseal.core.internal.cache;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -12,6 +13,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -25,11 +27,12 @@ import java.util.function.Supplier;
  *       past its age, or a DEK out of uses, is evicted when next touched; a DEK's last permitted
  *       use evicts it immediately.
  *   <li><b>Uses are encryptions.</b> {@link #takeForEncrypt} counts one for a {@link Role#DEK}
- *       key; {@link #candidates}, the read path, counts none (docs/09 §8.1). An {@link
+ *       key; the read paths, {@link #candidates} and {@link #freshVersions} with {@link
+ *       #withKey}, count none (docs/09 §8.1). An {@link
  *       Role#INDEX} key has no use budget at all (docs/09 §8.3, #212): it is never AEAD key
  *       material and draws no nonce, so spec §5.5's ceiling does not reach it. The role is read
- *       from the key, so no caller can forget it. Max-age and capacity apply to both roles. Both
- *       methods mark a key recently used.
+ *       from the key, so no caller can forget it. Max-age and capacity apply to both roles. Every
+ *       one of these methods marks the keys it looks at recently used.
  *   <li><b>One lock, held per slot's worth of work.</b> Entries are indexed by slot, so a read
  *       or a {@link #retain} touches its own slot's versions and no other tenant's (#192). The
  *       lock is still the whole cache's, so tenants still take turns for it; that falls short
@@ -39,7 +42,9 @@ import java.util.function.Supplier;
  *       §3.6). Unwraps run outside the lock, so the value path never waits on another key's
  *       refresh.
  *   <li><b>Erasure.</b> The cache holds its own copy of each key and zeroes it on eviction.
- *       Callers get copies. What that achieves on a JVM is limited, and docs/27 §5.4 says how.
+ *       Callers get copies: {@link #withKey}'s it erases itself once its caller is done, the
+ *       others' are the caller's. What that achieves on a JVM is limited, and docs/27 §5.4 says
+ *       how.
  * </ul>
  *
  * <p>Keys are {@link Key}s: a {@link Slot} (provider scope, tenant, role) and a key version.
@@ -96,7 +101,7 @@ public final class DekCache {
     private final LinkedHashMap<Key, Entry> entries = new LinkedHashMap<>(16, 0.75f, true);
     /** The keys of {@link #entries}, by slot, so a slot's work is its own size. Same lock. */
     private final Map<Slot, Set<Key>> bySlot = new HashMap<>();
-    /** How many keys the last {@link #candidates} examined. Same lock. For a test only. */
+    /** How many keys the last walk of a slot examined. Same lock. For a test only. */
     private int lastWalked;
     /** Copies of key material handed out so far (docs/27 §5.4). */
     private final AtomicLong copies = new AtomicLong();
@@ -209,8 +214,58 @@ public final class DekCache {
     }
 
     /**
+     * For a read that takes its keys one at a time (#200): the versions in {@code slot} that are
+     * fresh now, with no key copied, in the slot walk order {@link #candidates} uses. Counts
+     * no use, and marks each key recently used, as {@link #candidates} does. Touches {@code
+     * slot}'s entries only.
+     */
+    public List<String> freshVersions(Slot slot) {
+        List<String> out = new ArrayList<>();
+        synchronized (entries) {
+            lastWalked = 0;
+            for (Key k : keysOf(slot)) {
+                lastWalked++;
+                Entry e = entries.get(k);
+                if (e != null && fresh(k, e)) {
+                    out.add(k.version());
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * For a read that takes its keys one at a time (#200): calls {@code use} with a copy of
+     * {@code key}'s material and erases that copy when {@code use} returns or throws. The copy is
+     * taken under the lock, so an eviction cannot erase the entry between the freshness check and
+     * the copy; {@code use} runs outside it. Counts no use, and marks the key recently used.
+     *
+     * @return false, without calling {@code use}, when the key is not cached or is too old (and
+     *     so evicted now): a key that left after {@link #freshVersions} listed it is skipped,
+     *     never read as the zeroes its eviction left
+     */
+    public boolean withKey(Key key, Consumer<byte[]> use) {
+        byte[] copy;
+        synchronized (entries) {
+            Entry e = entries.get(key);
+            if (e == null || !fresh(key, e)) {
+                return false;
+            }
+            copy = e.key.clone();
+            copies.incrementAndGet();
+        }
+        try {
+            use.accept(copy);
+        } finally {
+            Arrays.fill(copy, (byte) 0);
+        }
+        return true;
+    }
+
+    /**
      * Copies of key material the cache has handed out so far: one per {@link #takeForEncrypt}
-     * hit and one per key {@link #candidates} returns. docs/27 §5.4 counts them, and #200's tests
+     * hit, one per key {@link #candidates} returns, and one per {@link #withKey} that found its
+     * key. docs/27 §5.4 counts them, and #200's tests
      * read the count.
      */
     public long copies() {
@@ -223,7 +278,10 @@ public final class DekCache {
         }
     }
 
-    /** How many keys the last {@link #candidates} examined. Package-private, for a test. */
+    /**
+     * How many keys the last {@link #candidates} or {@link #freshVersions} examined.
+     * Package-private, for a test.
+     */
     int lastWalked() {
         synchronized (entries) {
             return lastWalked;

@@ -525,6 +525,9 @@ class EnvelopeProviderTest {
         Fieldseal fs = cachedClient();
         fs.warm(List.of(ctx())).join();
         byte[] env = fs.encrypt(PT, ctx());
+        deksSeen.clear();
+        // The read's listing checks the version's age (the first call), its copy again (the
+        // second), and the clock jumps on the second.
         callsUntilAgeOut.set(1);
         assertThrows(KeyUnavailableError.class, () -> fs.decrypt(env, ctx()));
         assertTrue(deksSeen.isEmpty(), "a key was read after its eviction");
