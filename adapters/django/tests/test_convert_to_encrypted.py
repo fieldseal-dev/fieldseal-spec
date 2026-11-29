@@ -8,7 +8,8 @@ packages written per case, so the plan goes through `pre_migrate` exactly as
 a deployment's does, and assert:
 
 - `ConvertToEncrypted` stores the value's UTF-8 bytes (spec §3.6's `string`
-  rendering) on PostgreSQL, whatever the text holds, and undoes it;
+  rendering) on PostgreSQL, whatever the text holds, and undoes it past
+  the #319 refusal of unapplying it;
 - `migrate` refuses a plain `AlterField` that would cast into or out of an
   `Encrypted` `binary` column on PostgreSQL, before any DDL runs;
 - the refusal is narrow: a column already `bytea`, and SQLite, are let through.
@@ -82,7 +83,7 @@ CHAR = "models.CharField(max_length=100, null=True, db_index=True)"
 @postgres_only
 @pytest.mark.parametrize("text", [t for _, t in TEXTS],
                          ids=[i for i, _ in TEXTS])
-def test_convert_stores_the_values_utf8_bytes_and_undoes_it(case, text):
+def test_convert_stores_the_values_utf8_bytes(case, text):
     c = case(CHAR, _convert(_encrypted("models.CharField(max_length=100)")))
     c.migrate("0001")
     c.insert(text, None)
@@ -91,7 +92,24 @@ def test_convert_stores_the_values_utf8_bytes_and_undoes_it(case, text):
     assert c.column_type() == "bytea"
     assert c.values() == [text.encode("utf-8"), None]
 
+    # Unapplying takes the column out of Encrypted, refused since #319.
+    with pytest.raises(FieldsealNotSupported, match="out of Encrypted"):
+        c.migrate("0001")
+    assert c.column_type() == "bytea"
+
+
+@postgres_only
+@pytest.mark.parametrize("text", [t for _, t in TEXTS],
+                         ids=[i for i, _ in TEXTS])
+def test_convert_undoes_itself_with_the_guard_off(case, text):
+    """`database_backwards` is reachable only past the #319 refusal, but it
+    is still the operation's code: `convert_from` restores the text."""
+    c = case(CHAR, _convert(_encrypted("models.CharField(max_length=100)")))
     c.migrate("0001")
+    c.insert(text, None)
+    c.migrate("0002")
+    with guard_off():
+        c.migrate("0001")
     assert c.column_type() == "character varying"
     assert c.values() == [text, None]
 
@@ -153,7 +171,13 @@ def test_convert_on_sqlite_is_a_plain_alter_field(case, text):
     # The rebuild keeps the value in its storage class (#251), so the
     # adapter's legacy read sees exactly the text.
     assert c.values() == [text]
-    c.migrate("0001")
+    # Unapplying takes the column out of Encrypted, refused since #319.
+    with pytest.raises(FieldsealNotSupported, match="out of Encrypted"):
+        c.migrate("0001")
+    assert c.values() == [text]
+    # Past the refusal the rebuild keeps the value's storage class too.
+    with guard_off():
+        c.migrate("0001")
     assert c.values() == [text]
 
 
@@ -244,13 +268,14 @@ def test_migrate_refuses_base64_to_binary(case):
 
 @postgres_only
 def test_migrate_refuses_the_plain_alter_field_out_of_bytea(case):
+    """Out of an Encrypted column is #319's refusal, whose remedy is not
+    `ConvertToEncrypted`: that is refused out of Encrypted too."""
     c = case(_encrypted("models.CharField(max_length=100)"), alter(CHAR))
     c.migrate("0001")
-    with pytest.raises(FieldsealNotSupported, match="ConvertToEncrypted") \
+    with pytest.raises(FieldsealNotSupported, match="out of Encrypted") \
             as e:
         c.migrate("0002")
-    # Out of bytea the operation runs convert_from, so the remedy says so.
-    assert "convert_from(col, 'UTF8')" in str(e.value)
+    assert "ConvertToEncrypted" not in str(e.value)
 
 
 @postgres_only
@@ -258,7 +283,9 @@ def test_migrate_refuses_unapplying_a_plain_alter_field(case):
     c = case(CHAR, alter(_encrypted("models.CharField(max_length=100)")))
     with guard_off():
         c.migrate("0002")
-    with pytest.raises(FieldsealNotSupported, match="ConvertToEncrypted"):
+    with pytest.raises(FieldsealNotSupported,
+                       match="unapplying AlterField v on thing takes the "
+                             "column out of Encrypted"):
         c.migrate("0001")
     assert c.column_type() == "bytea"
 
@@ -411,8 +438,12 @@ def test_rolling_back_a_merged_branch_is_refused(case):
         c.migrate("0003_merge")
     assert c.column_type() == "character varying"
     c.insert("a\\101b")
-    with pytest.raises(FieldsealNotSupported, match="0002_a"):
+    # Unapplying `0002_b` is #319's refusal too; the message carries both.
+    with pytest.raises(FieldsealNotSupported) as e:
         c.migrate("0001_initial")
+    assert "0002_a: unapplying AlterField v on thing changes the column " \
+        "from varchar(200) to bytea" in str(e.value)
+    assert "0002_b: unapplying ConvertToEncrypted" in str(e.value)
     assert c.values() == ["a\\101b"]
     # `migrate zero` would unapply the branches in the other order, against
     # a column Django's states do not describe; leave through `0001`.
@@ -531,10 +562,11 @@ def test_a_refused_conversion_stops_the_plan_before_earlier_migrations(case):
 @postgres_only
 @isolate_apps("tests")
 def test_rolling_back_a_conversion_after_a_write_fails_and_keeps_bytea(case):
-    """Backwards is for a column nothing has written to through the field:
-    an envelope the field wrote is not UTF-8, so `convert_from` refuses it.
-    Written through the field, not as made-up bytes, so the test notices if
-    a real envelope ever became valid UTF-8."""
+    """Since #319 `migrate` refuses the rollback before any DDL. Past that
+    refusal, backwards is for a column nothing has written to through the
+    field: an envelope the field wrote is not UTF-8, so `convert_from`
+    refuses it. Written through the field, not as made-up bytes, so the
+    test notices if a real envelope ever became valid UTF-8."""
     from django.db import DataError
 
     c = case(CHAR, _convert(_encrypted("models.CharField(max_length=100)")))
@@ -553,7 +585,9 @@ def test_rolling_back_a_conversion_after_a_write_fails_and_keeps_bytea(case):
     envelope = c.values()[-1]
     assert isinstance(envelope, bytes)
     assert envelope != b"ada@example.com"
-    with pytest.raises(DataError, match="UTF8"):
+    with pytest.raises(FieldsealNotSupported, match="out of Encrypted"):
+        c.migrate("0001")
+    with guard_off(), pytest.raises(DataError, match="UTF8"):
         c.migrate("0001")
     assert c.column_type() == "bytea"
     assert "0002_change" in c.applied()

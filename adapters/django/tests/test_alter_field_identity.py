@@ -524,16 +524,14 @@ def test_no_walk_when_the_plan_has_no_alter_field(case, monkeypatch):
     assert "0002_change" in c.applied()
 
 
-@pytest.mark.skipif(connection.vendor == "postgresql",
-                    reason="PostgreSQL walks every AlterField (#252)")
-def test_off_postgres_no_walk_for_an_alter_field_to_a_plain_field(
-        case, monkeypatch):
-    """Off PostgreSQL only a change between two `Encrypted` declarations can
-    be refused, so an `AlterField` to a plain field starts no walk."""
-    _no_walk(monkeypatch)
+def test_an_alter_field_to_a_plain_field_is_walked_on_every_backend(case):
+    """Until #319 a plan whose `AlterField`s all ended in a plain field was
+    not walked off PostgreSQL, and this one, out of `Encrypted`, passed
+    there (`test_alter_field_out_of_encrypted.py` has the refusal)."""
     c = case(OLD, alter("models.BinaryField(null=True)"))
-    c.migrate("0002")
-    assert "0002_change" in c.applied()
+    c.migrate("0001")
+    with pytest.raises(FieldsealNotSupported, match="out of Encrypted"):
+        c.migrate("0002")
 
 
 @pytest.mark.skipif(connection.vendor != "postgresql", reason="PostgreSQL")
