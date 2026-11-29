@@ -176,6 +176,47 @@ def test_a_hook_with_a_supplied_client_is_refused(key, value):
     assert key in e007.msg and "cannot be combined" in e007.msg
 
 
+@pytest.mark.parametrize("key, value", [
+    ("KEY_PROVIDER", lambda: None),
+    ("READ_MODE", "strict"),
+    ("ALLOWED_SUITES", {0xFF01}),
+    ("WRITE_SUITE", 0xFF01),
+    ("ARM_PROVISIONAL_SUITES", True),
+])
+def test_a_client_setting_with_a_supplied_client_is_refused(key, value):
+    """#322: the same rule as the hooks. `READ_MODE = "strict"` beside a
+    client built `permissive` read plaintext while the settings said
+    strict."""
+    client = _client(_model_declarations())
+    with override_settings(FIELDSEAL={"CLIENT": client, key: value}):
+        with pytest.raises(FieldsealConfigurationError,
+                           match=f"{key}.*cannot be combined"):
+            build_client()
+        issues = _issues()
+    [e007] = [i for i in issues if i.id == "fieldseal.E007"]
+    assert key in e007.msg and "cannot be combined" in e007.msg
+
+
+def test_every_ignored_key_is_named_at_once():
+    client = _client(_model_declarations())
+    with override_settings(FIELDSEAL={**settings.FIELDSEAL, "CLIENT": client}):
+        with pytest.raises(FieldsealConfigurationError) as e:
+            build_client()
+    for key in ("KEY_PROVIDER", "READ_MODE", "ALLOWED_SUITES", "WRITE_SUITE",
+                "ARM_PROVISIONAL_SUITES"):
+        assert key in str(e.value)
+
+
+def test_the_warm_keys_with_a_supplied_client_pass():
+    """The adapter reads these itself, whoever built the client."""
+    client = _client(_model_declarations())
+    with override_settings(FIELDSEAL={
+            "CLIENT": client, "WARM_ON_READY": False, "WARM_TENANTS": []}):
+        assert build_client() is client
+        ids = _ids(_issues())
+    assert "fieldseal.E007" not in ids
+
+
 def test_a_client_setting_that_is_not_a_client_is_E007_not_E003():
     with override_settings(FIELDSEAL={"CLIENT": lambda: object()}):
         ids = _ids(_issues())
@@ -225,6 +266,23 @@ def test_an_index_refused_by_the_core_is_still_E003_with_a_bad_setting():
     follows once the index is fixed, one refusal at a time."""
     apps = _bad_index_apps(truncate_bits=63)
     with fieldseal(METRICS=Recorder):
+        issues = _issues(apps)
+    [e003] = [i for i in issues if i.id == "fieldseal.E003"]
+    assert "Bad.email (BlindIndex 'exact')" in e003.msg
+    assert "fieldseal.E007" not in _ids(issues)
+
+
+@pytest.mark.parametrize("key, value", [
+    ("READ_MODE", "strict"),
+    ("METRICS", Recorder()),
+])
+def test_an_index_refused_by_the_core_is_still_E003_beside_a_client(
+        key, value):
+    """#322: a setting combined with `CLIENT` is refused before the build,
+    and that refusal must not hide a model declaration the core refuses."""
+    apps = _bad_index_apps(truncate_bits=63)
+    client = _client(_model_declarations())
+    with override_settings(FIELDSEAL={"CLIENT": client, key: value}):
         issues = _issues(apps)
     [e003] = [i for i in issues if i.id == "fieldseal.E003"]
     assert "Bad.email (BlindIndex 'exact')" in e003.msg
@@ -282,6 +340,36 @@ def test_an_on_warning_that_raises_stops_warm_on_ready():
         app = FieldsealConfig.create("fieldseal_django")
         with pytest.raises(StaticKeyProviderWarning):
             app._warm_on_ready()
+
+
+def test_a_key_combined_with_a_client_stops_warm_on_ready():
+    """#322 review: the refusal is no transient condition, so it stops the
+    process in `ready()` instead of warning that warming failed and
+    pointing at the key service."""
+    from fieldseal_django.apps import FieldsealConfig
+
+    client = _client(_model_declarations())
+    with override_settings(FIELDSEAL={
+            "CLIENT": client, "READ_MODE": "strict",
+            "WARM_ON_READY": True, "WARM_TENANTS": ["t1"]}):
+        app = FieldsealConfig.create("fieldseal_django")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            with pytest.raises(FieldsealConfigurationError,
+                               match="READ_MODE.*cannot be combined"):
+                app._warm_on_ready()
+
+
+def test_an_unknown_key_beside_a_client_is_still_E007_first():
+    """#322 review: only the combination refusal defers to a refused index.
+    An unknown key is E007 with or without `CLIENT`."""
+    apps = _bad_index_apps(truncate_bits=63)
+    client = _client(_model_declarations())
+    with override_settings(FIELDSEAL={"CLIENT": client, "READMODE": "x"}):
+        issues = _issues(apps)
+    [e007] = [i for i in issues if i.id == "fieldseal.E007"]
+    assert "READMODE" in e007.msg
+    assert "fieldseal.E003" not in _ids(issues)
 
 
 def test_an_index_inherited_through_multi_table_inheritance_is_still_E003():

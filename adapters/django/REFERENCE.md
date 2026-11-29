@@ -70,7 +70,8 @@ The adapter builds the `Fieldseal` client itself, in `AppConfig.ready()`,
 assembling the index registry from the model declarations. That is not a
 convenience: the core's §7.4 truncation band and §7.6 cardinality gate run at
 client construction, and this is the only arrangement where they see the
-columns that actually exist. `FIELDSEAL["CLIENT"]` overrides it, and
+columns that actually exist. `FIELDSEAL["CLIENT"]` overrides it (and is refused beside any
+setting that configures the client the adapter builds, #322), and
 `fieldseal.E006` then checks the supplied client's registry against the model
 declarations — an exact match in both directions, comparing the validated
 form, because a client carrying an index the models do not declare stores

@@ -68,7 +68,7 @@ def test_an_on_warning_that_raises_is_E010_not_E003():
             indexes=build_index_registry(),
             arm_provisional_suites=True, on_warning=raise_it)
 
-    with override_settings(FIELDSEAL={**FIELDSEAL, "CLIENT": client}):
+    with override_settings(FIELDSEAL={"CLIENT": client}):
         ids = _ids(_issues())
     assert "fieldseal.E010" in ids
     assert "fieldseal.E003" not in ids

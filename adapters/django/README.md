@@ -384,18 +384,27 @@ most columns.
 
 | Key | Required | Meaning |
 |---|---|---|
-| `KEY_PROVIDER` | yes | A `KeyProvider`, or a callable returning one. |
-| `ALLOWED_SUITES` | yes | The cipher suites this deployment accepts. `{0xFF01}` is the only one implemented. |
-| `WRITE_SUITE` | yes | The suite new values are written under: `0xFF01`. It does not affect blind indexes, which are derived under the `suite_id` each `BlindIndex` declares. |
-| `ARM_PROVISIONAL_SUITES` | to write | `True` to allow writing under a provisional suite. Setting `FIELDSEAL_ARM_PROVISIONAL_SUITES=1` in the environment does the same. Reading never needs it. |
+| `KEY_PROVIDER` | yes, without `CLIENT` | A `KeyProvider`, or a callable returning one. |
+| `ALLOWED_SUITES` | yes, without `CLIENT` | The cipher suites this deployment accepts. `{0xFF01}` is the only one implemented. |
+| `WRITE_SUITE` | yes, without `CLIENT` | The suite new values are written under: `0xFF01`. It does not affect blind indexes, which are derived under the `suite_id` each `BlindIndex` declares. |
+| `ARM_PROVISIONAL_SUITES` | to write, without `CLIENT` | `True` to allow writing under a provisional suite. Setting `FIELDSEAL_ARM_PROVISIONAL_SUITES=1` in the environment does the same. Reading never needs it. |
 | `READ_MODE` | no | `"strict"` (default), `"permissive"` or `"readonly"`. The last two are for migrating existing plaintext columns, warn while active, and count each plaintext read per model and field (`fieldseal_django.signals`; see `REFERENCE.md`). `python manage.py fieldseal_backfill` encrypts an existing table's plaintext in resumable, rate-limited batches; see `REFERENCE.md` and `tools/backfill/PROCEDURE.md` for what it does and does not cover. |
 | `WARM_ON_READY` | no | Load keys at startup; see *Keys* below. |
 | `WARM_TENANTS` | no | The tenants to load keys for when warming. |
 | `ON_WARNING` | no | A callable that receives each of the core's warnings (a `FieldsealWarning`: the `StaticKeyProvider` one, and `permissive`/`readonly`'s) instead of `warnings.warn`. A handler that raises makes the warning a hard failure when the client is built. |
 | `METRICS` | no | An object with `plaintext_read()` and/or `decrypt_error(code)`, called by the core. `plaintext_read()` counts the same reads as the `plaintext_read` signal, without the model and field; see `REFERENCE.md`. |
-| `CLIENT` | no | A `fieldseal.Fieldseal` client you built yourself, instead of the one the adapter builds from your models. It cannot be combined with `ON_WARNING` or `METRICS`: pass those to the client you build. |
+| `CLIENT` | no | A `fieldseal.Fieldseal` client you built yourself, instead of the one the adapter builds from your models. It cannot be combined with `KEY_PROVIDER`, `READ_MODE`, `ALLOWED_SUITES`, `WRITE_SUITE`, `ARM_PROVISIONAL_SUITES`, `ON_WARNING` or `METRICS`, which configure the client the adapter builds and would change nothing: pass them to the client you build. `WARM_ON_READY` and `WARM_TENANTS` still apply. |
 
 An unknown key raises at startup, so a typo cannot silently change nothing.
+
+**Upgrading (#322).** With `CLIENT` set, the keys it cannot be combined with
+used to be accepted and ignored. They are now refused, even when a value
+equals the default (`"READ_MODE": "strict"`, `"ARM_PROVISIONAL_SUITES":
+False`): `manage.py check` reports `fieldseal.E007`, and the first use of an
+encrypted field raises. Remove them from `FIELDSEAL` and give the same values
+to the `Fieldseal(...)` your `CLIENT` builds. A `CLIENT` callable that read
+its key provider from `FIELDSEAL["KEY_PROVIDER"]` should take it from a
+setting or module of its own.
 
 ## Keys
 
