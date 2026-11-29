@@ -68,6 +68,7 @@
 import { FieldsealNotSupported } from "../errors.ts";
 import {
   type EncryptedFieldDecl,
+  onlyBuilding,
   relationTarget,
   type ResolvedMap,
   type ResolvedModel,
@@ -528,6 +529,21 @@ function record(
     // Reached only when no site refusal fired; `absence` is non-null here, and
     // this is the message that owns the remedy (declare an index) rather than
     // the ones above, which cannot honestly prescribe it.
+    const building = onlyBuilding(model, field);
+    if (building !== null) {
+      throw new FieldsealNotSupported(
+        `${label}: equality on this column has no serving blind index yet. ` +
+          `Its index${building.length > 1 ? "es" : ""} ` +
+          `${building.map((b) => `${model.model}.${b.field} ("${b.indexId}")`).join(", ")} ` +
+          `${building.length > 1 ? "are" : "is"} declared building: derived on ` +
+          `every write and never queried, because rows written before ` +
+          `${building.length > 1 ? "they were" : "it was"} declared have no ` +
+          `value in it until the reindex job fills them, and a lookup through ` +
+          `it would silently miss those rows (spec §7.8, §10.2). Once the ` +
+          `reindex has run clean (tools/backfill/PROCEDURE.md §13.4), drop ` +
+          `\`building: true\` from the declaration to make it serve.`,
+      );
+    }
     throw new FieldsealNotSupported(
       `${label}: equality on an encrypted column needs a declared blind index. ` +
         `The suite is randomized -- every write of the same value produces a ` +
@@ -685,6 +701,15 @@ function topLevelAnswered(operation: string): Answered {
  */
 function bucketAbsence(model: ResolvedModel, field: string): string | null {
   if (model.indexBySource.get(field) !== undefined) return null;
+  if (onlyBuilding(model, field) !== null) {
+    return (
+      `${model.model}.${field} has no serving blind index -- its only index is ` +
+      `still building and answers no lookup (spec §7.8) -- so there is no index ` +
+      `column to compare against and the randomized envelope (spec §4.4) matches ` +
+      `nothing -- in either direction. Its index serving would not make this ` +
+      `shape available either`
+    );
+  }
   return (
     `${model.model}.${field} declares no blind index, so there is no index ` +
     `column to compare against and the randomized envelope (spec §4.4) matches ` +

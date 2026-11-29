@@ -152,6 +152,7 @@ export async function clearDb(base: PrismaClient): Promise<void> {
   await base.patient.deleteMany({});
   await base.tenantDoc.deleteMany({});
   await base.person.deleteMany({});
+  await base.rebuild.deleteMany({});
 }
 
 /**

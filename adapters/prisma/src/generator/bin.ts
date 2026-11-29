@@ -99,10 +99,15 @@ helper.generatorHandler({
 
     const columns = map.models.reduce((n, m) => n + m.encrypted.length, 0);
     const indexes = map.models.reduce((n, m) => n + m.indexes.length, 0);
+    const building = map.models.reduce(
+      (n, m) => n + m.indexes.filter((i) => i.building === true).length,
+      0,
+    );
     // stderr: stdout is the generator RPC channel.
     process.stderr.write(
       `fieldseal: ${String(columns)} encrypted column(s), ${String(indexes)} ` +
-        `blind index(es) across ${String(map.models.length)} model(s) -> ${file}\n`,
+        `blind index(es)${building > 0 ? ` (${String(building)} building)` : ""} ` +
+        `across ${String(map.models.length)} model(s) -> ${file}\n`,
     );
     if (reconciled.outcome === "created") {
       process.stderr.write(
