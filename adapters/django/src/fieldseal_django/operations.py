@@ -1,6 +1,6 @@
 """Changing a column into an `Encrypted(..., storage="binary")` one (#252), and
-refusing a change of an `Encrypted` column's identity (#288) or of a blind
-index's declaration (#303).
+refusing a change of an `Encrypted` column's identity (#288), of a blind
+index's declaration (#303), or out of `Encrypted` (#319).
 
 **What goes wrong without this module.** A migration's plain `AlterField` from
 `CharField(...)` to `Encrypted(CharField(...))` changes the column type to
@@ -48,7 +48,13 @@ way to supply its own `USING` expression.
     declaration (#303): between two `Encrypted` declarations that both carry
     a `BlindIndex`, its `index_id`, `idf`, `normalize` or `truncate_bits`,
     its `time_cost` or `memory_kib` under Argon2id, or its `suite_id` when
-    both sides state one; between two `EncryptedIndex` fields, `source`.
+    both sides state one; between two `EncryptedIndex` fields, `source`;
+  - on every backend, an `AlterField` (a `ConvertToEncrypted` included) that
+    takes the column out of `Encrypted` in the direction it runs (#319):
+    forwards from `Encrypted` to a plain field, or unapplying a change from a
+    plain field into `Encrypted`.
+
+  Every problem in the plan is reported in one refusal.
 
 **What #288 adds.** Four attributes are the stored value's identity, and an
 `AlterField` that changes one leaves every envelope written under an identity
@@ -95,9 +101,35 @@ derived under, and unapplying it must work too. No supported rebuild of an
 index exists yet (#315), so the escape hatch is a statement that it was
 rebuilt by other means.
 
-The walk starts only for a plan with a `ConvertToEncrypted` in it, or an
-`AlterField` on PostgreSQL, or elsewhere an `AlterField` to an `Encrypted` or
-`EncryptedIndex` field, since both checks need one on the new side.
+**What #319 adds.** The exit. An `AlterField` from `Encrypted` to a plain
+field leaves the stored envelopes where they are, and the field stops
+decrypting them: reads return the envelope (its bytes, its base64 text, or on
+PostgreSQL a cast's text form of it) as the value with no error, and writes
+store plaintext beside them. Measured for the bytes, from
+`Encrypted(BinaryField())` to `BinaryField`, on SQLite and PostgreSQL 17
+(`tests/test_alter_field_out_of_encrypted.py`); the base64 and cast forms
+follow from the column types and were not measured. The likeliest way there is an
+`Encrypted(...)` wrapper lost in a refactor or a merge, then `makemigrations`.
+Refused in the direction the plan runs, by the same walk and with the same
+escape hatch (a `SeparateDatabaseAndState` whose `state_operations` carry
+it: the operator's statement that the values were decrypted by other means,
+or that the column never held an envelope). Unapplying a change into
+`Encrypted` is the same exit and is refused too, `ConvertToEncrypted`
+included, even before any value was encrypted: the walk cannot see the
+rows. Going into `Encrypted` passes, and so does unapplying a change out of
+it: a legacy value is then read as plaintext only in `permissive`, and
+`strict` raises `NOT_CIPHERTEXT`; it is also how a project that applied such
+a change before #319 gets back. On PostgreSQL a string column out of
+`binary` storage (refused forwards by #252 already, so applied only past it)
+cannot go back that way as written: the unapply would cast `varchar` into
+`bytea`, #252's refusal. Rewrite that migration's `AlterField` as
+`ConvertToEncrypted` (same arguments) first; unapplying it then converts the
+text with `convert_to`. The Prisma adapter refuses the equivalent at
+`prisma generate` (#317).
+
+The walk starts for a plan with any `AlterField` in it, on every backend
+(since #319: one to a plain field may be leaving `Encrypted`, and only the
+state before it says so).
 
 **Scope.** The refusal guards `migrate` only. A deployment that ships a new
 declaration without running `migrate`, or a declaration change with no
@@ -134,6 +166,7 @@ _ISSUE = "https://github.com/fieldseal-dev/fieldseal-spec/issues/252"
 _ISSUE_288 = "https://github.com/fieldseal-dev/fieldseal-spec/issues/288"
 _ISSUE_303 = "https://github.com/fieldseal-dev/fieldseal-spec/issues/303"
 _ISSUE_315 = "https://github.com/fieldseal-dev/fieldseal-spec/issues/315"
+_ISSUE_319 = "https://github.com/fieldseal-dev/fieldseal-spec/issues/319"
 
 #: The PostgreSQL column types `convert_to` reads as characters: what
 #: Django's `CharField` family (`varchar(n)`, or `varchar` with no length)
@@ -159,6 +192,19 @@ def _is_encrypted_index(field: Any) -> bool:
     return isinstance(field, EncryptedIndex)
 
 
+def _leaves_encrypted(before: Any, after: Any, backwards: bool) -> bool:
+    """Whether an `AlterField` from `before` to `after` takes the column out
+    of `Encrypted` in the direction the plan runs it (#319): forwards from
+    `Encrypted` to a plain field, or unapplying a change from a plain field
+    into `Encrypted`. The stored envelopes stay, the field stops decrypting
+    them, and writes store plaintext beside them. Going into `Encrypted` is
+    the conversion and is not this refusal's: there a legacy value is read
+    as plaintext only in `permissive`, and `strict` raises."""
+    if backwards:
+        return _is_encrypted(after) and not _is_encrypted(before)
+    return _is_encrypted(before) and not _is_encrypted(after)
+
+
 def casts_into_or_out_of_bytea(old: Any, new: Any, connection: Any) -> bool:
     """Whether a plain `AlterField` from `old` to `new` would run Django's
     cast between `bytea` and another type, with an `Encrypted` field on
@@ -181,6 +227,12 @@ class ConvertToEncrypted(AlterField):  # type: ignore[misc]
     """An `AlterField` into, or back out of, `Encrypted(..., storage="binary")`
     that converts the rows as text rather than as `bytea` input (#252).
 
+    **Out of `Encrypted` is refused by `migrate` since #319**, in either
+    direction: this operation written from `Encrypted` to a plain field, and
+    unapplying one written into it. Neither decrypts anything. The code for
+    that direction stays, and runs only past the refusal (with the
+    `pre_migrate` receiver disconnected).
+
     Use it in place of the `AlterField` `makemigrations` writes, with the same
     arguments::
 
@@ -200,12 +252,10 @@ class ConvertToEncrypted(AlterField):  # type: ignore[misc]
     - **PostgreSQL**, a `CharField` or `TextField` (or subclass) inner field
       over a `varchar` or `text` column: the column becomes `bytea` with
       `USING convert_to(col, 'UTF8')`, which yields the value's UTF-8 bytes,
-      spec §3.6's `string` rendering, whatever the text holds. Backwards,
-      `convert_from(col, 'UTF8')` restores the text, and fails loudly on a
-      value that is not UTF-8 -- which an envelope is likely to be, so
-      backwards is for a column nothing has written to through the field
-      yet: one `save()` after the conversion stores an envelope, and the
-      rollback then fails and leaves the column `bytea`. Any other
+      spec §3.6's `string` rendering, whatever the text holds. Backwards
+      (refused by `migrate`, above), `convert_from(col, 'UTF8')` restores
+      the text, and fails loudly on a value that is not UTF-8, which an
+      envelope is likely to be. Any other
       inner type is refused: PostgreSQL's text form of a date, a timestamp or
       a numeric is not §3.6's rendering, and no cast from an integer is. Use
       the two-column shape for those (`docs/12` §7).
@@ -406,7 +456,12 @@ def refuse_unsafe_alter_fields(sender: Any, *, using: str = "default",
     - on PostgreSQL, a plain `AlterField` in it would cast an `Encrypted`
       column into or out of `bytea` (#252);
     - on any backend, a `ConvertToEncrypted` in it would refuse when it ran
-      (#252).
+      (#252);
+    - on any backend, an `AlterField` or `ConvertToEncrypted` in it takes
+      the column out of `Encrypted` in the direction it runs: forwards to a
+      plain field, or unapplying a change into `Encrypted` (#319).
+
+    Every problem in the plan is in the one refusal.
     """
     global _last_plan
     if not plan or plan is _last_plan:
@@ -416,30 +471,38 @@ def refuse_unsafe_alter_fields(sender: Any, *, using: str = "default",
     worth = _worth_a_walk(connection)
     if not any(_has_operation(m.operations, worth) for m, _ in plan):
         return
-    for problem in _unsafe_alter_fields(plan, connection):
-        raise FieldsealNotSupported(problem)
+    # Every problem in the plan, not only the first: fixing one and running
+    # again to meet the next is a slow way to learn a plan's faults, and a
+    # rollback across merged branches can hold more than one (#319).
+    problems: list[str] = []
+    try:
+        problems.extend(_unsafe_alter_fields(plan, connection))
+    except Exception as e:
+        # A later operation's error must not lose a refusal already found:
+        # before the plan was walked to the end, the first one was raised
+        # before anything after it was looked at.
+        if not problems:
+            raise
+        raise FieldsealNotSupported("\n\n".join(problems)) from e
+    if problems:
+        raise FieldsealNotSupported("\n\n".join(problems))
 
 
 def _worth_a_walk(connection: Any) -> Callable[[Any], bool]:
     """Which operations make the plan worth walking, on this backend.
 
-    The one place the backend decides what is walked. A `ConvertToEncrypted`
-    always is, since `_check_conversion` raises its own refusals before the
-    plan starts (#252). On PostgreSQL every `AlterField` can be a bytea cast,
-    so every one is. Elsewhere only the identity and index checks apply to a
-    plain `AlterField` (#288, #303), and they need an `Encrypted` or
-    `EncryptedIndex` declaration on the new side, so an `AlterField` to a
-    plain field does not start a walk. The walk
-    itself is cheap (it renders a state only in `_allowed`, for an operation
-    it is about to refuse); this keeps it off plans that cannot need it.
+    Since #319 every `AlterField` is, on every backend (a
+    `ConvertToEncrypted` is one): an `AlterField` to a plain field may be
+    taking the column out of `Encrypted`, and only the state before it says
+    whether it does. Until then a plan whose `AlterField`s all ended in a
+    plain field was not walked off PostgreSQL. The walk itself is cheap (it
+    renders a state only in `_allowed`, for an operation it is about to
+    refuse). `connection` is kept for the day a backend decides again.
     """
-    postgresql = connection.vendor == "postgresql"
+    del connection
 
     def worth(op: Any) -> bool:
-        return isinstance(op, ConvertToEncrypted) or (
-            isinstance(op, AlterField)
-            and (postgresql or _is_encrypted(op.field)
-                 or _is_encrypted_index(op.field)))
+        return isinstance(op, AlterField)
 
     return worth
 
@@ -560,7 +623,8 @@ def _scan(migration: Any, operations: list[Any], state: Any,
             continue
         problem = None
         if isinstance(op, ConvertToEncrypted):
-            problem = _check_conversion(migration, op, state, connection)
+            problem = _check_conversion(migration, op, state, connection,
+                                        backwards)
         elif isinstance(op, AlterField):
             problem = _check(migration, op, state, connection, backwards)
         if problem:
@@ -580,12 +644,14 @@ def _allowed(op: AlterField, app_label: str, state: Any,
 
 
 def _check_conversion(migration: Any, op: ConvertToEncrypted, state: Any,
-                      connection: Any) -> str | None:
+                      connection: Any, backwards: bool) -> str | None:
     """The refusal `op` would raise when it ran, raised before the plan
-    starts instead, so no earlier migration in it has committed.
+    starts instead, so no earlier migration in it has committed; and, in
+    either direction, a conversion that takes the column out of `Encrypted`
+    (#319).
 
-    Checked forwards only: the refusals do not depend on the direction,
-    and backwards swaps the two fields. On a backend that is not measured
+    The operation's own refusals do not depend on the direction, and
+    backwards swaps the two fields. On a backend that is not measured
     only the declaration's refusals are raised here; the backend's own one
     stays where it was, when the operation runs, so `migrate --fake` can
     still record a column an operator converted by hand there."""
@@ -596,6 +662,13 @@ def _check_conversion(migration: Any, op: ConvertToEncrypted, state: Any,
     old = model_state.fields.get(op.name)
     if old is None:
         return None
+    # The exit first: it is refused whatever the operation's own checks say,
+    # and their remedies (a plain AlterField, the two-column shape into
+    # Encrypted) would only meet it on the next run.
+    if _leaves_encrypted(old, op.field, backwards):
+        if not _allowed(op, app_label, state, connection):
+            return None
+        return _exit_message(migration, op, old, backwards)
     try:
         if connection.vendor in ("postgresql", "sqlite"):
             op._using_expression(app_label, old, op.field, connection)
@@ -611,10 +684,13 @@ def _check_conversion(migration: Any, op: ConvertToEncrypted, state: Any,
 
 def _check(migration: Any, op: AlterField, state: Any, connection: Any,
            backwards: bool) -> str | None:
-    """The refusals for a plain `AlterField`: the identity change (#288) and
-    the index declaration change (#303), on every backend, and the bytea
-    cast, on PostgreSQL only (#252). When more than one applies the message
-    carries each."""
+    """The refusals for a plain `AlterField`: a column taken out of
+    `Encrypted` (#319), the identity change (#288) and the index declaration
+    change (#303), on every backend, and the bytea cast, on PostgreSQL only
+    (#252). When more than one applies the message carries each, but for
+    the first: the other two need `Encrypted` on both sides, and its remedy
+    is not the cast's (`ConvertToEncrypted` out of `Encrypted` is refused
+    too)."""
     app_label = migration.app_label
     model_state = state.models.get((app_label, op.model_name_lower))
     if model_state is None:
@@ -623,6 +699,10 @@ def _check(migration: Any, op: AlterField, state: Any, connection: Any,
     new = op.field
     if old is None:
         return None
+    if _leaves_encrypted(old, new, backwards):
+        if not _allowed(op, app_label, state, connection):
+            return None
+        return _exit_message(migration, op, old, backwards)
     changes = _identity_changes(old, new)
     index_changes = _index_changes(old, new)
     casts = (connection.vendor == "postgresql"
@@ -861,14 +941,12 @@ def _cast_message(migration: Any, op: AlterField, before: Any,
     if (not _is_encrypted(plain) and _encrypted_binary(sealed)
             and logical_type(sealed.inner) == "string"
             and _PG_TEXT_TYPE.match(plain.db_type(connection) or "")):
-        # The same pair is checked when the migration is unapplied, so the
-        # remedy names both directions rather than guess which one runs.
+        # Out of Encrypted is #319's refusal, checked first, so this is the
+        # way into it.
         fix = ("Replace it with fieldseal_django.operations."
-               "ConvertToEncrypted, with the same arguments: into bytea it "
-               "converts the text with convert_to(col, 'UTF8'), the value's "
-               "spec §3.6 bytes, and out of bytea with convert_from(col, "
-               "'UTF8'), which fails loudly on a value that is not UTF-8, as "
-               "an envelope written through the field is likely to be.")
+               "ConvertToEncrypted, with the same arguments: it converts the "
+               "text with convert_to(col, 'UTF8'), the value's spec §3.6 "
+               "bytes.")
     else:
         fix = ("There is no in-place route for this column on PostgreSQL: "
                "use the two-column shape (docs/12 §7).")
@@ -883,3 +961,52 @@ def _cast_message(migration: Any, op: AlterField, before: Any,
         "of bytea, it writes the bytes as \\x... hex text. "
         f"{fix} Nothing has run: migrate refused the plan before any DDL "
         f"({_ISSUE}).")
+
+
+def _exit_message(migration: Any, op: AlterField, before: Any,
+                  backwards: bool) -> str:
+    """The #319 message. `before` is the field in the state ahead of the
+    migration; unapplying, the column goes from `op.field` back to it."""
+    sealed, plain = (op.field, before) if backwards else (before, op.field)
+    kind = "ConvertToEncrypted" if isinstance(op, ConvertToEncrypted) \
+        else "AlterField"
+    where = (f"{migration.app_label}.{migration.name}: "
+             f"{'unapplying ' if backwards else ''}{kind} {op.name} on "
+             f"{op.model_name}")
+    stored = ("the envelope's base64 text" if sealed.storage == "base64"
+              else "the envelope bytes (or, where the column's type "
+              "changes, a text form of them)")
+    if kind == "ConvertToEncrypted":
+        # What it would do out of Encrypted depends on the backend and the
+        # column (convert_from, a plain AlterField, or its own refusal); none
+        # of it decrypts, which is all the message needs to say.
+        what = (
+            "ConvertToEncrypted does not decrypt either: where it converts a "
+            "string column on PostgreSQL, its convert_from fails the "
+            "migration on an envelope that is not UTF-8 text and keeps one "
+            "that is as text, and once the column is plain, reads return "
+            "each envelope as the value and writes store plaintext beside "
+            "them")
+    else:
+        what = (f"Nothing decrypts the stored values: reads return {stored} "
+                "as the value with no error, and writes store plaintext "
+                "beside them")
+    fake = ("mark it unapplied" if backwards else "record the change")
+    return (
+        f"{where} takes the column out of Encrypted, from "
+        f"Encrypted({type(sealed.inner).__name__}) to "
+        f"{type(plain).__name__}. {what}, where spec §10.2 says the adapter "
+        f"MUST throw. migrate --fake would {fake} without running anything, "
+        "and is refused too. To decrypt the column on purpose, use the "
+        "two-column shape in reverse (docs/12 §7): add a plain column, copy "
+        "the decrypted values into it through your app's model (a "
+        "RunPython's historical model carries no FieldsealMeta and cannot "
+        "decrypt), then remove the Encrypted field. If the column holds no "
+        "envelope (nothing was ever written through the Encrypted field), "
+        "or its values were decrypted "
+        f"by other means, edit {migration.name} so that a "
+        "SeparateDatabaseAndState carries the operation in its "
+        "state_operations, which is your statement that they were, with any "
+        "column change your database needs as RunSQL (and reverse_sql) in "
+        "its database_operations. Nothing has run: migrate refused the plan "
+        f"before any DDL ({_ISSUE_319}).")

@@ -30,7 +30,7 @@ from django.db import connections, router, transaction
 from fieldseal.errors import FieldsealError, InvalidArgument
 
 from .. import __version__
-from ..apps import get_client
+from ..apps import get_client, get_settings
 from ..context import tenant_scope
 from ..errors import FieldsealNotSupported
 from ..fields import Encrypted
@@ -190,12 +190,17 @@ def _plan(model: Any, columns: list[str] | None, sources: dict[str, str],
             "(PROCEDURE §2 item 4).")
     in_place = [f.name for f, s in targets if s is None]
     if in_place and mode != "permissive":
+        # With a supplied client, FIELDSEAL['READ_MODE'] is refused (#322),
+        # so the remedy is in the client the CLIENT setting builds.
+        remedy = ("Build the client FIELDSEAL['CLIENT'] supplies with "
+                  "read_mode='permissive'"
+                  if "CLIENT" in get_settings()
+                  else "Set FIELDSEAL['READ_MODE'] = 'permissive'")
         raise BackfillError(
             f"{', '.join(in_place)}: encrypting in place reads the legacy "
             "value through the adapter, and in `strict` that read raises "
-            "NOT_CIPHERTEXT. Set FIELDSEAL['READ_MODE'] = 'permissive' for "
-            "this process, or name a legacy column with --source "
-            "(PROCEDURE §2 item 4).")
+            f"NOT_CIPHERTEXT. {remedy} for this process, or name a legacy "
+            "column with --source (PROCEDURE §2 item 4).")
 
     tenant_field, tenant_kind = _tenant_field(model, tenant)
     bound = [f.name for f, _ in targets if f._is_tenant_bound()]

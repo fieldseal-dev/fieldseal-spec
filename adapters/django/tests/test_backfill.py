@@ -1606,8 +1606,25 @@ def test_plan_accepts_in_place_on_a_base64_column(permissive):
 
 
 def test_in_place_needs_a_permissive_client():
-    with pytest.raises(BackfillError, match="permissive"):
+    with pytest.raises(BackfillError,
+                       match=r"Set FIELDSEAL\['READ_MODE'\] = 'permissive'"):
         encrypt.plan(LegacyInPlace, ["secret"], {})
+
+
+def test_in_place_with_a_supplied_client_names_the_client_not_the_setting():
+    """#322: with `CLIENT`, `READ_MODE` is refused, so the message cannot
+    send the operator to it."""
+    client = get_client()
+    try:
+        with override_settings(FIELDSEAL={"CLIENT": client}):
+            reset_client()
+            with pytest.raises(BackfillError) as e:
+                encrypt.plan(LegacyInPlace, ["secret"], {})
+    finally:
+        reset_client()
+    assert "FIELDSEAL['CLIENT']" in str(e.value)
+    assert "read_mode='permissive'" in str(e.value)
+    assert "READ_MODE" not in str(e.value)
 
 
 def test_a_readonly_client_is_refused():
