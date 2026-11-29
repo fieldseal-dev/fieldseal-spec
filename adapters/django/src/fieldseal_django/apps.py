@@ -373,6 +373,12 @@ class FieldsealConfig(AppConfig):
         and raise it again. Caught here, it read as a KMS failure. It is
         re-raised, so the process stops in `ready()` (`docs/12` §7). Under
         `-W error` the process already stopped, on this method's own warning.
+
+        **And a refused `FIELDSEAL` setting** (an unknown key, or a key
+        combined with `CLIENT`, #322), for the same reason: it is no transient
+        condition, the next request would raise it again, and caught here it
+        read as a KMS failure. `get_settings()` runs before the `try`, so the
+        process stops in `ready()` with the settings error.
         """
         import warnings
 
@@ -381,6 +387,7 @@ class FieldsealConfig(AppConfig):
         cfg = settings.FIELDSEAL if hasattr(settings, "FIELDSEAL") else {}
         if not cfg.get("WARM_ON_READY"):
             return
+        get_settings()
         from .warm import warm_contexts
 
         try:

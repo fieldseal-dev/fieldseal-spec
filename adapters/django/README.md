@@ -397,6 +397,15 @@ most columns.
 
 An unknown key raises at startup, so a typo cannot silently change nothing.
 
+**Upgrading (#322).** With `CLIENT` set, the keys it cannot be combined with
+used to be accepted and ignored. They are now refused, even when a value
+equals the default (`"READ_MODE": "strict"`, `"ARM_PROVISIONAL_SUITES":
+False`): `manage.py check` reports `fieldseal.E007`, and the first use of an
+encrypted field raises. Remove them from `FIELDSEAL` and give the same values
+to the `Fieldseal(...)` your `CLIENT` builds. A `CLIENT` callable that read
+its key provider from `FIELDSEAL["KEY_PROVIDER"]` should take it from a
+setting or module of its own.
+
 ## Keys
 
 The core offers two key providers in Python:

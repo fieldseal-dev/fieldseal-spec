@@ -333,12 +333,16 @@ def check_fieldseal(app_configs: Any = None, apps: Any = None,
             # With a CLIENT, a setting combined with it is refused here
             # (#306, #322), before the build. A model declaration the core
             # refuses is still reported first, as E003, as it is below when
-            # the build fails: both wrong, one refusal at a time.
+            # the build fails: both wrong, one refusal at a time. An unknown
+            # key is E007 first with or without CLIENT, as before.
             from django.conf import settings
 
+            from .apps import _SETTING_KEYS
+
             raw = getattr(settings, "FIELDSEAL", {}) or {}
+            combined = "CLIENT" in raw and not set(raw) - _SETTING_KEYS
             refusal = (_index_refusal(apps, duplicates=False)
-                       if "CLIENT" in raw else None)
+                       if combined else None)
             if refusal is not None:
                 msg, hint = refusal
                 issues.append(Error(msg, hint=hint, obj=None,

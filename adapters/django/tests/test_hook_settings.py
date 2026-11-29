@@ -342,6 +342,36 @@ def test_an_on_warning_that_raises_stops_warm_on_ready():
             app._warm_on_ready()
 
 
+def test_a_key_combined_with_a_client_stops_warm_on_ready():
+    """#322 review: the refusal is no transient condition, so it stops the
+    process in `ready()` instead of warning that warming failed and
+    pointing at the key service."""
+    from fieldseal_django.apps import FieldsealConfig
+
+    client = _client(_model_declarations())
+    with override_settings(FIELDSEAL={
+            "CLIENT": client, "READ_MODE": "strict",
+            "WARM_ON_READY": True, "WARM_TENANTS": ["t1"]}):
+        app = FieldsealConfig.create("fieldseal_django")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            with pytest.raises(FieldsealConfigurationError,
+                               match="READ_MODE.*cannot be combined"):
+                app._warm_on_ready()
+
+
+def test_an_unknown_key_beside_a_client_is_still_E007_first():
+    """#322 review: only the combination refusal defers to a refused index.
+    An unknown key is E007 with or without `CLIENT`."""
+    apps = _bad_index_apps(truncate_bits=63)
+    client = _client(_model_declarations())
+    with override_settings(FIELDSEAL={"CLIENT": client, "READMODE": "x"}):
+        issues = _issues(apps)
+    [e007] = [i for i in issues if i.id == "fieldseal.E007"]
+    assert "READMODE" in e007.msg
+    assert "fieldseal.E003" not in _ids(issues)
+
+
 def test_an_index_inherited_through_multi_table_inheritance_is_still_E003():
     """Two declarations of one index, which the core refuses when it
     registers them. `docs/12` §6 lists it under E003."""
