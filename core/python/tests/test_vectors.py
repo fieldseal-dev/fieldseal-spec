@@ -187,26 +187,58 @@ def test_carries_every_pinned_decision_key_docs14_requires():
     noticing (G17, issue #67)."""
     for key in ("decrypt-order", "aad-mismatch", "api-boundary-order",
                 "unimplemented-registered-suite", "commitment-construction",
-                "key-material-ownership", "index-role-use-budget"):
+                "key-material-ownership", "index-role-use-budget",
+                "wrong-typed-operand"):
         assert REPORT["pinned_decisions"].get(key), key
 
 
-def test_index_role_use_budget_is_backed_and_cites_its_tests():
-    """docs/14 §4 (#225): `index-role-use-budget` is a test-backed pinned
-    decision. Its text must quote every test the generator runs for it, so
-    the text and the run cannot drift apart, and on this green run every one
-    of them must have run and passed -- which is what lets L0 stand."""
+# docs/14 §4: the keys every core MUST carry *test-backed* -- the generator
+# runs the tests each one cites, and claims no level if one is missing or red.
+TEST_BACKED = ("index-role-use-budget",  # #225
+               "wrong-typed-operand")    # #254 to-do 3
+
+
+@pytest.mark.parametrize("key", TEST_BACKED)
+def test_test_backed_key_is_backed_and_cites_its_tests(key):
+    """docs/14 §4: a test-backed pinned decision's text must quote every test
+    the generator runs for it, so the text and the run cannot drift apart,
+    and on this green run every one of them must have run and passed --
+    which is what lets L0 stand."""
     from run_vectors import PINNED_TESTS
-    text = REPORT["pinned_decisions"]["index-role-use-budget"]
-    cited = PINNED_TESTS["index-role-use-budget"]
-    assert cited
+    text = REPORT["pinned_decisions"][key]
+    cited = PINNED_TESTS.get(key)
+    assert cited, key
     for nodeid in cited:
         assert nodeid in text, nodeid
     notes = [n for n in REPORT["harness_notes"]
-             if n.startswith("pinned_decisions.index-role-use-budget ")]
+             if n.startswith(f"pinned_decisions.{key} ")]
     assert len(notes) == 1, notes
     assert notes[0].endswith(". backed"), notes[0]
     assert REPORT["claimed_levels"]["L0"] is True
+
+
+def test_decrypt_order_is_worded_by_the_spec_s_outcomes():
+    """docs/14 §4's `decrypt-order` row (#254 to-do 3): the operand step
+    first, then recognition by spec §3.4's outcomes with floors named as the
+    spec names them -- never this core's internal thresholds (`len<1`,
+    `len<51`), on which two cores that agree on every outcome would diff.
+    And (#279) the text names where this core's decrypt refuses a bad
+    context, which the tests it cites measure; each cited test must exist,
+    so the declaration cannot outlive its measurement."""
+    import re
+
+    import test_parity
+    text = REPORT["pinned_decisions"]["decrypt-order"]
+    assert text.startswith("an operand that is not bytes"), text
+    assert "len<" not in text and "len≥" not in text, text
+    for outcome in ("NOT_CIPHERTEXT", "UNKNOWN_FORMAT_VERSION",
+                    "minimum envelope length", "111"):
+        assert outcome in text, outcome
+    assert "CONFIGURATION_ERROR" in text, text
+    cited = re.findall(r"tests/test_parity\.py::(\w+)", text)
+    assert cited, text
+    for name in cited:
+        assert callable(getattr(test_parity, name, None)), name
 
 
 def test_a_missing_backing_test_withholds_the_level():

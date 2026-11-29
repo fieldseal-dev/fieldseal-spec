@@ -68,15 +68,41 @@ H = bytes.fromhex
 PINNED_DECISIONS = {
     "decrypt-order": (
         "an operand that is not bytes → INVALID_ARGUMENT (non-§9) in every "
-        "mode → recognition (len<1 | fmt_ver≠0x01 | len<51 | "
-        "suite unregistered | len<suite minimum → NOT_CIPHERTEXT in strict, "
-        "pass-through in permissive/readonly; fmt_ver=0x02 with len≥111 → "
-        "UNKNOWN_FORMAT_VERSION in every mode) → LENGTH_EXCEEDED (§3.5 "
-        "decrypt side) → SUITE_NOT_ALLOWED → KEY_UNAVAILABLE (provider "
-        "returned no candidate) → per candidate: HKDF record key, "
-        "constant-time commitment verify, then AEAD open; open failure after "
-        "a verified commitment → TAG_INVALID; no candidate's commitment "
-        "verifies → COMMITMENT_INVALID  [docs/09 §3.2; D-02, D-11]"),
+        "mode, never coerced (pinned_decisions.wrong-typed-operand) → "
+        "recognition by spec §3.4's outcomes: an envelope (fmt_ver 0x01, a "
+        "registered suite, length ≥ that suite's minimum envelope length) "
+        "proceeds; reserved-version input (fmt_ver 0x02, length ≥ the §3.1 "
+        "floor of 111 bytes) → UNKNOWN_FORMAT_VERSION in every mode; "
+        "anything else is non-envelope → NOT_CIPHERTEXT in strict, returned "
+        "as-is in permissive/readonly → LENGTH_EXCEEDED (§3.5 decrypt side) "
+        "→ SUITE_NOT_ALLOWED → KEY_UNAVAILABLE (provider returned no "
+        "candidate) → per candidate: HKDF record key, constant-time "
+        "commitment verify, then AEAD open; open failure after a verified "
+        "commitment → TAG_INVALID; no candidate's commitment verifies → "
+        "COMMITMENT_INVALID. The context (#279, measured, not chosen: G5 "
+        "decides its position): decrypt has no context step. A context "
+        "whose UUIDs are not 16 bytes or whose purpose is outside the §6.1 "
+        "grammar cannot be built -- CONFIGURATION_ERROR (non-§9) at "
+        "FieldContext construction, for_index and dataclasses.replace "
+        "included (tests/test_parity.py::"
+        "test_a_malformed_field_context_is_refused_at_construction). An "
+        "index-purpose context builds, and on a valid envelope reaches the "
+        "first candidate's record-key derivation, which refuses any purpose "
+        "but 'encrypt' (spec §5.3): CONFIGURATION_ERROR (non-§9), in every "
+        "mode, after the allow-list and one decryption_keys call, before any "
+        "commitment is compared -- not COMMITMENT_INVALID (tests/"
+        "test_parity.py::"
+        "test_decrypt_refuses_an_index_context_at_record_key_derivation, "
+        "tests/test_parity.py::"
+        "test_decrypt_reaches_the_index_context_only_after_the_earlier_steps"
+        "). Every earlier step answers without reading the context: a "
+        "non-bytes operand under an index context is INVALID_ARGUMENT, and "
+        "non-envelope bytes under one are NOT_CIPHERTEXT in strict and "
+        "returned as-is otherwise (tests/test_parity.py::"
+        "test_decrypt_refuses_the_operand_before_reading_the_context, "
+        "tests/test_parity.py::"
+        "test_a_non_envelope_under_an_index_context_is_recognised_not_refused"
+        ")  [docs/09 §3.2; D-02, D-11; #254, #279]"),
     "aad-mismatch": (
         "AAD_MISMATCH is never raised on the 0xFF01 decrypt path: under §6.3 "
         "dual binding a context mismatch changes the record key and is "
@@ -88,17 +114,9 @@ PINNED_DECISIONS = {
         "that is not bytes (INVALID_ARGUMENT, non-§9) → LENGTH_EXCEEDED "
         "(encrypt; rotate's operand is an envelope, bounded on the decrypt "
         "side) → context validation (INVALID_ARGUMENT, non-§9); all before "
-        "key acquisition. blind_index: an operand that is neither str nor "
-        "bytes → INVALID_ARGUMENT, after the index declaration is resolved "
-        "and never filed by on_unindexable=bucket. Bytes means bytes, "
-        "bytearray, or a 1-D contiguous memoryview of format 'B'. Reading, "
-        "not spec text, revisitable at Gate 0b: §11.1's 'rotate of "
-        "non-envelope input raises NOT_CIPHERTEXT' is read as bounded by its "
-        "own bytes signature, so rotate(42) is outside the domain "
-        "(INVALID_ARGUMENT), not non-envelope input. blind_index's str rests "
-        "on docs/09 §7.1 (G16 part A); §11.1's signature types it bytes. "
-        "Not independent of the other cores: this pin was set with the #254 "
-        "thread in hand, which quotes theirs (docs/07 §7, 2026-10-05)  "
+        "key acquisition. The operand step's answer, what bytes means, "
+        "where blind_index refuses a wrong-typed operand, and the §11.1 "
+        "rotate reading are stated under wrong-typed-operand (docs/14 §4)  "
         "[D-04; #254]"),
     "unimplemented-registered-suite": (
         "0xFF02 is registered (is_ciphertext → True) but refused at "
@@ -143,6 +161,67 @@ PINNED_DECISIONS = {
         "test_index_key_returns_do_not_deplete_max_uses (the same end to "
         "end through blind_index), and claims no level if either did not "
         "run or did not pass  [#212, #225]"),
+    "wrong-typed-operand": (
+        "bytes means bytes, bytearray, or a one-dimensional contiguous "
+        "memoryview of format 'B' (registry.is_byte_string); text, for "
+        "blind_index alone, means str (docs/09 §7.1, G16 part A; §11.1's "
+        "signature types it bytes). Anything else -- an int, a float, None, "
+        "a str where bytes are taken, a list, array.array, mmap, an object "
+        "with __bytes__, a memoryview of another shape -- is "
+        "INVALID_ARGUMENT (non-§9) from encrypt, decrypt, rotate and "
+        "blind_index in strict, permissive and readonly, never coerced and "
+        "never reaching the key provider. Where: on encrypt and rotate "
+        "after MODE_VIOLATION and SUITE_PROVISIONAL (so readonly answers "
+        "MODE_VIOLATION whatever the operand), before LENGTH_EXCEEDED and "
+        "the context; on decrypt first, before recognition and so before "
+        "the permissive/readonly pass-through; on blind_index after the "
+        "index is resolved from ctx.purpose (a purpose naming no index, then "
+        "an undeclared index, answer first), before normalization and key "
+        "acquisition, and outside on_unindexable=bucket, which never files "
+        "it. is_ciphertext answers False for any such operand, in every "
+        "mode, and never raises. Reading, not spec text, revisitable at "
+        "Gate 0b (docs/09 §3.5): §11.1's 'rotate of non-envelope input "
+        "raises NOT_CIPHERTEXT' is bounded by its own bytes signature, so "
+        "rotate(42) is INVALID_ARGUMENT, while bytes that are not an "
+        "envelope stay NOT_CIPHERTEXT. Not independent of the other cores: "
+        "this core's answer was set with the #254 thread in hand, which "
+        "quotes theirs (docs/07 §7, 2026-10-05), and docs/09 adopted it as "
+        "the rule. Test-backed (docs/14 §4): no vector can carry a typed "
+        "operand (docs/08), so this generator runs "
+        "tests/test_parity.py::"
+        "test_encrypt_and_rotate_still_take_any_bytes_like, "
+        "tests/test_parity.py::"
+        "test_blind_index_still_takes_any_bytes_like, "
+        "tests/test_parity.py::"
+        "test_a_memoryview_the_operation_cannot_use_is_refused, "
+        "tests/test_parity.py::"
+        "test_other_buffer_types_are_refused_and_a_memoryview_over_them_is_not, "
+        "tests/test_parity.py::"
+        "test_encrypt_refuses_an_operand_that_is_not_bytes, "
+        "tests/test_parity.py::"
+        "test_decrypt_refuses_an_operand_that_is_not_bytes_in_every_mode, "
+        "tests/test_parity.py::"
+        "test_rotate_refuses_an_operand_that_is_not_bytes, "
+        "tests/test_parity.py::"
+        "test_blind_index_refuses_an_operand_that_is_neither_text_nor_bytes, "
+        "tests/test_parity.py::"
+        "test_readonly_refuses_a_write_before_looking_at_the_operand, "
+        "tests/test_parity.py::"
+        "test_boundary_order_puts_the_operand_after_the_configuration, "
+        "tests/test_parity.py::"
+        "test_decrypt_refuses_the_operand_before_reading_the_context, "
+        "tests/test_parity.py::"
+        "test_blind_index_refuses_the_operand_after_resolving_the_declaration, "
+        "tests/test_parity.py::"
+        "test_bucket_does_not_file_an_operand_that_is_neither_text_nor_bytes, "
+        "tests/test_parity.py::"
+        "test_client_is_ciphertext_stays_total, "
+        "tests/test_parity.py::"
+        "test_is_ciphertext_is_total_over_non_bytes_too, "
+        "tests/test_parity.py::"
+        "test_rotate_refuses_non_envelope_input_in_every_mode"
+        " -- each with every parametrisation -- and claims no level if any "
+        "did not run or did not pass  [D-04; #254, #256]"),
 }
 
 # docs/14 §4: a **test-backed pinned decision** cites the tests that prove it,
@@ -157,6 +236,27 @@ PINNED_TESTS: dict[str, tuple[str, ...]] = {
         "tests/test_providers.py::TestEnvelopeKeyProvider::"
         "test_index_key_returns_do_not_deplete_max_uses",
     ),
+    # #254 to-do 3. Function-level node ids: each runs, and must pass, in
+    # every parametrisation (`run_pinned_tests`).
+    "wrong-typed-operand": tuple(
+        f"tests/test_parity.py::{name}" for name in (
+            "test_encrypt_and_rotate_still_take_any_bytes_like",
+            "test_blind_index_still_takes_any_bytes_like",
+            "test_a_memoryview_the_operation_cannot_use_is_refused",
+            "test_other_buffer_types_are_refused_and_a_memoryview_over_them_is_not",
+            "test_encrypt_refuses_an_operand_that_is_not_bytes",
+            "test_decrypt_refuses_an_operand_that_is_not_bytes_in_every_mode",
+            "test_rotate_refuses_an_operand_that_is_not_bytes",
+            "test_blind_index_refuses_an_operand_that_is_neither_text_nor_bytes",
+            "test_readonly_refuses_a_write_before_looking_at_the_operand",
+            "test_boundary_order_puts_the_operand_after_the_configuration",
+            "test_decrypt_refuses_the_operand_before_reading_the_context",
+            "test_blind_index_refuses_the_operand_after_resolving_the_declaration",
+            "test_bucket_does_not_file_an_operand_that_is_neither_text_nor_bytes",
+            "test_client_is_ciphertext_stays_total",
+            "test_is_ciphertext_is_total_over_non_bytes_too",
+            "test_rotate_refuses_non_envelope_input_in_every_mode",
+        )),
 }
 # Retired 2026-08-24 when issue #48 (G15) closed and the specification took
 # these over: `unknown-format-version-set` → spec §3.1/§3.4/§9/§10.3,
@@ -932,9 +1032,10 @@ def run_pinned_tests(
 
     Only the cited node ids run, in a child pytest -- never the whole suite,
     which imports this module (`test_vectors.py`) and would recurse. A key is
-    `pass` only if every test it cites ran and passed. Fail closed: no pytest,
-    no junit file, or a node id the run did not report is `missing`, never a
-    pass."""
+    `pass` only if every test it cites ran and passed; a function-level node
+    id of a parametrised test is `pass` only if every parametrisation did.
+    Fail closed: no pytest, no junit file, or a node id the run did not report
+    is `missing`, never a pass."""
     pinned = PINNED_TESTS if pinned is None else pinned
     out: dict[str, dict] = {}
     for key, nodeids in pinned.items():
@@ -959,15 +1060,25 @@ def run_pinned_tests(
                     cases = []
                     reason = f"pytest's junit report could not be read: {e}"
                 for case in cases:
-                    nid = by_address.get((case.get("classname", ""),
-                                          case.get("name", "")))
+                    classname = case.get("classname", "")
+                    name = case.get("name", "")
+                    # A function-level node id stands for every
+                    # parametrisation of it, which junit names "test_z[...]".
+                    nid = (by_address.get((classname, name))
+                           or by_address.get((classname,
+                                              name.split("[", 1)[0])))
                     if nid is None:
                         continue
                     # A skip is not a pass: a backing test that did not run
-                    # its assertions proves nothing (docs/14 §4).
+                    # its assertions proves nothing (docs/14 §4). One bad
+                    # parametrisation fails the node id; a later good one
+                    # does not undo it.
                     bad = any(case.find(t) is not None
                               for t in ("failure", "error", "skipped"))
-                    tests[nid] = "fail" if bad else "pass"
+                    if bad:
+                        tests[nid] = "fail"
+                    elif tests[nid] == "missing":
+                        tests[nid] = "pass"
             if (proc is not None and not reason
                     and any(s != "pass" for s in tests.values())):
                 tail = (proc.stdout + proc.stderr).strip().splitlines()[-3:]
