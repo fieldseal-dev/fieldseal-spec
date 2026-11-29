@@ -56,9 +56,14 @@ public final class EnvelopeCodec {
     /**
      * spec §3.4 {@code is_ciphertext}: true for the first row of the table only. Registered, not
      * allow-listed; never decrypts.
+     *
+     * <p>Total (docs/09 §3.4, #254 to-do 3): it never throws, and a null answers {@code false}.
+     * The null is checked here rather than by {@link Operand#of}, which keeps refusing it for the
+     * operations ({@code INVALID_ARGUMENT}): the type guard belongs at the operations' boundary,
+     * not inside recognition.
      */
     public static boolean isCiphertext(byte[] bytes) {
-        return recognize(Operand.of(bytes)) instanceof Recognition.Envelope;
+        return bytes != null && recognize(Operand.of(bytes)) instanceof Recognition.Envelope;
     }
 
     /**

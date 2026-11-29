@@ -192,18 +192,36 @@ class ConformanceReportTest {
      */
     @Test
     void aBackedPinWhoseTestFailsOrDidNotRunIsAProblem() {
-        for (List<Outcome> ran : List.of(List.<Outcome>of(),
-                List.of(new Outcome("theIndexRoleHasNoUseBudget()", true, Status.FAIL, "evicted")),
-                List.of(new Outcome("EnvelopeProviderTest", false, Status.FAIL, "no class")))) {
-            Map<String, List<Outcome>> pins = pinsPassing();
-            pins.put("index-role-use-budget", ran);
-            Assembled a = assemble(allPassing(), oobPassing(), pins);
-            assertEquals(1, a.problems().size(), a.problems().toString());
-            assertTrue(a.problems().get(0).startsWith(
-                    "pinned_decisions.index-role-use-budget is not backed: "), a.problems().get(0));
-            assertFalse(a.report().path("claimed_levels").path("L0").asBoolean());
-            assertEquals(List.of(), validate(a.report()));
+        for (String key : ConformanceReport.PINNED_TESTS.keySet()) {
+            for (List<Outcome> ran : List.of(List.<Outcome>of(),
+                    List.of(new Outcome("aTest()", true, Status.FAIL, "red")),
+                    List.of(new Outcome("ATestClass", false, Status.FAIL, "no class")))) {
+                Map<String, List<Outcome>> pins = pinsPassing();
+                pins.put(key, ran);
+                Assembled a = assemble(allPassing(), oobPassing(), pins);
+                assertEquals(1, a.problems().size(), a.problems().toString());
+                assertTrue(a.problems().get(0).startsWith(
+                        "pinned_decisions." + key + " is not backed: "), a.problems().get(0));
+                assertFalse(a.report().path("claimed_levels").path("L0").asBoolean());
+                assertEquals(List.of(), validate(a.report()));
+            }
         }
+    }
+
+    /**
+     * docs/14 §4's mandatory table, pinned here so that dropping a key turns this core red:
+     * nothing in CI checks the list across cores (docs/14 §4, Rules). {@code
+     * index-role-use-budget} is mandatory too and is required through {@code PINNED_TESTS}.
+     */
+    @Test
+    void theMandatoryKeysAreDocs14s() {
+        assertEquals(List.of("decrypt-order", "aad-mismatch", "api-boundary-order",
+                "unimplemented-registered-suite", "commitment-construction",
+                "key-material-ownership", "wrong-typed-operand"),
+                ConformanceReport.MANDATORY_PINNED);
+        assertTrue(ConformanceReport.PINNED_TESTS.containsKey("index-role-use-budget"));
+        assertTrue(ConformanceReport.PINNED_TESTS.containsKey("wrong-typed-operand"),
+                "#254: wrong-typed-operand is test-backed in every core");
     }
 
     /**
@@ -212,7 +230,8 @@ class ConformanceReportTest {
      */
     @Test
     void eachBackedPinCitesTestsThatExist() throws ReflectiveOperationException {
-        assertEquals(Set.of("index-role-use-budget"), ConformanceReport.PINNED_TESTS.keySet());
+        assertEquals(Set.of("index-role-use-budget", "wrong-typed-operand", "decrypt-order"),
+                ConformanceReport.PINNED_TESTS.keySet());
         for (var e : ConformanceReport.PINNED_TESTS.entrySet()) {
             String text = ConformanceReport.PINNED_DECISIONS.get(e.getKey());
             assertFalse(e.getValue().isEmpty(), e.getKey());

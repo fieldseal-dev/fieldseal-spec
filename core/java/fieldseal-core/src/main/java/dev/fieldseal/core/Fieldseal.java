@@ -167,7 +167,8 @@ public final class Fieldseal {
 
     /**
      * Whether {@code bytes} is an envelope under a registered suite (spec §3.4). Independent of
-     * this client's allow-list; never decrypts.
+     * this client's allow-list; never decrypts. Never throws: a null is not an envelope, so it
+     * answers {@code false} (docs/09 §3.4).
      */
     public boolean isCiphertext(byte[] bytes) {
         return EnvelopeCodec.isCiphertext(bytes);
