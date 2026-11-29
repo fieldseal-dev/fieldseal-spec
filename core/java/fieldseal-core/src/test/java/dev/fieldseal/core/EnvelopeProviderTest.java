@@ -8,6 +8,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.fieldseal.core.errors.KeyUnavailableError;
+import dev.fieldseal.core.internal.cache.DekCache;
+import dev.fieldseal.core.internal.kdf.KeyDerivation;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletionException;
@@ -414,6 +416,118 @@ class EnvelopeProviderTest {
         } finally {
             requestContext.remove();
         }
+    }
+
+    // --- #200: a read copies the key it tries, and erases it ----------------------------------
+
+    private final java.util.concurrent.atomic.AtomicInteger callsUntilAgeOut =
+            new java.util.concurrent.atomic.AtomicInteger(-1);
+    /** A clock that jumps past max-age on the call {@link #callsUntilAgeOut} counts down to. */
+    private final DekCache cache = new DekCache(POLICY.toLimits(), () -> {
+        if (callsUntilAgeOut.getAndDecrement() == 0) {
+            now.addAndGet(POLICY.maxAge().toNanos() + 1);
+        }
+        return now.get();
+    });
+    private final List<byte[]> deksSeen = new java.util.ArrayList<>();
+
+    /** A client over {@link #cache}, whose record-key seam keeps every DEK a read derives from. */
+    private Fieldseal cachedClient() {
+        return builder(new EnvelopeProvider(kms, store, cache, EnvelopeProvider.WARM_POOL))
+                .recordKeys((suite, dek, keyId, seed, cc) -> {
+                    deksSeen.add(dek);
+                    return KeyDerivation.recordKey(suite, dek, keyId, seed, cc);
+                }).build();
+    }
+
+    private byte[] writtenUnder(byte[] dek, byte[] keyId) {
+        return builder(KeyProviders.staticKeys(dek, Fixtures.INDEX_KEY, keyId)).build()
+                .encrypt(PT, ctx());
+    }
+
+    private void threeVersions() {
+        store.deks = List.of(store.version(store.v2Id, store.v2),
+                store.version(store.v1Id, store.v1), store.version(store.v0Id, store.v0));
+    }
+
+    /**
+     * #200: with three versions cached, a read copies one key out of the cache, not three, both
+     * when the envelope names the active version and when it names an older one. The copy count
+     * is the cache's own; before #200 every read took one per cached version.
+     */
+    @Test
+    void aReadCopiesOneKeyNotOneForEveryCachedVersion() {
+        threeVersions();
+        Fieldseal fs = cachedClient();
+        fs.warm(List.of(ctx())).join();
+        byte[] current = fs.encrypt(PT, ctx());
+        byte[] oldest = writtenUnder(store.v0, store.v0Id);
+        for (byte[] env : List.of(current, oldest)) {
+            long before = cache.copies();
+            assertArrayEquals(PT, fs.decrypt(env, ctx()));
+            assertEquals(1, cache.copies() - before, "key copies taken by one read");
+        }
+    }
+
+    /**
+     * #200: the copy a read derives from is erased when the read ends, whichever way it ends:
+     * plaintext, a commitment that verifies under no candidate, or a tag that fails under a key
+     * whose commitment verified. Before #200 the copies were left to the garbage collector.
+     */
+    @Test
+    void theKeyCopyAReadUsedIsErasedOnEveryExit() {
+        threeVersions();
+        Fieldseal fs = cachedClient();
+        fs.warm(List.of(ctx())).join();
+        byte[] env = fs.encrypt(PT, ctx());
+        byte[] tampered = env.clone();
+        tampered[63] ^= 1; // the first ciphertext byte: the commitment still verifies
+        byte[] otherKey = writtenUnder(Fixtures.bytes(32, 0x77), store.v0Id);
+        List<Runnable> reads = List.of(
+                () -> assertArrayEquals(PT, fs.decrypt(env, ctx())),
+                () -> assertThrows(dev.fieldseal.core.errors.CommitmentInvalidError.class,
+                        () -> fs.decrypt(otherKey, ctx())),
+                () -> assertThrows(dev.fieldseal.core.errors.TagInvalidError.class,
+                        () -> fs.decrypt(tampered, ctx())));
+        for (Runnable read : reads) {
+            deksSeen.clear();
+            read.run();
+            assertTrue(!deksSeen.isEmpty(), "no key was tried");
+            for (byte[] dek : deksSeen) {
+                assertArrayEquals(new byte[dek.length], dek, "a DEK copy outlived its read");
+            }
+        }
+    }
+
+    /**
+     * spec §8 (docs/02: "decryption_keys MUST return keys for all currently-valid versions") and
+     * §3.1's opaque key_id: an envelope whose key_id names no cached version still opens under a
+     * cached version holding its key material, after the named and the active ones. Nothing
+     * pinned this before #200 (its review: the other reads find their key as candidate one).
+     */
+    @Test
+    void aReadFallsBackToAVersionItsKeyIdDoesNotName() {
+        threeVersions();
+        Fieldseal fs = cachedClient();
+        fs.warm(List.of(ctx())).join();
+        byte[] relabelled = writtenUnder(store.v0, Fixtures.bytes(16, 9));
+        assertArrayEquals(PT, fs.decrypt(relabelled, ctx()));
+    }
+
+    /**
+     * #200's use-after-zero guard: a version that ages out between the read's listing of the
+     * slot and its copy of that key is skipped, never read as the zeroes eviction leaves, so the
+     * read fails as one with no key does, not with a commitment failure.
+     */
+    @Test
+    void aKeyThatLeavesMidReadIsSkippedNotReadAsZeroes() {
+        store.deks = List.of(store.version(store.v1Id, store.v1));
+        Fieldseal fs = cachedClient();
+        fs.warm(List.of(ctx())).join();
+        byte[] env = fs.encrypt(PT, ctx());
+        callsUntilAgeOut.set(1);
+        assertThrows(KeyUnavailableError.class, () -> fs.decrypt(env, ctx()));
+        assertTrue(deksSeen.isEmpty(), "a key was read after its eviction");
     }
 
     private Fieldseal blockingClient(dev.fieldseal.core.keyprovider.WrappedKeyStore s) {

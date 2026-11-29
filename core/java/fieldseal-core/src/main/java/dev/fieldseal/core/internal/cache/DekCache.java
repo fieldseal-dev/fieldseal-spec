@@ -98,6 +98,8 @@ public final class DekCache {
     private final Map<Slot, Set<Key>> bySlot = new HashMap<>();
     /** How many keys the last {@link #candidates} examined. Same lock. For a test only. */
     private int lastWalked;
+    /** Copies of key material handed out so far (docs/27 §5.4). */
+    private final AtomicLong copies = new AtomicLong();
 
     public DekCache(Limits limits, LongSupplier nanoClock) {
         this.limits = limits;
@@ -152,6 +154,7 @@ public final class DekCache {
                 return Optional.empty();
             }
             byte[][] out = {e.key.clone(), e.keyId.clone()};
+            copies.incrementAndGet();
             // The count is its own statement, so no reordering of a condition can make an
             // index-role fetch count (#224 review).
             if (key.slot().role() == Role.DEK) {
@@ -178,6 +181,7 @@ public final class DekCache {
                 Entry e = entries.get(k);
                 if (e != null && fresh(k, e)) {
                     out.put(k.version(), e.key.clone());
+                    copies.incrementAndGet();
                 }
             }
         }
@@ -202,6 +206,15 @@ public final class DekCache {
     /** Evictions so far for {@code cause}, for the metrics docs/09 §8.3 asks for. */
     public long evictions(Cause cause) {
         return evictions.get(cause).get();
+    }
+
+    /**
+     * Copies of key material the cache has handed out so far: one per {@link #takeForEncrypt}
+     * hit and one per key {@link #candidates} returns. docs/27 §5.4 counts them, and #200's tests
+     * read the count.
+     */
+    public long copies() {
+        return copies.get();
     }
 
     public int size() {
