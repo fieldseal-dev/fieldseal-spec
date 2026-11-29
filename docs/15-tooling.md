@@ -6,7 +6,7 @@
 
 ## 1. Backfill / re-encryption tool (`tools/backfill`)
 
-One tool, two jobs with the same mechanics: **initial encryption backfill** (plaintext → ciphertext, the `docs/04` §11 five-step dual-write procedure) and **re-encryption sweep** (rotate under a new key/suite — spec §5.8's "full background re-encryption," the only mechanism permitting old-key destruction and therefore *the* crypto-agility mechanism per §5.9).
+One tool, two jobs with the same mechanics: **initial encryption backfill** (plaintext → ciphertext, the `docs/04` §11 five-step dual-write procedure) and **re-encryption sweep** (rotate under a new key/suite — spec §5.8's "full background re-encryption," the only mechanism permitting old-key destruction and therefore *the* crypto-agility mechanism per §5.9). *(Since `PROCEDURE.md` version 4, 2026-11-29, a third job with the same mechanics, `reindex`, fills a new blind-index column: spec §7.8's "new index column and full backfill" ([#315](https://github.com/fieldseal-dev/fieldseal-spec/issues/315), `PROCEDURE.md` §13).)*
 
 ### 1.1 Requirements (from spec §5.8, PRD CL-8/AD-6)
 
