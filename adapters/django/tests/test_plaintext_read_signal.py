@@ -226,10 +226,7 @@ def test_a_supplied_client_keeps_its_counts_across_a_reset():
     pk = patient(note="seen")
     plant(pk, "note", b"legacy")
     with read_mode("permissive") as client:
-        cfg = dict(settings.FIELDSEAL)
-        cfg["READ_MODE"] = "permissive"
-        cfg["CLIENT"] = client
-        with override_settings(FIELDSEAL=cfg):
+        with override_settings(FIELDSEAL={"CLIENT": client}):
             assert get_client() is client
             Patient.objects.get(pk=pk)
             reset_client()
@@ -426,10 +423,7 @@ def test_a_supplied_client_keeps_its_receiver_failures_across_a_reset(caplog):
     plant(pk, "note", b"legacy")
     with connected(boom), read_mode("permissive") as client, caplog.at_level(
             "ERROR", logger="fieldseal_django"):
-        cfg = dict(settings.FIELDSEAL)
-        cfg["READ_MODE"] = "permissive"
-        cfg["CLIENT"] = client
-        with override_settings(FIELDSEAL=cfg):
+        with override_settings(FIELDSEAL={"CLIENT": client}):
             Patient.objects.get(pk=pk)
             reset_client()
             assert get_client() is client

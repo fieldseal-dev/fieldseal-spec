@@ -49,10 +49,15 @@ _SETTING_KEYS = {
     "ON_WARNING", "METRICS",
 }
 
-#: The core's two hooks (docs/09 §2, #306). Passed to `Fieldseal(...)` as
-#: they are; the core validates them. They configure the client the adapter
-#: builds, so they cannot be combined with a client the deployment built.
-_HOOK_KEYS = ("ON_WARNING", "METRICS")
+#: Keys that configure the client the adapter builds, so they cannot be
+#: combined with a client the deployment built: `build_client` returns a
+#: supplied client without reading them, and they would change nothing,
+#: silently (#306 for the two hooks, #322 for the rest). The warm-up keys are
+#: not here: the adapter reads them itself, whoever built the client.
+_CLIENT_CONFIG_KEYS = (
+    "KEY_PROVIDER", "READ_MODE", "ALLOWED_SUITES", "WRITE_SUITE",
+    "ARM_PROVISIONAL_SUITES", "ON_WARNING", "METRICS",
+)
 
 
 def get_settings() -> dict[str, Any]:
@@ -64,15 +69,16 @@ def get_settings() -> dict[str, Any]:
             f"{sorted(_SETTING_KEYS)}."
         )
     if "CLIENT" in cfg:
-        hooks = [k for k in _HOOK_KEYS if cfg.get(k) is not None]
-        if hooks:
-            # `build_client` returns a supplied client without reading any
-            # other key, so these would change nothing, silently.
+        ignored = [k for k in _CLIENT_CONFIG_KEYS if cfg.get(k) is not None]
+        if ignored:
             raise FieldsealConfigurationError(
-                f"FIELDSEAL {hooks} cannot be combined with "
+                f"FIELDSEAL {ignored} cannot be combined with "
                 "FIELDSEAL['CLIENT']: the adapter does not build that client, "
-                "so it cannot hand the hooks to it. Pass on_warning= and "
-                "metrics= to the Fieldseal(...) your CLIENT builds."
+                "so these settings would change nothing. Remove them and "
+                "pass the same configuration (key_provider=, read_mode=, "
+                "allowed_suites=, write_suite=, arm_provisional_suites=, "
+                "on_warning=, metrics=) to the Fieldseal(...) your CLIENT "
+                "builds."
             )
     return cfg
 
