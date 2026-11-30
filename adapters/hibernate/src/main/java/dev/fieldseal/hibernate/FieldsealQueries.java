@@ -85,6 +85,9 @@ public final class FieldsealQueries<T> {
             throw new FieldsealNotSupportedException(persister.getEntityName() + "."
                     + indexAttribute + " is not a @BlindIndex attribute");
         }
+        if (ix.building) {
+            throw building(ix, plan);
+        }
         List<byte[]> derived = new ArrayList<>();
         List<byte[]> normalized = new ArrayList<>();
         for (Object v : values) {
@@ -210,6 +213,27 @@ public final class FieldsealQueries<T> {
             }
         }
         return true;
+    }
+
+    /**
+     * The refusal of a lookup through a building index (spec §7.8, docs/29 §2.3). It names the
+     * index that serves the source, if one does, and never {@link #candidates}: a bucket drawn
+     * from an unfilled column is short, not wide, so §7.5 cannot be discharged from it.
+     */
+    static FieldsealNotSupportedException building(IndexSpec ix,
+            FieldsealRuntime.EntityPlan plan) {
+        IndexSpec serving = plan.serving(ix.source);
+        return new FieldsealNotSupportedException(ix.label + " (\"" + ix.indexId + "\") is "
+                + "building: every write of " + ix.source.label + " derives it, but rows written "
+                + "before it was declared hold NULL there until a reindex run fills them "
+                + "(tools/backfill/PROCEDURE.md §13), so a lookup through it would miss them with "
+                + "nothing raised (spec §7.8, §10.2). "
+                + (serving != null
+                        ? "Look up through " + serving.label + " (\"" + serving.indexId + "\"), "
+                                + "which serves " + ix.source.label + ". "
+                        : "No index serves " + ix.source.label + " yet. ")
+                + "Switch lookups to " + ix.label + " by removing building = true from it once "
+                + "the four conditions of PROCEDURE.md §13.4 hold for it (docs/29 §2.3)");
     }
 
     /**

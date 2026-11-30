@@ -29,6 +29,7 @@ public class Patient {
 - **Columns are `VARBINARY`** (`bytea` on Postgres), 32,600 bytes by default. An envelope adds about a hundred bytes to the value; `@Column(length = …)` sets another size.
 - **A blind index is its own `byte[]` attribute**, which the adapter writes. Do not assign it: the adapter restores it on the next flush.
 - **Every `@BlindIndex` names its suite**: `suiteId` is required (spec §7.2, #213), has no default, and is the suite the index is derived under. It is never taken from the client's `writeSuite` or allow-list, so changing the write suite no longer affects a blind index. It is fixed for the life of the index (spec §7.8): changing it re-keys every stored value, so it is a re-index. The core refuses a suite it does not register when the session factory starts (FS-H003, naming `Entity.attribute`).
+- **`building = true`** marks an index that is being rebuilt: every write fills it, and no lookup reads it. See *Rebuilding an index*.
 - **Upgrading:** add `suiteId` to every `@BlindIndex` (the code does not compile without it). Stored index bytes do not change when the declared suite equals the write suite that was in use, so `suiteId = 0xFF01` with a `0xFF01` write suite needs no re-index.
 
 ## Configuring the session factory
@@ -58,7 +59,35 @@ List<Patient> hits = FieldsealQueries.of(session, Patient.class)
 
 A blind index is a filter, not an answer: it deliberately matches some rows whose value is different (spec §7.4). The finder decrypts what the index returns and drops those rows, so what `list()`, `count()`, `first()` and `exists()` return is exact. `whereIndexIn` matches any of several values. `.candidates()` returns the unfiltered match set, if you will filter it yourself.
 
+**A building index is refused here**, naming the index that serves the column; see *Rebuilding an index*.
+
 **HQL and Criteria cannot compare an encrypted column, and are refused if they try.** Every envelope is randomized, so `where p.email = :e` would match nothing. `is null`, `is not null`, a plain `count(p.email)` and `select p.email` are served.
+
+## Rebuilding an index
+
+An index's declaration never changes once rows are written under it (spec §7.8). A changed declaration is a new index, under a new `id` and in a new column, beside the old one, which keeps serving lookups while the new one fills:
+
+```java
+@BlindIndex(source = "email", id = "exact", suiteId = 0xFF01, idf = Idf.HMAC_SHA512,
+            normalize = Normalizer.NFC_CASEFOLD_V1, truncateBits = 15, projectedPopulation = 100_000)
+byte[] emailIndex;
+
+@BlindIndex(source = "email", id = "exact-v2", suiteId = 0xFF01, idf = Idf.HMAC_SHA512,
+            normalize = Normalizer.IDENTITY, truncateBits = 15, projectedPopulation = 100_000,
+            building = true)
+byte[] emailIndexV2;
+```
+
+A column has one serving index and any number of building ones; two serving ones, or one `id` twice, fail when the session factory starts (FS-H003). Every write derives every index, each under its own declaration, and keeps each `NULL` when the value is. Lookups use the serving index only. A lookup through a building index is refused, naming the serving one, rather than miss the rows it does not hold yet; with no serving index, the column has no equality until the switch.
+
+Rows written before the building index existed hold `NULL` in it until a reindex run fills them (`tools/backfill/PROCEDURE.md` §13); the next write of such a row through this adapter fills it too. **This package has no backfill frontend yet**, so a Hibernate deployment fills the new column from another frontend over the same database, such as the Django adapter's `manage.py fieldseal_backfill reindex` ([#328](https://github.com/fieldseal-dev/fieldseal-spec/issues/328)), or by other means. Switch only once all four conditions of §13.4 hold for the column and the new index:
+
+1. A reindex run targeting it completed with no failures on the column.
+2. Every application process derived the new index before that run started.
+3. A second such run, started after the first completed, wrote nothing and failed nothing on the column. It finds rows written behind the first run's cursor without the new index.
+4. The sample check (§13.5) reports no mismatch and no failure (a SHOULD).
+
+Then remove `building = true` from the new index and either delete the old one or mark it `building = true`. The switch changes no stored value. Nothing in this adapter checks the four conditions or refuses an early switch: one made before the fill misses the unfilled rows with nothing raised. If the two indexes normalize differently, the switch changes what counts as a match.
 
 ## Coverage matrix
 
@@ -79,6 +108,10 @@ Every row cites the tests that prove it. `scripts/coverage_report.py` reads this
 | `FieldsealQueries…list/count/first/exists` | ✅ exact: collisions dropped | `FinderTest.aCollidingRowIsDroppedByVerification`, `FinderTest.countFirstAndExistsAreVerified`, `FinderTest.anOrdinaryEqualityIsAndedInSql`, `FinderTest.theNormalizerDecidesEquality`, `FinderTest.aStatelessSessionCanUseTheFinder`, `FinderTest.aTenantBoundIndexIsDerivedUnderTheSessionsTenant` |
 | `whereIndexIn` | ✅ membership, verified per value | `FinderTest.membershipIsVerifiedPerValue` |
 | `.candidates()` | ⚠️ the unfiltered match set, by request | `FinderTest.candidatesReturnTheBucket` |
+| a building index (`building = true`, spec §7.8) | ✅ derived on every write under its own declaration, and `NULL` exactly when its source is, except on a row the rebuild has not reached, which the row's next write fills | `BuildingIndexTest.aWriteDerivesEveryIndexUnderItsOwnDeclaration`, `BuildingIndexTest.everySiblingIsNullExactlyWhenItsSourceIs`, `BuildingIndexTest.aWriteOfARowTheRebuildHasNotReachedFillsItsBuildingIndex`, `BuildingIndexTest.aStatelessUpdateFillsTheBuildingIndex` |
+| lookups during a rebuild | ✅ through the serving index only; 🛑 a lookup through a building index is refused, `.candidates()` included, in the finder and in its own statement; with only building indexes, equality is refused | `BuildingIndexTest.lookupsUseTheServingIndex`, `BuildingIndexTest.aLookupThroughABuildingIndexIsRefused`, `BuildingIndexTest.aSourceWithOnlyBuildingIndexesRefusesEquality`, `BuildingIndexTest.candidatesDoNotLiftTheRefusal`, `BuildingIndexTest.hqlOverABuildingIndexIsRefused`, `BuildingIndexTest.theWalkerRefusesABuildingIndexInTheFindersOwnStatement` |
+| the switch | ✅ a declaration change that changes no stored value; ⚠️ not checked: made before the fill, it misses the unfilled rows with nothing raised | `BuildingIndexTest.anEarlySwitchMissesAnUnfilledRowAndTheFilledSwitchFindsIt`, `BuildingIndexTest.theSwitchChangesNoStoredByte` |
+| two serving indexes over one column, or one `id` twice | 🛑 refused at startup (FS-H003); any number of building indexes accepted | `BuildingIndexTest.twoServingIndexesOverOneSourceAreRefused`, `BuildingIndexTest.oneIdTwiceOverOneSourceIsRefusedEvenWhenOneIsBuilding`, `BuildingIndexTest.buildingIndexesAreAcceptedAndRegisteredWithTheCore` |
 | a value the index cannot fingerprint | 🛑 refused on write and on lookup (`REFUSE`); ✅ stored and found (`BUCKET`) | `FinderTest.refuseRaisesOnWriteNamingTheCharacter`, `FinderTest.refuseRaisesOnLookupRatherThanReturningNothing`, `FinderTest.bucketStoresTheMarkerAndVerificationNarrows` |
 | HQL/Criteria comparison of an encrypted attribute, parameter or literal | 🛑 refused | `QueryRefusalTest.aParameterOnAnEncryptedColumnIsRefused`, `QueryRefusalTest.encryptedAttributeShapesAreRefused`, `QueryRefusalTest.aCriteriaPredicateOnAnEncryptedAttributeIsRefused`, `BindingGuardTest.aPlainValueIsRefusedAndNothingIsBound` |
 | ordering, grouping, `distinct`, functions and aggregates over an encrypted attribute | 🛑 refused | `QueryRefusalTest.encryptedAttributeShapesAreRefused`, `QueryRefusalTest.aCriteriaOrderingOnAnEncryptedAttributeIsRefused`, `QueryRefusalTest.hibernatesOwnTypingRefusesStringFunctionsOverTheColumn` |
@@ -102,7 +135,7 @@ A value containing a character the pinned Unicode tables (17.0.0) do not define 
 
 ## Limits of this version
 
-No row-id binding; no transparent query rewriting (you name the index); no `OR`, negation or pagination in the finder; no second-level caching of entities with encrypted attributes, and no query cache on a session factory that has them; no encrypted attributes in embeddables, element collections or inheritance hierarchies; no `@DynamicUpdate` on an entity with a blind index; no Hibernate Reactive or Envers. **Migrating an existing plaintext column** (`docs/15` §1) needs the backfill tool's `PROCEDURE.md`, which is not written yet; until it is, write rows through ordinary `merge` and flush in batches, which encrypts. An HQL bulk `update` is refused.
+No row-id binding; no transparent query rewriting (you name the index); no `OR`, negation or pagination in the finder; no second-level caching of entities with encrypted attributes, and no query cache on a session factory that has them; no encrypted attributes in embeddables, element collections or inheritance hierarchies; no `@DynamicUpdate` on an entity with a blind index; no Hibernate Reactive or Envers; no check that an index switch waited for the fill (*Rebuilding an index*). **Migrating an existing plaintext column** (`docs/15` §1) needs the backfill tool's `PROCEDURE.md`, which is not written yet; until it is, write rows through ordinary `merge` and flush in batches, which encrypts. An HQL bulk `update` is refused.
 
 And the limits no adapter removes: the application process holds the keys, so a compromise of it is out of scope; storage grows by about a hundred bytes per value; and the key service is in the read path's availability (spec §2, §3.3, §5).
 
