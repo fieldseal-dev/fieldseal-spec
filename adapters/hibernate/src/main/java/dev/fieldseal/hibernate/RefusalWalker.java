@@ -269,7 +269,16 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
         IndexSpec i = runtime.index(where[0], where[1]);
         if (i != null) {
             switch (position) {
-                case SELECT, NULLNESS, COUNT, ORDER, INDEX_MATCH -> {
+                case SELECT, NULLNESS, COUNT, ORDER -> {
+                    return;
+                }
+                case INDEX_MATCH -> {
+                    // The finder refuses a building index before it builds a query; this is
+                    // for a statement that reaches the walker with the finder's permission
+                    // anyway (spec §7.8, docs/29 §2.3).
+                    if (i.building) {
+                        throw FieldsealQueries.building(i, runtime.plan(where[0]));
+                    }
                     return;
                 }
                 default -> {

@@ -69,3 +69,19 @@ def is_byte_string(operand: object) -> TypeGuard[bytes | bytearray | memoryview]
                 and operand.c_contiguous)
     except ValueError:  # a released view
         return False
+
+
+def describe_operand(operand: object) -> str:
+    """The refused operand, for an INVALID_ARGUMENT or CONFIGURATION_ERROR
+    message. A released view is named as such: its fix (do not release what
+    you pass) is not the fix for a view of the wrong shape. Beside
+    `is_byte_string`, whose refusals it names, so that `context` can share
+    it under docs/09 §1 (#345 review)."""
+    if isinstance(operand, memoryview):
+        try:
+            _ = operand.format
+        except ValueError:
+            return "a released memoryview"
+        return ("a memoryview that is not a one-dimensional, contiguous view "
+                "of format 'B'")
+    return type(operand).__name__

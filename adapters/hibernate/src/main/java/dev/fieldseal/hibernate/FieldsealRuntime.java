@@ -30,6 +30,20 @@ final class FieldsealRuntime {
             }
             return null;
         }
+
+        /**
+         * The index that serves {@code source}'s lookups, or null if none does: a source has at
+         * most one (the integrator refuses two, FS-H003), and may have only building ones (spec
+         * §7.8, docs/29 §2.3).
+         */
+        IndexSpec serving(ColumnSpec source) {
+            for (IndexSpec i : indexes) {
+                if (i.source == source && !i.building) {
+                    return i;
+                }
+            }
+            return null;
+        }
     }
 
     final Fieldseal client;
