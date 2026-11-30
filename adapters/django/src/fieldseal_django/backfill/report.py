@@ -171,6 +171,11 @@ def sample_lines(result: Any) -> list[str]:
             f"{t.mismatched}, failed {sum(t.failed.values())}")
         for code, n in sorted(t.failed.items()):
             lines.append(f"    failed with {code}: {n}")
+        if not t.eligible:
+            lines.append(
+                f"    no row has a value in {t.index_id} over an envelope, "
+                "so nothing was sampled: this proves nothing about the "
+                "index. Run reindex first.")
         doc["targets"].append({
             "column": t.column, "index_id": t.index_id, "eligible": t.eligible,
             "sampled": t.sampled, "matched": t.matched,

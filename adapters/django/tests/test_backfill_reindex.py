@@ -145,6 +145,13 @@ def report_of(out):
     return json.loads(out.splitlines()[-1])
 
 
+def assert_reindex_end(out):
+    """§9 item 7, verbatim, as the last lines before the JSON line."""
+    lines = out.splitlines()
+    assert "\n".join(lines[-1 - len(REINDEX_END.splitlines()):-1]) \
+        == REINDEX_END
+
+
 def runs():
     with connection.cursor() as cur:
         cur.execute(f"SELECT COUNT(*) FROM {state.RUNS}")
@@ -214,9 +221,7 @@ def test_bf33_reindex_fills_b_and_the_switch_finds_every_row():
     out, _, error = reindex_command("--target", "email=exact2")
 
     assert error is None
-    lines = out.splitlines()
-    assert "\n".join(lines[-1 - len(REINDEX_END.splitlines()):-1]) \
-        == REINDEX_END
+    assert_reindex_end(out)
     report = report_of(out)
     assert report["status"] == "complete" and report["index_complete"]
     assert (report["values_written"], report["values_null"],
@@ -270,6 +275,108 @@ def test_bf34_a_killed_run_resumes_and_a_new_run_writes_nothing():
     assert again.run.values_written == 0
     assert again.run.values_current == 25
     assert all_raw(ReindexDoc, "email_next") == after
+
+
+# -- BF-33, BF-45 on a `base64` column -------------------------------------------
+
+@pytest.fixture
+def base64_doc(monkeypatch):
+    """`ReindexDoc`'s `email` as a `storage="base64"` column: the stored
+    envelope is text, `T` is its decoding (§6.2), and the run reads it back
+    through the same `from_db_value` the application does.
+
+    Declared under `isolate_apps`, as `test_backfill`'s base64 in-place test
+    is: a project model would raise `fieldseal.W003`, which the project's
+    own clean `check` forbids. Its indexes reach the client's registry by
+    adding its fields to the walk the registry is built from."""
+    from django.db import models
+    from django.test.utils import isolate_apps
+
+    from fieldseal_django import Encrypted, FieldsealMeta
+    from fieldseal_django import apps as fieldseal_apps
+    from tests.models import _hmac_index
+
+    with isolate_apps("tests"):
+        class ReindexText(models.Model):
+            email = Encrypted(
+                models.CharField(max_length=100),
+                storage="base64",
+                column_uuid="018f3c2e-0000-7000-8000-000000328011",
+                null=True,
+                index=_hmac_index("exact", 15),
+                building=[_hmac_index("exact2", 14)],
+            )
+            email_bidx = Encrypted.index_column("email", index_id="exact")
+            email_next = Encrypted.index_column("email", index_id="exact2")
+            fieldseal = FieldsealMeta(
+                table_uuid="018f3c2e-0000-7000-8000-000000328010")
+
+            class Meta:
+                db_table = "tests_reindex_base64"
+
+    walk = fieldseal_apps.iter_encrypted_fields
+
+    def with_text(registry=None):
+        return walk(registry) + [(ReindexText,
+                                  ReindexText._meta.get_field("email"))]
+
+    monkeypatch.setattr(fieldseal_apps, "iter_encrypted_fields", with_text)
+    reset_client()
+    with connection.schema_editor() as editor:
+        editor.create_model(ReindexText)
+    try:
+        yield ReindexText
+    finally:
+        with connection.schema_editor() as editor:
+            editor.delete_model(ReindexText)
+        monkeypatch.undo()
+        reset_client()
+
+
+def seed_text(model, rows):
+    keys = [model.objects.create(email=value).pk for value in rows]
+    with connection.cursor() as cur:
+        cur.execute(f"UPDATE {model._meta.db_table} SET email_next = NULL")
+    return keys
+
+
+def test_bf33_on_a_base64_column(base64_doc):
+    rows = values(12)
+    keys = seed_text(base64_doc, rows + [None])
+    envelopes = all_raw(base64_doc, "email")
+    a_values = all_raw(base64_doc, "email_bidx")
+    assert all(isinstance(v, str) for v in envelopes.values() if v)
+
+    outcome = go(base64_doc)
+
+    assert outcome.run.status == "complete"
+    assert (outcome.run.values_written, outcome.run.values_null,
+            outcome.run.values_failed) == (12, 1, 0)
+    assert all_raw(base64_doc, "email") == envelopes
+    assert all_raw(base64_doc, "email_bidx") == a_values
+    for value, pk in zip(rows, keys, strict=False):
+        assert raw(base64_doc, pk, "email_next") == reference(
+            base64_doc, "email", "exact2", value)
+    with switched(base64_doc):
+        for value, pk in zip(rows, keys, strict=False):
+            assert [o.pk for o in base64_doc.objects.filter(email=value)] \
+                == [pk]
+
+
+def test_bf45_on_a_base64_column(base64_doc):
+    rows = values(10)
+    keys = seed_text(base64_doc, rows)
+    assert go(base64_doc).run.values_written == 10
+    plant(base64_doc, keys[4], "email_next",
+          reference(base64_doc, "email", "exact2", rows[0]))
+    before = all_raw(base64_doc, "email_next")
+
+    p = encrypt.reindex_plan(base64_doc, EMAIL, check=True)
+    (target,) = sample.run(p, 100, FAST).targets
+
+    assert (target.eligible, target.sampled, target.matched,
+            target.mismatched, target.failed) == (10, 10, 9, 1, {})
+    assert all_raw(base64_doc, "email_next") == before
 
 
 # -- BF-35: a changed declaration ----------------------------------------------
@@ -341,6 +448,8 @@ def test_bf36_the_report_says_the_index_is_not_complete():
     out, _, error = reindex_command("--target", "email=exact2")
     assert error is None
     assert final_first(out).startswith("The index is NOT complete")
+    # §9 item 7 at the end of every run, a run with a failure included.
+    assert_reindex_end(out)
     report = report_of(out)
     assert report["index_complete"] is False
     assert "fully_converted" not in report
@@ -746,6 +855,7 @@ def test_bf42_a_new_run_finds_a_row_written_behind_the_first():
     assert report["values_written"] == 1
     assert report["failures_by_code"] == {"STALE_INDEX": 1}
     assert final_first(out).startswith("The index is NOT complete")
+    assert_reindex_end(out)
     assert raw(ReindexDoc, inserted, "email_next") == reference(
         ReindexDoc, "email", "exact2", "late@reindex.example")
 
@@ -825,7 +935,9 @@ def test_bf45_the_sample_check_finds_a_planted_index_value():
 
     out, _, error = reindex_command("--target", "email=exact2", "--check")
 
-    assert error is None
+    # A mismatch exits non-zero, after the whole report.
+    assert "1 mismatch(es) and 0 failure(s)" in str(error)
+    assert_no_leak(str(error), ReindexDoc, rows, ["email"])
     document = report_of(out)
     (target,) = document["targets"]
     assert (target["sampled"], target["matched"], target["mismatched"],
@@ -836,6 +948,33 @@ def test_bf45_the_sample_check_finds_a_planted_index_value():
                    ["email", "email_bidx", "email_next"])
 
 
+def test_bf45_a_clean_check_exits_zero():
+    seed(rows=values(4), fill_b=True)
+    out, _, error = reindex_command("--target", "email=exact2", "--check",
+                                    "--sample", "3")
+    assert error is None
+    (target,) = report_of(out)["targets"]
+    assert (target["sampled"], target["matched"]) == (3, 3)
+
+
+def test_bf45_a_check_with_nothing_to_sample_says_it_proves_nothing():
+    seed(rows=values(4))
+    out, _, error = reindex_command("--target", "email=exact2", "--check")
+    assert error is None
+    assert "this proves nothing about the index" in out
+    (target,) = report_of(out)["targets"]
+    assert (target["eligible"], target["sampled"]) == (0, 0)
+
+
+def test_sample_without_check_is_refused_and_writes_nothing():
+    seed(rows=values(4))
+    before = (table(), runs())
+    out, _, error = reindex_command("--target", "email=exact2",
+                                    "--sample", "3")
+    assert "--sample is an option of the sample check" in str(error)
+    assert (table(), runs()) == before
+
+
 def test_bf45_the_sample_is_uniform_and_bounded():
     seed(rows=values(30), fill_b=True)
     p = encrypt.reindex_plan(ReindexDoc, EMAIL, check=True)
@@ -843,6 +982,46 @@ def test_bf45_the_sample_is_uniform_and_bounded():
     (target,) = result.targets
     assert (target.eligible, target.sampled, target.matched) == (30, 7, 7)
     assert result.rows_scanned == 30
+
+
+def test_bf45_every_eligible_row_can_be_sampled(monkeypatch):
+    """Uniform, not the first N: over many seeds, each of 30 eligible rows
+    is drawn about N/30 of the time, the last rows as often as the first.
+    With 600 draws of 7, each row's count has mean 140 and a standard
+    deviation near 10; the bounds are some six of them away."""
+    keys = seed(rows=values(30), fill_b=True)
+    p = encrypt.reindex_plan(ReindexDoc, EMAIL, check=True)
+    drawn = []
+    compare = sample._compare
+
+    def recording(p, row, i, target):
+        drawn.append(row.key)
+        return compare(p, row, i, target)
+
+    monkeypatch.setattr(sample, "_compare", recording)
+    for seed_value in range(600):
+        sample.run(p, 7, FAST, rng=random.Random(seed_value))
+
+    counts = {key: drawn.count(key) for key in keys}
+    assert len(drawn) == 600 * 7
+    assert min(counts.values()) >= 80 and max(counts.values()) <= 200
+    later = sum(counts[k] for k in keys[7:]) / len(keys[7:])
+    first = sum(counts[k] for k in keys[:7]) / 7
+    assert 0.8 < later / first < 1.25
+
+
+def test_bf45_a_mismatch_past_the_first_n_rows_is_found():
+    """Through the report alone: a planted mismatch in the last row, which a
+    sample of the first N rows would never reach, is found under some seed
+    and missed under others."""
+    rows = values(30)
+    keys = seed(rows=rows, fill_b=True)
+    plant(ReindexDoc, keys[-1], "email_next",
+          reference(ReindexDoc, "email", "exact2", rows[0]))
+    p = encrypt.reindex_plan(ReindexDoc, EMAIL, check=True)
+    found = [sample.run(p, 7, FAST, rng=random.Random(s)).targets[0]
+             .mismatched for s in range(40)]
+    assert set(found) == {0, 1}
 
 
 def test_bf45_the_sample_check_takes_a_serving_target_and_strict_reads():
@@ -861,11 +1040,13 @@ def test_bf45_a_tenant_bound_sample_reads_under_each_rows_tenant():
                              check=True)
     (target,) = sample.run(p, 10, FAST).targets
     assert (target.matched, target.mismatched) == (2, 0)
-    # A wrong tenant column shows as mismatches or failures, not matches.
+    # A wrong tenant column shows as failures (§13.5): each value is read
+    # under a tenant that is not its row's, and does not decrypt.
     p = encrypt.reindex_plan(ReindexTenant, [("secret", "exact2")], "region",
                              check=True)
     (target,) = sample.run(p, 10, FAST).targets
-    assert target.matched == 0
+    assert (target.matched, target.mismatched) == (0, 0)
+    assert sum(target.failed.values()) == 2
 
 
 # -- BF-16: nothing leaks --------------------------------------------------------

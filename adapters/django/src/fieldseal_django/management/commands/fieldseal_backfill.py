@@ -97,8 +97,8 @@ class Command(BaseCommand):  # type: ignore[misc]
                  "random rows that have the index, derive it again and "
                  "compare. Writes nothing, not even a run row.")
         reindex.add_argument(
-            "--sample", type=int, default=1000, metavar="N",
-            help="With --check, how many rows to sample per target "
+            "--sample", type=int, metavar="N",
+            help="With --check only, how many rows to sample per target "
                  "(default 1000, or every row if there are fewer).")
         _add_limits(reindex)
 
@@ -190,13 +190,29 @@ class Command(BaseCommand):  # type: ignore[misc]
                 raise BackfillError(
                     f"--target takes FIELD=INDEX_ID, not {item!r}.")
             targets.append((column, index_id))
+        if options["sample"] is not None and not options["check"]:
+            # Without --check this is a writing run: refuse rather than
+            # ignore the option and write.
+            raise BackfillError(
+                "--sample is an option of the sample check: add --check to "
+                "run it, or drop --sample to run reindex. Nothing was "
+                "written.")
         limits = _limits(options)
         plan = encrypt.reindex_plan(model, targets, options["tenant"],
                                     check=options["check"])
         if options["check"]:
-            result = sample.run(plan, options["sample"], limits)
+            result = sample.run(
+                plan, options["sample"] or sample.DEFAULT_N, limits)
             for line in report.sample_lines(result):
                 self.stdout.write(line)
+            mismatched = sum(t.mismatched for t in result.targets)
+            failed = sum(sum(t.failed.values()) for t in result.targets)
+            if mismatched or failed:
+                # A non-zero exit, so a script gating the switch on this
+                # check stops (PROCEDURE §13.4's SHOULD).
+                raise CommandError(
+                    f"the sample check found {mismatched} mismatch(es) and "
+                    f"{failed} failure(s); do not switch to the index.")
             return
         connection = connections[plan.alias]
         encrypt.check_connection(connection)
