@@ -91,6 +91,35 @@ function lockOf(o: Opts = {}) {
   return buildLock({ models: [m] }, buildFieldMap({ models: [m] }, "test"), SCHEMA);
 }
 
+/**
+ * Patient's lock with an encrypted `phone` column beside email, and with the
+ * email index's entry changed by `bidx` (a repoint, for #342).
+ */
+function withPhone(
+  base: Lock,
+  phone: { columnUuid: string; tenantBound?: boolean },
+  bidx: Partial<IndexLockEntry> = {},
+): Lock {
+  const col = base.tables["Patient"]!.columns;
+  const index = col["emailBidx"]! as IndexLockEntry;
+  return {
+    ...base,
+    tables: {
+      Patient: {
+        tableUuid: TABLE,
+        columns: {
+          ...col,
+          emailBidx: { ...index, ...bidx },
+          phone: {
+            kind: "encrypted", columnUuid: phone.columnUuid, valueType: "string",
+            storage: "binary", tenantBound: phone.tenantBound ?? false,
+          },
+        },
+      },
+    },
+  };
+}
+
 /** Refusal attributes of old -> new. */
 function refused(a: Opts, b: Opts): string[] {
   const { lock: old } = lockOf(a);
@@ -426,24 +455,98 @@ describe("renderRefusals: the route (#329)", () => {
   });
 
   it("still names the sibling route for an index repointed to another source", () => {
-    const old = lockOf();
+    // phone was in the old lock under the identity the index now records.
+    const old = withPhone(lockOf().lock, { columnUuid: COL2 });
     const next = lockOf();
-    const col = next.lock.tables["Patient"]!.columns;
-    const bidx = col["emailBidx"]! as IndexLockEntry;
-    const repointed: Lock = {
-      version: 1, schema: SCHEMA,
-      tables: {
-        Patient: {
-          tableUuid: TABLE,
-          columns: { ...col, emailBidx: { ...bidx, source: "phone", sourceColumnUuid: COL2 } },
-        },
-      },
-    };
-    const r = compareLocks(old.lock, repointed, next.origins);
-    expect(r.map((x) => x.attribute)).toContain("index (the source's column_uuid)");
+    const repointed = withPhone(next.lock, { columnUuid: COL2 }, { source: "phone", sourceColumnUuid: COL2 });
+    const r = compareLocks(old, repointed, next.origins);
+    expect(r.map((x) => x.attribute)).toEqual(["index (the source's column_uuid)"]);
+    expect(r[0]).toMatchObject({ repoint: true });
+    expect(r[0]!.sourceIdentity).toBeUndefined();
     const msg = renderRefusals(r, "fieldseal.lock.json");
     expect(msg).toContain("never the route");
     expect(msg).not.toContain("the reindex route does not repair them");
+  });
+
+  it("keeps a repointed index's old index on its old source (#342)", () => {
+    // The old index is the old source's own, not a sibling to delete or mark
+    // building: as Django says for a repointed EncryptedIndex (#340).
+    const old = withPhone(lockOf().lock, { columnUuid: COL2 });
+    const next = lockOf();
+    const repointed = withPhone(next.lock, { columnUuid: COL2 }, { source: "phone", sourceColumnUuid: COL2 });
+    const msg = renderRefusals(compareLocks(old, repointed, next.origins), "fieldseal.lock.json");
+    expect(msg).toContain("§13.4 hold, switch: drop `building` from the new index.");
+    expect(msg).not.toContain("delete the old one or mark it `building`");
+    expect(msg).toContain(
+      "For an index repointed at another source, the new index is declared over that " +
+        "source, and the old index is not its sibling: it belongs to the old source, which " +
+        "keeps it for as long as it needs equality, and its declaration and column go once " +
+        "it does not.",
+    );
+  });
+
+  it("names both retire steps for a repoint beside an ordinary index change (#342)", () => {
+    const old = withPhone(lockOf().lock, { columnUuid: COL2 });
+    const next = lockOf();
+    const repointed = withPhone(next.lock, { columnUuid: COL2 }, { source: "phone", sourceColumnUuid: COL2 });
+    const indexRefusal = {
+      model: "Doctor", field: "emailBidx", table: "Doctor", column: "emailBidx",
+      attribute: "normalize", before: "nfc-casefold-v1", after: "identity",
+      why: "spec §7.8", index: true,
+    };
+    const r = [indexRefusal, ...compareLocks(old, repointed, next.origins)];
+    const msg = renderRefusals(r, "fieldseal.lock.json");
+    expect(msg).toContain(
+      "switch: drop `building` from the new sibling, and delete the old one or mark it `building`.",
+    );
+    expect(msg).toContain("it belongs to the old source, which keeps it for as long as it needs equality");
+  });
+
+  it("reads a source renamed with a new column_uuid as stale, not as a repoint (#342)", () => {
+    // @map changed and column_uuid changed in one edit: the lock sees the
+    // email column removed and email_address added, so the index's refusal is
+    // the only one, and reindex would read the old values under the new
+    // identity (PROCEDURE §13.3).
+    const old = lockOf();
+    const next = lockOf({ emailMap: "email_address", columnUuid: COL2 });
+    const r = compareLocks(old.lock, next.lock, next.origins);
+    expect(r.map((x) => x.attribute)).toEqual(["index (the source's column_uuid)"]);
+    expect(r[0]).toMatchObject({ sourceIdentity: true, movedSource: true });
+    expect(r[0]!.repoint).toBeUndefined();
+    const msg = renderRefusals(r, "fieldseal.lock.json");
+    expect(msg).not.toContain("never the route");
+    expect(msg).not.toContain("§13.4");
+    expect(msg).not.toContain("repointed at another source");
+    expect(msg).toContain("the reindex route does not repair them");
+    expect(msg).toContain(
+      "That includes an index moved to a source the lock did not record under that " +
+        "identity: a source renamed physically in the same edit as its identity change " +
+        "reads that way, and nothing in the lock tells it from a new column (docs/13 §1).",
+    );
+  });
+
+  it("reads a source renamed with a new tenant_bound as stale (#342)", () => {
+    const old = lockOf();
+    const next = lockOf({ emailMap: "email_address", tenantBound: true });
+    const r = compareLocks(old.lock, next.lock, next.origins);
+    expect(r.map((x) => x.attribute)).toEqual(["index (the source's tenant_bound)"]);
+    expect(r[0]).toMatchObject({ sourceIdentity: true, movedSource: true });
+    expect(renderRefusals(r, "fieldseal.lock.json")).not.toContain("never the route");
+  });
+
+  it.each<[string, { columnUuid: string; tenantBound?: boolean }]>([
+    ["column_uuid changed in the same edit", { columnUuid: "018f3c2e-0000-7000-8000-000000000004" }],
+    ["tenant_bound differs from the index's record", { columnUuid: COL2, tenantBound: true }],
+  ])("reads a repoint as stale when the new source's old entry does not match: %s (#342)", (_n, was) => {
+    const old = withPhone(lockOf().lock, was);
+    const next = lockOf();
+    const repointed = withPhone(next.lock, { columnUuid: COL2 }, { source: "phone", sourceColumnUuid: COL2 });
+    const r = compareLocks(old, repointed, next.origins).filter((x) => x.column === "emailBidx");
+    expect(r.length).toBeGreaterThan(0);
+    for (const x of r) expect(x).toMatchObject({ sourceIdentity: true, movedSource: true });
+    const msg = renderRefusals(r, "fieldseal.lock.json");
+    expect(msg).not.toContain("never the route");
+    expect(msg).toContain("the reindex route does not repair them");
   });
 
   it("names neither route where it does not apply", () => {
