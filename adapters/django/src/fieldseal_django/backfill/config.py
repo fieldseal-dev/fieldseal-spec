@@ -21,10 +21,11 @@ def build(
     *,
     job: str,
     table_uuid: bytes,
-    write_suite: int,
+    write_suite: int | None,
     cursor: list[tuple[str, str]],
     targets: list[tuple[Any, str | None, dict[str, str] | None]],
     indexes: Any,
+    reindex: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """The `config` object for a run.
 
@@ -33,33 +34,27 @@ def build(
     for a tenant-bound column and None otherwise (PROCEDURE §4, §5.5);
     `indexes` is the client's **validated** registry, which is where an index's
     resolved parameters are read from, never the declaration as written.
+
+    Which indexes a column records is the job's (§4): for `encrypt`, every
+    index declared on the column, serving and building, since the job's
+    write derives each of them (#327, #334 review item 7); for `reindex`,
+    exactly the run's target, given in `reindex` by `column_uuid` hex
+    (§13.1). `write_suite` is None for `reindex`, which writes no envelope.
     """
     columns = []
     for field, source, tenant in targets:
-        entries = []
-        if job == "encrypt" and field.index is not None:
-            validated = indexes[index_registry_key(
-                table_uuid, field.column_uuid, field.index.index_id)]
-            argon2 = validated.argon2
-            entries.append({
-                "index_id": validated.index_id,
-                "idf": validated.idf,
-                "argon2": None if argon2 is None else {
-                    "memory_kib": argon2.memory_kib,
-                    "time_cost": argon2.time_cost,
-                },
-                "normalize": validated.normalize,
-                "truncate_bits": validated.truncate_bits,
-                "on_unindexable": validated.on_unindexable,
-                # The registry has no storage member: `EncryptedIndex` is a
-                # `BinaryField`, and this adapter has no hex form.
-                "storage": "binary",
-                # The DECLARED suite (spec §7.2, #213; PROCEDURE §4, #281),
-                # as the core validated it. It keys every index value this
-                # run writes and is independent of `write_suite`, so it is
-                # recorded here rather than covered by it.
-                "suite_id": validated.suite_id,
-            })
+        if job == "encrypt":
+            ids = [d.index_id for d in field.indexes]
+        elif job == "reindex":
+            if reindex is None or field.column_uuid.hex() not in reindex:
+                raise BackfillError(
+                    f"column {field.column_uuid.hex()} of a reindex run has "
+                    "no target index (PROCEDURE §13.1).")
+            ids = [reindex[field.column_uuid.hex()]]
+        else:
+            ids = []
+        entries = [_index_entry(indexes[index_registry_key(
+            table_uuid, field.column_uuid, index_id)]) for index_id in ids]
         columns.append({
             "column_uuid": field.column_uuid.hex(),
             "logical_type": field.logical_type,
@@ -75,6 +70,30 @@ def build(
         "write_suite": write_suite,
         "cursor": [{"name": name, "type": kind} for name, kind in cursor],
         "columns": sorted(columns, key=lambda c: str(c["column_uuid"])),
+    }
+
+
+def _index_entry(validated: Any) -> dict[str, Any]:
+    """One `indexes` element, from the validated registry (PROCEDURE §4)."""
+    argon2 = validated.argon2
+    return {
+        "index_id": validated.index_id,
+        "idf": validated.idf,
+        "argon2": None if argon2 is None else {
+            "memory_kib": argon2.memory_kib,
+            "time_cost": argon2.time_cost,
+        },
+        "normalize": validated.normalize,
+        "truncate_bits": validated.truncate_bits,
+        "on_unindexable": validated.on_unindexable,
+        # The registry has no storage member: `EncryptedIndex` is a
+        # `BinaryField`, and this adapter has no hex form.
+        "storage": "binary",
+        # The DECLARED suite (spec §7.2, #213; PROCEDURE §4, #281), as the
+        # core validated it. It keys every index value a run writes and is
+        # independent of `write_suite`, so it is recorded here rather than
+        # covered by it.
+        "suite_id": validated.suite_id,
     }
 
 

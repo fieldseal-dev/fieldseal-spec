@@ -7,6 +7,8 @@ and a test for each one this frontend can build cites its id in its name
 - BF-11, BF-12, BF-13, BF-15k: **blocked** on the header accessor of
   PROCEDURE §11's D-1 (#241), as in every frontend.
 - BF-15: `verify` is not built yet.
+- BF-33 to BF-45, the `reindex` job and its sample check (#328), are in
+  `test_backfill_reindex.py`, which shares these helpers.
 
 "Bytes unchanged" means the column's stored bytes, read with a raw cursor,
 compare equal before and after. Every test runs outside a transaction
@@ -808,9 +810,11 @@ def test_bf05_resume_with_an_index_added_and_removed_is_refused(
 
 def test_bf22_a_new_run_with_an_index_added_and_removed_is_refused(
         shape, monkeypatch):
-    """BF-22's other half: an index present in only one of the two. The
-    abandoned run's converted values have an index under `exact` and none
-    under `renamed`, and a new run would never derive the second for them."""
+    """BF-22's other half, as version 4 reads it (§4, BF-40): an index in
+    only one of the two is no longer a difference, except one added that
+    serves lookups. The abandoned run's converted values have no value under
+    `renamed`, which now serves every lookup, so each lookup would miss
+    them; the removed `exact` is not named."""
     run_id = _killed_run(shape)
     assert state.abandon(connection, run_id)
     rows = _run_rows(shape)
@@ -819,8 +823,9 @@ def test_bf22_a_new_run_with_an_index_added_and_removed_is_refused(
             begin(shape)
     message = str(refused.value)
     assert run_id in message
-    assert f"{at}[exact]{config.REMOVED}" in message
-    assert f"{at}[renamed]{config.ADDED}" in message
+    assert f"{at}[renamed] (added since the recorded run" in message
+    assert "serves lookups" in message and "reindex" in message
+    assert "[exact]" not in message
     assert _run_rows(shape) == rows
 
 
@@ -867,7 +872,7 @@ def test_bf05_the_command_names_the_member_and_writes_nothing(
     assert _snapshot(shape, run_id) == before
 
 
-@pytest.mark.parametrize("version", [1, 2, 4])
+@pytest.mark.parametrize("version", [1, 2, 3, 5])
 def test_bf18_a_run_row_of_another_procedure_version_is_refused(
         shape, version):
     run_id = _killed_run(shape)
@@ -1380,18 +1385,20 @@ def test_a_database_error_retries_the_same_batch(shape, monkeypatch):
 
 # -- BF-17: the configuration hash --------------------------------------------
 
-def _procedure_worked_example():
-    """The §4 worked example and its hash, read out of PROCEDURE.md."""
+def _procedure_worked_examples():
+    """The §4 worked examples and their hashes, read out of PROCEDURE.md:
+    `encrypt`'s, then `reindex`'s."""
     text = PROCEDURE.read_text(encoding="utf-8")
     after = text[text.index("**Worked example.**"):]
-    example = re.search(r"```json\n(.*?)\n```", after, re.S).group(1)
-    digest = re.search(r"```\n([0-9a-f]{64})\n```", after).group(1)
-    return example, digest
+    examples = re.findall(r"```json\n(.*?)\n```", after, re.S)[:2]
+    digests = re.findall(r"```\n([0-9a-f]{64})\n```", after)[:2]
+    return list(zip(examples, digests, strict=True))
 
 
-WORKED_EXAMPLE, WORKED_HASH = _procedure_worked_example()
+(WORKED_EXAMPLE, WORKED_HASH), (REINDEX_EXAMPLE, REINDEX_HASH) = (
+    _procedure_worked_examples())
 
-#: Version 1's example, which a version-3 frontend does not reproduce
+#: Version 1's example, which a version-4 frontend does not reproduce
 #: (§4, §12).
 V1_WORKED_EXAMPLE = (
     '{"columns":[{"column_uuid":"018f3c2e7a1b7c3d8e4f5a6b7c8d9e0f","indexes":'
@@ -1405,31 +1412,40 @@ V1_WORKED_EXAMPLE = (
 
 def test_bf17_the_worked_example():
     # The pins are literal as well, so that a change to the document that
-    # moves the example and its hash together cannot pass unseen.
+    # moves an example and its hash together cannot pass unseen.
     assert WORKED_HASH == (
-        "2e58854bc411b68fb134d81996fd9a7f94966f4d1898e816a0067d26888e6408")
-    assert '"procedure_version":3' in WORKED_EXAMPLE
+        "7c44c153a6041f1d793bc859e3ac4f59990e9cfba0f17eb427a23c9f57847b9b")
+    assert '"procedure_version":4' in WORKED_EXAMPLE
     assert hashlib.sha256(WORKED_EXAMPLE.encode("ascii")).hexdigest() \
         == WORKED_HASH
-    # Version 2's example, by its own published hash: `config` gained no
-    # member in version 3, so only this value, and the hash, changed.
-    v2 = WORKED_EXAMPLE.replace('"procedure_version":3',
-                                '"procedure_version":2')
-    assert v2 != WORKED_EXAMPLE
-    assert hashlib.sha256(v2.encode("ascii")).hexdigest() == (
-        "7f5e7f264f8af0c1ce5740eeab6d9d95e68c5fbf814a327cd047317633ccb92b")
+    # The earlier versions' examples, by their own published hashes: `config`
+    # gained no member in versions 3 and 4, so only this value changed.
+    for version, digest in (
+            (3, "2e58854bc411b68fb134d81996fd9a7f"
+                "94966f4d1898e816a0067d26888e6408"),
+            (2, "7f5e7f264f8af0c1ce5740eeab6d9d95"
+                "e68c5fbf814a327cd047317633ccb92b")):
+        earlier = WORKED_EXAMPLE.replace('"procedure_version":4',
+                                         f'"procedure_version":{version}')
+        assert earlier != WORKED_EXAMPLE
+        assert hashlib.sha256(earlier.encode("ascii")).hexdigest() == digest
+
+    class Decl:
+        index_id = "exact"
 
     class Field:
         column_uuid = bytes.fromhex("018f3c2e7a1b7c3d8e4f5a6b7c8d9e0f")
         logical_type = "string"
         storage = "binary"
-        index = type("Decl", (), {"index_id": "exact"})
+        index = Decl
+        indexes = (Decl,)
 
     class Plain:
         column_uuid = bytes.fromhex("018f3c2e7a1b7c3d8e4f5a6b7c8d9e10")
         logical_type = "date"
         storage = "base64"
         index = None
+        indexes = ()
 
     class Validated:
         index_id = "exact"
@@ -1456,6 +1472,44 @@ def test_bf17_the_worked_example():
     shuffled = json.loads(WORKED_EXAMPLE, object_pairs_hook=lambda p: dict(
         reversed(p)))
     assert config.serialize(shuffled) == WORKED_EXAMPLE
+
+
+def test_bf17_the_reindex_worked_example():
+    """BF-17's second half, for a frontend that implements `reindex`: the
+    target alone is recorded, and `write_suite` and `argon2` are null."""
+    assert REINDEX_HASH == (
+        "38562c18a256afa370b0ddc77adac00e74b15bedb256a0050fab17767cb76786")
+    assert hashlib.sha256(REINDEX_EXAMPLE.encode("ascii")).hexdigest() \
+        == REINDEX_HASH
+
+    class Field:
+        column_uuid = bytes.fromhex("018f3c2e7a1b7c3d8e4f5a6b7c8d9e0f")
+        logical_type = "string"
+        storage = "binary"
+        # The serving index is declared too, and is not recorded: a reindex
+        # run records its target and no other index (§4, §13.1).
+        indexes = (type("D", (), {"index_id": "exact"}),
+                   type("D", (), {"index_id": "exact2"}))
+
+    class Validated:
+        index_id = "exact2"
+        idf = "hmac-sha512"
+        argon2 = None
+        normalize = "nfc-casefold-v1"
+        truncate_bits = 16
+        on_unindexable = "bucket"
+        suite_id = 0xFF02
+
+    table = bytes.fromhex("018f3c2e7a1b7c3d8e4f5a6b7c8d9e00")
+    registry = {f"{table.hex()}/{Field.column_uuid.hex()}/exact2": Validated}
+    built = config.build(
+        job="reindex", table_uuid=table, write_suite=None,
+        cursor=[("id", "int")],
+        targets=[(Field, None, {"column": "tenant_id", "type": "int"})],
+        indexes=registry, reindex={Field.column_uuid.hex(): "exact2"})
+
+    assert config.serialize(built) == REINDEX_EXAMPLE
+    assert config.digest(config.serialize(built)) == REINDEX_HASH
     # A frontend that leaves out a null `tenant` does not reproduce it.
     without = json.loads(WORKED_EXAMPLE)
     del without["columns"][1]["tenant"]
@@ -2080,7 +2134,7 @@ def test_a_new_run_after_a_run_of_another_version_is_refused(shape):
     run_id = _killed_run(shape)
     with connection.cursor() as cur:
         cur.execute(
-            f"UPDATE {state.RUNS} SET procedure_version = 4 "
+            f"UPDATE {state.RUNS} SET procedure_version = 5 "
             "WHERE run_id = %s", [run_id])
     assert state.abandon(connection, run_id)
     rows = _run_rows(shape)
@@ -2089,7 +2143,7 @@ def test_a_new_run_after_a_run_of_another_version_is_refused(shape):
         begin(shape)
 
     assert run_id in str(refused.value)
-    assert "procedure version 4" in str(refused.value)
+    assert "procedure version 5" in str(refused.value)
     assert _run_rows(shape) == rows
 
 
@@ -2718,11 +2772,35 @@ def mixed_snapshot():
             repr(state_dump()))
 
 
-def test_bf29_a_written_columns_tenant_is_still_refused(permissive):
+def as_version(run_id, version):
+    """The run's state as a frontend of `version` recorded it. Versions 3
+    and 4 store the same tables and the same `config` but for its
+    `procedure_version` (PROCEDURE §12), so a version-3 run is this one with
+    the number changed. Version 4 is left as the frontend wrote it."""
+    if version == 4:
+        return
+    document = json.loads(state.load_run(connection, run_id).config)
+    document["procedure_version"] = version
+    text = config.serialize(document)
+    with connection.cursor() as cur:
+        cur.execute(
+            f"UPDATE {state.RUNS} SET config = %s, config_hash = %s, "
+            "procedure_version = %s WHERE run_id = %s",
+            [text, config.digest(text), version, run_id])
+
+
+#: BF-29 names a version-3 run: a version-4 frontend compares one as it
+#: compares its own (PROCEDURE §12), so both are run.
+BF29_VERSIONS = pytest.mark.parametrize("version", [3, 4])
+
+
+@BF29_VERSIONS
+def test_bf29_a_written_columns_tenant_is_still_refused(permissive, version):
     run_id = killed_mixed_run()
     assert written_by_column(run_id) == {
         column_hex("a"): 10, column_hex("b"): 10}
     assert state.abandon(connection, run_id)
+    as_version(run_id, version)
     before = mixed_snapshot()
 
     with pytest.raises(BackfillError) as refused:
@@ -2738,10 +2816,12 @@ def test_bf29_a_written_columns_tenant_is_still_refused(permissive):
     assert mixed_snapshot() == before
 
 
+@BF29_VERSIONS
 def test_bf29_a_written_columns_index_is_still_refused(permissive,
-                                                       monkeypatch):
+                                                       monkeypatch, version):
     run_id = killed_mixed_run()
     assert state.abandon(connection, run_id)
+    as_version(run_id, version)
     before = mixed_snapshot()
     field = TenantMixed._meta.get_field("b")
     monkeypatch.setattr(
@@ -2759,11 +2839,12 @@ def test_bf29_a_written_columns_index_is_still_refused(permissive,
     assert mixed_snapshot() == before
 
 
+@BF29_VERSIONS
 def test_bf29_a_changed_index_on_a_covered_unwritten_column_starts(
-        permissive, monkeypatch):
+        permissive, monkeypatch, version):
     """`b` was covered and nothing in it was written (its tenant column is
     NULL), so another index declaration for it is not refused."""
-    abandoned_unwritten_b_run()
+    as_version(abandoned_unwritten_b_run(), version)
     field = TenantMixed._meta.get_field("b")
     monkeypatch.setattr(
         field, "index", dataclasses.replace(field.index, suite_id=0xFF02))

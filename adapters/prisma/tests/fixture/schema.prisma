@@ -124,3 +124,32 @@ model Person {
 
   @@index([legalNameBidx])
 }
+
+// #330: an index rebuild in progress (spec §7.8, tools/backfill/PROCEDURE.md
+// §13). `email` has a serving index and a building one beside it under a new
+// index_id with a different normalizer; `handle` is a first index on a column
+// that already holds envelopes, so its only index is building and nothing
+// serves its lookups yet.
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-0000000000ee")
+model Rebuild {
+  id           String @id @default(uuid())
+  /// @fieldseal(encrypted, column_uuid: "018f3c2e-0000-7000-8000-00000000000e")
+  email        Bytes?
+  /// @fieldseal(index: "email", index_id: "exact", suite_id: "0xFF01", idf: "hmac-sha512",
+  ///            normalize: "nfc-casefold-v1", truncate_bits: 15, projected_population: 100000)
+  emailBidx    Bytes?
+  /// @fieldseal(index: "email", index_id: "exact-v2", suite_id: "0xFF01", idf: "hmac-sha512",
+  ///            normalize: "identity", truncate_bits: 14, projected_population: 100000,
+  ///            building: true)
+  emailBidxV2  Bytes?
+  /// @fieldseal(encrypted, column_uuid: "018f3c2e-0000-7000-8000-00000000000f")
+  handle       Bytes?
+  /// @fieldseal(index: "handle", index_id: "exact", suite_id: "0xFF01", idf: "hmac-sha512",
+  ///            normalize: "nfc-casefold-v1", truncate_bits: 15, projected_population: 100000,
+  ///            building)
+  handleBidx   Bytes?
+
+  @@index([emailBidx])
+  @@index([emailBidxV2])
+  @@index([handleBidx])
+}

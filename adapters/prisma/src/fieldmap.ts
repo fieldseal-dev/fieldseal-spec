@@ -108,6 +108,19 @@ export interface IndexFieldDecl {
   readonly onUnindexable: OnUnindexable;
   readonly skewed: boolean;
   readonly prismaType: string;
+  /**
+   * A **building** index (spec §7.8, `tools/backfill/PROCEDURE.md` §13, #330):
+   * derived on every write of its source, and never used to answer a lookup.
+   * Absent on a serving index, so a map with none carries no new key.
+   *
+   * It exists for the rebuild: a changed index is a new declaration under a
+   * new `index_id`, in its own sibling column, and until the `reindex` job has
+   * filled that column for every row that holds an envelope, a lookup through
+   * it misses each row not yet reached -- the silent wrong result spec §10.2
+   * forbids. The old index keeps serving; moving lookups to the new one (the
+   * switch) is dropping this mark, which changes no declaration.
+   */
+  readonly building?: true;
 }
 
 /** A relation edge, so the args-tree visitor can walk nested writes by schema. */
@@ -156,7 +169,7 @@ export interface ModelMap {
  * quietly treated as plaintext.
  */
 export interface FieldMap {
-  readonly version: 2;
+  readonly version: 2 | 3;
   readonly generator: string;
   readonly models: readonly ModelMap[];
 }
@@ -166,7 +179,16 @@ export interface FieldMap {
 // operation on a model the map does not carry. A version-1 map omitted
 // undeclared models, which made any of them a silent bypass around the
 // pipeline for the declared models they relate to.
-export const FIELD_MAP_VERSION = 2 as const;
+//
+// Version 3 (#330): an index may carry `building: true`. A version-2 runtime
+// would read such an index as serving -- whichever sibling of a source came
+// last would answer its lookups, a building one included -- so a map that can
+// hold the mark must be refused by the release before it, and this release
+// emits version 3. It still reads version 2: no version-2 map holds a building
+// index, and nothing else changed meaning.
+export const FIELD_MAP_VERSION = 3 as const;
+/** The versions this release reads. */
+export const READABLE_FIELD_MAP_VERSIONS: readonly number[] = [2, 3];
 
 /** Indexed view of the map, built once at extension construction. */
 export interface ResolvedMap {
@@ -176,8 +198,18 @@ export interface ResolvedMap {
 
 export interface ResolvedModel extends ModelMap {
   readonly encryptedByField: ReadonlyMap<string, EncryptedFieldDecl>;
-  /** Keyed by the *source* field, which is how a `where` clause names it. */
+  /**
+   * The index that SERVES lookups on a source, keyed by the *source* field,
+   * which is how a `where` clause names it. A building index is never here
+   * (spec §7.8): a source whose only indexes are building has no entry, and
+   * equality on it is refused as on a column with no index.
+   */
   readonly indexBySource: ReadonlyMap<string, IndexFieldDecl>;
+  /**
+   * Every index over a source, serving first, then building in declaration
+   * order. A write derives each of them, and a NULL sets each of them NULL.
+   */
+  readonly indexesBySource: ReadonlyMap<string, readonly IndexFieldDecl[]>;
   /** Keyed by the sibling column, so a filter naming it directly is catchable. */
   readonly indexByField: ReadonlyMap<string, IndexFieldDecl>;
   readonly relationByField: ReadonlyMap<string, RelationDecl>;
@@ -219,10 +251,34 @@ export function resolveMap(map: FieldMap): ResolvedMap {
     byModel.set(m.model, {
       ...m,
       encryptedByField: new Map(m.encrypted.map((e) => [e.field, e])),
-      indexBySource: new Map(m.indexes.map((i) => [i.source, i])),
+      indexBySource: new Map(
+        m.indexes.filter((i) => i.building !== true).map((i) => [i.source, i]),
+      ),
+      indexesBySource: groupBySource(m.indexes),
       indexByField: new Map(m.indexes.map((i) => [i.field, i])),
       relationByField: new Map(m.relations.map((r) => [r.field, r])),
     });
   }
   return { byModel, source: map };
+}
+
+function groupBySource(indexes: readonly IndexFieldDecl[]): Map<string, IndexFieldDecl[]> {
+  const out = new Map<string, IndexFieldDecl[]>();
+  const ordered = [
+    ...indexes.filter((i) => i.building !== true),
+    ...indexes.filter((i) => i.building === true),
+  ];
+  for (const i of ordered) {
+    const list = out.get(i.source);
+    if (list === undefined) out.set(i.source, [i]);
+    else list.push(i);
+  }
+  return out;
+}
+
+/** Whether `field` has an index that is building and none that serves. */
+export function onlyBuilding(model: ResolvedModel, field: string): readonly IndexFieldDecl[] | null {
+  if (model.indexBySource.has(field)) return null;
+  const all = model.indexesBySource.get(field);
+  return all !== undefined && all.length > 0 ? all : null;
 }

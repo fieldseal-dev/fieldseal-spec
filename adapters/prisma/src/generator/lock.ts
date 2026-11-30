@@ -337,6 +337,13 @@ export interface Refusal {
   readonly after: string;
   readonly why: string;
   readonly index: boolean;
+  /**
+   * An index refused because its source column's identity changed under it
+   * (`column_uuid` or `tenant_bound`, the source kept): the reindex route does
+   * not apply, since every stale value is present and the source no longer
+   * decrypts under the declaration (#329 review).
+   */
+  readonly sourceIdentity?: true;
 }
 
 const WHY = {
@@ -395,8 +402,18 @@ export function compareLocks(old: Lock, next: Lock, origins: Origins): Refusal[]
     }
     for (const [column, oc] of Object.entries(ot.columns)) {
       const field = own(origin?.columns, column);
-      const add = (attribute: string, before: string, after: string, why: string, index: boolean) =>
-        out.push({ table, column, model, field: field ?? column, attribute, before, after, why, index });
+      const add = (
+        attribute: string,
+        before: string,
+        after: string,
+        why: string,
+        index: boolean,
+        sourceIdentity = false,
+      ) =>
+        out.push({
+          table, column, model, field: field ?? column, attribute, before, after, why, index,
+          ...(sourceIdentity ? { sourceIdentity: true as const } : {}),
+        });
       const nc = own(nt?.columns, column);
       if (nc === undefined) {
         // Gone from the lock. A removed column, or a removed index, passes;
@@ -422,13 +439,17 @@ export function compareLocks(old: Lock, next: Lock, origins: Origins): Refusal[]
             "index (the source's column_uuid)",
             `${oc.sourceColumnUuid} (${oc.source})`,
             `${nc.sourceColumnUuid} (${nc.source})`,
-            WHY_CONTEXT, true,
+            // A repoint (another source) is a new index over that column,
+            // which the reindex route serves; the same source under a new
+            // identity is not.
+            WHY_CONTEXT, true, oc.source === nc.source,
           );
         }
         if (oc.sourceTenantBound !== nc.sourceTenantBound) {
           add(
             "index (the source's tenant_bound)",
             String(oc.sourceTenantBound), String(nc.sourceTenantBound), WHY_CONTEXT, true,
+            oc.source === nc.source,
           );
         }
         const t = (a: string, b: unknown, c: unknown, why: string) => {
@@ -472,20 +493,54 @@ export function renderRefusals(refusals: readonly Refusal[], lockfile: string): 
       `  To accept it, delete ${lockPath(r)} from ${lockfile}.`
     );
   });
-  const hasIndex = refusals.some((r) => r.index);
+  // An index whose source changed identity takes the note below, not the
+  // sibling route, even where the same edit also changed its own declaration:
+  // the route would read the source under the new identity and fail (§13.3).
+  const stale = new Set(
+    refusals.filter((r) => r.index && r.sourceIdentity === true).map(lockPath),
+  );
+  const hasIndex = refusals.some((r) => r.index && !stale.has(lockPath(r)));
+  const hasSourceIdentity = stale.size > 0;
   const hasIdentity = refusals.some((r) => !r.index);
   const routes: string[] = [];
-  if (hasIndex) {
-    routes.push(
-      "The supported route for a changed blind index is a rebuild of its values, " +
-        "which does not exist yet (https://github.com/fieldseal-dev/fieldseal-spec/issues/315).",
-    );
-  }
+  // The identity route first: the source-identity note below is its index
+  // half (#329 review).
   if (hasIdentity) {
     routes.push(
       "For a changed encrypted-column identity, the stored values must be " +
         "re-encrypted by other means, or the data moved to a new column; a blind " +
         "index over the column must be rebuilt as well.",
+    );
+  }
+  if (hasIndex) {
+    // #329: the route #315 built. Prisma can declare the new index (#330)
+    // but has no backfill frontend to fill it, so the message says which.
+    routes.push(
+      "A declaration changed under the same index_id is never the route: the index_id " +
+        "names one declaration (spec §7.8) and is part of the index key's derivation " +
+        "context (§7.2). The route is a new index sibling beside the old one, under a " +
+        "new index_id and declared `building`, which every write derives while the old " +
+        "one keeps serving lookups (tools/backfill/PROCEDURE.md §13; docs/13 §1.1, " +
+        "https://github.com/fieldseal-dev/fieldseal-spec/issues/330). This package has " +
+        "no backfill frontend to fill it for the rows written before " +
+        "(tools/backfill/README.md): fill it with another frontend's reindex run over " +
+        "the same database, such as the Django adapter's `manage.py fieldseal_backfill " +
+        "reindex`, or by other means. Only once all four conditions of " +
+        "tools/backfill/PROCEDURE.md §13.4 hold, switch: drop `building` from the new " +
+        "sibling, and delete the old one or mark it `building`.",
+    );
+  }
+  if (hasSourceIdentity) {
+    // As Django's #288 message says for the same case (#329 review).
+    routes.push(
+      "An index whose source column's identity changed is derived under the source's " +
+        "column_uuid and tenant (spec §7.2), so its stored values go stale with the " +
+        "source's, and the reindex route does not repair them: a reindex run fills an " +
+        "index value that is missing and never rewrites one that is present " +
+        "(tools/backfill/PROCEDURE.md §13.2), and reads each source value under the new " +
+        "identity (§13.3), which fails until the values are re-encrypted. Rebuild the " +
+        "index values by the same means that re-encrypt the column, or move the data to " +
+        "a new column, whose indexes are derived as each value is written.",
     );
   }
   return (

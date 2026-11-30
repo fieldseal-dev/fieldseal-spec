@@ -237,6 +237,10 @@ cost later changes every stored hash, so the index has to be rebuilt.
 | `index_id` | `"exact"` | 1–32 lowercase letters, digits and hyphens. Another implementation searching this column must use the same value. |
 | `skewed` | `false` | `true` if a few values dominate the column. A skewed column is gated like a small one (below). |
 | `on_unindexable` | `"refuse"` | For a value containing a character `"nfc-casefold-v1"` cannot index: `"refuse"` it with `FieldsealUnindexable`, or `"bucket"` it under the column's reserved hash. |
+| `building` | serving | `building: true`, or the bare flag `building`: the index is being rebuilt. Every write fills it; no lookup reads it. See *Rebuilding an index*. |
+
+Any other key on an index field fails `prisma generate`, so a misspelled
+`building` cannot leave an index serving.
 
 **Upgrading (#213).** Every index declaration must add `suite_id`, and then re-run
 `prisma generate` to refresh the committed `fieldseal-map.ts`; a map generated
@@ -261,6 +265,50 @@ fieldsealExtension({
   unindexableOverride: [ /* the same shape */ ],
 });
 ```
+
+On a column with more than one index (a rebuild, below), an override also
+names the index it is for, with `indexId: "exact-v2"`; one that names none is
+refused there rather than applied to every index.
+
+### Rebuilding an index
+
+A changed declaration is a new index, under a new `index_id` and in a new
+column (spec §7.8). The old one keeps serving lookups while the new one fills:
+
+```prisma
+/// @fieldseal(index: "email", index_id: "exact", suite_id: "0xFF01", ...)
+emailBidx   Bytes?
+/// @fieldseal(index: "email", index_id: "exact-v2", suite_id: "0xFF01", ..., building)
+emailBidxV2 Bytes?
+```
+
+A column has one serving index and any number of building ones; two serving
+ones fail `prisma generate`. Every write derives every index, each under its
+own declaration, and keeps each NULL when the value is. Lookups use the serving
+index only. A column whose only index is building refuses equality, saying the
+index is still building, rather than return no rows.
+
+Rows written before the building index existed have NULL in it until a reindex
+run fills them (`tools/backfill/PROCEDURE.md` §13). **This package has no
+backfill frontend yet**, so a Prisma deployment fills the new column from
+another frontend over the same database, such as Django's `manage.py
+fieldseal_backfill reindex`
+([#328](https://github.com/fieldseal-dev/fieldseal-spec/issues/328)), or by
+other means. `prisma generate` names this route when it refuses a changed
+index declaration. Switch only once all four conditions of §13.4 hold for
+the column and the new index:
+
+1. A reindex run targeting it completed with no failures on the column.
+2. Every application process derived the new index before that run started.
+3. A second such run, started after the first completed, wrote nothing and
+   failed nothing on the column. It finds rows written behind the first run's
+   cursor without the new index.
+4. The sample check (§13.5) reports no mismatch and no failure (a SHOULD).
+
+Then remove `building` from the new index and either delete the old one or
+mark it `building`. The switch changes no stored value,
+so `prisma generate` and the lockfile accept it. If the two indexes normalize
+differently, the switch changes what counts as a match.
 
 **Argon2id and the event loop.** Each Argon2id derivation takes tens of
 milliseconds, and this adapter still derives synchronously, so it blocks the
@@ -434,6 +482,9 @@ The specification requires every implementation to state these.
 - **Writes to `Bytes` columns need a cast**, because Prisma types them by
   storage. For text, `String` with `storage: "base64"` avoids it, at a third
   more space.
+- **No backfill frontend.** A building index can be declared and is written
+  on every write, but filling it for existing rows needs another frontend or
+  other means (*Rebuilding an index*).
 - **No row binding.** A value is bound to its table, column and tenant, but
   not to its row, so someone with database write access can swap encrypted
   values between rows of the same column.

@@ -1,8 +1,9 @@
 /**
  * Emits the docs/14 §4 conformance report to stdout. Exit status is 1 if any
  * result failed, any out-of-band assertion is not a pass, or the tests behind
- * a test-backed pinned decision (`index-role-use-budget`, #225) are missing or
- * red, so CI turns red on the same condition that denies a level claim.
+ * a test-backed pinned decision (`index-role-use-budget`, #225; `decrypt-order`,
+ * #279, since 2026-11-30) are missing or red, so CI turns red on the same
+ * condition that denies a level claim.
  *
  *   node tests/run_vectors.ts > conformance-typescript.json
  */

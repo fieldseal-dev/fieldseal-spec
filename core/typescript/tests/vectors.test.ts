@@ -139,17 +139,49 @@ describe("report invariants (docs/14 §4)", () => {
       expect(report.pinned_decisions[key], key).toBeTruthy();
     }
   });
-  it("backs index-role-use-budget with the tests its text cites (docs/14 §4, #225)", () => {
+  it("words decrypt-order and api-boundary-order as docs/14 §4 asks, in the order tests/boundary-order.test.ts measures", () => {
+    // The order itself is measured in tests/boundary-order.test.ts; this
+    // keeps the report text from drifting away from it. decrypt-order states
+    // recognition by spec §3.4's outcomes, never by an internal length
+    // threshold (docs/14 §4's decrypt-order row; #254 to-do 3), and names the
+    // steps this core takes before recognition, the context first (#279).
+    const dec = report.pinned_decisions["decrypt-order"] ?? "";
+    expect(dec).not.toMatch(/len\s*[<>≤≥]/);
+    expect(dec).toContain("§3.4");
+    const order = (text: string, steps: string[]) => steps.map((s) => text.indexOf(s));
+    const d = order(dec, ["the context (", "the operand (", "recognition by spec §3.4", "LENGTH_EXCEEDED", "SUITE_NOT_ALLOWED", "KEY_UNAVAILABLE"]);
+    expect(d.every((i) => i >= 0), dec).toBe(true);
+    expect([...d].sort((a, b) => a - b)).toEqual(d);
+    // api-boundary-order: the operand step sits between SUITE_PROVISIONAL and
+    // LENGTH_EXCEEDED on encrypt (docs/09 §3.1 steps 1-1b).
+    const api = report.pinned_decisions["api-boundary-order"] ?? "";
+    const enc = api.slice(0, api.indexOf("rotate:"));
+    const a = order(enc, ["MODE_VIOLATION", "SUITE_PROVISIONAL", "the operand (", "LENGTH_EXCEEDED", "the context (", "key acquisition"]);
+    expect(a.every((i) => i >= 0), api).toBe(true);
+    expect([...a].sort((x, y) => x - y)).toEqual(a);
+    for (const text of [dec, api]) expect(text).toContain("tests/boundary-order.test.ts > ");
+  });
+  // docs/14 §4's test-backed keys in this core: index-role-use-budget (#225)
+  // and, since 2026-11-30 (the owner's decision that every core's generator
+  // re-runs its context tests rather than citing them), decrypt-order (#279).
+  const TEST_BACKED = ["index-role-use-budget", "decrypt-order"];
+  it("runs exactly the test-backed keys docs/14 §4 names for this core", () => {
+    expect(Object.keys(PINNED_TESTS).sort()).toEqual([...TEST_BACKED].sort());
+  });
+  it.each(TEST_BACKED)("backs %s with the tests its text cites (docs/14 §4)", (key) => {
     // The text must quote every test the harness runs for the key, so the two
     // cannot drift apart; on this green run every one of them must have run
     // and passed, which is what lets L0 stand.
-    const text = report.pinned_decisions["index-role-use-budget"] ?? "";
-    const cited = PINNED_TESTS["index-role-use-budget"] ?? [];
+    const text = report.pinned_decisions[key] ?? "";
+    const cited = PINNED_TESTS[key] ?? [];
     expect(cited.length).toBeGreaterThan(0);
     for (const t of cited) expect(text, pinnedTestName(t)).toContain(pinnedTestName(t));
-    const notes = report.harness_notes.filter((n) => n.startsWith("pinned_decisions.index-role-use-budget "));
+    expect(text).toContain("Test-backed");
+    expect(text).not.toContain("not test-backed");
+    const notes = report.harness_notes.filter((n) => n.startsWith(`pinned_decisions.${key} `));
     expect(notes).toHaveLength(1);
     expect(notes[0]?.endsWith(". backed"), notes[0]).toBe(true);
+    for (const t of cited) expect(notes[0], pinnedTestName(t)).toContain(`${pinnedTestName(t)}: pass`);
     expect(report.claimed_levels.L0).toBe(true);
   });
   it("withholds the level when a backing test is missing (docs/14 §4)", async () => {

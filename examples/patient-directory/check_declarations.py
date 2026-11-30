@@ -57,8 +57,10 @@ FIELD_MAP = HERE / "prisma" / "generated" / "fieldseal-map.ts"
 #: The generator version this checker understands. Bumping the field map is a
 #: change in what a declaration *means*, so it is refused rather than read
 #: optimistically -- a half-understood map is a column quietly treated as
-#: plaintext.
-EXPECTED_MAP_VERSION = 2
+#: plaintext. Version 3 (#330) added `building: true` on an index that is
+#: derived on every write and serves no lookup; this checker compares the
+#: serving index only, and refuses a building one below.
+EXPECTED_MAP_VERSION = 3
 
 #: The logical types this demo's shared model is allowed to use.
 #:
@@ -153,8 +155,22 @@ def load_prisma() -> dict[str, Any]:
 
     columns: dict[str, Any] = {}
     for model in raw["models"]:
-        indexes = {i["source"]: i for i in model["indexes"]}
+        indexes = {
+            i["source"]: i
+            for i in model["indexes"]
+            if i.get("building") is not True
+        }
         for i in model["indexes"]:
+            # A building index (#330, spec §7.8) is a rebuild in progress. The
+            # Django side of this demo declares serving indexes only, so the two
+            # stacks could not be compared on it; say so rather than skip it.
+            if i.get("building") is True:
+                _fail(
+                    f"{FIELD_MAP}: the index on {model['model']}.{i['source']} "
+                    f"(`{i['field']}`, index_id {i['indexId']!r}) is declared "
+                    f"building. This demo compares the two stacks' serving "
+                    f"indexes only; it declares no rebuild."
+                )
             # The map version did not change when the declared suite was added
             # (#213), so a map generated before it passes the version check
             # above and has no `suiteId`. Say so, rather than a KeyError.

@@ -154,9 +154,9 @@ MUTATIONS = [
     # writeSuite are always equal, so this cannot bite until a second suite is built.
     ("s4b client: decrypt context suite_id from writeSuite (cannot bite yet)", M / "Fieldseal.java",
      "        byte[] cc = CanonicalContext.encode(fields(c, suite.id()));\n"
-     "        List<byte[]> candidates",
+     "        Candidates candidates",
      "        byte[] cc = CanonicalContext.encode(fields(c, writeSuite.id()));\n"
-     "        List<byte[]> candidates",
+     "        Candidates candidates",
      [":fieldseal-core:test", ":fieldseal-core-testing:test"], "none"),
     ("s4b cache: reads count as uses", I / "cache/DekCache.java",
      "                    out.put(k.version(), e.key.clone());",
@@ -212,6 +212,43 @@ MUTATIONS = [
     ("225 validate: the backed key may be missing", T / "ConformanceReport.java",
      "        keys.addAll(PINNED_TESTS.keySet());", "",
      [VEC + "*ConformanceReportTest"], "red"),
+    # #254 to-do 3: isCiphertext(null) is false (docs/09 §3.4), and the report runs the
+    # wrong-typed-operand tests, so undoing the fix turns both red.
+    ("254 codec: isCiphertext(null) throws again", I / "envelope/EnvelopeCodec.java",
+     "return bytes != null && recognize(Operand.of(bytes))", "return recognize(Operand.of(bytes))",
+     [CORE + "*WrongTypedOperandTest", VEC + "*ConformanceReportTest"], "red"),
+    # #279: decrypt-order's context step is measured; checking the context before the allow-list
+    # must turn the measurement red.
+    ("279 client: decrypt checks the context before the allow-list", M / "Fieldseal.java",
+     "        Suite suite = p.suite();\n        if (!allowed.permits(suite.id())) {",
+     "        Suite suite = p.suite();\n        requireContext(ctx);\n"
+     "        if (!allowed.permits(suite.id())) {",
+     [CORE + "*DecryptContextStepTest"], "red"),
+    # #200: the client's read takes the envelope provider's keys one at a time and erases each.
+    ("200 client: the envelope provider read through the SPI again", M / "Fieldseal.java",
+     "        if (provider instanceof EnvelopeProvider ep) {",
+     "        if (provider instanceof EnvelopeProvider ep && false) {",
+     [CORE + "*EnvelopeProviderTest"], "red"),
+    ("200 cache: withKey leaves its copy unerased", I / "cache/DekCache.java",
+     "            use.accept(copy);\n        } finally {\n            Arrays.fill(copy, (byte) 0);",
+     "            use.accept(copy);\n        } finally {\n            copy.clone();",
+     [CORE + "*DekCacheTest", CORE + "*EnvelopeProviderTest"], "red"),
+    ("200 cache: withKey counts a use", I / "cache/DekCache.java",
+     "            copy = e.key.clone();\n            copies.incrementAndGet();",
+     "            copy = e.key.clone();\n            e.uses++;\n            copies.incrementAndGet();",
+     [CORE + "*DekCacheTest"], "red"),
+    ("200 cache: withKey skips the age check", I / "cache/DekCache.java",
+     "            if (e == null || !fresh(key, e)) {\n                return false;",
+     "            if (e == null) {\n                return false;",
+     [CORE + "*DekCacheTest", CORE + "*EnvelopeProviderTest"], "red"),
+    ("200 envelope: no fallback past the named and active versions", M / "EnvelopeProvider.java",
+     "        for (String v : fresh) {\n            if (!out.contains(v)) {",
+     "        for (String v : List.<String>of()) {\n            if (!out.contains(v)) {",
+     [CORE + "*EnvelopeProviderTest"], "red"),
+    ("200 client: a read whose keys all left mid-read is a commitment failure",
+     M / "Fieldseal.java",
+     "                if (!tried) {", "                if (false) {",
+     [CORE + "*EnvelopeProviderTest"], "red"),
     ("s4b cache: eviction does not erase", I / "cache/DekCache.java",
      "            Arrays.fill(e.key, (byte) 0);\n            evictions",
      "            evictions",

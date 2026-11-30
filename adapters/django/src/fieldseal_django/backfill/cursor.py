@@ -159,6 +159,9 @@ class Row:
     #: The stored value of the tenant column, as the driver returned it
     #: (None when the run has no tenant column, or the row's is NULL).
     tenant: Any = None
+    #: For `reindex`, the stored value of each target's index column, `I`
+    #: of PROCEDURE §13.2 (empty for `encrypt`).
+    index_stored: tuple[Any, ...] = ()
 
 
 def select_batch(
@@ -171,6 +174,7 @@ def select_batch(
     limit: int,
     lock: bool,
     tenant: Any = None,
+    index_columns: list[Any] | None = None,
 ) -> list[Row]:
     """Up to `limit` rows with key greater than `after`, in key order.
 
@@ -186,6 +190,9 @@ def select_batch(
 
     Only a legacy source column's NULL-ness is read here. Its value is read
     through the ORM (PROCEDURE §6.3 rule 1).
+
+    `index_columns`, for `reindex`, is each target's index column, read in
+    the same locked statement (PROCEDURE §5.2 step 4, §13.2).
     """
     q = connection.ops.quote_name
     select = [q(pk.column)]
@@ -196,6 +203,8 @@ def select_batch(
                 f"CASE WHEN {q(source.column)} IS NULL THEN 1 ELSE 0 END")
     if tenant is not None:
         select.append(q(tenant.column))
+    for index_field in index_columns or ():
+        select.append(q(index_field.column))
     sql = f"SELECT {', '.join(select)} FROM {q(model._meta.db_table)}"
     params: list[Any] = []
     if after is not None:
@@ -215,9 +224,10 @@ def select_batch(
             stored.append(next(values))
             source_null.append(
                 None if source is None else bool(next(values)))
+        tenant_value = None if tenant is None else next(values)
         rows.append(Row(pk.to_python(record[0]), tuple(stored),
-                        tuple(source_null),
-                        None if tenant is None else next(values)))
+                        tuple(source_null), tenant_value,
+                        tuple(next(values) for _ in index_columns or ())))
     return rows
 
 

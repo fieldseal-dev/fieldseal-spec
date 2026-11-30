@@ -177,7 +177,11 @@ describe("refusals", () => {
       resolve(
         model({
           name: "P",
-          fields: [encField(), idxField("aBidx"), idxField("bBidx")],
+          fields: [
+            encField(),
+            idxField("aBidx"),
+            idxField("bBidx", "email", `, index_id: "exact-v2"`),
+          ],
         }),
       ),
     ).toThrow(/exactly one equality/);

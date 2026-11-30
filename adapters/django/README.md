@@ -387,6 +387,32 @@ rebuilding the index, and another implementation that searches this column,
 such as a TypeScript service, must use the same value. The default is fine for
 most columns.
 
+### `building`
+
+Indexes being rebuilt beside the serving one (spec §7.8). Every write fills
+them; no lookup reads them. Each needs its own `index_id` and its own column:
+
+```python
+email = Encrypted(
+    models.EmailField(), column_uuid="…",
+    index=BlindIndex(suite_id=0xFF01, index_id="exact", ...),
+    building=[BlindIndex(suite_id=0xFF01, index_id="exact2", ...)],
+)
+email_bidx = Encrypted.index_column("email", index_id="exact")
+email_bidx2 = Encrypted.index_column("email", index_id="exact2")
+```
+
+An index column that states no `index_id` stores the serving index. When the
+new index is complete, move it into `index=` (the switch); state `index_id` on
+every index column first, or `migrate` refuses the switch. Rows written
+before the new index was declared are filled by `manage.py fieldseal_backfill
+reindex APP.Model --target FIELD=INDEX_ID`
+([#328](https://github.com/fieldseal-dev/fieldseal-spec/issues/328); see
+`REFERENCE.md`), and the switch waits for the four conditions of
+`tools/backfill/PROCEDURE.md` §13.4, which every `reindex` run prints.
+Changing an index's declaration in place is refused by `migrate`, and the
+message names this route.
+
 ## Settings
 
 | Key | Required | Meaning |

@@ -33,7 +33,7 @@ from .. import __version__
 from ..apps import get_client, get_settings
 from ..context import tenant_scope
 from ..errors import FieldsealNotSupported
-from ..fields import Encrypted
+from ..fields import Encrypted, index_siblings, resolved_index_id
 from ..query import FieldsealManager, FieldsealQuerySet
 from . import PROCEDURE_VERSION, BackfillError, config, cursor, state
 from .ratelimit import TokenBucket
@@ -98,6 +98,11 @@ class Plan:
     #: when no target is tenant-bound.
     tenant: Any = None
     tenant_kind: str | None = None
+    #: `encrypt` or `reindex`.
+    job: str = "encrypt"
+    #: For `reindex`, one `(index column, index_id)` per target, in the
+    #: order of `targets` (PROCEDURE §13.1). Empty for `encrypt`.
+    index_targets: list[tuple[Any, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -127,11 +132,21 @@ def plan(model: Any, columns: list[str] | None,
 
 def _plan(model: Any, columns: list[str] | None, sources: dict[str, str],
           tenant: str | None,
-          members: dict[str, dict[str, str] | None] | None = None) -> Plan:
+          members: dict[str, dict[str, str] | None] | None = None,
+          *,
+          job: str = "encrypt",
+          reindex: dict[str, str] | None = None,
+          check: bool = False) -> Plan:
     """`plan`. A resume passes `members`, each column's `tenant` member as
     `plan_for` computed it from the live fields; the start refusals that say
     a tenant is missing or unused are then not made, because the comparison
-    names the member."""
+    names the member.
+
+    For `job="reindex"`, `reindex` maps each target field's name to its
+    target `index_id` (PROCEDURE §13.1). `check` is §13.5's sample check,
+    which writes nothing: it takes any read mode, and a target that serves
+    lookups.
+    """
     name = model.__name__
     meta = getattr(model, "fieldseal", None)
     if meta is None:
@@ -158,7 +173,9 @@ def _plan(model: Any, columns: list[str] | None, sources: dict[str, str],
             f"--source names {', '.join(stray)}, which this run does not "
             "cover.")
 
-    indexed = sorted(c for c in names if encrypted[c].index is not None)
+    # A building index counts (#327): the job's `bulk_update` derives it
+    # like the serving one, and only the manager does.
+    indexed = sorted(c for c in names if encrypted[c].indexes)
     if indexed and not isinstance(model._default_manager, FieldsealManager):
         raise BackfillError(
             f"{name}'s default manager is a "
@@ -181,15 +198,17 @@ def _plan(model: Any, columns: list[str] | None, sources: dict[str, str],
                     f"--source {column}={sources[column]}: {sources[column]} "
                     f"is not a plaintext column of {name}.")
         targets.append((target, source))
+    index_targets = (_reindex_targets(model, targets, reindex or {}, check)
+                     if job == "reindex" else [])
 
     client = get_client()
     mode = client.read_mode
-    if mode == "readonly":
+    if mode == "readonly" and not check:
         raise BackfillError(
-            "the client is `readonly`, and `encrypt` writes "
+            f"the client is `readonly`, and `{job}` writes "
             "(PROCEDURE §2 item 4).")
     in_place = [f.name for f, s in targets if s is None]
-    if in_place and mode != "permissive":
+    if job == "encrypt" and in_place and mode != "permissive":
         # With a supplied client, FIELDSEAL['READ_MODE'] is refused (#322),
         # so the remedy is in the client the CLIENT setting builds.
         remedy = ("Build the client FIELDSEAL['CLIENT'] supplies with "
@@ -227,14 +246,19 @@ def _plan(model: Any, columns: list[str] | None, sources: dict[str, str],
 
     pk, key_type = cursor.key_field(model)
     document = config.build(
-        job="encrypt",
+        job=job,
         table_uuid=meta.table_uuid_bytes,
-        write_suite=client.write_suite,
+        # `reindex` writes no envelope (PROCEDURE §4).
+        write_suite=client.write_suite if job == "encrypt" else None,
         cursor=[(pk.column, key_type)],
         targets=[(f, None if s is None else s.column,
                   members[f.column_uuid.hex()])
                  for f, s in targets],
         indexes=client.indexes,
+        reindex={f.column_uuid.hex(): index_id
+                 for (f, _), (_, index_id) in zip(
+                     targets, index_targets, strict=True)}
+        if job == "reindex" else None,
     )
     text = config.serialize(document)
     return Plan(
@@ -248,7 +272,94 @@ def _plan(model: Any, columns: list[str] | None, sources: dict[str, str],
         config_hash=config.digest(text),
         tenant=tenant_field,
         tenant_kind=tenant_kind,
+        job=job,
+        index_targets=index_targets,
     )
+
+
+def _reindex_targets(model: Any, targets: list[tuple[Any, Any]],
+                     reindex: dict[str, str],
+                     check: bool) -> list[tuple[Any, str]]:
+    """PROCEDURE §13.1: each column's one target index, and its column.
+
+    Refused: a target not declared on its column; one that serves lookups,
+    read from the declaration (`Encrypted(index=...)` serves, an index in
+    `building=[...]` does not, #327), except for the sample check, which
+    writes nothing; and a target with no index column, or more than one,
+    to write. Two targets on one column are refused where they are named
+    (`reindex_plan`), since a mapping cannot hold them.
+    """
+    name = model.__name__
+    out = []
+    for target, source in targets:
+        if source is not None:
+            raise BackfillError(
+                "a reindex run reads each value from its encrypted column; "
+                "it has no --source (PROCEDURE §4).")
+        index_id = reindex.get(target.name)
+        if index_id is None:
+            raise BackfillError(
+                f"{name}.{target.name} is in this reindex run with no target "
+                "index. Name one with --target FIELD=INDEX_ID "
+                "(PROCEDURE §13.1).")
+        declared = [d.index_id for d in target.indexes]
+        if index_id not in declared:
+            raise BackfillError(
+                f"--target {target.name}={index_id}: {name}.{target.name} "
+                f"declares no index {index_id!r} (it declares "
+                f"{', '.join(map(repr, declared)) or 'none'}). The target is "
+                "a building index declared beside the serving one, "
+                "Encrypted(index=..., building=[BlindIndex(index_id=...)]) "
+                "(PROCEDURE §13.1, docs/12 §7).")
+        if (not check and target.index is not None
+                and target.index.index_id == index_id):
+            raise BackfillError(
+                f"--target {target.name}={index_id}: {index_id!r} serves "
+                f"{name}.{target.name}'s lookups (it is the column's index=). "
+                "A reindex target must not serve lookups: until every row "
+                "has it, a lookup through it misses every row the run has "
+                "not reached, with nothing raised (PROCEDURE §13.1). Declare "
+                "the new index in building=[...] and switch to it after the "
+                "run (PROCEDURE §13.4).")
+        columns = [s for s in index_siblings(model).get(target.name, ())
+                   if resolved_index_id(s, target) == index_id]
+        if len(columns) != 1:
+            raise BackfillError(
+                f"--target {target.name}={index_id}: {name} has "
+                f"{len(columns)} index columns storing {index_id!r}, and a "
+                "reindex run writes exactly one. Declare one "
+                f"Encrypted.index_column({target.name!r}, "
+                f"index_id={index_id!r}) (system checks fieldseal.E001, "
+                "fieldseal.E003).")
+        out.append((columns[0], index_id))
+    return out
+
+
+def reindex_plan(model: Any, targets: list[tuple[str, str]],
+                 tenant: str | None = None, *, check: bool = False) -> Plan:
+    """Resolve and check a `reindex` run over `model`. Writes nothing.
+
+    `targets` is `(Encrypted field name, target index_id)` pairs as the
+    operator named them (PROCEDURE §13.1); a column named twice is refused.
+    With `check`, the plan is §13.5's sample check's.
+    """
+    seen: dict[str, str] = {}
+    twice = []
+    for column, index_id in targets:
+        if column in seen:
+            twice.append(f"{column} ({seen[column]!r} and {index_id!r})")
+        seen.setdefault(column, index_id)
+    if twice:
+        raise BackfillError(
+            f"{', '.join(twice)}: two targets on one column. A reindex run "
+            "fills one index per column (PROCEDURE §13.1); run them one "
+            "after the other.")
+    if not seen:
+        raise BackfillError(
+            "a reindex run needs a target: --target FIELD=INDEX_ID "
+            "(PROCEDURE §13.1).")
+    return _plan(model, list(seen), {}, tenant, job="reindex",
+                 reindex=seen, check=check)
 
 
 def _tenant_field(model: Any, tenant: str | None) -> tuple[Any, str | None]:
@@ -293,7 +404,7 @@ def plan_for(run: state.Run, models: list[Any]) -> Plan:
             f"run {run.run_id} was written under procedure version "
             f"{run.procedure_version}. This frontend implements version "
             f"{PROCEDURE_VERSION} and will not resume it.")
-    if run.job != "encrypt":
+    if run.job not in ("encrypt", "reindex"):
         raise BackfillError(
             f"run {run.run_id} is a `{run.job}` job, which this frontend "
             "does not implement.")
@@ -314,12 +425,36 @@ def plan_for(run: state.Run, models: list[Any]) -> Plan:
     unplaced: list[str] = []
     tenant_name: str | None = None
     entries: list[tuple[Any, dict[str, str] | None]] = []
+    reindex: dict[str, str] = {}
     for entry in stored["columns"]:
         uuid_hex = entry["column_uuid"]
         target = by_uuid.get(uuid_hex)
         if target is None:
             gone.append(f"columns[{uuid_hex}]")
             continue
+        if run.job == "reindex":
+            # The targets are the run's own, from its stored `config`
+            # (PROCEDURE §13.1), checked against the live declarations.
+            recorded_ids = [i.get("index_id") for i in entry["indexes"]]
+            if len(recorded_ids) != 1:
+                gone.append(f"columns[{uuid_hex}].indexes")
+                continue
+            (index_id,) = recorded_ids
+            if index_id not in [d.index_id for d in target.indexes]:
+                gone.append(f"columns[{uuid_hex}].indexes[{index_id}]"
+                            + config.REMOVED)
+                continue
+            if target.index is not None and target.index.index_id == index_id:
+                raise BackfillError(
+                    f"run {run.run_id} cannot be resumed: its target index "
+                    f"{index_id!r} on {model.__name__}.{target.name} serves "
+                    "lookups now (it is the column's index=). A lookup "
+                    "through it misses every row the run has not reached, "
+                    "with nothing raised; the switch comes after a complete "
+                    "run (PROCEDURE §13.1, §13.4). Move it back to "
+                    "building=[...] and resume, or abandon the run. Nothing "
+                    "was written.")
+            reindex[target.name] = index_id
         columns.append(target.name)
         if entry["source"] is not None:
             source = by_column.get(entry["source"])
@@ -372,7 +507,9 @@ def plan_for(run: state.Run, models: list[Any]) -> Plan:
         else:
             members[uuid_hex] = None
             unplaced.append(f"columns[{uuid_hex}].tenant")
-    live = _plan(model, columns, sources, tenant_name, members)
+    live = _plan(model, columns, sources, tenant_name, members,
+                 job=run.job,
+                 reindex=reindex if run.job == "reindex" else None)
     differing = sorted(set(config.differences(stored, live.config)
                            + unplaced))
     if differing or live.config_hash != run.config_hash:
@@ -388,24 +525,39 @@ def _refusal(run_id: str, members: list[str]) -> str:
             + config.unrecorded_note(members))
 
 
-def check_earlier_runs(p: Plan) -> list[str]:
-    """PROCEDURE §4, *On a new `encrypt` run*: refuse a new run whose index
-    declarations or tenant columns differ from those of an earlier run that
-    converted values.
+#: The earlier-run versions this frontend can compare (PROCEDURE §4, §12).
+_COMPARABLE = (1, 2, 3, PROCEDURE_VERSION)
 
-    A value an earlier run converted is `current` to this one and is never
-    rewritten (§6.2), and no job re-derives its index (§1). So without this
-    check, abandoning a run that a resume refused, then starting a new one,
-    would walk around the refusal and leave index values under two
+
+def check_earlier_runs(p: Plan) -> list[str]:
+    """PROCEDURE §4, *On a new `encrypt` or `reindex` run*: refuse a new run
+    whose index declarations or tenant columns differ from those of an
+    earlier run that wrote values.
+
+    A value an earlier `encrypt` run converted is `current` to every later
+    one and is never rewritten (§6.2), and an index value an earlier
+    `reindex` run wrote is `current` to every later one (§13.2). So without
+    this check, abandoning a run that a resume refused, then starting a new
+    one, would walk around the refusal and leave index values under two
     declarations, or values under two tenants' contexts, in one column.
 
     What is compared depends on the earlier run's `procedure_version` (§4,
-    §12): version 3, `indexes` and `tenant` of each shared column in which
-    that run's own per-column `values_written` is above zero, so a column it
-    covered but never wrote fixes nothing; version 2, which recorded no
-    per-column count, each shared column, per run; version 1, which recorded
-    no `tenant`, `indexes` only; any other version cannot be compared, and
-    the new run is refused.
+    §12): versions 3 and 4, each shared column in which that run's own
+    per-column `values_written` is above zero, so a column it covered but
+    never wrote fixes nothing; version 2, which recorded no per-column
+    count, each shared column, per run; version 1, which recorded no
+    `tenant`, `indexes` only; any other version cannot be compared, and the
+    new run is refused.
+
+    `indexes` are compared per index, matched by `index_id` (§4, version 4):
+    an index in both whose members differ is a difference; one removed
+    since is not; one added since is not either, except one that serves
+    lookups, which every row the earlier run converted lacks, unless a
+    `reindex` run of it on that column, started after the earlier run ended,
+    completed with no failure in the column. Added and removed are read
+    against earlier `encrypt` runs only: a `reindex` run records its one
+    target, so another index's absence from it says nothing about what was
+    declared (a reading of §4; see `docs/12` §7).
 
     Only terminal runs are compared: `new_run` inserts its own run row
     first, in the same transaction, so §3's unique constraint has refused
@@ -414,49 +566,62 @@ def check_earlier_runs(p: Plan) -> list[str]:
     comparison has ended (§4, #308). The new run's own row wrote nothing, so
     `converting_runs` does not return it.
 
-    Returns the warnings to print: a version-3 run whose per-column counts do
-    not add up to its own is compared per run and named (§4); and (§12) a
-    version-1 run that converted
-    values cannot say whether it wrote a column that is tenant-bound now
-    without a tenant, so each such run is named with those columns. It is a
-    warning and not a refusal, which would block every such column for good.
+    Returns the lines to print: a version-3 or 4 run whose per-column
+    counts do not add up to its own is compared per run and named (§4); a
+    version-1 run that converted values cannot say whether it wrote a
+    column that is tenant-bound now without a tenant (§12); a new `encrypt`
+    run notes each index added since an earlier run that wrote the column
+    and that does not serve lookups; and an index present in an earlier run,
+    absent from a later `encrypt` run, and declared again now gets a warning
+    naming both runs (§4). Each is a line, not a refusal: the earlier runs
+    do not change, so a refusal could never be lifted.
     """
-    warnings: list[str] = []
+    lines: list[str] = []
     bound = [f for f, _ in p.targets if f._is_tenant_bound()]
     live = {c["column_uuid"]: c for c in p.config["columns"]}
+    serving = {f.column_uuid.hex(): None if f.index is None
+               else f.index.index_id for f, _ in p.targets}
+    by_uuid = {f.column_uuid.hex(): f.name for f, _ in p.targets}
     connection = connections[p.alias]
-    for run in state.converting_runs(connection, p.config["table_uuid"]):
-        if run.procedure_version not in (1, 2, PROCEDURE_VERSION):
+    table = p.config["table_uuid"]
+    reindexes: list[state.Run] | None = None
+    #: Per column, each earlier run that wrote it, and the `index_id`s it
+    #: recorded there, oldest first: for the declared-again warning.
+    history: dict[str, list[tuple[state.Run, set[str]]]] = {}
+    for run in state.converting_runs(connection, table):
+        if run.procedure_version not in _COMPARABLE:
             raise BackfillError(
-                f"refused: run {run.run_id} ({run.status}) converted "
+                f"refused: run {run.run_id} ({run.status}) wrote "
                 f"{run.values_written} values of this table under procedure "
                 f"version {run.procedure_version}. This frontend implements "
                 f"version {PROCEDURE_VERSION} and compares earlier runs of "
-                f"versions 1, 2 and {PROCEDURE_VERSION}, so it cannot tell "
-                "whether this run would write the index values and the "
+                f"versions {', '.join(map(str, _COMPARABLE))}, so it cannot "
+                "tell whether this run would write the index values and the "
                 "tenant contexts that run did (PROCEDURE §4, §12). Nothing "
                 "was written.")
-        compared = (("indexes",) if run.procedure_version == 1
-                    else ("indexes", "tenant"))
+        compare_tenant = run.procedure_version != 1
         try:
             stored = json.loads(run.config)
             columns = stored["columns"]
             covered = {c.get("column_uuid") for c in columns}
+            recorded = {c.get("column_uuid"):
+                        {i["index_id"]: i for i in c.get("indexes", [])}
+                        for c in columns}
         except (ValueError, TypeError, KeyError, AttributeError):
             raise BackfillError(
-                f"refused: run {run.run_id} converted values of this table "
-                "and its recorded configuration cannot be read, so whether "
-                "this run would write what it did cannot be checked "
+                f"refused: run {run.run_id} wrote values of this table and "
+                "its recorded configuration cannot be read, so whether this "
+                "run would write what it did cannot be checked "
                 "(PROCEDURE §4). Nothing was written.") from None
         written: dict[str, int] | None = None
-        if run.procedure_version == PROCEDURE_VERSION:
+        if run.procedure_version >= 3:
             per_column = state.load_column_counts(connection, run.run_id)
             total = sum(c["values_written"] for c in per_column.values())
             if total != run.values_written:
                 # Damage (a re-created columns table, a partial restore, a
                 # bug): which columns it wrote cannot be told, so it is
                 # compared per run, as a version-2 run is (§4).
-                warnings.append(
+                lines.append(
                     f"warning: run {run.run_id} ({run.status}) recorded "
                     f"{run.values_written} values written, but its "
                     f"per-column counts add up to {total}. Which columns it "
@@ -469,7 +634,7 @@ def check_earlier_runs(p: Plan) -> list[str]:
         # covered, it cannot have written.
         named = [f.name for f in bound if f.column_uuid.hex() in covered]
         if run.procedure_version == 1 and named:
-            warnings.append(
+            lines.append(
                 f"warning: run {run.run_id} ({run.status}) is a procedure "
                 f"version 1 run that converted {run.values_written} values "
                 "of this table, and covered the tenant-bound column(s) "
@@ -483,27 +648,130 @@ def check_earlier_runs(p: Plan) -> list[str]:
             uuid_hex = column.get("column_uuid")
             if written is not None and written.get(uuid_hex, 0) == 0:
                 continue  # covered, never written: it fixes nothing (§4)
-            if uuid_hex in live:
+            if uuid_hex not in live:
+                continue
+            at = f"columns[{uuid_hex}]"
+            if compare_tenant:
                 members.extend(config.differences(
-                    {k: column[k] for k in compared if k in column},
-                    {k: live[uuid_hex][k] for k in compared},
-                    f"columns[{uuid_hex}]"))
+                    {k: column[k] for k in ("tenant",) if k in column},
+                    {"tenant": live[uuid_hex]["tenant"]}, at))
+            old = recorded[uuid_hex]
+            new = {i["index_id"]: i for i in live[uuid_hex]["indexes"]}
+            for index_id in sorted(set(old) & set(new)):
+                members.extend(config.differences(
+                    old[index_id], new[index_id],
+                    f"{at}.indexes[{index_id}]"))
+            history.setdefault(uuid_hex, []).append((run, set(old)))
+            if run.job != "encrypt":
+                continue
+            for index_id in sorted(set(new) - set(old)):
+                if index_id == serving.get(uuid_hex):
+                    if reindexes is None:
+                        reindexes = state.completed_reindex_runs(
+                            connection, table)
+                    if not _filled(connection, reindexes, uuid_hex,
+                                   index_id, state.ended_at(run)):
+                        members.append(
+                            f"{at}.indexes[{index_id}] (added since the "
+                            "recorded run, and it serves lookups)")
+                elif p.job == "encrypt":
+                    lines.append(
+                        f"note: index {index_id!r} on column "
+                        f"{by_uuid.get(uuid_hex, uuid_hex)} ({uuid_hex}) was "
+                        f"added since run {run.run_id} ({run.status}) wrote "
+                        "values in it. The rows that run converted have no "
+                        f"value in {index_id!r} until a reindex run fills "
+                        "it: `fieldseal_backfill reindex --target "
+                        f"{by_uuid.get(uuid_hex, uuid_hex)}={index_id}` "
+                        "(PROCEDURE §4, §13).")
         if members:
             raise BackfillError(
-                f"refused: run {run.run_id} ({run.status}) converted "
-                f"{run.values_written} values of this table under index "
+                f"refused: run {run.run_id} ({run.status}), a {run.job} "
+                f"run, wrote {run.values_written} values of this table under "
+                "index "
                 "declarations or a tenant column that differ from the live "
-                "ones. A converted value is never rewritten, its index is "
-                "never re-derived (PROCEDURE §6.2, §1), and its tenant is "
+                "ones. A value or an index value an earlier run wrote is "
+                "never rewritten (PROCEDURE §6.2, §13.2), and its tenant is "
                 "never rebound, so a new run would leave index values "
                 "under two declarations, or values under two tenants' "
                 "contexts, in one column, and reads or lookups would miss "
                 f"one half (PROCEDURE §4). Differs: {', '.join(members)}."
                 + config.unrecorded_note(members)
-                + " Changing an index declaration over a converted table is "
-                "a new index (spec §7.8), which this tool does not build. "
-                "Nothing was written.")
-    return warnings
+                + _route(members)
+                + " Nothing was written.")
+    lines.extend(_declared_again(history, live, by_uuid))
+    return lines
+
+
+def _route(members: list[str]) -> str:
+    """The way out a refusal names, for the kind of member that differs."""
+    if any(m.endswith("serves lookups)") for m in members):
+        return (" An index added since a run converted the column has no "
+                "value in the rows that run converted: declare it in "
+                "building=[...], fill it with `fieldseal_backfill reindex`, "
+                "and switch to it once that run completes with no failure "
+                "in the column (PROCEDURE §13.4).")
+    if any(".indexes[" in m for m in members):
+        return (" A changed declaration under the same index_id is never "
+                "the way to change an index: declare the new one under a "
+                "new index_id in building=[...] and fill it with "
+                "`fieldseal_backfill reindex` (spec §7.8; PROCEDURE §13).")
+    return ""
+
+
+def _filled(connection: Any, reindexes: list[state.Run], uuid_hex: str,
+            index_id: str, ended: str) -> bool:
+    """PROCEDURE §4's exception: a complete `reindex` run that targeted
+    `index_id` on the column, started after the earlier run ended, with no
+    failure in the column."""
+    for run in reindexes:
+        if run.procedure_version != PROCEDURE_VERSION or run.started_at < ended:
+            continue
+        try:
+            columns = json.loads(run.config)["columns"]
+        except (ValueError, TypeError, KeyError):
+            continue
+        targeted = any(
+            c.get("column_uuid") == uuid_hex
+            and [i.get("index_id") for i in c.get("indexes", [])] == [index_id]
+            for c in columns)
+        if not targeted:
+            continue
+        counts = state.load_column_counts(connection, run.run_id).get(uuid_hex)
+        if counts is not None and counts["values_failed"] == 0:
+            return True
+    return False
+
+
+def _declared_again(history: dict[str, list[tuple[state.Run, set[str]]]],
+                    live: dict[str, Any], names: dict[str, str]) -> list[str]:
+    """PROCEDURE §4's warning: an index the new run declares that an
+    earlier run recorded, a later `encrypt` run that wrote the column did
+    not, and the new run declares again under the same `index_id`."""
+    out = []
+    for uuid_hex, runs in history.items():
+        for entry in live.get(uuid_hex, {}).get("indexes", []):
+            index_id = entry["index_id"]
+            first = next((r for r, ids in runs if index_id in ids), None)
+            if first is None:
+                continue
+            gap = next((r for r, ids in runs
+                        if r.job == "encrypt" and index_id not in ids
+                        and (r.started_at, r.run_id)
+                        > (first.started_at, first.run_id)), None)
+            if gap is None:
+                continue
+            out.append(
+                f"warning: index {index_id!r} on column "
+                f"{names.get(uuid_hex, uuid_hex)} ({uuid_hex}) was recorded "
+                f"by run {first.run_id}, absent from the later run "
+                f"{gap.run_id}, and is declared again now under the same "
+                "index_id. Its column may hold values that the writers of "
+                "the window in which it was not declared left stale, and "
+                "nothing re-derives them: run `fieldseal_backfill reindex "
+                "--check` over it, or declare it under a new index_id "
+                "(PROCEDURE §4, §13.2).")
+    return out
 
 
 def table_has_rows(p: Plan) -> bool:
@@ -527,7 +795,7 @@ def new_run(p: Plan, warn: Callable[[str], None] | None = None) -> state.Run:
     run = state.Run(
         run_id=str(uuid.uuid4()),
         procedure_version=PROCEDURE_VERSION,
-        job="encrypt",
+        job=p.job,
         table_uuid=p.config["table_uuid"],
         running_table_uuid=p.config["table_uuid"],
         table_name=p.model._meta.db_table,
@@ -708,7 +976,8 @@ class Runner:
             seq = self._batch_seq + 1
             rows = cursor.select_batch(
                 self._connection, p.model, p.pk, p.targets,
-                after=self._after, limit=n, lock=True, tenant=p.tenant)
+                after=self._after, limit=n, lock=True, tenant=p.tenant,
+                index_columns=[c for c, _ in p.index_targets] or None)
             if self.hooks.after_select is not None:
                 self.hooks.after_select(rows)
             counts, column_counts, failures = self._process(rows)
@@ -747,6 +1016,9 @@ class Runner:
         by_column = {t.column_uuid.hex(): dict.fromkeys(state.VALUE_COUNTS, 0)
                      for t, _ in p.targets}
         failures: list[tuple[str, str, str]] = []
+        if p.job == "reindex":
+            self._reindex(rows, counts, by_column, failures)
+            return counts, by_column, failures
 
         # §6.2, from the stored bytes alone: no decrypt and no key.
         pending: list[tuple[cursor.Row, int]] = []
@@ -846,6 +1118,85 @@ class Runner:
         # rollback.
         with transaction.atomic(using=p.alias):
             updated = self._queryset.bulk_update([obj], [target.name])
+        return None if updated == 1 else "INTERNAL"
+
+
+    # -- the `reindex` job (PROCEDURE §13.2, §13.3) -------------------------
+
+    def _reindex(self, rows: list[cursor.Row], counts: dict[str, int],
+                 by_column: dict[str, dict[str, int]],
+                 failures: list[tuple[str, str, str]]) -> None:
+        p = self.plan
+        for row in rows:
+            for i, (target, _) in enumerate(p.targets):
+                kind = self._reindex_class(row, i, target)
+                code: str | None = None
+                if kind == "STALE_INDEX":
+                    code = kind
+                elif kind == "pending":
+                    code = self._derive_and_write(row, i, target)
+                    if code is None:
+                        kind = "written"
+                column = by_column[target.column_uuid.hex()]
+                if code is not None:
+                    counts["values_failed"] += 1
+                    column["values_failed"] += 1
+                    failures.append((cursor.encode_key(p.key_type, row.key),
+                                     target.column_uuid.hex(), code))
+                else:
+                    counts[f"values_{kind}"] += 1
+                    column[f"values_{kind}"] += 1
+
+    def _reindex_class(self, row: cursor.Row, i: int, target: Any) -> str:
+        """§13.2, from the stored bytes alone: no decrypt and no key."""
+        stored = row.stored[i]
+        has_index = row.index_stored[i] is not None
+        if stored is None:
+            return "STALE_INDEX" if has_index else "null"
+        blob = cursor.stored_bytes(stored, target.storage)
+        if blob is None or not self._client.is_ciphertext(blob):
+            return "anomalous"
+        return "current" if has_index else "pending"
+
+    def _derive_and_write(self, row: cursor.Row, i: int,
+                          target: Any) -> str | None:
+        """§13.3 for one value. Returns None, or the failure's error code.
+
+        A database error is not caught: it aborts the batch (§5.2 step 6).
+        """
+        p = self.plan
+        try:
+            if not target._is_tenant_bound():
+                return self._derive(row, i, target)
+            tenant = cursor.tenant_bytes(p.tenant_kind or "", row.tenant)
+            if tenant is None:
+                return "CONTEXT_UNAVAILABLE"
+            with tenant_scope(tenant):
+                return self._derive(row, i, target)
+        except DatabaseError:
+            raise
+        except Exception as e:  # noqa: BLE001 - a value failure, by its code
+            return _error_code(e)
+
+    def _derive(self, row: cursor.Row, i: int, target: Any) -> str | None:
+        p = self.plan
+        sibling, _ = p.index_targets[i]
+        # Step 1: the adapter's own read, under the row's tenant, applied to
+        # the bytes this batch selected and locked.
+        value = target.from_db_value(row.stored[i], None, self._connection)
+        # Step 2: the adapter's own derivation, the one its write path uses.
+        derived = sibling.derive(value)
+        if derived is None:
+            # An envelope that reads as NULL: nothing to index, and no
+            # index value would be right (spec §10.2).
+            return "INTERNAL"
+        # Step 3: that row's index column alone, as a bound parameter, in the
+        # batch's transaction; never the column's write path, which would
+        # re-encrypt the envelope (D-6). A savepoint, so a refusal raised
+        # while the statement is compiled fails this value, not the batch.
+        with transaction.atomic(using=p.alias):
+            updated = self._queryset.filter(pk=row.key).update(
+                **{sibling.name: derived})
         return None if updated == 1 else "INTERNAL"
 
 

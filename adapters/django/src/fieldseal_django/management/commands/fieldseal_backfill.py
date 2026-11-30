@@ -1,9 +1,16 @@
 """`manage.py fieldseal_backfill` -- the backfill frontend (`docs/12` §7).
 
-The procedure is `tools/backfill/PROCEDURE.md`, version 3, and this command
-implements it unchanged. Built so far: `init`, `encrypt`, `resume` and
-`abandon`. `rotate` waits on a header accessor no core exports yet
-(PROCEDURE §11, D-1), and `verify` is not built.
+The procedure is `tools/backfill/PROCEDURE.md`, version 4, and this command
+implements it unchanged. Built so far: `init`, `encrypt`, `reindex` (with its
+sample check, `reindex --check`), `resume` and `abandon`. `rotate` waits on a
+header accessor no core exports yet (PROCEDURE §11, D-1), and `verify` is
+not built.
+
+`reindex` fills an index declared in `building=[...]` (#327) over values that
+are already envelopes (PROCEDURE §13): it writes that index column alone, and
+never the envelope. It does not switch lookups to the new index; that is a
+deployment, once the conditions PROCEDURE §13.4 lists hold, which the run
+prints at its end.
 
 **What it does not do for you.** Encrypting a table that already held
 plaintext does nothing about the copies that already exist, which is why a
@@ -29,8 +36,9 @@ from django.core.management.base import BaseCommand, CommandError
 
 
 class Command(BaseCommand):  # type: ignore[misc]
-    help = ("Encrypt a table's legacy plaintext through the adapter, "
-            "resumably and rate-limited (tools/backfill/PROCEDURE.md).")
+    help = ("Encrypt a table's legacy plaintext, or fill a new blind index, "
+            "through the adapter, resumably and rate-limited "
+            "(tools/backfill/PROCEDURE.md).")
 
     def add_arguments(self, parser: Any) -> None:
         sub = parser.add_subparsers(dest="subcommand", required=True)
@@ -69,6 +77,31 @@ class Command(BaseCommand):  # type: ignore[misc]
                  "when one is tenant-bound, refused otherwise.")
         _add_limits(encrypt)
 
+        reindex = sub.add_parser(
+            "reindex",
+            help="Start a new reindex run: fill a building index over "
+                 "values that are already envelopes (PROCEDURE §13).")
+        reindex.add_argument("model", metavar="APP_LABEL.MODEL")
+        reindex.add_argument(
+            "--target", action="append", default=[], required=True,
+            metavar="FIELD=INDEX_ID",
+            help="The building index to fill on FIELD, by its index_id. "
+                 "Repeatable, once per column (PROCEDURE §13.1).")
+        reindex.add_argument(
+            "--tenant", metavar="FIELD",
+            help="The model field that holds each row's tenant, for the "
+                 "tenant-bound columns of the run (PROCEDURE §5.5).")
+        reindex.add_argument(
+            "--check", action="store_true",
+            help="Run the sample check instead (PROCEDURE §13.5): read N "
+                 "random rows that have the index, derive it again and "
+                 "compare. Writes nothing, not even a run row.")
+        reindex.add_argument(
+            "--sample", type=int, metavar="N",
+            help="With --check only, how many rows to sample per target "
+                 "(default 1000, or every row if there are fewer).")
+        _add_limits(reindex)
+
         resume = sub.add_parser(
             "resume", help="Continue a run from its stored cursor.")
         resume.add_argument("run_id")
@@ -105,17 +138,11 @@ class Command(BaseCommand):  # type: ignore[misc]
             self.stdout.write("All three state tables already exist.")
 
     def _encrypt(self, options: dict[str, Any]) -> None:
-        from django.apps import apps as django_apps
         from django.db import connections
 
         from ...backfill import BackfillError, encrypt, report, state
 
-        try:
-            model = django_apps.get_model(options["model"])
-        except (LookupError, ValueError):
-            raise BackfillError(
-                f"{options['model']!r} is not an installed model; name it "
-                "as app_label.Model.") from None
+        model = _model(options["model"])
         sources = {}
         for item in options["source"]:
             target, sep, legacy = item.partition("=")
@@ -147,6 +174,49 @@ class Command(BaseCommand):  # type: ignore[misc]
                     f"refused: the table holds rows and {' and '.join(missing)}"
                     f" {'was' if len(missing) == 1 else 'were'} not given. "
                     "Nothing was written.")
+        run = encrypt.new_run(plan, warn=self.stdout.write)
+        self._run(encrypt.Runner(plan, run, limits), run, limits)
+
+    def _reindex(self, options: dict[str, Any]) -> None:
+        from django.db import connections
+
+        from ...backfill import BackfillError, encrypt, report, sample, state
+
+        model = _model(options["model"])
+        targets = []
+        for item in options["target"]:
+            column, sep, index_id = item.partition("=")
+            if not sep or not column or not index_id:
+                raise BackfillError(
+                    f"--target takes FIELD=INDEX_ID, not {item!r}.")
+            targets.append((column, index_id))
+        if options["sample"] is not None and not options["check"]:
+            # Without --check this is a writing run: refuse rather than
+            # ignore the option and write.
+            raise BackfillError(
+                "--sample is an option of the sample check: add --check to "
+                "run it, or drop --sample to run reindex. Nothing was "
+                "written.")
+        limits = _limits(options)
+        plan = encrypt.reindex_plan(model, targets, options["tenant"],
+                                    check=options["check"])
+        if options["check"]:
+            result = sample.run(
+                plan, options["sample"] or sample.DEFAULT_N, limits)
+            for line in report.sample_lines(result):
+                self.stdout.write(line)
+            mismatched = sum(t.mismatched for t in result.targets)
+            failed = sum(sum(t.failed.values()) for t in result.targets)
+            if mismatched or failed:
+                # A non-zero exit, so a script gating the switch on this
+                # check stops (PROCEDURE §13.4's SHOULD).
+                raise CommandError(
+                    f"the sample check found {mismatched} mismatch(es) and "
+                    f"{failed} failure(s); do not switch to the index.")
+            return
+        connection = connections[plan.alias]
+        encrypt.check_connection(connection)
+        state.require_tables(connection)
         run = encrypt.new_run(plan, warn=self.stdout.write)
         self._run(encrypt.Runner(plan, run, limits), run, limits)
 
@@ -191,10 +261,10 @@ class Command(BaseCommand):  # type: ignore[misc]
                 f"{options['database']!r}.")
         self.stdout.write(
             f"run {options['run_id']} is abandoned. The rows it converted "
-            "stay converted; a new run skips them and does not re-derive "
-            "their indexes, so a new run is refused if its index "
-            "declarations or tenant column differ from this run's "
-            "(PROCEDURE §4).")
+            "stay converted, and the index values it wrote stay written; a "
+            "new run skips them and does not re-derive them, so a new run "
+            "is refused if its index declarations or tenant column differ "
+            "from this run's (PROCEDURE §4).")
 
     def _run(self, runner: Any, run: Any, limits: Any) -> None:
         from ...backfill import report
@@ -208,6 +278,19 @@ class Command(BaseCommand):  # type: ignore[misc]
             raise CommandError(
                 f"run {run.run_id} stopped at --max-failures and is still "
                 "`running`.")
+
+
+def _model(label: str) -> Any:
+    from django.apps import apps as django_apps
+
+    from ...backfill import BackfillError
+
+    try:
+        return django_apps.get_model(label)
+    except (LookupError, ValueError):
+        raise BackfillError(
+            f"{label!r} is not an installed model; name it as "
+            "app_label.Model.") from None
 
 
 def _add_limits(parser: Any) -> None:

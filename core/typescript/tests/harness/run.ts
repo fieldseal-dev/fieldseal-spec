@@ -1313,12 +1313,31 @@ export async function runSuite(opts: RunOptions = {}): Promise<Report> {
 /** Spec §9 [PROVISIONAL G5] obliges a Gate 0a implementation to pin an order and declare it here. */
 export const PINNED_DECISIONS: Record<string, string> = {
   "decrypt-order":
-    "recognition (len<3 | fmt_ver≠0x01 | suite unregistered | len<suite minimum → NOT_CIPHERTEXT in strict, pass-through in permissive/readonly; " +
-    "fmt_ver=0x02 with len≥111 → UNKNOWN_FORMAT_VERSION in every mode) → LENGTH_EXCEEDED (§3.5 decrypt side) → SUITE_NOT_ALLOWED → KEY_UNAVAILABLE (provider returned no candidate) → " +
+    "the context (malformed, or an index purpose: INVALID_ARGUMENT, non-§9, in every read mode, before the operand is looked at) → " +
+    "the operand (not a Uint8Array, Buffer included: INVALID_ARGUMENT in every read mode, never coerced and never passed through) → " +
+    "recognition by spec §3.4's outcomes (envelope: fmt_ver 0x01, a registered suite, length ≥ that suite's minimum envelope length, proceeds; " +
+    "reserved-version input: fmt_ver 0x02 at or above the §3.1 reserved-version floor of 111 bytes → UNKNOWN_FORMAT_VERSION in every mode; " +
+    "anything else is non-envelope → NOT_CIPHERTEXT in strict, returned as-is in permissive/readonly) → LENGTH_EXCEEDED (§3.5 decrypt side) → SUITE_NOT_ALLOWED → KEY_UNAVAILABLE (provider returned no candidate) → " +
     "per candidate: HKDF record key, constant-time commitment verify, then AEAD open; open failure after a verified commitment → TAG_INVALID; " +
-    "no candidate's commitment verifies → COMMITMENT_INVALID",
+    "no candidate's commitment verifies → COMMITMENT_INVALID. " +
+    "The context step's position is measured, not chosen (#279; docs/09 §3.2 leaves it open): a bad context is refused before a wrong-typed operand, before non-envelope bytes (in every read mode, so permissive does not pass them through), " +
+    "before UNKNOWN_FORMAT_VERSION, the decrypt-side LENGTH_EXCEEDED and SUITE_NOT_ALLOWED. " +
+    "Test-backed since 2026-11-30 (docs/14 §4; the owner's decision that each core's generator re-runs the tests measuring its context step rather than citing them): this harness runs " +
+    "tests/boundary-order.test.ts > decrypt-order: where decrypt refuses a bad field context (#279, measured) > (a) a valid envelope with a malformed context (bad UUID length, bad purpose) is INVALID_ARGUMENT for the context, in every read mode, " +
+    "tests/boundary-order.test.ts > decrypt-order: where decrypt refuses a bad field context (#279, measured) > (b) a valid envelope with an index-purpose context is INVALID_ARGUMENT for the context, not COMMITMENT_INVALID, in every read mode, " +
+    "tests/boundary-order.test.ts > decrypt-order: where decrypt refuses a bad field context (#279, measured) > (c) a wrong-typed operand or non-envelope bytes with a bad context: the context is refused first, in strict, permissive and readonly " +
+    "(before the operand check and before recognition), " +
+    "tests/boundary-order.test.ts > decrypt-order: where decrypt refuses a bad field context (#279, measured) > (d) a not-allowed suite's envelope with a bad context: the context is refused before SUITE_NOT_ALLOWED and " +
+    "tests/boundary-order.test.ts > decrypt-order: where decrypt refuses a bad field context (#279, measured) > an envelope implying a 2^31-byte plaintext with a bad context: the context is refused before the decrypt-side LENGTH_EXCEEDED, " +
+    "and claims no level if any did not run or did not pass [#279]",
   "aad-mismatch": "AAD_MISMATCH is never raised on the 0xFF01 decrypt path: under §6.3 dual binding a context mismatch changes the record key and is indistinguishable from key confusion at the commitment check (G5). The optional diagnostic re-derivation docs/09 §3.2 describes is not implemented.",
-  "api-boundary-order": "encrypt/rotate: MODE_VIOLATION → SUITE_PROVISIONAL → LENGTH_EXCEEDED → context validation (INVALID_ARGUMENT, non-§9); all before key acquisition",
+  "api-boundary-order":
+    "encrypt: MODE_VIOLATION → SUITE_PROVISIONAL → the operand (not a Uint8Array, Buffer included: INVALID_ARGUMENT, never coerced; an object whose length exceeds 2^31−1 is still INVALID_ARGUMENT) → " +
+    "LENGTH_EXCEEDED → the context (INVALID_ARGUMENT, non-§9) → key acquisition. " +
+    "rotate: MODE_VIOLATION → SUITE_PROVISIONAL → the operand as decrypt reads it (not a Uint8Array: INVALID_ARGUMENT) → recognition, where non-envelope input is NOT_CIPHERTEXT in every read mode, before the context → " +
+    "then decrypt-order from the context on (so rotate's LENGTH_EXCEEDED is the §3.5 decrypt-side bound, after the context) → encrypt under writeSuite. " +
+    "readonly answers MODE_VIOLATION, and an unarmed provisional write suite SUITE_PROVISIONAL, for any operand and context; every refusal here precedes key acquisition (#254 to-do 3, docs/09 §3.1, §3.5). Measured by " +
+    "tests/boundary-order.test.ts > api-boundary-order (docs/14 §4; docs/09 §3.1, §3.5; #254 to-do 3), which npm test runs; this key is not test-backed (docs/14 §4)",
   "unimplemented-registered-suite": "0xFF02 is registered (isCiphertext → true) but refused at construction if allow-listed or set as writeSuite (CONFIGURATION_ERROR naming G7); no §9 code is reachable for it because no client can be built that accepts it",
   "commitment-construction": 'HKDF-SHA-512(ikm = record_key, salt = "", info = "fieldseal-commit-v1", 32) -- as spec §4.6 states under its [PROVISIONAL — G1] marker (since 2026-08-23); provisional until G1 closes',
   "key-material-ownership":
@@ -1362,6 +1381,35 @@ export function pinnedTestName(t: PinnedTest): string {
  * `vectors.test.ts` asserts that, so the text and the run cannot drift.
  */
 export const PINNED_TESTS: Record<string, readonly PinnedTest[]> = {
+  // Test-backed since 2026-11-30: the tests that measure where `decrypt`
+  // refuses a malformed or index-purpose context (#279), each in every read mode.
+  "decrypt-order": [
+    {
+      file: "tests/boundary-order.test.ts",
+      ancestors: ["decrypt-order: where decrypt refuses a bad field context (#279, measured)"],
+      title: "(a) a valid envelope with a malformed context (bad UUID length, bad purpose) is INVALID_ARGUMENT for the context, in every read mode",
+    },
+    {
+      file: "tests/boundary-order.test.ts",
+      ancestors: ["decrypt-order: where decrypt refuses a bad field context (#279, measured)"],
+      title: "(b) a valid envelope with an index-purpose context is INVALID_ARGUMENT for the context, not COMMITMENT_INVALID, in every read mode",
+    },
+    {
+      file: "tests/boundary-order.test.ts",
+      ancestors: ["decrypt-order: where decrypt refuses a bad field context (#279, measured)"],
+      title: "(c) a wrong-typed operand or non-envelope bytes with a bad context: the context is refused first, in strict, permissive and readonly",
+    },
+    {
+      file: "tests/boundary-order.test.ts",
+      ancestors: ["decrypt-order: where decrypt refuses a bad field context (#279, measured)"],
+      title: "(d) a not-allowed suite's envelope with a bad context: the context is refused before SUITE_NOT_ALLOWED",
+    },
+    {
+      file: "tests/boundary-order.test.ts",
+      ancestors: ["decrypt-order: where decrypt refuses a bad field context (#279, measured)"],
+      title: "an envelope implying a 2^31-byte plaintext with a bad context: the context is refused before the decrypt-side LENGTH_EXCEEDED",
+    },
+  ],
   "index-role-use-budget": [
     {
       file: "tests/index-role-budget.test.ts",

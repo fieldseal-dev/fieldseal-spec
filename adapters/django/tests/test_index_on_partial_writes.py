@@ -238,7 +238,9 @@ class TestReviewRound1:
         ref = TwoIndexColumns.objects.create(email=email)
         out = self._two(ref.pk)
         ref.delete()
-        assert out[0] == out[1]
+        # Two declarations, so two values (#327): each column derives under
+        # its own, never both under the serving one.
+        assert out[0] != out[1]
         return out
 
     def test_both_index_columns_are_known(self):

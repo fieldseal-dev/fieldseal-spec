@@ -57,10 +57,13 @@ public final class ConformanceReport {
 
     static final String SCHEMA = "fieldseal-conformance/v1";
 
-    /** docs/14 §4: the keys every core MUST carry. */
+    /**
+     * docs/14 §4: the keys every core MUST carry. {@code index-role-use-budget} is mandatory too
+     * (#225), and is held by {@link #PINNED_TESTS}, whose keys {@link #validate} also requires.
+     */
     static final List<String> MANDATORY_PINNED = List.of("decrypt-order", "aad-mismatch",
             "api-boundary-order", "unimplemented-registered-suite", "commitment-construction",
-            "key-material-ownership");
+            "key-material-ownership", "wrong-typed-operand");
 
     /** docs/14 §4: the out-of-band ids every core reports. */
     static final List<String> OUT_OF_BAND_IDS = List.of("spec/3.5/length-bound",
@@ -124,10 +127,31 @@ public final class ConformanceReport {
      */
     static final Map<String, List<String>> PINNED_TESTS = pinnedTests();
 
+    private static final String WRONG_TYPED = "dev.fieldseal.core.WrongTypedOperandTest";
+    private static final String CONTEXT_STEP = "dev.fieldseal.core.DecryptContextStepTest";
+
     private static Map<String, List<String>> pinnedTests() {
         Map<String, List<String>> m = new LinkedHashMap<>();
         m.put("index-role-use-budget",
                 List.of("dev.fieldseal.core.EnvelopeProviderTest#theIndexRoleHasNoUseBudget"));
+        // #254 to-do 3: mandatory and test-backed for every core (docs/14 §4).
+        m.put("wrong-typed-operand", List.of(
+                WRONG_TYPED + "#isCiphertextOfNullIsFalseAndNeverThrows",
+                WRONG_TYPED + "#theOperandSeamStillRefusesNull",
+                WRONG_TYPED + "#nullIsInvalidArgumentOnEveryOperationInEveryReadMode",
+                WRONG_TYPED + "#configurationRefusalsPrecedeTheOperandAndTheOperandPrecedesTheContext",
+                WRONG_TYPED + "#bucketNeverCatchesANull",
+                WRONG_TYPED + "#rotateOfNullIsOutsideTheDomainNotNonEnvelopeInput"));
+        // #279: where decrypt checks the context is measured, not inferred. docs/14 §4 makes
+        // decrypt-order's context position test-backed in every core (2026-11-30); this core
+        // backed it first.
+        m.put("decrypt-order", List.of(
+                "dev.fieldseal.core.ApiBoundaryOrderTest#decrypt",
+                CONTEXT_STEP + "#anIndexContextIsInvalidArgumentBeforeKeyAcquisition",
+                CONTEXT_STEP + "#aNullContextIsInvalidArgumentBeforeKeyAcquisition",
+                CONTEXT_STEP + "#recognitionAndTheLengthGuardPrecedeTheContext",
+                CONTEXT_STEP + "#theAllowListPrecedesTheContext",
+                CONTEXT_STEP + "#aMalformedContextIsRefusedWhenItIsBuilt"));
         return Collections.unmodifiableMap(m);
     }
 
@@ -481,8 +505,10 @@ public final class ConformanceReport {
     // --- the fixed text --------------------------------------------------------------------------
 
     /**
-     * docs/14 §4's six keys, and two of this core's own: {@code platform-byte-buffer-max} (docs/27
-     * §6.5) and {@code index-role-use-budget}, which {@link #PINNED_TESTS} backs (#225).
+     * docs/14 §4's mandatory keys, {@code index-role-use-budget} and {@code wrong-typed-operand}
+     * among them, both backed by {@link #PINNED_TESTS} (#225, #254), as is this core's {@code
+     * decrypt-order} (#279); and one of this core's own, {@code platform-byte-buffer-max} (docs/27
+     * §6.5).
      */
     static final Map<String, String> PINNED_DECISIONS = pinned();
 
@@ -493,9 +519,19 @@ public final class ConformanceReport {
                 + " NOT_CIPHERTEXT in strict, and returned as-is, the same array, in permissive"
                 + " and readonly) -> LENGTH_EXCEEDED (implied plaintext length >= 2^31, before any"
                 + " field past the three recognition bytes is read) -> SUITE_NOT_ALLOWED -> the"
-                + " context (INVALID_ARGUMENT) -> KEY_UNAVAILABLE -> per candidate key: the"
+                + " context (INVALID_ARGUMENT: null, or naming a blind index; a malformed one, a"
+                + " UUID not 16 bytes or an index id outside spec §6.1's grammar, is refused with"
+                + " INVALID_ARGUMENT when the FieldContext is built and never reaches decrypt) ->"
+                + " KEY_UNAVAILABLE -> per candidate key: the"
                 + " commitment, then, only once it verifies, the tag (TAG_INVALID) ->"
-                + " COMMITMENT_INVALID when no candidate's commitment verifies. docs/27 §4.");
+                + " COMMITMENT_INVALID when no candidate's commitment verifies. The context step's"
+                + " place is measured (#279), in every read mode, by ApiBoundaryOrderTest.decrypt"
+                + " and DecryptContextStepTest.anIndexContextIsInvalidArgumentBeforeKeyAcquisition,"
+                + " DecryptContextStepTest.aNullContextIsInvalidArgumentBeforeKeyAcquisition,"
+                + " DecryptContextStepTest.recognitionAndTheLengthGuardPrecedeTheContext,"
+                + " DecryptContextStepTest.theAllowListPrecedesTheContext and"
+                + " DecryptContextStepTest.aMalformedContextIsRefusedWhenItIsBuilt; this report"
+                + " runs them and fails when one is missing or not passing. docs/27 §4.");
         m.put("aad-mismatch", "never raised. On the 0xFF01 path a wrong context changes"
                 + " record_key, so it fails the commitment exactly as a wrong key does, and"
                 + " surfaces as COMMITMENT_INVALID (spec §4.6, §6.3; docs/09 §3.2 step 7; G5)."
@@ -546,6 +582,33 @@ public final class ConformanceReport {
                 + " use-evicted after two encryptions and the third is KEY_UNAVAILABLE, while the"
                 + " index key still derives; max-age still retires it. This report runs that test"
                 + " and fails when it is missing or not passing (#225).");
+        m.put("wrong-typed-operand", "bytes: a non-null byte[]; text, for blindIndex only: a"
+                + " String (docs/27 §4). The type system admits nothing else, so the one"
+                + " wrong-typed operand is null. encrypt, decrypt, rotate and blindIndex (String"
+                + " and byte[]) refuse it with INVALID_ARGUMENT in strict, permissive and"
+                + " readonly, never coerced, and before any key-provider call. Where: on encrypt"
+                + " and rotate after MODE_VIOLATION (readonly) and SUITE_PROVISIONAL (write suite"
+                + " provisional and unarmed), and before LENGTH_EXCEEDED and the context; on"
+                + " decrypt first, before recognition and the context; on blindIndex, this core's"
+                + " own position, first, before the context (null, or naming no index:"
+                + " INVALID_ARGUMENT), the declaration lookup (ConfigurationError) and key"
+                + " acquisition, with neither the read mode nor arming gating it."
+                + " on_unindexable = bucket never files it under the marker: bucket catches the"
+                + " normalizer's refusals only. isCiphertext(null) is false and never throws"
+                + " (docs/09 §3.4); Operand.of, the operations' length seam, still refuses null."
+                + " rotate(null) is INVALID_ARGUMENT, read as outside spec §11.1's bytes domain"
+                + " rather than as non-envelope input, which stays NOT_CIPHERTEXT in every mode"
+                + " (docs/09 §3.5; a reading, not spec text). Proven by"
+                + " WrongTypedOperandTest.isCiphertextOfNullIsFalseAndNeverThrows (red before the"
+                + " fix: InvalidArgumentError from Operand.of),"
+                + " WrongTypedOperandTest.theOperandSeamStillRefusesNull,"
+                + " WrongTypedOperandTest.nullIsInvalidArgumentOnEveryOperationInEveryReadMode,"
+                + " WrongTypedOperandTest"
+                + ".configurationRefusalsPrecedeTheOperandAndTheOperandPrecedesTheContext,"
+                + " WrongTypedOperandTest.bucketNeverCatchesANull and"
+                + " WrongTypedOperandTest.rotateOfNullIsOutsideTheDomainNotNonEnvelopeInput; this"
+                + " report runs them and fails when one is missing or not passing (#254). docs/27"
+                + " §4.");
         return Collections.unmodifiableMap(m);
     }
 

@@ -12,6 +12,7 @@ import { PrismaBetterSqlite3 } from "@prisma/adapter-better-sqlite3";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { StaticKeyProvider, SUITE_FF01, SUITE_FF02 } from "@fieldseal/core";
 
+import type { FieldMap } from "../src/fieldmap.ts";
 import { fieldsealExtension, type FieldsealExtensionOptions } from "../src/index.ts";
 import { PrismaClient } from "./fixture/generated/prisma/client.ts";
 import { fieldsealFieldMap } from "./fixture/generated/fieldseal-map.ts";
@@ -152,6 +153,7 @@ export async function clearDb(base: PrismaClient): Promise<void> {
   await base.patient.deleteMany({});
   await base.tenantDoc.deleteMany({});
   await base.person.deleteMany({});
+  await base.rebuild.deleteMany({});
 }
 
 /**
@@ -194,4 +196,26 @@ export async function setColumn(
     value,
     id,
   );
+}
+
+/**
+ * The fixture's field map after the #330 switch on `Rebuild.email`: the
+ * building index `exact-v2` (`emailBidxV2`) serves, and `exact` is gone. The
+ * only way to look a row up through the building index, which no lookup reads
+ * until it serves.
+ */
+export function switchedMap(): FieldMap {
+  return {
+    ...fieldsealFieldMap,
+    models: fieldsealFieldMap.models.map((m) =>
+      m.model !== "Rebuild"
+        ? m
+        : {
+            ...m,
+            indexes: m.indexes
+              .filter((i) => i.field !== "emailBidx")
+              .map(({ building: _b, ...rest }) => rest),
+          },
+    ),
+  } as FieldMap;
 }
