@@ -872,7 +872,7 @@ def test_bf05_the_command_names_the_member_and_writes_nothing(
     assert _snapshot(shape, run_id) == before
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 5])
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 6])
 def test_bf18_a_run_row_of_another_procedure_version_is_refused(
         shape, version):
     run_id = _killed_run(shape)
@@ -1387,18 +1387,25 @@ def test_a_database_error_retries_the_same_batch(shape, monkeypatch):
 
 def _procedure_worked_examples():
     """The §4 worked examples and their hashes, read out of PROCEDURE.md:
-    `encrypt`'s, then `reindex`'s."""
+    `encrypt`'s, then `reindex`'s, then `clear`'s."""
     text = PROCEDURE.read_text(encoding="utf-8")
     after = text[text.index("**Worked example.**"):]
-    examples = re.findall(r"```json\n(.*?)\n```", after, re.S)[:2]
-    digests = re.findall(r"```\n([0-9a-f]{64})\n```", after)[:2]
+    examples = re.findall(r"```json\n(.*?)\n```", after, re.S)[:3]
+    digests = re.findall(r"```\n([0-9a-f]{64})\n```", after)[:3]
     return list(zip(examples, digests, strict=True))
 
 
-(WORKED_EXAMPLE, WORKED_HASH), (REINDEX_EXAMPLE, REINDEX_HASH) = (
-    _procedure_worked_examples())
+((WORKED_EXAMPLE, WORKED_HASH), (REINDEX_EXAMPLE, REINDEX_HASH),
+ (CLEAR_EXAMPLE, CLEAR_HASH)) = _procedure_worked_examples()
 
-#: Version 1's example, which a version-4 frontend does not reproduce
+
+def _as_version_4(document: str) -> str:
+    """A version-5 example as version 4 wrote it: no `scope` member."""
+    assert '"procedure_version":5,"scope":null,' in document
+    return document.replace('"procedure_version":5,"scope":null,',
+                            '"procedure_version":4,')
+
+#: Version 1's example, which a version-5 frontend does not reproduce
 #: (§4, §12).
 V1_WORKED_EXAMPLE = (
     '{"columns":[{"column_uuid":"018f3c2e7a1b7c3d8e4f5a6b7c8d9e0f","indexes":'
@@ -1414,20 +1421,23 @@ def test_bf17_the_worked_example():
     # The pins are literal as well, so that a change to the document that
     # moves an example and its hash together cannot pass unseen.
     assert WORKED_HASH == (
-        "7c44c153a6041f1d793bc859e3ac4f59990e9cfba0f17eb427a23c9f57847b9b")
-    assert '"procedure_version":4' in WORKED_EXAMPLE
+        "57ad6bdac313084bb1df053278bafea54ae5a93d4d4312c56fa888a7fc0bd7f4")
+    assert '"procedure_version":5' in WORKED_EXAMPLE
     assert hashlib.sha256(WORKED_EXAMPLE.encode("ascii")).hexdigest() \
         == WORKED_HASH
-    # The earlier versions' examples, by their own published hashes: `config`
-    # gained no member in versions 3 and 4, so only this value changed.
+    # The earlier versions' examples, by their own published hashes: version
+    # 5 added `scope`; `config` gained no member in versions 3 and 4, so only
+    # the version's value changed there.
+    v4 = _as_version_4(WORKED_EXAMPLE)
     for version, digest in (
+            (4, "7c44c153a6041f1d793bc859e3ac4f59"
+                "990e9cfba0f17eb427a23c9f57847b9b"),
             (3, "2e58854bc411b68fb134d81996fd9a7f"
                 "94966f4d1898e816a0067d26888e6408"),
             (2, "7f5e7f264f8af0c1ce5740eeab6d9d95"
                 "e68c5fbf814a327cd047317633ccb92b")):
-        earlier = WORKED_EXAMPLE.replace('"procedure_version":4',
-                                         f'"procedure_version":{version}')
-        assert earlier != WORKED_EXAMPLE
+        earlier = v4.replace('"procedure_version":4',
+                             f'"procedure_version":{version}')
         assert hashlib.sha256(earlier.encode("ascii")).hexdigest() == digest
 
     class Decl:
@@ -1478,9 +1488,13 @@ def test_bf17_the_reindex_worked_example():
     """BF-17's second half, for a frontend that implements `reindex`: the
     target alone is recorded, and `write_suite` and `argon2` are null."""
     assert REINDEX_HASH == (
-        "38562c18a256afa370b0ddc77adac00e74b15bedb256a0050fab17767cb76786")
+        "914d7103ac9653655d1c7939a3dff18966135b26d7b096e8f5eb19ee0e0ac2a9")
     assert hashlib.sha256(REINDEX_EXAMPLE.encode("ascii")).hexdigest() \
         == REINDEX_HASH
+    # Version 4's, by its published hash (§4).
+    assert hashlib.sha256(_as_version_4(REINDEX_EXAMPLE).encode(
+        "ascii")).hexdigest() == (
+        "38562c18a256afa370b0ddc77adac00e74b15bedb256a0050fab17767cb76786")
 
     class Field:
         column_uuid = bytes.fromhex("018f3c2e7a1b7c3d8e4f5a6b7c8d9e0f")
@@ -2134,7 +2148,7 @@ def test_a_new_run_after_a_run_of_another_version_is_refused(shape):
     run_id = _killed_run(shape)
     with connection.cursor() as cur:
         cur.execute(
-            f"UPDATE {state.RUNS} SET procedure_version = 5 "
+            f"UPDATE {state.RUNS} SET procedure_version = 6 "
             "WHERE run_id = %s", [run_id])
     assert state.abandon(connection, run_id)
     rows = _run_rows(shape)
@@ -2143,7 +2157,7 @@ def test_a_new_run_after_a_run_of_another_version_is_refused(shape):
         begin(shape)
 
     assert run_id in str(refused.value)
-    assert "procedure version 5" in str(refused.value)
+    assert "procedure version 6" in str(refused.value)
     assert _run_rows(shape) == rows
 
 
@@ -2789,9 +2803,9 @@ def as_version(run_id, version):
             [text, config.digest(text), version, run_id])
 
 
-#: BF-29 names a version-3 run: a version-4 frontend compares one as it
+#: BF-29 names a version-3 run: a version-5 frontend compares one as it
 #: compares its own (PROCEDURE §12), so both are run.
-BF29_VERSIONS = pytest.mark.parametrize("version", [3, 4])
+BF29_VERSIONS = pytest.mark.parametrize("version", [3, 4, 5])
 
 
 @BF29_VERSIONS
