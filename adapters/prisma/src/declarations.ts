@@ -295,6 +295,24 @@ function encryptedField(ann: Annotation, f: FieldInput, site: Site): EncryptedFi
   };
 }
 
+/** Every `key: value` an index annotation takes (`docs/13` §1, README *Blind indexes*). */
+const INDEX_KEYS: ReadonlySet<string> = new Set([
+  "index",
+  "index_id",
+  "suite_id",
+  "idf",
+  "normalize",
+  "truncate_bits",
+  "projected_population",
+  "skewed",
+  "on_unindexable",
+  "argon2_time_cost",
+  "argon2_memory_kib",
+  "building",
+]);
+/** Every bare flag an index annotation takes. */
+const INDEX_FLAGS: ReadonlySet<string> = new Set(["building"]);
+
 function indexField(ann: Annotation, f: FieldInput, site: Site): IndexFieldDecl {
   // Spec §7.11: an index column is raw bytes of exactly ceil(b/8), or lowercase
   // hex. Base64 is not among the alternatives, because index bytes are
@@ -327,6 +345,26 @@ function indexField(ann: Annotation, f: FieldInput, site: Site): IndexFieldDecl 
         `collisions, so a UNIQUE constraint here starts rejecting legitimate ` +
         `distinct values as the table fills -- a delayed data-loss bug, and ` +
         `spec §7.10 forbids it outright. Use a plain @@index.`,
+    );
+  }
+
+  // The set of keys an index annotation takes is closed, and one it does not
+  // know is refused rather than ignored. Ignoring it is what made a misspelled
+  // `building` (`bulding`, `Building`) declare an index that SERVES lookups
+  // before it is filled, missing every row the reindex has not reached with
+  // nothing raised (spec §7.8, §10.2; #336 review).
+  const unknownValues = [...ann.values.keys()].filter((k) => !INDEX_KEYS.has(k));
+  const unknownFlags = [...ann.flags].filter((k) => !INDEX_FLAGS.has(k));
+  if (unknownValues.length > 0 || unknownFlags.length > 0) {
+    const named = [...unknownValues.map((k) => `${k}:`), ...unknownFlags].join(", ");
+    throw new FieldsealConfigurationError(
+      `${siteLabel(site)}: the index annotation has ${
+        unknownValues.length + unknownFlags.length > 1 ? "keys" : "a key"
+      } it does not know: ${named}. An index takes ` +
+        `${[...INDEX_KEYS].join(", ")}, and the bare flag building. A key it ` +
+        `ignored would leave the index declared some other way than you wrote, ` +
+        `and a misspelled building would make it serve lookups before it is ` +
+        `filled (spec §7.8).`,
     );
   }
 

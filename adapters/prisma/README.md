@@ -239,6 +239,9 @@ cost later changes every stored hash, so the index has to be rebuilt.
 | `on_unindexable` | `"refuse"` | For a value containing a character `"nfc-casefold-v1"` cannot index: `"refuse"` it with `FieldsealUnindexable`, or `"bucket"` it under the column's reserved hash. |
 | `building` | serving | `building: true`, or the bare flag `building`: the index is being rebuilt. Every write fills it; no lookup reads it. See *Rebuilding an index*. |
 
+Any other key on an index field fails `prisma generate`, so a misspelled
+`building` cannot leave an index serving.
+
 **Upgrading (#213).** Every index declaration must add `suite_id`, and then re-run
 `prisma generate` to refresh the committed `fieldseal-map.ts`; a map generated
 before this change is refused at construction, naming the column. Stored index
@@ -290,9 +293,18 @@ run fills them (`tools/backfill/PROCEDURE.md` §13). **This package has no
 backfill frontend yet**, so a Prisma deployment fills the new column from
 another frontend over the same database, such as Django's once
 [#328](https://github.com/fieldseal-dev/fieldseal-spec/issues/328) ships it,
-or by other means. Switch only after that run completes with no failures and
-its sample check passes (§13.4): drop `building` from the new index and either
-delete the old one or mark it `building`. The switch changes no stored value,
+or by other means. Switch only once all four conditions of §13.4 hold for
+the column and the new index:
+
+1. A reindex run targeting it completed with no failures on the column.
+2. Every application process derived the new index before that run started.
+3. A second such run, started after the first completed, wrote nothing and
+   failed nothing on the column. It finds rows written behind the first run's
+   cursor without the new index.
+4. The sample check (§13.5) reports no mismatch and no failure (a SHOULD).
+
+Then remove `building` from the new index and either delete the old one or
+mark it `building`. The switch changes no stored value,
 so `prisma generate` and the lockfile accept it. If the two indexes normalize
 differently, the switch changes what counts as a match.
 

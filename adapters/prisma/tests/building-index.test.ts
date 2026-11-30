@@ -32,6 +32,7 @@ import {
   rawColumn,
   setColumn,
   SUITE,
+  switchedMap,
 } from "./helpers.ts";
 
 // ---------------------------------------------------------------------------
@@ -104,6 +105,21 @@ describe("declarations", () => {
     expect(() =>
       resolve(model([enc(), idx("aBidx", "exact", ", building, building: true")])),
     ).toThrow(/both as a flag and as/);
+  });
+
+  it.each([", bulding", ", Building", ", buildng: true", ", building_index: true"])(
+    "refuses a misspelled building key (%s) rather than declare the index serving",
+    (extra) => {
+      expect(() => resolve(model([enc(), idx("aBidx", "exact", extra)]))).toThrow(
+        /a key it does not know: [\s\S]*bare flag building/,
+      );
+    },
+  );
+
+  it("refuses any key an index annotation does not take, naming each", () => {
+    expect(() =>
+      resolve(model([enc(), idx("aBidx", "exact", ", skewd: true, tenant_bound")])),
+    ).toThrow(/keys it does not know: skewd:, tenant_bound\./);
   });
 
   it("refuses two serving indexes over one column, and names the building route (spec §7.5)", () => {
@@ -328,23 +344,6 @@ describe("lockfile", () => {
 const { base, prisma } = makeClient();
 const lp = loose(prisma);
 
-/** The fixture's map after the switch: `exact-v2` serves, `exact` is gone. */
-function switchedMap(): FieldMap {
-  return {
-    ...fieldsealFieldMap,
-    models: fieldsealFieldMap.models.map((m) =>
-      m.model !== "Rebuild"
-        ? m
-        : {
-            ...m,
-            indexes: m.indexes
-              .filter((i) => i.field !== "emailBidx")
-              .map(({ building: _b, ...rest }) => rest),
-          },
-    ),
-  } as FieldMap;
-}
-
 beforeEach(async () => {
   await clearDb(base);
 });
@@ -374,9 +373,11 @@ describe("writes derive every index", () => {
     await lp["rebuild"]!["update"]!({ where: { id: row.id }, data: { email: "b@example.com" } });
     const s1 = Buffer.from((await raw(row.id, "emailBidx")) as Uint8Array);
     const b1 = Buffer.from((await raw(row.id, "emailBidxV2")) as Uint8Array);
-    // Collisions are possible at 15 and 14 bits but not both at once for these
-    // two fixed values; checked against the switched map below as well.
-    expect(s1.equals(s0) && b1.equals(b0)).toBe(false);
+    // HMAC under the fixture's fixed key is deterministic, so whether these two
+    // values collide at 15 or 14 bits is a property of this file, and they
+    // do not: each index must change on its own.
+    expect(s1.equals(s0)).toBe(false);
+    expect(b1.equals(b0)).toBe(false);
     const found = await loose(makeClient({ fieldMap: switchedMap() }).prisma)["rebuild"]!["findMany"]!({
       where: { email: "b@example.com" },
     });
