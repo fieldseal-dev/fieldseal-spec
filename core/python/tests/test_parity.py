@@ -282,6 +282,24 @@ def test_bucket_does_not_file_an_operand_that_is_neither_text_nor_bytes():
         fs.blind_index(42, ctx)
 
 
+@pytest.mark.parametrize("mode", ["strict", "permissive", "readonly"])
+def test_blind_index_refuses_the_operand_after_resolving_the_declaration(mode):
+    """docs/09 §3.3 leaves the operand step's position on `blind_index` to
+    each core (`pinned_decisions.wrong-typed-operand`). This core's: after
+    the index is resolved from `ctx.purpose`, and before key acquisition. So
+    an int under a context that names no index is the context's refusal,
+    under an undeclared index the declaration's, and only under a declared
+    one the operand's."""
+    fs = _client(mode, provider=_Untouchable(), indexes=[_decl()])
+    with pytest.raises(InvalidArgument, match="requires ctx.purpose"):
+        fs.blind_index(42, CTX)
+    with pytest.raises(ConfigurationError, match="'undeclared'"):
+        fs.blind_index(42, CTX.for_index("undeclared"))
+    with pytest.raises(InvalidArgument,
+                       match="blind_index takes str or bytes, not int"):
+        fs.blind_index(42, CTX.for_index("email-eq"))
+
+
 @pytest.mark.parametrize("normalizer", sorted(NORMALIZERS))
 @pytest.mark.parametrize("operand", NOT_TEXT_OR_BYTES)
 def test_normalize_refuses_an_operand_that_is_neither_text_nor_bytes(
@@ -714,6 +732,142 @@ def test_rotate_checks_the_context_before_recognition():
         _client().rotate(b"x", CTX.for_index("email-eq"))
     with pytest.raises(NotCiphertext):
         _client().rotate(b"x", CTX)
+
+
+# -- #279: where `decrypt` refuses a bad field context, measured ------------------
+#
+# docs/09 §3.2's pipeline has no context step, and where `decrypt` validates the
+# context is G5's question, not this core's to choose (#254 decision note §4).
+# These tests do not choose it: they measure where this core refuses one today,
+# so that `pinned_decisions.decrypt-order` states a measurement, not a reading.
+
+
+class _CountingProvider(StaticKeyProvider):
+    """Counts `decryption_keys` calls: key acquisition, on the decrypt path."""
+
+    def __init__(self, key_id: bytes, tenant_dek: bytes,
+                 tenant_index_key: bytes) -> None:
+        super().__init__(key_id, tenant_dek, tenant_index_key)
+        self.decryption_key_calls = 0
+
+    def decryption_keys(self, header: EnvelopeHeader):
+        self.decryption_key_calls += 1
+        return super().decryption_keys(header)
+
+
+@pytest.mark.parametrize("build", [
+    lambda: FieldContext(table_uuid=bytes(15), column_uuid=bytes(16)),
+    lambda: FieldContext(table_uuid=bytes(16), column_uuid=bytes(17)),
+    lambda: FieldContext(table_uuid=bytes(16), column_uuid=bytes(16),
+                         purpose="decrypt"),
+    lambda: FieldContext(table_uuid=bytes(16), column_uuid=bytes(16),
+                         purpose="index:Upper"),
+    lambda: FieldContext(table_uuid=bytes(16), column_uuid=bytes(16),
+                         purpose="index:" + "a" * 33),
+    lambda: CTX.for_index("not an id"),
+    lambda: CTX.for_index(""),
+], ids=["table-uuid-15", "column-uuid-17", "purpose-decrypt",
+        "purpose-index-uppercase", "purpose-index-too-long",
+        "for-index-space", "for-index-empty"])
+def test_a_malformed_field_context_is_refused_at_construction(build):
+    """#279 (a): a context whose UUIDs are not 16 long or whose purpose is
+    outside the spec §6.1 grammar cannot be built. `for_index` and
+    `dataclasses.replace` re-run the same check; only bypassing the frozen
+    dataclass (`object.__setattr__`) evades it, which is not a supported
+    path. The check is of length and grammar, not of type: a mistyped
+    context does build (the next test)."""
+    with pytest.raises(ConfigurationError):
+        build()
+
+
+@pytest.mark.parametrize("mode", ["strict", "permissive", "readonly"])
+@pytest.mark.parametrize("field, value", [
+    ("table_uuid", "a" * 16), ("tenant_id", "tenant"), ("row_id", 5),
+], ids=["str-table-uuid", "str-tenant-id", "int-row-id"])
+def test_a_mistyped_field_context_builds_and_fails_at_derivation(
+        mode, field, value):
+    """#279 (a), measured, and #338: `__post_init__` checks lengths and the
+    purpose grammar, not types, so a 16-character `str` UUID or a non-bytes
+    `tenant_id`/`row_id` builds. On a valid envelope it then fails where the
+    index-purpose context does, at the first candidate's record-key
+    derivation, after one `decryption_keys` call, in every mode, but as a
+    raw `TypeError` rather than a fieldseal error. This pins today's
+    behaviour so the docs state it; #338 tracks making it a fieldseal code,
+    and this test changes with that fix."""
+    import dataclasses
+    mistyped = dataclasses.replace(CTX, **{field: value})
+    blob = _client().encrypt(b"secret", CTX)
+    provider = _CountingProvider(KEY_ID, DEK, INDEX_KEY)
+    with pytest.raises(TypeError):
+        _client(mode, provider=provider).decrypt(blob, mistyped)
+    assert provider.decryption_key_calls == 1
+
+
+@pytest.mark.parametrize("mode", ["strict", "permissive", "readonly"])
+def test_decrypt_refuses_an_index_context_at_record_key_derivation(mode):
+    """#279 (b), measured: an index-purpose context, which builds, passed to
+    `decrypt` with a valid envelope is CONFIGURATION_ERROR, not the
+    COMMITMENT_INVALID #279 guessed. Nothing on the decrypt path checks the
+    context; `kdf.record_key` refuses any purpose but "encrypt" (spec §5.3)
+    at the first candidate's derivation -- after recognition, the allow-list
+    and key acquisition, before any commitment is compared. In every mode:
+    the operand is an envelope, so the pass-through is not in play."""
+    blob = _client().encrypt(b"secret", CTX)
+    provider = _CountingProvider(KEY_ID, DEK, INDEX_KEY)
+    with pytest.raises(ConfigurationError,
+                       match=r"record_key requires purpose='encrypt'"):
+        _client(mode, provider=provider).decrypt(
+            blob, CTX.for_index("email-eq"))
+    assert provider.decryption_key_calls == 1
+    # The same context, spelled directly rather than through `for_index`.
+    direct = FieldContext(table_uuid=CTX.table_uuid,
+                          column_uuid=CTX.column_uuid,
+                          purpose="index:email-eq", tenant_id=CTX.tenant_id)
+    with pytest.raises(ConfigurationError):
+        _client(mode).decrypt(blob, direct)
+
+
+def test_decrypt_reaches_the_index_context_only_after_the_earlier_steps():
+    """#279 (b), the position: every earlier decrypt step answers first, so
+    the context is not checked before recognition, the allow-list or
+    KEY_UNAVAILABLE."""
+    index_ctx = CTX.for_index("email-eq")
+    with pytest.raises(UnknownFormatVersion):
+        _client().decrypt(_with_fmt_ver(0x02), index_ctx)
+    with pytest.raises(SuiteNotAllowed):
+        _client().decrypt(_ff02_blob(123), index_ctx)
+    blob = _client().encrypt(b"secret", CTX)
+    other = StaticKeyProvider(bytes(range(16, 32)), DEK, INDEX_KEY)
+    with pytest.raises(KeyUnavailable):
+        _client(provider=other).decrypt(blob, index_ctx)
+
+
+@pytest.mark.parametrize("mode", ["strict", "permissive", "readonly"])
+@pytest.mark.parametrize("operand", [42, None, "plain text"])
+def test_decrypt_refuses_the_operand_before_reading_the_context(mode, operand):
+    """#279 (c), and `wrong-typed-operand`'s "first on decrypt": a non-bytes
+    operand under an index context is the operand's INVALID_ARGUMENT, in
+    every mode, with no key acquisition."""
+    fs = _client(mode, provider=_Untouchable())
+    with pytest.raises(InvalidArgument, match="decrypt takes bytes"):
+        fs.decrypt(operand, CTX.for_index("email-eq"))
+    assert fs.plaintext_reads == 0
+
+
+@pytest.mark.parametrize("mode", ["strict", "permissive", "readonly"])
+def test_a_non_envelope_under_an_index_context_is_recognised_not_refused(mode):
+    """#279 (c): bytes that are not an envelope under an index context get
+    recognition's answer -- NOT_CIPHERTEXT in strict, returned as-is in
+    permissive and readonly -- and the context is never read."""
+    fs = _client(mode, provider=_Untouchable())
+    junk = b"plain text"
+    if mode == "strict":
+        with pytest.raises(NotCiphertext):
+            fs.decrypt(junk, CTX.for_index("email-eq"))
+        assert fs.plaintext_reads == 0
+    else:
+        assert fs.decrypt(junk, CTX.for_index("email-eq")) is junk
+        assert fs.plaintext_reads == 1
 
 
 def test_testing_seam_runs_the_same_boundary(monkeypatch):

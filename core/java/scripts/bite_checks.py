@@ -212,6 +212,18 @@ MUTATIONS = [
     ("225 validate: the backed key may be missing", T / "ConformanceReport.java",
      "        keys.addAll(PINNED_TESTS.keySet());", "",
      [VEC + "*ConformanceReportTest"], "red"),
+    # #254 to-do 3: isCiphertext(null) is false (docs/09 §3.4), and the report runs the
+    # wrong-typed-operand tests, so undoing the fix turns both red.
+    ("254 codec: isCiphertext(null) throws again", I / "envelope/EnvelopeCodec.java",
+     "return bytes != null && recognize(Operand.of(bytes))", "return recognize(Operand.of(bytes))",
+     [CORE + "*WrongTypedOperandTest", VEC + "*ConformanceReportTest"], "red"),
+    # #279: decrypt-order's context step is measured; checking the context before the allow-list
+    # must turn the measurement red.
+    ("279 client: decrypt checks the context before the allow-list", M / "Fieldseal.java",
+     "        Suite suite = p.suite();\n        if (!allowed.permits(suite.id())) {",
+     "        Suite suite = p.suite();\n        requireContext(ctx);\n"
+     "        if (!allowed.permits(suite.id())) {",
+     [CORE + "*DecryptContextStepTest"], "red"),
     # #200: the client's read takes the envelope provider's keys one at a time and erases each.
     ("200 client: the envelope provider read through the SPI again", M / "Fieldseal.java",
      "        if (provider instanceof EnvelopeProvider ep) {",

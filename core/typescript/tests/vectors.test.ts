@@ -139,6 +139,28 @@ describe("report invariants (docs/14 §4)", () => {
       expect(report.pinned_decisions[key], key).toBeTruthy();
     }
   });
+  it("words decrypt-order and api-boundary-order as docs/14 §4 asks, in the order tests/boundary-order.test.ts measures", () => {
+    // The order itself is measured in tests/boundary-order.test.ts; this
+    // keeps the report text from drifting away from it. decrypt-order states
+    // recognition by spec §3.4's outcomes, never by an internal length
+    // threshold (docs/14 §4's decrypt-order row; #254 to-do 3), and names the
+    // steps this core takes before recognition, the context first (#279).
+    const dec = report.pinned_decisions["decrypt-order"] ?? "";
+    expect(dec).not.toMatch(/len\s*[<>≤≥]/);
+    expect(dec).toContain("§3.4");
+    const order = (text: string, steps: string[]) => steps.map((s) => text.indexOf(s));
+    const d = order(dec, ["the context (", "the operand (", "recognition by spec §3.4", "LENGTH_EXCEEDED", "SUITE_NOT_ALLOWED", "KEY_UNAVAILABLE"]);
+    expect(d.every((i) => i >= 0), dec).toBe(true);
+    expect([...d].sort((a, b) => a - b)).toEqual(d);
+    // api-boundary-order: the operand step sits between SUITE_PROVISIONAL and
+    // LENGTH_EXCEEDED on encrypt (docs/09 §3.1 steps 1-1b).
+    const api = report.pinned_decisions["api-boundary-order"] ?? "";
+    const enc = api.slice(0, api.indexOf("rotate:"));
+    const a = order(enc, ["MODE_VIOLATION", "SUITE_PROVISIONAL", "the operand (", "LENGTH_EXCEEDED", "the context (", "key acquisition"]);
+    expect(a.every((i) => i >= 0), api).toBe(true);
+    expect([...a].sort((x, y) => x - y)).toEqual(a);
+    for (const text of [dec, api]) expect(text).toContain("tests/boundary-order.test.ts > ");
+  });
   it("backs index-role-use-budget with the tests its text cites (docs/14 §4, #225)", () => {
     // The text must quote every test the harness runs for the key, so the two
     // cannot drift apart; on this green run every one of them must have run
