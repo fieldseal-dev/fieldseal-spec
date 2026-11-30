@@ -254,6 +254,48 @@ def test_a_missing_backing_test_withholds_the_level():
     assert set(pin["tests"].values()) == {"missing"}
 
 
+def _junit_cases(*results):
+    """junit `testcase` elements for test_x's parametrisations, in order:
+    each result is (param, outcome), outcome one of pass/failure/error/
+    skipped."""
+    import xml.etree.ElementTree as ET
+    suite = ET.Element("testsuite")
+    for param, outcome in results:
+        case = ET.SubElement(suite, "testcase", classname="tests.test_x",
+                             name=f"test_x[{param}]")
+        if outcome != "pass":
+            ET.SubElement(case, outcome)
+    return list(ET.fromstring(ET.tostring(suite)).iter("testcase"))
+
+
+@pytest.mark.parametrize("results, expected", [
+    ((("a", "failure"), ("b", "pass")), "fail"),
+    ((("a", "pass"), ("b", "failure")), "fail"),
+    ((("a", "error"), ("b", "pass")), "fail"),
+    ((("a", "pass"), ("b", "skipped")), "fail"),
+    ((("a", "pass"), ("b", "pass")), "pass"),
+], ids=["fail-then-pass", "pass-then-fail", "error-then-pass",
+        "pass-then-skip", "all-pass"])
+def test_a_parametrised_backing_test_passes_only_if_every_case_does(
+        results, expected):
+    """docs/14 §4: L0 must not stand on a red backing test. A function-level
+    node id covers every parametrisation, and one bad case fails it in either
+    order. Built from a small junit document, so no failing test file runs."""
+    from run_vectors import _classify_junit_cases, _junit_address
+    nid = "tests/test_x.py::test_x"
+    got = _classify_junit_cases(_junit_cases(*results),
+                                {_junit_address(nid): nid}, {nid: "missing"})
+    assert got == {nid: expected}, got
+
+
+def test_a_node_id_no_junit_case_names_stays_missing():
+    from run_vectors import _classify_junit_cases, _junit_address
+    nid = "tests/test_y.py::test_y"
+    got = _classify_junit_cases(_junit_cases(("a", "pass")),
+                                {_junit_address(nid): nid}, {nid: "missing"})
+    assert got == {nid: "missing"}, got
+
+
 def test_does_not_declare_decisions_the_spec_has_taken_over():
     """G15 (#48) closed these four into the text; a report still declaring one
     would misreport the core as making a choice it no longer makes."""

@@ -770,13 +770,37 @@ class _CountingProvider(StaticKeyProvider):
         "purpose-index-uppercase", "purpose-index-too-long",
         "for-index-space", "for-index-empty"])
 def test_a_malformed_field_context_is_refused_at_construction(build):
-    """#279 (a): a context whose UUIDs are not 16 bytes or whose purpose is
-    outside the spec §6.1 grammar cannot be built, so `decrypt` never sees
-    one. `for_index` and `dataclasses.replace` re-run the same check; only
-    bypassing the frozen dataclass (`object.__setattr__`) evades it, which is
-    not a supported path."""
+    """#279 (a): a context whose UUIDs are not 16 long or whose purpose is
+    outside the spec §6.1 grammar cannot be built. `for_index` and
+    `dataclasses.replace` re-run the same check; only bypassing the frozen
+    dataclass (`object.__setattr__`) evades it, which is not a supported
+    path. The check is of length and grammar, not of type: a mistyped
+    context does build (the next test)."""
     with pytest.raises(ConfigurationError):
         build()
+
+
+@pytest.mark.parametrize("mode", ["strict", "permissive", "readonly"])
+@pytest.mark.parametrize("field, value", [
+    ("table_uuid", "a" * 16), ("tenant_id", "tenant"), ("row_id", 5),
+], ids=["str-table-uuid", "str-tenant-id", "int-row-id"])
+def test_a_mistyped_field_context_builds_and_fails_at_derivation(
+        mode, field, value):
+    """#279 (a), measured, and #338: `__post_init__` checks lengths and the
+    purpose grammar, not types, so a 16-character `str` UUID or a non-bytes
+    `tenant_id`/`row_id` builds. On a valid envelope it then fails where the
+    index-purpose context does, at the first candidate's record-key
+    derivation, after one `decryption_keys` call, in every mode, but as a
+    raw `TypeError` rather than a fieldseal error. This pins today's
+    behaviour so the docs state it; #338 tracks making it a fieldseal code,
+    and this test changes with that fix."""
+    import dataclasses
+    mistyped = dataclasses.replace(CTX, **{field: value})
+    blob = _client().encrypt(b"secret", CTX)
+    provider = _CountingProvider(KEY_ID, DEK, INDEX_KEY)
+    with pytest.raises(TypeError):
+        _client(mode, provider=provider).decrypt(blob, mistyped)
+    assert provider.decryption_key_calls == 1
 
 
 @pytest.mark.parametrize("mode", ["strict", "permissive", "readonly"])

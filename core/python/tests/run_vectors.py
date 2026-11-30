@@ -81,11 +81,17 @@ PINNED_DECISIONS = {
         "commitment → TAG_INVALID; no candidate's commitment verifies → "
         "COMMITMENT_INVALID. The context (#279, measured, not chosen: G5 "
         "decides its position): decrypt has no context step. A context "
-        "whose UUIDs are not 16 bytes or whose purpose is outside the §6.1 "
+        "whose UUIDs are not 16 long or whose purpose is outside the §6.1 "
         "grammar cannot be built -- CONFIGURATION_ERROR (non-§9) at "
         "FieldContext construction, for_index and dataclasses.replace "
         "included (tests/test_parity.py::"
-        "test_a_malformed_field_context_is_refused_at_construction). An "
+        "test_a_malformed_field_context_is_refused_at_construction). The "
+        "check is of length and grammar, not type: a mistyped context (a "
+        "str UUID, a non-bytes tenant_id or row_id) builds, and on a valid "
+        "envelope fails at the first candidate's record-key derivation, "
+        "after one decryption_keys call, as a raw TypeError, not a "
+        "fieldseal code (#338; tests/test_parity.py::"
+        "test_a_mistyped_field_context_builds_and_fails_at_derivation). An "
         "index-purpose context builds, and on a valid envelope reaches the "
         "first candidate's record-key derivation, which refuses any purpose "
         "but 'encrypt' (spec §5.3): CONFIGURATION_ERROR (non-§9), in every "
@@ -1025,6 +1031,35 @@ def _junit_address(nodeid: str) -> tuple[str, str]:
     return ".".join([path.replace("/", "."), *rest[:-1]]), (rest[-1] if rest else "")
 
 
+def _classify_junit_cases(cases, by_address: dict[tuple[str, str], str],
+                          tests: dict[str, str]) -> dict[str, str]:
+    """Folds junit `testcase` elements into a status per cited node id.
+
+    Pure, so the rule below is unit-tested without a failing test file
+    (`tests/test_vectors.py`). A function-level node id stands for every
+    parametrisation of it, which junit names "test_z[...]", and is `pass`
+    only if every parametrisation passed: one bad parametrisation fails the
+    node id, in whichever order junit lists them, and a later good one does
+    not undo it. A skip is not a pass: a backing test that did not run its
+    assertions proves nothing (docs/14 §4). A node id no case names keeps
+    the status it came in with (`missing`)."""
+    out = dict(tests)
+    for case in cases:
+        classname = case.get("classname", "")
+        name = case.get("name", "")
+        nid = (by_address.get((classname, name))
+               or by_address.get((classname, name.split("[", 1)[0])))
+        if nid is None:
+            continue
+        bad = any(case.find(t) is not None
+                  for t in ("failure", "error", "skipped"))
+        if bad:
+            out[nid] = "fail"
+        elif out[nid] == "missing":
+            out[nid] = "pass"
+    return out
+
+
 def run_pinned_tests(
         pinned: dict[str, tuple[str, ...]] | None = None) -> dict[str, dict]:
     """Runs the tests behind each test-backed pinned decision (docs/14 §4)
@@ -1059,26 +1094,7 @@ def run_pinned_tests(
                 except ET.ParseError as e:
                     cases = []
                     reason = f"pytest's junit report could not be read: {e}"
-                for case in cases:
-                    classname = case.get("classname", "")
-                    name = case.get("name", "")
-                    # A function-level node id stands for every
-                    # parametrisation of it, which junit names "test_z[...]".
-                    nid = (by_address.get((classname, name))
-                           or by_address.get((classname,
-                                              name.split("[", 1)[0])))
-                    if nid is None:
-                        continue
-                    # A skip is not a pass: a backing test that did not run
-                    # its assertions proves nothing (docs/14 §4). One bad
-                    # parametrisation fails the node id; a later good one
-                    # does not undo it.
-                    bad = any(case.find(t) is not None
-                              for t in ("failure", "error", "skipped"))
-                    if bad:
-                        tests[nid] = "fail"
-                    elif tests[nid] == "missing":
-                        tests[nid] = "pass"
+                tests = _classify_junit_cases(cases, by_address, tests)
             if (proc is not None and not reason
                     and any(s != "pass" for s in tests.values())):
                 tail = (proc.stdout + proc.stderr).strip().splitlines()[-3:]

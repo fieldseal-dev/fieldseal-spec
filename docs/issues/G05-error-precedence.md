@@ -33,7 +33,7 @@ The proposed machine above has no context step, and the three shipped cores put 
 |---|---|---|---|
 | TypeScript | **First**, before the operand check and recognition, in every read mode. A bad context with non-envelope bytes is refused, not passed through in `permissive`. | `INVALID_ARGUMENT` | `core/typescript/tests/boundary-order.test.ts` |
 | Java | **After `SUITE_NOT_ALLOWED`**, before key acquisition. Recognition, the decrypt-side `LENGTH_EXCEEDED` and the allow-list answer first. A malformed context cannot be built. | `INVALID_ARGUMENT` (also at construction) | `DecryptContextStepTest`, `ApiBoundaryOrderTest.decrypt` |
-| Python | **No context step.** A malformed context cannot be built. An index-purpose context reaches record-key derivation, after one `decryption_keys` call and before any commitment is compared. | `CONFIGURATION_ERROR` (construction; derivation) | `core/python/tests/test_parity.py`, the four #279 tests |
+| Python | **No context step.** A context with a wrong-length UUID or a purpose outside spec §6.1's grammar cannot be built. A mistyped one can (a `str` UUID, a non-bytes `tenant_id` or `row_id`). It, and an index-purpose context, reach record-key derivation, after one `decryption_keys` call and before any commitment is compared. | `CONFIGURATION_ERROR` (construction; index purpose at derivation); a raw `TypeError` for a mistyped context at derivation ([#338](https://github.com/fieldseal-dev/fieldseal-spec/issues/338)) | `core/python/tests/test_parity.py`, the five #279 tests |
 
 What this shows a reviewer:
 
