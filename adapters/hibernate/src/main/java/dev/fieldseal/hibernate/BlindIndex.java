@@ -63,4 +63,17 @@ public @interface BlindIndex {
 
     /** Required for {@link OnUnindexable#BUCKET}. */
     ReviewedOverride unindexableOverride() default @ReviewedOverride;
+
+    /**
+     * The index is being rebuilt (spec §7.8, {@code tools/backfill/PROCEDURE.md} §13, docs/29
+     * §2.3): every write of the source derives it, and no lookup reads it. Absent or {@code
+     * false}, the index <em>serves</em> its source's lookups; a source has at most one serving
+     * index and any number of building ones, each under its own {@link #id}.
+     *
+     * <p>Rows written before a building index was declared hold {@code NULL} in it until a
+     * {@code reindex} run fills them, so {@link FieldsealQueries} refuses a lookup through it
+     * rather than miss those rows. The switch is removing this mark from the new index, and
+     * deleting the old one or marking it building, once §13.4's four conditions hold.
+     */
+    boolean building() default false;
 }
