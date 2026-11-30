@@ -565,3 +565,88 @@ class BuildingOnly(models.Model):
     handle_next = Encrypted.index_column("handle", index_id="exact2")
 
     fieldseal = FieldsealMeta(table_uuid=TABLE_BUILDING_ONLY)
+
+
+# -- the `reindex` job (#328; PROCEDURE §13) ---------------------------------
+
+TABLE_REINDEX_DOC = "018f3c2e-0000-7000-8000-000000328001"
+COL_REINDEX_EMAIL = "018f3c2e-0000-7000-8000-000000328002"
+COL_REINDEX_HANDLE = "018f3c2e-0000-7000-8000-000000328003"
+TABLE_REINDEX_TENANT = "018f3c2e-0000-7000-8000-000000328004"
+COL_REINDEX_TENANT_SECRET = "018f3c2e-0000-7000-8000-000000328005"
+TABLE_REINDEX_REFUSE = "018f3c2e-0000-7000-8000-000000328006"
+COL_REINDEX_REFUSE_NAME = "018f3c2e-0000-7000-8000-000000328007"
+
+
+def _reindexed(column_uuid: str) -> "Encrypted":
+    """A column with its serving index A (`exact`) and a building one B
+    (`exact2`), the shape a `reindex` run fills (PROCEDURE §13)."""
+    return Encrypted(
+        models.CharField(max_length=100),
+        column_uuid=column_uuid,
+        null=True,
+        index=_hmac_index("exact", 15),
+        building=[_hmac_index("exact2", 14)],
+    )
+
+
+class ReindexDoc(models.Model):
+    """Two columns, each with A serving and B building. Every index column
+    states its `index_id`, so a test can make the switch by moving the
+    declarations alone (`docs/12` §7): `email_next` keeps storing B when B
+    starts to serve."""
+
+    email = _reindexed(COL_REINDEX_EMAIL)
+    email_bidx = Encrypted.index_column("email", index_id="exact")
+    email_next = Encrypted.index_column("email", index_id="exact2")
+    handle = _reindexed(COL_REINDEX_HANDLE)
+    handle_bidx = Encrypted.index_column("handle", index_id="exact")
+    handle_next = Encrypted.index_column("handle", index_id="exact2")
+
+    fieldseal = FieldsealMeta(table_uuid=TABLE_REINDEX_DOC)
+
+
+class ReindexTenant(models.Model):
+    """`ReindexDoc`'s shape over a tenant-bound column, the tenant in a plain
+    nullable integer column of the row (PROCEDURE §5.5), and a second one
+    for a run that names another tenant column (BF-43)."""
+
+    tenant = models.IntegerField(null=True)
+    region = models.IntegerField(null=True)
+    secret = _reindexed(COL_REINDEX_TENANT_SECRET)
+    secret_bidx = Encrypted.index_column("secret", index_id="exact")
+    secret_next = Encrypted.index_column("secret", index_id="exact2")
+
+    fieldseal = FieldsealMeta(table_uuid=TABLE_REINDEX_TENANT,
+                              tenant_bound=True)
+
+
+class ReindexRefuse(models.Model):
+    """A serving index that buckets an unindexable value, under an approved
+    override, beside a building one that refuses it (BF-41)."""
+
+    name = Encrypted(
+        models.CharField(max_length=100),
+        column_uuid=COL_REINDEX_REFUSE_NAME,
+        null=True,
+        index=BlindIndex(
+            suite_id=0xFF01,
+            index_id="exact",
+            idf="hmac-sha512",
+            normalize="nfc-casefold-v1",
+            truncate_bits=15,
+            projected_population=100_000,
+            on_unindexable="bucket",
+            unindexable_override=Override(
+                reason="the serving index must keep every row findable; the "
+                       "building one is declared with refuse on purpose",
+                approved_by="tests",
+                date="2026-11-29",
+            ),
+        ),
+        building=[_hmac_index("exact2", 14)],
+    )
+    name_bidx = Encrypted.index_column("name", index_id="exact")
+    name_next = Encrypted.index_column("name", index_id="exact2")
+
+    fieldseal = FieldsealMeta(table_uuid=TABLE_REINDEX_REFUSE)

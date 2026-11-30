@@ -1,0 +1,887 @@
+"""The backfill frontend's `reindex` job and its sample check (#328).
+
+`tools/backfill/PROCEDURE.md` §13 is the job, §13.5 the sample check, and §4
+the comparison with earlier runs as version 4 has it. Each test that runs a
+shared scenario cites its id in its name (`test_bf33_...`), as in
+`test_backfill.py`, whose helpers these share.
+
+The rows a `reindex` run fills are made the way a deployment has them: the
+application writes each row through the ORM, which derives A and B, and B is
+then set back to NULL with raw SQL, as if the row were written before B was
+declared. "The switch" (§13.4) is made by moving the declarations on the
+live field, `index=B, building=[A]`, as the deployment's own change would;
+every index column of these models states its `index_id`, so each keeps
+storing its own index across it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import datetime as dt
+import itertools
+import json
+import random
+import uuid
+
+import pytest
+from django.db import connection
+
+from fieldseal_django import tenant_scope
+from fieldseal_django.apps import get_client, reset_client
+from fieldseal_django.backfill import BackfillError, encrypt, sample, state
+from fieldseal_django.backfill.report import REINDEX_END
+from tests.models import ReindexDoc, ReindexRefuse, ReindexTenant
+
+from .test_backfill import (
+    FAST,
+    Kill,
+    all_raw,
+    assert_no_leak,
+    command,
+    drive,
+    in_thread,
+    kill_after_batch,
+    permissive,  # noqa: F401 - a fixture
+    plant,
+    raw,
+    resume,
+    state_dump,
+    state_tables,  # noqa: F401 - the autouse fixture
+)
+
+pytestmark = [
+    pytest.mark.django_db(transaction=True),
+    pytest.mark.filterwarnings(
+        "ignore::fieldseal.errors.FieldsealWarning"),
+]
+
+#: Unassigned in Unicode 17.0.0, so `nfc-casefold-v1` cannot index it.
+UNASSIGNED = "͸"
+
+EMAIL = [("email", "exact2")]
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    """Run times one second apart: the state tables keep whole seconds, and
+    the comparison orders runs and reads "started after" by them (§4)."""
+    start = dt.datetime(2026, 11, 29, tzinfo=dt.UTC)
+    ticks = itertools.count()
+    monkeypatch.setattr(state, "now", lambda: (
+        start + dt.timedelta(seconds=next(ticks))).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"))
+
+
+# -- helpers ------------------------------------------------------------------
+
+def values(n, tag="row"):
+    return [f"{tag}-{i:03d}@reindex.example" for i in range(n)]
+
+
+def seed(model=ReindexDoc, rows=None, *, fill_b=False):
+    """Rows written by the application, then B set back to NULL: the rows
+    written before B was declared. `rows` are `email` values (or None)."""
+    keys = []
+    for value in rows:
+        obj = model.objects.create(email=value, handle=value)
+        keys.append(obj.pk)
+    if not fill_b:
+        with connection.cursor() as cur:
+            cur.execute(f"UPDATE {model._meta.db_table} "
+                        "SET email_next = NULL, handle_next = NULL")
+    return keys
+
+
+def seed_tenant(rows):
+    """`(tenant, value)` rows, each written under its own tenant, then B set
+    back to NULL; a None tenant is written under 1 and then cleared."""
+    keys = []
+    for tenant, value in rows:
+        with tenant_scope(str(tenant or 1)):
+            obj = ReindexTenant.objects.create(tenant=tenant or 1,
+                                               region=7, secret=value)
+        if tenant is None:
+            plant(ReindexTenant, obj.pk, "tenant", None)
+        keys.append(obj.pk)
+    with connection.cursor() as cur:
+        cur.execute(f"UPDATE {ReindexTenant._meta.db_table} "
+                    "SET secret_next = NULL")
+    return keys
+
+
+def reference(model, source, index_id, value):
+    """What the core derives for `value` under the declaration `index_id`,
+    under whatever tenant is bound."""
+    field = model._meta.get_field(source)
+    ctx = field.fieldseal_context().for_index(index_id)
+    return bytes(get_client().blind_index(field.index_operand(value), ctx))
+
+
+def begin(model, targets, tenant=None):
+    p = encrypt.reindex_plan(model, targets, tenant)
+    return p, encrypt.new_run(p)
+
+
+def go(model=ReindexDoc, targets=EMAIL, tenant=None, **kwargs):
+    p, run = begin(model, targets, tenant)
+    return drive(p, run, **kwargs)
+
+
+def reindex_command(*args, model="tests.ReindexDoc"):
+    return command("reindex", model, "--rows-per-second", "100000",
+                   "--batch-size", "10", *args)
+
+
+def final_first(out):
+    """The first line of the final report, after §9 item 3's start lines."""
+    lines = out.splitlines()
+    at = next(i for i, line in enumerate(lines)
+              if line.startswith("replication-lag throttling"))
+    return lines[at + 1]
+
+
+def report_of(out):
+    return json.loads(out.splitlines()[-1])
+
+
+def runs():
+    with connection.cursor() as cur:
+        cur.execute(f"SELECT COUNT(*) FROM {state.RUNS}")
+        runs_n = cur.fetchone()[0]
+        cur.execute(f"SELECT COUNT(*) FROM {state.COLUMNS}")
+        return runs_n, cur.fetchone()[0]
+
+
+def table(model=ReindexDoc):
+    names = [f.column for f in model._meta.concrete_fields]
+    return {name: all_raw(model, name) for name in names}
+
+
+def column_hex(name, model=ReindexDoc):
+    return model._meta.get_field(name).column_uuid.hex()
+
+
+@contextlib.contextmanager
+def switched(model=ReindexDoc, *names):
+    """§13.4's switch: B serves, A is kept building."""
+    with contextlib.ExitStack() as stack:
+        mp = stack.enter_context(pytest.MonkeyPatch.context())
+        for name in names or ("email",):
+            field = model._meta.get_field(name)
+            a, (b,) = field.index, field.building
+            mp.setattr(field, "index", b)
+            mp.setattr(field, "building", [a])
+        reset_client()
+        stack.callback(reset_client)
+        yield
+
+
+@contextlib.contextmanager
+def declared(model, name, *, index=None, building=None):
+    """The column's declarations replaced, for the length of the block."""
+    field = model._meta.get_field(name)
+    with pytest.MonkeyPatch.context() as mp:
+        if index is not None:
+            mp.setattr(field, "index", index)
+        if building is not None:
+            mp.setattr(field, "building", building)
+        reset_client()
+        try:
+            yield field
+        finally:
+            mp.undo()
+            reset_client()
+
+
+def b_changed(model=ReindexDoc, name="email"):
+    field = model._meta.get_field(name)
+    (b,) = field.building
+    return declared(model, name,
+                    building=[dataclasses.replace(b, truncate_bits=13)])
+
+
+# -- BF-33, BF-34: the job ----------------------------------------------------
+
+def test_bf33_reindex_fills_b_and_the_switch_finds_every_row():
+    rows = values(25)
+    keys = seed(rows=rows + [None])
+    before = table()
+    with switched():
+        # Before the run, a lookup through B misses: the rows have none.
+        assert not ReindexDoc.objects.filter(email=rows[0]).exists()
+
+    out, _, error = reindex_command("--target", "email=exact2")
+
+    assert error is None
+    lines = out.splitlines()
+    assert "\n".join(lines[-1 - len(REINDEX_END.splitlines()):-1]) \
+        == REINDEX_END
+    report = report_of(out)
+    assert report["status"] == "complete" and report["index_complete"]
+    assert (report["values_written"], report["values_null"],
+            report["values_failed"]) == (25, 1, 0)
+    after = table()
+    for name in before:
+        if name != "email_next":
+            assert after[name] == before[name], name
+    for value, pk in zip(rows, keys, strict=False):
+        assert raw(ReindexDoc, pk, "email_next") == reference(
+            ReindexDoc, "email", "exact2", value)
+    assert raw(ReindexDoc, keys[-1], "email_next") is None
+    with switched():
+        for value, pk in zip(rows, keys, strict=False):
+            assert [o.pk for o in ReindexDoc.objects.filter(email=value)] \
+                == [pk]
+
+
+def test_bf33_a_first_index_on_a_column_that_already_holds_envelopes():
+    """§13's third case, through the same job: the run's target is the only
+    index the run touches, and the other column's B stays NULL."""
+    keys = seed(rows=values(5))
+    outcome = go()
+    assert outcome.run.values_written == 5
+    assert all(v is None for v in all_raw(ReindexDoc, "handle_next").values())
+    assert all(v is not None for v in all_raw(ReindexDoc, "email_next").values())
+    assert len(keys) == 5
+
+
+def test_bf34_a_killed_run_resumes_and_a_new_run_writes_nothing():
+    rows = values(25)
+    keys = seed(rows=rows)
+    p, run = begin(ReindexDoc, EMAIL)
+    with pytest.raises(Kill):
+        drive(p, run, hooks=kill_after_batch(1))
+    reached = {k: v for k, v in all_raw(ReindexDoc, "email_next").items()
+               if v is not None}
+    assert len(reached) == 10
+
+    outcome = resume(run.run_id)
+
+    assert outcome.run.status == "complete"
+    assert outcome.run.values_written == 25 and outcome.resumed
+    assert outcome.process_rows == 15
+    after = all_raw(ReindexDoc, "email_next")
+    assert {k: after[k] for k in reached} == reached
+    for value, pk in zip(rows, keys, strict=True):
+        assert after[pk] == reference(ReindexDoc, "email", "exact2", value)
+
+    again = go()
+    assert again.run.values_written == 0
+    assert again.run.values_current == 25
+    assert all_raw(ReindexDoc, "email_next") == after
+
+
+# -- BF-35: a changed declaration ----------------------------------------------
+
+def test_bf35_resume_with_a_member_of_b_changed_is_refused():
+    seed(rows=values(25))
+    p, run = begin(ReindexDoc, EMAIL)
+    with pytest.raises(Kill):
+        drive(p, run, hooks=kill_after_batch(1))
+    before = (table(), state.load_run(connection, run.run_id))
+
+    with b_changed():
+        with pytest.raises(BackfillError) as refused:
+            resume(run.run_id)
+
+    member = f"columns[{column_hex('email')}].indexes[exact2].truncate_bits"
+    assert member in str(refused.value)
+    assert (table(), state.load_run(connection, run.run_id)) == before
+
+
+def test_bf35_a_new_run_after_abandon_under_a_changed_b_is_refused():
+    seed(rows=values(25))
+    p, run = begin(ReindexDoc, EMAIL)
+    with pytest.raises(Kill):
+        drive(p, run, hooks=kill_after_batch(1))
+    assert state.abandon(connection, run.run_id)
+    before = (table(), runs())
+
+    with b_changed():
+        with pytest.raises(BackfillError) as refused:
+            begin(ReindexDoc, EMAIL)
+
+    message = str(refused.value)
+    assert run.run_id in message and "(abandoned)" in message
+    assert (f"columns[{column_hex('email')}].indexes[exact2].truncate_bits"
+            in message)
+    assert "new index_id" in message
+    assert (table(), runs()) == before
+
+
+# -- BF-36, BF-41: classification ----------------------------------------------
+
+@pytest.mark.usefixtures("permissive")
+def test_bf36_null_anomalous_and_stale_index():
+    null, legacy, stale, fine = seed(rows=[None, "x@reindex.example",
+                                           None, "y@reindex.example"])
+    plant(ReindexDoc, legacy, "email", b"legacy-plaintext")
+    plant(ReindexDoc, stale, "email_next", b"\x00\x01")
+    before = table()
+
+    outcome = go()
+
+    run = outcome.run
+    assert (run.values_null, run.values_anomalous, run.values_failed,
+            run.values_written) == (1, 1, 1, 1)
+    assert outcome.failures_by_code == {"STALE_INDEX": 1}
+    after = table()
+    for name in before:
+        if name != "email_next":
+            assert after[name] == before[name]
+    assert {k: v for k, v in after["email_next"].items() if k != fine} == {
+        k: v for k, v in before["email_next"].items() if k != fine}
+
+
+@pytest.mark.usefixtures("permissive")
+def test_bf36_the_report_says_the_index_is_not_complete():
+    (stale,) = seed(rows=[None])
+    plant(ReindexDoc, stale, "email_next", b"\x00\x01")
+    out, _, error = reindex_command("--target", "email=exact2")
+    assert error is None
+    assert final_first(out).startswith("The index is NOT complete")
+    report = report_of(out)
+    assert report["index_complete"] is False
+    assert "fully_converted" not in report
+
+
+@pytest.mark.usefixtures("permissive")
+def test_bf36_anomalies_alone_leave_the_index_complete():
+    """§9 item 4: for `reindex`, the anomalies are counts only."""
+    (legacy,) = seed(rows=["x@reindex.example"])
+    plant(ReindexDoc, legacy, "email", b"legacy-plaintext")
+    out, _, error = reindex_command("--target", "email=exact2")
+    assert error is None
+    assert "NOT" not in final_first(out)
+    report = report_of(out)
+    assert report["index_complete"] and report["values_anomalous"] == 1
+
+
+def test_bf41_a_value_b_refuses_is_invalid_argument_and_the_run_goes_on():
+    ok = ReindexRefuse.objects.create(name="plain@reindex.example").pk
+    bad = ReindexRefuse.objects.create(name="later@reindex.example").pk
+    # The application's write derives B, which refuses this value, so the
+    # row is one written before B was declared: its envelope is the
+    # adapter's own, and A buckets the value (`docs/09` §7.2).
+    field = ReindexRefuse._meta.get_field("name")
+    value = f"ada{UNASSIGNED}@reindex.example"
+    plant(ReindexRefuse, bad, "name",
+          field.get_db_prep_value(value, connection))
+    serving = ReindexRefuse._meta.get_field("name_bidx").derive(value)
+    plant(ReindexRefuse, bad, "name_bidx", serving)
+    for pk in (ok, bad):
+        plant(ReindexRefuse, pk, "name_next", None)
+
+    outcome = go(ReindexRefuse, [("name", "exact2")])
+
+    assert outcome.run.status == "complete"
+    assert outcome.failures_by_code == {"INVALID_ARGUMENT": 1}
+    assert outcome.run.values_written == 1
+    assert raw(ReindexRefuse, bad, "name_next") is None
+    assert raw(ReindexRefuse, ok, "name_next") is not None
+    assert ReindexRefuse.objects.get(pk=bad).name == value
+
+
+# -- BF-37: tenants ----------------------------------------------------------
+
+def test_bf37_each_b_is_derived_under_its_own_rows_tenant():
+    rows = [(1, "shared@t.example"), (2, "shared@t.example"),
+            (1, "one@t.example"), (2, "two@t.example"),
+            (None, "nobody@t.example")]
+    keys = seed_tenant(rows)
+
+    with tenant_scope("9"):
+        outcome = go(ReindexTenant, [("secret", "exact2")], "tenant")
+
+    assert outcome.run.values_written == 4
+    assert outcome.failures_by_code == {"CONTEXT_UNAVAILABLE": 1}
+    assert raw(ReindexTenant, keys[4], "secret_next") is None
+    with switched(ReindexTenant, "secret"):
+        for (tenant, value), pk in zip(rows, keys, strict=True):
+            if tenant is None:
+                continue
+            with tenant_scope(str(tenant)):
+                assert raw(ReindexTenant, pk, "secret_next") == reference(
+                    ReindexTenant, "secret", "exact2", value)
+                assert pk in [o.pk for o in
+                              ReindexTenant.objects.filter(secret=value)]
+            with tenant_scope(str(3 - tenant)):
+                assert pk not in [o.pk for o in
+                                  ReindexTenant.objects.filter(secret=value)]
+
+
+def test_bf37_a_tenant_bound_target_needs_a_tenant_column():
+    seed_tenant([(1, "one@t.example")])
+    with pytest.raises(BackfillError, match="names no tenant column"):
+        encrypt.reindex_plan(ReindexTenant, [("secret", "exact2")])
+
+
+# -- BF-38: the application writes during a batch --------------------------------
+
+def test_bf38_an_application_update_to_a_selected_row_is_not_lost():
+    keys = seed(rows=values(5))
+    target = keys[2]
+    fresh = "fresh@reindex.example"
+    box: dict = {}
+
+    def interleave(rows):
+        assert target in [row.key for row in rows]
+        box["thread"], box["result"] = in_thread(
+            lambda: ReindexDoc.objects.filter(pk=target).update(email=fresh))
+        box["thread"].join(0.75)
+        box["blocked"] = box["thread"].is_alive()
+
+    outcome = go(hooks=encrypt.Hooks(after_select=interleave))
+    box["thread"].join(60)
+
+    assert "error" not in box["result"]
+    assert box["blocked"]
+    assert outcome.run.status == "complete"
+    assert ReindexDoc.objects.get(pk=target).email == fresh
+    assert raw(ReindexDoc, target, "email_bidx") == reference(
+        ReindexDoc, "email", "exact", fresh)
+    assert raw(ReindexDoc, target, "email_next") == reference(
+        ReindexDoc, "email", "exact2", fresh)
+
+
+# -- BF-39: refusals at start and on resume --------------------------------------
+
+@pytest.mark.parametrize(("targets", "match"), [
+    ([("email", "exact")], "serves"),
+    ([("email", "nope")], "declares no index 'nope'"),
+    ([("email", "exact2"), ("email", "exact")], "two targets on one column"),
+], ids=["serving", "undeclared", "two-targets"])
+def test_bf39_refused_starts_create_no_run_row(targets, match):
+    seed(rows=values(3))
+    before = (table(), runs())
+    with pytest.raises(BackfillError, match=match):
+        begin(ReindexDoc, targets)
+    args = [a for column, index_id in targets
+            for a in ("--target", f"{column}={index_id}")]
+    _, _, error = reindex_command(*args)
+    assert error is not None and match in str(error)
+    assert (table(), runs()) == before
+
+
+def test_bf39_a_resume_whose_target_now_serves_lookups_is_refused():
+    seed(rows=values(25))
+    p, run = begin(ReindexDoc, EMAIL)
+    with pytest.raises(Kill):
+        drive(p, run, hooks=kill_after_batch(1))
+    before = (table(), state.load_run(connection, run.run_id))
+
+    with switched():
+        with pytest.raises(BackfillError, match="serves lookups"):
+            resume(run.run_id)
+        _, _, error = command("resume", run.run_id)
+    assert error is not None and "serves lookups" in str(error)
+    assert (table(), state.load_run(connection, run.run_id)) == before
+
+
+def test_bf39_a_malformed_target_is_refused():
+    _, _, error = reindex_command("--target", "email")
+    assert error is not None and "FIELD=INDEX_ID" in str(error)
+    assert runs() == (0, 0)
+
+
+# -- BF-40, BF-43: the comparison with earlier runs --------------------------------
+
+def plant_run(model, document, written, *, job="encrypt", status="complete",
+              failed=0):
+    """A terminal run's state, planted: `written` values per column hex."""
+    text = encrypt.config.serialize(document)
+    at = state.now()
+    run = state.Run(
+        run_id=str(uuid.uuid4()),
+        procedure_version=4, job=job,
+        table_uuid=document["table_uuid"], running_table_uuid=None,
+        table_name=model._meta.db_table,
+        config_hash=encrypt.config.digest(text), config=text, status=status,
+        batch_seq=1, cursor_value=None, rows_scanned=sum(written.values()),
+        values_written=sum(written.values()), values_current=0,
+        values_null=0, values_anomalous=0, values_failed=failed,
+        started_at=at, updated_at=at,
+        completed_at=at if status == "complete" else None, frontend="test")
+    state.insert_run(connection, run, list(written))
+    with connection.cursor() as cur:
+        for uuid_hex, n in written.items():
+            cur.execute(
+                f"UPDATE {state.COLUMNS} SET values_written = %s, "
+                "values_failed = %s WHERE run_id = %s AND column_uuid = %s",
+                [n, failed, run.run_id, uuid_hex])
+    return run.run_id
+
+
+def encrypt_config(*, without=(), model=ReindexDoc, columns=("email",)):
+    """The live `encrypt` config of `columns`, with the indexes `without`
+    names left out: the config of a run made before they were declared."""
+    document = json.loads(encrypt.plan(model, list(columns), {}).config_text)
+    for column in document["columns"]:
+        column["indexes"] = [i for i in column["indexes"]
+                             if i["index_id"] not in without]
+    return document
+
+
+def legacy_rows(n, tag="legacy"):
+    """Rows whose `email` holds legacy plaintext bytes, for an in-place
+    `encrypt` run (the application's write is replaced with raw bytes)."""
+    keys = []
+    for i in range(n):
+        pk = ReindexDoc.objects.create().pk
+        plant(ReindexDoc, pk, "email", f"{tag}-{i:03d}@x.example".encode())
+        keys.append(pk)
+    return keys
+
+
+def encrypt_go(**kwargs):
+    p = encrypt.plan(ReindexDoc, ["email"], {})
+    warnings: list[str] = []
+    run = encrypt.new_run(p, warnings.append)
+    return drive(p, run, **kwargs), warnings
+
+
+@pytest.mark.usefixtures("permissive")
+def test_bf40_an_added_index_that_does_not_serve_starts_with_a_note():
+    earlier = plant_run(ReindexDoc, encrypt_config(without={"exact2"}),
+                        {column_hex("email"): 5})
+    keys = legacy_rows(3)
+
+    outcome, warnings = encrypt_go()
+
+    assert outcome.run.values_written == 3
+    (note,) = warnings
+    assert note.startswith("note:") and "'exact2'" in note
+    assert "email" in note and earlier in note
+    for i, pk in enumerate(keys):
+        value = f"legacy-{i:03d}@x.example"
+        assert raw(ReindexDoc, pk, "email_bidx") == reference(
+            ReindexDoc, "email", "exact", value)
+        assert raw(ReindexDoc, pk, "email_next") == reference(
+            ReindexDoc, "email", "exact2", value)
+
+
+@pytest.mark.usefixtures("permissive")
+def test_bf40_an_added_index_that_serves_is_refused():
+    """The earlier run converted under A alone; B now serves, and every row
+    that run converted has no value in it."""
+    earlier = plant_run(ReindexDoc, encrypt_config(without={"exact2"}),
+                        {column_hex("email"): 5})
+    legacy_rows(3)
+    before = (table(), runs())
+
+    with switched():
+        with pytest.raises(BackfillError) as refused:
+            encrypt_go()
+
+    message = str(refused.value)
+    assert earlier in message
+    assert (f"columns[{column_hex('email')}].indexes[exact2] (added since "
+            "the recorded run, and it serves lookups)") in message
+    assert "reindex" in message
+    assert (table(), runs()) == before
+
+
+@pytest.mark.usefixtures("permissive")
+def test_bf40_an_added_serving_index_filled_by_a_reindex_run_starts():
+    """The exception: a `reindex` run of B on the column, started after the
+    earlier run ended, completed with no failure in the column."""
+    plant_run(ReindexDoc, encrypt_config(without={"exact2"}),
+              {column_hex("email"): 5})
+    seed(rows=values(4))
+    filled = go()
+    assert filled.run.status == "complete"
+    assert filled.run.values_failed == 0
+    legacy_rows(2)
+
+    with switched():
+        outcome, _ = encrypt_go()
+
+    assert outcome.run.values_written == 2
+
+
+@pytest.mark.usefixtures("permissive")
+def test_bf40_a_reindex_run_with_a_failure_does_not_lift_the_refusal():
+    earlier = plant_run(ReindexDoc, encrypt_config(without={"exact2"}),
+                        {column_hex("email"): 5})
+    (stale,) = seed(rows=[None])
+    plant(ReindexDoc, stale, "email_next", b"\x00\x01")
+    assert go().run.values_failed == 1
+
+    with switched():
+        with pytest.raises(BackfillError) as refused:
+            encrypt_go()
+    assert earlier in str(refused.value)
+
+
+@pytest.mark.usefixtures("permissive")
+def test_bf40_a_reindex_run_that_started_before_the_earlier_run_ended():
+    """Filled before the earlier run converted its rows, so it filled none
+    of them: the refusal stands."""
+    seed(rows=values(2))
+    assert go().run.status == "complete"
+    earlier = plant_run(ReindexDoc, encrypt_config(without={"exact2"}),
+                        {column_hex("email"): 5})
+    with switched():
+        with pytest.raises(BackfillError) as refused:
+            encrypt_go()
+    assert earlier in str(refused.value)
+
+
+@pytest.mark.usefixtures("permissive")
+def test_bf40_a_changed_declaration_under_the_same_index_id_is_refused():
+    earlier = plant_run(ReindexDoc, encrypt_config(),
+                        {column_hex("email"): 5})
+    legacy_rows(2)
+    before = (table(), runs())
+    with b_changed():
+        with pytest.raises(BackfillError) as refused:
+            encrypt_go()
+    message = str(refused.value)
+    assert earlier in message
+    assert (f"columns[{column_hex('email')}].indexes[exact2].truncate_bits"
+            in message)
+    assert "new index_id" in message
+    assert (table(), runs()) == before
+
+
+@pytest.mark.usefixtures("permissive")
+def test_bf40_an_index_removed_and_declared_again_starts_with_a_warning():
+    first = plant_run(ReindexDoc, encrypt_config(),
+                      {column_hex("email"): 5})
+    gap = plant_run(ReindexDoc, encrypt_config(without={"exact2"}),
+                    {column_hex("email"): 5})
+    legacy_rows(2)
+
+    outcome, warnings = encrypt_go()
+
+    assert outcome.run.values_written == 2
+    (warning,) = [w for w in warnings if w.startswith("warning:")]
+    assert first in warning and gap in warning
+    assert "'exact2'" in warning and "email" in warning
+
+
+@pytest.mark.usefixtures("permissive")
+def test_bf40_a_removed_index_is_not_a_difference():
+    plant_run(ReindexDoc, encrypt_config(), {column_hex("email"): 5})
+    legacy_rows(2)
+    field = ReindexDoc._meta.get_field("email")
+    with declared(ReindexDoc, "email", building=[]):
+        # Its index column stays, and no longer has a declaration to derive
+        # under: the deployment removes both together (§13.4). Here only the
+        # comparison is under test.
+        p = encrypt.plan(ReindexDoc, ["email"], {})
+        run = encrypt.new_run(p)
+    assert run.status == "running"
+    assert field.building
+
+
+@pytest.mark.usefixtures("permissive")
+def test_bf43_a_reindex_run_after_an_encrypt_run_that_wrote_b_otherwise():
+    document = encrypt_config()
+    for index in document["columns"][0]["indexes"]:
+        if index["index_id"] == "exact2":
+            index["truncate_bits"] = 13
+    earlier = plant_run(ReindexDoc, document, {column_hex("email"): 5})
+    seed(rows=values(2))
+    before = (table(), runs())
+    with pytest.raises(BackfillError) as refused:
+        begin(ReindexDoc, EMAIL)
+    message = str(refused.value)
+    assert earlier in message
+    assert (f"columns[{column_hex('email')}].indexes[exact2].truncate_bits"
+            in message)
+    assert (table(), runs()) == before
+
+
+@pytest.mark.usefixtures("permissive")
+def test_bf43_an_encrypt_run_after_a_reindex_run_that_wrote_b_otherwise():
+    seed(rows=values(3))
+    with b_changed():
+        first = go()
+    assert first.run.values_written == 3
+    legacy_rows(2)
+    before = (table(), runs())
+    with pytest.raises(BackfillError) as refused:
+        encrypt_go()
+    message = str(refused.value)
+    assert first.run.run_id in message and "a reindex run" in message
+    assert (f"columns[{column_hex('email')}].indexes[exact2].truncate_bits"
+            in message)
+    assert (table(), runs()) == before
+
+
+@pytest.mark.usefixtures("permissive")
+def test_bf43_a_reindex_run_naming_another_tenant_column():
+    keys = seed_tenant([(1, "one@t.example"), (2, "two@t.example")])
+    p = encrypt.plan(ReindexTenant, ["secret"], {}, "tenant")
+    document = json.loads(p.config_text)
+    earlier = plant_run(ReindexTenant, document,
+                        {column_hex("secret", ReindexTenant): 2})
+    before = (table(ReindexTenant), runs())
+    with pytest.raises(BackfillError) as refused:
+        begin(ReindexTenant, [("secret", "exact2")], "region")
+    message = str(refused.value)
+    assert earlier in message
+    assert f"columns[{column_hex('secret', ReindexTenant)}].tenant" in message
+    assert (table(ReindexTenant), runs()) == before
+    assert len(keys) == 2
+
+
+# -- BF-42: a writer that does not derive B ----------------------------------------
+
+def test_bf42_a_new_run_finds_a_row_written_behind_the_first():
+    seed(rows=values(5))
+    assert go().run.values_written == 5
+    inserted = ReindexDoc.objects.create(email="late@reindex.example").pk
+    plant(ReindexDoc, inserted, "email_next", None)
+    nulled = ReindexDoc.objects.order_by("pk").first().pk
+    plant(ReindexDoc, nulled, "email", None)
+    plant(ReindexDoc, nulled, "email_bidx", None)
+
+    out, _, error = reindex_command("--target", "email=exact2")
+
+    assert error is None
+    report = report_of(out)
+    assert report["values_written"] == 1
+    assert report["failures_by_code"] == {"STALE_INDEX": 1}
+    assert final_first(out).startswith("The index is NOT complete")
+    assert raw(ReindexDoc, inserted, "email_next") == reference(
+        ReindexDoc, "email", "exact2", "late@reindex.example")
+
+
+# -- BF-44: per-column counts --------------------------------------------------
+
+def _sums_agree(run_id):
+    run = state.load_run(connection, run_id)
+    columns = state.load_column_counts(connection, run_id)
+    for count in state.VALUE_COUNTS:
+        assert sum(c[count] for c in columns.values()) == getattr(run, count)
+
+
+@pytest.mark.usefixtures("permissive")
+def test_bf44_two_columns_killed_and_resumed_keep_their_sums():
+    keys = seed(rows=values(23) + [None, None])
+    plant(ReindexDoc, keys[3], "email", b"legacy")          # anomalous
+    plant(ReindexDoc, keys[24], "handle_next", b"\x00\x01")  # stale
+    targets = [("email", "exact2"), ("handle", "exact2")]
+    p, run = begin(ReindexDoc, targets)
+    checks: list[int] = []
+
+    def inside(_seq):
+        _sums_agree(run.run_id)
+        checks.append(1)
+
+    def between(seq):
+        _sums_agree(run.run_id)
+        if seq == 1:
+            raise Kill
+
+    with pytest.raises(Kill):
+        drive(p, run, hooks=encrypt.Hooks(before_commit=inside,
+                                          between_batches=between))
+    _sums_agree(run.run_id)
+
+    outcome = resume(run.run_id, hooks=encrypt.Hooks(
+        before_commit=inside,
+        between_batches=lambda s: _sums_agree(run.run_id)))
+
+    _sums_agree(run.run_id)
+    assert len(checks) >= 3
+    columns = outcome.column_counts
+    assert columns[column_hex("email")]["values_written"] == 22
+    assert columns[column_hex("email")]["values_anomalous"] == 1
+    assert columns[column_hex("email")]["values_null"] == 2
+    assert columns[column_hex("handle")]["values_written"] == 23
+    assert columns[column_hex("handle")]["values_failed"] == 1
+    assert columns[column_hex("handle")]["values_null"] == 1
+
+
+def test_bf44_a_batch_killed_before_commit_moves_no_count():
+    seed(rows=values(5))
+    p, run = begin(ReindexDoc, [("email", "exact2"), ("handle", "exact2")])
+
+    def die(_seq):
+        raise Kill
+
+    before = table()
+    with pytest.raises(Kill):
+        drive(p, run, hooks=encrypt.Hooks(before_commit=die))
+    assert state.load_column_counts(connection, run.run_id) == {
+        column_hex("email"): dict.fromkeys(state.VALUE_COUNTS, 0),
+        column_hex("handle"): dict.fromkeys(state.VALUE_COUNTS, 0)}
+    assert state.load_run(connection, run.run_id).values_written == 0
+    assert table() == before
+
+
+# -- BF-45: the sample check ---------------------------------------------------
+
+def test_bf45_the_sample_check_finds_a_planted_index_value():
+    rows = values(12, tag="zebra-secret")
+    keys = seed(rows=rows, fill_b=True)
+    planted = reference(ReindexDoc, "email", "exact2", rows[0])
+    plant(ReindexDoc, keys[5], "email_next", planted)
+    before = (table(), runs(), state_dump())
+
+    out, _, error = reindex_command("--target", "email=exact2", "--check")
+
+    assert error is None
+    document = report_of(out)
+    (target,) = document["targets"]
+    assert (target["sampled"], target["matched"], target["mismatched"],
+            target["failed_by_code"]) == (12, 11, 1, {})
+    assert document["n"] == 1000 and "reservoir" in document["method"]
+    assert (table(), runs(), state_dump()) == before
+    assert_no_leak(out, ReindexDoc, rows + ["zebra-secret"],
+                   ["email", "email_bidx", "email_next"])
+
+
+def test_bf45_the_sample_is_uniform_and_bounded():
+    seed(rows=values(30), fill_b=True)
+    p = encrypt.reindex_plan(ReindexDoc, EMAIL, check=True)
+    result = sample.run(p, 7, FAST, rng=random.Random(5))
+    (target,) = result.targets
+    assert (target.eligible, target.sampled, target.matched) == (30, 7, 7)
+    assert result.rows_scanned == 30
+
+
+def test_bf45_the_sample_check_takes_a_serving_target_and_strict_reads():
+    """It writes nothing, so a serving index and any read mode are fine."""
+    seed(rows=values(3), fill_b=True)
+    p = encrypt.reindex_plan(ReindexDoc, [("email", "exact")], check=True)
+    (target,) = sample.run(p, 10, FAST).targets
+    assert target.matched == 3
+
+
+def test_bf45_a_tenant_bound_sample_reads_under_each_rows_tenant():
+    seed_tenant([(1, "one@t.example"), (2, "two@t.example")])
+    assert go(ReindexTenant, [("secret", "exact2")], "tenant").run \
+        .values_written == 2
+    p = encrypt.reindex_plan(ReindexTenant, [("secret", "exact2")], "tenant",
+                             check=True)
+    (target,) = sample.run(p, 10, FAST).targets
+    assert (target.matched, target.mismatched) == (2, 0)
+    # A wrong tenant column shows as mismatches or failures, not matches.
+    p = encrypt.reindex_plan(ReindexTenant, [("secret", "exact2")], "region",
+                             check=True)
+    (target,) = sample.run(p, 10, FAST).targets
+    assert target.matched == 0
+
+
+# -- BF-16: nothing leaks --------------------------------------------------------
+
+@pytest.mark.usefixtures("permissive")
+def test_bf16_a_reindex_run_prints_and_stores_no_value():
+    rows = values(12, tag="zebra-secret")
+    keys = seed(rows=rows)
+    plant(ReindexDoc, keys[2], "email", b"zebra-secret-legacy")
+    plant(ReindexDoc, keys[4], "email", None)
+    plant(ReindexDoc, keys[4], "email_bidx", None)
+    plant(ReindexDoc, keys[4], "email_next", b"\x00\x01")
+    ran = reindex_command("--target", "email=exact2")
+    again = reindex_command("--target", "email=exact2")
+    assert report_of(ran[0])["values_failed"] == 1
+    text = "\n".join(str(part) for result in (ran, again) for part in result)
+    assert_no_leak(text, ReindexDoc, rows + ["zebra-secret"],
+                   ["email", "email_bidx", "email_next"])
+
