@@ -16,6 +16,7 @@ import {
   parseLock,
   reconcileLock,
   renderLock,
+  renderRefusals,
   suiteText,
 } from "../src/generator/lock.ts";
 
@@ -308,11 +309,57 @@ describe("compareLocks: refused", () => {
     expect(msg).toContain("Patient.emailBidx (patients.email_bidx): index_id changed exact → other");
     expect(msg).toContain("suite_id changed 0xff01 → 0xff02");
     expect(msg).toContain('delete tables["patients"].columns["email_bidx"] from fieldseal.lock.json');
-    expect(msg).toContain("issues/315");
+    expect(msg).not.toContain("does not exist yet");
     // index_id and suite_id are in the §7.2 context; idf, normalize and the
     // truncation length are §7.8's own list
     expect(msg).toMatch(/index_id changed exact → other\n {2}Why: spec §7\.2/);
     expect(msg).toContain("§6.1");
+  });
+});
+
+describe("renderRefusals: the route (#329)", () => {
+  const indexRefusal = {
+    model: "Patient", field: "emailBidx", table: "patients", column: "email_bidx",
+    attribute: "normalize", before: "nfc-casefold-v1", after: "identity",
+    why: "spec §7.8", index: true,
+  };
+  const identityRefusal = {
+    model: "Patient", field: "email", table: "patients", column: "email_enc",
+    attribute: "column_uuid", before: COL, after: COL2, why: "spec §7.2", index: false,
+  };
+
+  it("names the rebuild for a changed index, and what Prisma cannot do of it", () => {
+    const msg = renderRefusals([indexRefusal], "fieldseal.lock.json");
+    expect(msg).not.toContain("does not exist yet");
+    expect(msg).toContain(
+      "A declaration changed under the same index_id is never the route: the index_id " +
+        "names one declaration (spec §7.8) and is part of the index key's derivation " +
+        "context (§7.2).",
+    );
+    expect(msg).toContain(
+      "The route is a new index sibling beside the old one, under a new index_id and " +
+        "declared `building`, which every write derives while the old one keeps serving " +
+        "lookups (tools/backfill/PROCEDURE.md §13; docs/13 §1.1, " +
+        "https://github.com/fieldseal-dev/fieldseal-spec/issues/330).",
+    );
+    expect(msg).toContain(
+      "This package has no backfill frontend to fill it for the rows written before " +
+        "(tools/backfill/README.md): fill it with another frontend's reindex run over the " +
+        "same database, such as the Django adapter's `manage.py fieldseal_backfill " +
+        "reindex`, or by other means.",
+    );
+    expect(msg).toContain(
+      "Switch to it (drop `building`) only once all four conditions of " +
+        "tools/backfill/PROCEDURE.md §13.4 hold.",
+    );
+    expect(msg).not.toContain("re-encrypted by other means, or the data moved");
+  });
+
+  it("names neither route where it does not apply", () => {
+    const msg = renderRefusals([identityRefusal], "fieldseal.lock.json");
+    expect(msg).toContain("re-encrypted by other means, or the data moved");
+    expect(msg).not.toContain("§13.4");
+    expect(msg).not.toContain("never the route");
   });
 });
 

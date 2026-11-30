@@ -12,7 +12,8 @@ model-less `tests.app252` through the `case` fixture of `conftest.py`, as
 `test_alter_field_identity.py` does for #288, whose walk this one shares. The
 one cryptographic fact the refusal rests on is measured by a test of its own,
 on the real `Patient` model. Rebuilding an index under a new declaration is
-#315, not tested here.
+`tests/test_building_index.py` and the backfill's `reindex`; here, only that
+the message names that route (#329).
 """
 
 from __future__ import annotations
@@ -261,12 +262,71 @@ def test_the_message_names_what_changed_and_where_to_go(case):
     assert "spec §7.8" in msg and "spec §10.2" in msg
     assert "returns no rows" in msg
     assert "SeparateDatabaseAndState" in msg and "state_operations" in msg
-    assert "issues/315" in msg
     assert "Nothing has run: migrate refused the plan before any DDL" in msg
     assert "issues/303" in msg
     # Not the #288 message: no re-encryption remedy applies to an index.
     assert "two-column shape" not in msg
     assert "identity" not in msg
+
+
+def test_the_message_names_the_rebuild_route(case):
+    """#329: the route #315 built, step by step, and not the old "no
+    supported rebuild exists yet"."""
+    c = refused(case, enc(index(normalize="nfc-v1")))
+    with pytest.raises(FieldsealNotSupported) as e:
+        c.migrate("0002")
+    msg = str(e.value)
+    assert "No supported rebuild exists yet" not in msg
+    assert "issues/315" not in msg
+    # A changed declaration under the same index_id is never the route.
+    assert ("A declaration changed under the same index_id is never the "
+            "route") in msg
+    assert "spec §7.8" in msg and "§7.2" in msg
+    # The five steps, in order.
+    steps = [
+        "(1) drop this migration, put the old declaration back as it was, and "
+        "declare the new one in "
+        "v's building=[...] under a new index_id, with its own column, "
+        "Encrypted.index_column('v', index_id=...)",
+        "(2) deploy, so every writer derives both while the old one serves "
+        "every lookup",
+        "(3) run manage.py fieldseal_backfill reindex app252.Thing --target "
+        "v=<new index_id>, then a second reindex run, started after the "
+        "first completed, that writes nothing and fails nothing, then the "
+        "sample check, the same command with --check",
+        "(4) once all four conditions of tools/backfill/PROCEDURE.md §13.4 "
+        "hold, move the new declaration into index= (the switch), with "
+        "index_id= stated on every index column",
+        "(5) remove the old declaration and its column",
+    ]
+    at = [msg.find(step) for step in steps]
+    assert -1 not in at, [s for s, i in zip(steps, at, strict=True) if i == -1]
+    assert at == sorted(at)
+    assert "docs/12 §1.3, §7" in msg
+    # The escape hatch stays, for an index rebuilt by other means, after the
+    # route.
+    hatch = msg.find("rebuilt under the new declaration by other means")
+    assert hatch > at[-1]
+
+
+def test_a_repointed_index_names_the_source_it_arrives_at(case):
+    """The reindex target is the source field, which for a repointed
+    `EncryptedIndex` is the one the column arrives at: `u` forwards, `v`
+    unapplying."""
+    c = case(graph=graph_of(OLD, alter_index("u")))
+    c.migrate("0001")
+    with pytest.raises(FieldsealNotSupported) as e:
+        c.migrate("0002")
+    assert "--target u=<new index_id>" in str(e.value)
+    assert "u's building=[...]" in str(e.value)
+    with guard_off():
+        c.migrate("0002")
+    with pytest.raises(FieldsealNotSupported) as e:
+        c.migrate("0001")
+    assert "--target v=<new index_id>" in str(e.value)
+    # Unapplying, the stored values are the migration's declaration's.
+    assert "(1) keep this migration's declaration as it is" in str(e.value)
+    assert "drop this migration" not in str(e.value)
 
 
 def test_when_the_idf_differs_the_cost_is_not_reported(case):
@@ -296,7 +356,15 @@ def test_an_identity_change_on_an_indexed_column_names_the_index_too(case):
         c.migrate("0002")
     msg = str(e.value)
     assert "blind index is derived under the same column_uuid" in msg
-    assert "issues/315" in msg
+    # #329: no "no supported route exists yet". The reindex job is no route
+    # here, and the message says why.
+    assert "no supported route exists yet" not in msg
+    assert "issues/315" not in msg
+    assert ("The reindex job does not repair them: it fills an index value "
+            "that is missing and never rewrites one that is present "
+            "(tools/backfill/PROCEDURE.md §13.2)") in msg
+    assert ("In the two-column shape the new column's indexes are derived "
+            "as each value is written to it") in msg
     assert "blind index's declaration" not in msg
 
 

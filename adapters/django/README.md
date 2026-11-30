@@ -404,9 +404,14 @@ email_bidx2 = Encrypted.index_column("email", index_id="exact2")
 
 An index column that states no `index_id` stores the serving index. When the
 new index is complete, move it into `index=` (the switch); state `index_id` on
-every index column first, or `migrate` refuses the switch. Filling the new
-column for existing rows is not shipped yet
-([#328](https://github.com/fieldseal-dev/fieldseal-spec/issues/328)).
+every index column first, or `migrate` refuses the switch. Rows written
+before the new index was declared are filled by `manage.py fieldseal_backfill
+reindex APP.Model --target FIELD=INDEX_ID`
+([#328](https://github.com/fieldseal-dev/fieldseal-spec/issues/328); see
+`REFERENCE.md`), and the switch waits for the four conditions of
+`tools/backfill/PROCEDURE.md` §13.4, which every `reindex` run prints.
+Changing an index's declaration in place is refused by `migrate`, and the
+message names this route.
 
 ## Settings
 

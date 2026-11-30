@@ -476,9 +476,20 @@ export function renderRefusals(refusals: readonly Refusal[], lockfile: string): 
   const hasIdentity = refusals.some((r) => !r.index);
   const routes: string[] = [];
   if (hasIndex) {
+    // #329: the route #315 built. Prisma can declare the new index (#330)
+    // but has no backfill frontend to fill it, so the message says which.
     routes.push(
-      "The supported route for a changed blind index is a rebuild of its values, " +
-        "which does not exist yet (https://github.com/fieldseal-dev/fieldseal-spec/issues/315).",
+      "A declaration changed under the same index_id is never the route: the index_id " +
+        "names one declaration (spec §7.8) and is part of the index key's derivation " +
+        "context (§7.2). The route is a new index sibling beside the old one, under a " +
+        "new index_id and declared `building`, which every write derives while the old " +
+        "one keeps serving lookups (tools/backfill/PROCEDURE.md §13; docs/13 §1.1, " +
+        "https://github.com/fieldseal-dev/fieldseal-spec/issues/330). This package has " +
+        "no backfill frontend to fill it for the rows written before " +
+        "(tools/backfill/README.md): fill it with another frontend's reindex run over " +
+        "the same database, such as the Django adapter's `manage.py fieldseal_backfill " +
+        "reindex`, or by other means. Switch to it (drop `building`) only once all four " +
+        "conditions of tools/backfill/PROCEDURE.md §13.4 hold.",
     );
   }
   if (hasIdentity) {

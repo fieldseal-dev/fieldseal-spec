@@ -291,9 +291,11 @@ index is still building, rather than return no rows.
 Rows written before the building index existed have NULL in it until a reindex
 run fills them (`tools/backfill/PROCEDURE.md` §13). **This package has no
 backfill frontend yet**, so a Prisma deployment fills the new column from
-another frontend over the same database, such as Django's once
-[#328](https://github.com/fieldseal-dev/fieldseal-spec/issues/328) ships it,
-or by other means. Switch only once all four conditions of §13.4 hold for
+another frontend over the same database, such as Django's `manage.py
+fieldseal_backfill reindex`
+([#328](https://github.com/fieldseal-dev/fieldseal-spec/issues/328)), or by
+other means. `prisma generate` names this route when it refuses a changed
+index declaration. Switch only once all four conditions of §13.4 hold for
 the column and the new index:
 
 1. A reindex run targeting it completed with no failures on the column.
