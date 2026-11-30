@@ -845,9 +845,10 @@ def test_decrypt_reaches_the_index_context_only_after_the_earlier_steps():
 @pytest.mark.parametrize("mode", ["strict", "permissive", "readonly"])
 @pytest.mark.parametrize("operand", [42, None, "plain text"])
 def test_decrypt_refuses_the_operand_before_reading_the_context(mode, operand):
-    """#279 (c), and `wrong-typed-operand`'s "first on decrypt": a non-bytes
-    operand under an index context is the operand's INVALID_ARGUMENT, in
-    every mode, with no key acquisition."""
+    """#279 (c), and where `wrong-typed-operand` places the operand step on
+    decrypt: this core has no earlier context step, so the operand comes
+    first. A non-bytes operand under an index context is the operand's
+    INVALID_ARGUMENT, in every mode, with no key acquisition."""
     fs = _client(mode, provider=_Untouchable())
     with pytest.raises(InvalidArgument, match="decrypt takes bytes"):
         fs.decrypt(operand, CTX.for_index("email-eq"))
