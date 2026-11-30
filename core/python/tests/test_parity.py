@@ -735,12 +735,15 @@ def test_rotate_checks_the_context_before_recognition():
         _client().rotate(b"x", CTX)
 
 
-# -- #279: where `decrypt` refuses a bad field context, measured ------------------
+# -- #279 and #338: where `decrypt` refuses a bad field context ------------------
 #
 # docs/09 §3.2's pipeline has no context step, and where `decrypt` validates the
-# context is G5's question, not this core's to choose (#254 decision note §4).
-# These tests do not choose it: they measure where this core refuses one today,
-# so that `pinned_decisions.decrypt-order` states a measurement, not a reading.
+# context is G5's question at Gate 0b (#254 decision note §4). #338 added one
+# step on the project owner's decision not to wait: a context that is not a
+# FieldContext is refused where `decrypt` first reads it, after the allow-list
+# and before key acquisition. G5 can still move it. Everything else here is
+# measured, not chosen, so that `pinned_decisions.decrypt-order` states a
+# measurement, not a reading.
 
 
 class _CountingProvider(StaticKeyProvider):
@@ -787,14 +790,21 @@ MISTYPED_MEMBERS = [
     ("table_uuid", "a" * 16), ("table_uuid", None), ("table_uuid", 16),
     ("column_uuid", list(range(16))),
     ("column_uuid", memoryview(bytes(32)).cast("H")),
+    ("column_uuid", memoryview(bytes(16)).cast("c")),
+    ("column_uuid", memoryview(bytes(16)).cast("B", (4, 4))),
+    ("column_uuid", _released_view()),
     ("tenant_id", "tenant"), ("tenant_id", 7),
     ("row_id", 5), ("row_id", "row-7"),
     ("purpose", b"encrypt"), ("purpose", None),
+    ("purpose", memoryview(b"encrypt")),
 ]
 _MISTYPED_IDS = ["str-table-uuid", "none-table-uuid", "int-table-uuid",
                  "list-column-uuid", "wide-view-column-uuid",
+                 "char-view-column-uuid", "2d-view-column-uuid",
+                 "released-view-column-uuid",
                  "str-tenant-id", "int-tenant-id", "int-row-id",
-                 "str-row-id", "bytes-purpose", "none-purpose"]
+                 "str-row-id", "bytes-purpose", "none-purpose",
+                 "view-purpose"]
 
 
 @pytest.mark.parametrize("field, value", MISTYPED_MEMBERS, ids=_MISTYPED_IDS)
@@ -811,9 +821,29 @@ def test_a_mistyped_field_context_is_refused_at_construction(field, value):
     kw = dict(table_uuid=CTX.table_uuid, column_uuid=CTX.column_uuid,
               tenant_id=CTX.tenant_id)
     kw[field] = value
-    with pytest.raises(ConfigurationError, match=f"{field} must be"):
+    # The type's message, not the length's: a mutation that let a view of
+    # the wrong shape through to the length check would otherwise still
+    # match (#345 review). The view cases are 16 bytes long, so only the
+    # type check can refuse them.
+    expected = f"{field} must be (bytes|str)"
+    with pytest.raises(ConfigurationError, match=expected):
         FieldContext(**kw)
-    with pytest.raises(ConfigurationError, match=f"{field} must be"):
+    with pytest.raises(ConfigurationError, match=expected):
+        dataclasses.replace(CTX, **{field: value})
+
+
+@pytest.mark.parametrize("field, value, says", [
+    ("column_uuid", _released_view(), "not a released memoryview"),
+    ("column_uuid", memoryview(bytes(16)).cast("c"),
+     "not a memoryview that is not a one-dimensional"),
+    ("purpose", memoryview(b"encrypt"), "purpose must be str, not memoryview "),
+], ids=["released-view", "char-view", "view-purpose"])
+def test_a_mistyped_member_is_named_by_what_is_wrong_with_it(field, value,
+                                                             says):
+    """#345 review: a released view is named as released, as the operations
+    name it (`registry.describe_operand`), and `purpose`, which takes no
+    view at all, names the type rather than a view's shape."""
+    with pytest.raises(ConfigurationError, match=says):
         dataclasses.replace(CTX, **{field: value})
 
 

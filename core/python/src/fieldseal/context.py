@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, replace
 
 from .errors import ConfigurationError
-from .registry import is_byte_string
+from .registry import describe_operand, is_byte_string
 
 PRESENCE_TENANT_ID = 0x01
 PRESENCE_ROW_ID = 0x02
@@ -16,15 +16,6 @@ _PURPOSE_RE = re.compile(r"\A(encrypt|index:[a-z0-9-]{1,32})\Z")
 
 def _u64be(n: int) -> bytes:
     return n.to_bytes(8, "big")
-
-
-def _type_name(value: object) -> str:
-    """The refused member, for a CONFIGURATION_ERROR message. A memoryview
-    that `is_byte_string` refuses is named by its shape, which is the fix."""
-    if isinstance(value, memoryview):
-        return ("a memoryview that is not a one-dimensional, contiguous view "
-                "of format 'B'")
-    return type(value).__name__
 
 
 def _lv(value: bytes) -> bytes:
@@ -55,14 +46,14 @@ class FieldContext:
             if not is_byte_string(value):
                 raise ConfigurationError(
                     f"{name} must be bytes{' or None' if optional else ''}, "
-                    f"not {_type_name(value)} (spec §6.1)")
+                    f"not {describe_operand(value)} (spec §6.1)")
             # Kept as an immutable copy: a bytearray checked here could be
             # resized afterwards, and a context is hashed and compared.
             if not isinstance(value, bytes):
                 object.__setattr__(self, name, bytes(value))
         if not isinstance(self.purpose, str):
             raise ConfigurationError(
-                f"purpose must be str, not {_type_name(self.purpose)} "
+                f"purpose must be str, not {type(self.purpose).__name__} "
                 "(spec §6.1)")
         if len(self.table_uuid) != 16:
             raise ConfigurationError("table_uuid must be 16 bytes (spec §6.1)")

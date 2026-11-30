@@ -35,7 +35,6 @@ from .blindindex import (
     UNINDEXABLE_PREIMAGE,
     IndexDeclaration,
     ValidatedIndex,
-    describe_operand,
     idf,
     index_registry_key,
     require_index_operand,
@@ -71,7 +70,13 @@ from .errors import (
 )
 from .kdf import commitment, index_key, record_key
 from .keyprovider import KeyProvider, StaticKeyProvider
-from .registry import SUITES, Suite, is_byte_string, is_provisional
+from .registry import (
+    SUITES,
+    Suite,
+    describe_operand,
+    is_byte_string,
+    is_provisional,
+)
 
 # Spec §4.8 constrains the arming mechanism's shape but does not name it
 # (docs/18 D-14). The name uses §4.8's own verb -- the section speaks of
