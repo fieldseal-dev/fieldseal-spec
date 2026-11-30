@@ -195,7 +195,8 @@ def test_carries_every_pinned_decision_key_docs14_requires():
 # docs/14 §4: the keys every core MUST carry *test-backed* -- the generator
 # runs the tests each one cites, and claims no level if one is missing or red.
 TEST_BACKED = ("index-role-use-budget",  # #225
-               "wrong-typed-operand")    # #254 to-do 3
+               "wrong-typed-operand",    # #254 to-do 3
+               "decrypt-order")          # #279, decided 2026-11-30
 
 
 @pytest.mark.parametrize("key", TEST_BACKED)

@@ -15,6 +15,11 @@
  *                        question), so these tests pin what this core does today
  *                        and do not choose. A change that moves the context step
  *                        turns them red, and the report text must move with it.
+ *                        Since 2026-11-30 the key is test-backed: the report
+ *                        generator (tests/harness/run.ts, PINNED_TESTS) re-runs
+ *                        every test in that describe and claims no level if one
+ *                        is missing or red, so renaming one needs the key's
+ *                        text and PINNED_TESTS renamed with it.
  *
  * Several refusals here share one code, INVALID_ARGUMENT (implementation-local,
  * docs/09 §9), so the step that refused is told apart by the message: the

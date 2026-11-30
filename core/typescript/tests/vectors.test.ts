@@ -161,17 +161,27 @@ describe("report invariants (docs/14 §4)", () => {
     expect([...a].sort((x, y) => x - y)).toEqual(a);
     for (const text of [dec, api]) expect(text).toContain("tests/boundary-order.test.ts > ");
   });
-  it("backs index-role-use-budget with the tests its text cites (docs/14 §4, #225)", () => {
+  // docs/14 §4's test-backed keys in this core: index-role-use-budget (#225)
+  // and, since 2026-11-30 (the owner's decision that every core's generator
+  // re-runs its context tests rather than citing them), decrypt-order (#279).
+  const TEST_BACKED = ["index-role-use-budget", "decrypt-order"];
+  it("runs exactly the test-backed keys docs/14 §4 names for this core", () => {
+    expect(Object.keys(PINNED_TESTS).sort()).toEqual([...TEST_BACKED].sort());
+  });
+  it.each(TEST_BACKED)("backs %s with the tests its text cites (docs/14 §4)", (key) => {
     // The text must quote every test the harness runs for the key, so the two
     // cannot drift apart; on this green run every one of them must have run
     // and passed, which is what lets L0 stand.
-    const text = report.pinned_decisions["index-role-use-budget"] ?? "";
-    const cited = PINNED_TESTS["index-role-use-budget"] ?? [];
+    const text = report.pinned_decisions[key] ?? "";
+    const cited = PINNED_TESTS[key] ?? [];
     expect(cited.length).toBeGreaterThan(0);
     for (const t of cited) expect(text, pinnedTestName(t)).toContain(pinnedTestName(t));
-    const notes = report.harness_notes.filter((n) => n.startsWith("pinned_decisions.index-role-use-budget "));
+    expect(text).toContain("Test-backed");
+    expect(text).not.toContain("not test-backed");
+    const notes = report.harness_notes.filter((n) => n.startsWith(`pinned_decisions.${key} `));
     expect(notes).toHaveLength(1);
     expect(notes[0]?.endsWith(". backed"), notes[0]).toBe(true);
+    for (const t of cited) expect(notes[0], pinnedTestName(t)).toContain(`${pinnedTestName(t)}: pass`);
     expect(report.claimed_levels.L0).toBe(true);
   });
   it("withholds the level when a backing test is missing (docs/14 §4)", async () => {

@@ -108,7 +108,9 @@ PINNED_DECISIONS = {
         "test_decrypt_refuses_the_operand_before_reading_the_context, "
         "tests/test_parity.py::"
         "test_a_non_envelope_under_an_index_context_is_recognised_not_refused"
-        ")  [docs/09 §3.2; D-02, D-11; #254, #279]"),
+        "). The report generator runs these six tests and claims no level if "
+        "one is missing or red (docs/14 §4, test-backed since 2026-11-30)  "
+        "[docs/09 §3.2; D-02, D-11; #254, #279]"),
     "aad-mismatch": (
         "AAD_MISMATCH is never raised on the 0xFF01 decrypt path: under §6.3 "
         "dual binding a context mismatch changes the record key and is "
@@ -242,6 +244,17 @@ PINNED_TESTS: dict[str, tuple[str, ...]] = {
         "tests/test_providers.py::TestEnvelopeKeyProvider::"
         "test_index_key_returns_do_not_deplete_max_uses",
     ),
+    # #279: the tests that measure where `decrypt` refuses a bad context,
+    # run rather than only cited (docs/14 §4, decided 2026-11-30).
+    "decrypt-order": tuple(
+        f"tests/test_parity.py::{name}" for name in (
+            "test_a_malformed_field_context_is_refused_at_construction",
+            "test_a_mistyped_field_context_builds_and_fails_at_derivation",
+            "test_decrypt_refuses_an_index_context_at_record_key_derivation",
+            "test_decrypt_reaches_the_index_context_only_after_the_earlier_steps",
+            "test_decrypt_refuses_the_operand_before_reading_the_context",
+            "test_a_non_envelope_under_an_index_context_is_recognised_not_refused",
+        )),
     # #254 to-do 3. Function-level node ids: each runs, and must pass, in
     # every parametrisation (`run_pinned_tests`).
     "wrong-typed-operand": tuple(
