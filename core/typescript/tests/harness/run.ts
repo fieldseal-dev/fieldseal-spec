@@ -1321,8 +1321,15 @@ export const PINNED_DECISIONS: Record<string, string> = {
     "per candidate: HKDF record key, constant-time commitment verify, then AEAD open; open failure after a verified commitment → TAG_INVALID; " +
     "no candidate's commitment verifies → COMMITMENT_INVALID. " +
     "The context step's position is measured, not chosen (#279; docs/09 §3.2 leaves it open): a bad context is refused before a wrong-typed operand, before non-envelope bytes (in every read mode, so permissive does not pass them through), " +
-    "before UNKNOWN_FORMAT_VERSION, the decrypt-side LENGTH_EXCEEDED and SUITE_NOT_ALLOWED. Measured by " +
-    "tests/boundary-order.test.ts > decrypt-order: where decrypt refuses a bad field context (#279, measured), which npm test runs; this key is not test-backed (docs/14 §4)",
+    "before UNKNOWN_FORMAT_VERSION, the decrypt-side LENGTH_EXCEEDED and SUITE_NOT_ALLOWED. " +
+    "Test-backed since 2026-11-30 (docs/14 §4; the owner's decision that each core's generator re-runs the tests measuring its context step rather than citing them): this harness runs " +
+    "tests/boundary-order.test.ts > decrypt-order: where decrypt refuses a bad field context (#279, measured) > (a) a valid envelope with a malformed context (bad UUID length, bad purpose) is INVALID_ARGUMENT for the context, in every read mode, " +
+    "tests/boundary-order.test.ts > decrypt-order: where decrypt refuses a bad field context (#279, measured) > (b) a valid envelope with an index-purpose context is INVALID_ARGUMENT for the context, not COMMITMENT_INVALID, in every read mode, " +
+    "tests/boundary-order.test.ts > decrypt-order: where decrypt refuses a bad field context (#279, measured) > (c) a wrong-typed operand or non-envelope bytes with a bad context: the context is refused first, in strict, permissive and readonly " +
+    "(before the operand check and before recognition), " +
+    "tests/boundary-order.test.ts > decrypt-order: where decrypt refuses a bad field context (#279, measured) > (d) a not-allowed suite's envelope with a bad context: the context is refused before SUITE_NOT_ALLOWED and " +
+    "tests/boundary-order.test.ts > decrypt-order: where decrypt refuses a bad field context (#279, measured) > an envelope implying a 2^31-byte plaintext with a bad context: the context is refused before the decrypt-side LENGTH_EXCEEDED, " +
+    "and claims no level if any did not run or did not pass [#279]",
   "aad-mismatch": "AAD_MISMATCH is never raised on the 0xFF01 decrypt path: under §6.3 dual binding a context mismatch changes the record key and is indistinguishable from key confusion at the commitment check (G5). The optional diagnostic re-derivation docs/09 §3.2 describes is not implemented.",
   "api-boundary-order":
     "encrypt: MODE_VIOLATION → SUITE_PROVISIONAL → the operand (not a Uint8Array, Buffer included: INVALID_ARGUMENT, never coerced; an object whose length exceeds 2^31−1 is still INVALID_ARGUMENT) → " +
@@ -1374,6 +1381,35 @@ export function pinnedTestName(t: PinnedTest): string {
  * `vectors.test.ts` asserts that, so the text and the run cannot drift.
  */
 export const PINNED_TESTS: Record<string, readonly PinnedTest[]> = {
+  // Test-backed since 2026-11-30: the tests that measure where `decrypt`
+  // refuses a malformed or index-purpose context (#279), each in every read mode.
+  "decrypt-order": [
+    {
+      file: "tests/boundary-order.test.ts",
+      ancestors: ["decrypt-order: where decrypt refuses a bad field context (#279, measured)"],
+      title: "(a) a valid envelope with a malformed context (bad UUID length, bad purpose) is INVALID_ARGUMENT for the context, in every read mode",
+    },
+    {
+      file: "tests/boundary-order.test.ts",
+      ancestors: ["decrypt-order: where decrypt refuses a bad field context (#279, measured)"],
+      title: "(b) a valid envelope with an index-purpose context is INVALID_ARGUMENT for the context, not COMMITMENT_INVALID, in every read mode",
+    },
+    {
+      file: "tests/boundary-order.test.ts",
+      ancestors: ["decrypt-order: where decrypt refuses a bad field context (#279, measured)"],
+      title: "(c) a wrong-typed operand or non-envelope bytes with a bad context: the context is refused first, in strict, permissive and readonly",
+    },
+    {
+      file: "tests/boundary-order.test.ts",
+      ancestors: ["decrypt-order: where decrypt refuses a bad field context (#279, measured)"],
+      title: "(d) a not-allowed suite's envelope with a bad context: the context is refused before SUITE_NOT_ALLOWED",
+    },
+    {
+      file: "tests/boundary-order.test.ts",
+      ancestors: ["decrypt-order: where decrypt refuses a bad field context (#279, measured)"],
+      title: "an envelope implying a 2^31-byte plaintext with a bad context: the context is refused before the decrypt-side LENGTH_EXCEEDED",
+    },
+  ],
   "index-role-use-budget": [
     {
       file: "tests/index-role-budget.test.ts",
