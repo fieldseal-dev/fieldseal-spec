@@ -339,11 +339,26 @@ export interface Refusal {
   readonly index: boolean;
   /**
    * An index refused because its source column's identity changed under it
-   * (`column_uuid` or `tenant_bound`, the source kept): the reindex route does
-   * not apply, since every stale value is present and the source no longer
-   * decrypts under the declaration (#329 review).
+   * (`column_uuid` or `tenant_bound`), or because it moved to a source the old
+   * lock did not hold under that identity (`movedSource`): the reindex route
+   * does not apply, since every stale value is present and the source no
+   * longer decrypts under the declaration (#329 review, #342).
    */
   readonly sourceIdentity?: true;
+  /**
+   * An index refused because it moved to another source (a repoint): that
+   * source was already in the old lock under the identity the index now
+   * records, so the sibling route applies, and the old index stays the old
+   * source's own rather than a sibling to retire (#342).
+   */
+  readonly repoint?: true;
+  /**
+   * A `sourceIdentity` refusal whose source has another name than before, and
+   * which the old lock did not hold under the identity the index now records:
+   * a source renamed in the same edit as an identity change reads this way,
+   * and nothing in the lock tells it from a new column (#342).
+   */
+  readonly movedSource?: true;
 }
 
 const WHY = {
@@ -388,6 +403,36 @@ export function suiteText(v: unknown): string {
     : JSON.stringify(v);
 }
 
+type SourceTags = Pick<Refusal, "sourceIdentity" | "repoint" | "movedSource">;
+
+/**
+ * How to read a change to an index's record of its source's identity: a
+ * repoint, which the sibling route serves, or a stale index, which it does
+ * not (#329 review, #342).
+ *
+ * It is a repoint only when the index moved to another source and the old
+ * lock already held that source, as an encrypted column, under the identity
+ * the index now records: its stored values were written under that identity,
+ * so a reindex run reads them. Otherwise the index is stale with its source.
+ * That covers the same source under a new identity, and an index moved to a
+ * source the old lock did not hold so: a source renamed physically in the
+ * same edit as its `column_uuid` or `tenant_bound` reads this way, since the
+ * lock is keyed by physical name and cannot tell a renamed column from a new
+ * one (docs/13 §1). The safe reading is the stale one: a reindex run over a
+ * renamed source would read the old values under the new identity and fail
+ * (tools/backfill/PROCEDURE.md §13.3), and never rewrites an index value that
+ * is present (§13.2).
+ */
+function sourceTags(oc: IndexLockEntry, nc: IndexLockEntry, ot: TableLock): SourceTags {
+  if (oc.source === nc.source) return { sourceIdentity: true };
+  const was = own(ot.columns, nc.source);
+  const recorded =
+    was?.kind === "encrypted" &&
+    was.columnUuid === nc.sourceColumnUuid &&
+    was.tenantBound === nc.sourceTenantBound;
+  return recorded ? { repoint: true } : { sourceIdentity: true, movedSource: true };
+}
+
 export function compareLocks(old: Lock, next: Lock, origins: Origins): Refusal[] {
   const out: Refusal[] = [];
   for (const [table, ot] of Object.entries(old.tables)) {
@@ -408,11 +453,10 @@ export function compareLocks(old: Lock, next: Lock, origins: Origins): Refusal[]
         after: string,
         why: string,
         index: boolean,
-        sourceIdentity = false,
+        tags: SourceTags = {},
       ) =>
         out.push({
-          table, column, model, field: field ?? column, attribute, before, after, why, index,
-          ...(sourceIdentity ? { sourceIdentity: true as const } : {}),
+          table, column, model, field: field ?? column, attribute, before, after, why, index, ...tags,
         });
       const nc = own(nt?.columns, column);
       if (nc === undefined) {
@@ -434,22 +478,19 @@ export function compareLocks(old: Lock, next: Lock, origins: Origins): Refusal[]
           add("tenant_bound", String(oc.tenantBound), String(nc.tenantBound), WHY.tenant_bound, false);
         }
       } else if (oc.kind === "index" && nc.kind === "index") {
+        const tags = sourceTags(oc, nc, ot);
         if (oc.sourceColumnUuid !== nc.sourceColumnUuid) {
           add(
             "index (the source's column_uuid)",
             `${oc.sourceColumnUuid} (${oc.source})`,
             `${nc.sourceColumnUuid} (${nc.source})`,
-            // A repoint (another source) is a new index over that column,
-            // which the reindex route serves; the same source under a new
-            // identity is not.
-            WHY_CONTEXT, true, oc.source === nc.source,
+            WHY_CONTEXT, true, tags,
           );
         }
         if (oc.sourceTenantBound !== nc.sourceTenantBound) {
           add(
             "index (the source's tenant_bound)",
-            String(oc.sourceTenantBound), String(nc.sourceTenantBound), WHY_CONTEXT, true,
-            oc.source === nc.source,
+            String(oc.sourceTenantBound), String(nc.sourceTenantBound), WHY_CONTEXT, true, tags,
           );
         }
         const t = (a: string, b: unknown, c: unknown, why: string) => {
@@ -499,8 +540,17 @@ export function renderRefusals(refusals: readonly Refusal[], lockfile: string): 
   const stale = new Set(
     refusals.filter((r) => r.index && r.sourceIdentity === true).map(lockPath),
   );
-  const hasIndex = refusals.some((r) => r.index && !stale.has(lockPath(r)));
+  const routed = new Set(refusals.filter((r) => r.index && !stale.has(lockPath(r))).map(lockPath));
+  // A repointed index takes the route over its new source, and the old index
+  // is the old source's own, not a sibling to retire (#342, as Django's #340).
+  const repointed = new Set(
+    refusals.filter((r) => r.repoint === true && routed.has(lockPath(r))).map(lockPath),
+  );
+  const hasIndex = routed.size > 0;
+  const hasSibling = [...routed].some((p) => !repointed.has(p));
+  const hasRepoint = repointed.size > 0;
   const hasSourceIdentity = stale.size > 0;
+  const hasMovedSource = refusals.some((r) => r.movedSource === true);
   const hasIdentity = refusals.some((r) => !r.index);
   const routes: string[] = [];
   // The identity route first: the source-identity note below is its index
@@ -518,16 +568,33 @@ export function renderRefusals(refusals: readonly Refusal[], lockfile: string): 
     routes.push(
       "A declaration changed under the same index_id is never the route: the index_id " +
         "names one declaration (spec §7.8) and is part of the index key's derivation " +
-        "context (§7.2). The route is a new index sibling beside the old one, under a " +
-        "new index_id and declared `building`, which every write derives while the old " +
-        "one keeps serving lookups (tools/backfill/PROCEDURE.md §13; docs/13 §1.1, " +
+        "context (§7.2). " +
+        (hasSibling
+          ? "The route is a new index sibling beside the old one, under a new index_id " +
+            "and declared `building`, which every write derives while the old one keeps " +
+            "serving lookups "
+          : // A repoint target may have no index of its own to serve meanwhile
+            // (#344 review): equality on a building-only column is refused.
+            "The route is a new index, under a new index_id and declared `building`, " +
+            "which every write derives ") +
+        "(tools/backfill/PROCEDURE.md §13; docs/13 §1.1, " +
         "https://github.com/fieldseal-dev/fieldseal-spec/issues/330). This package has " +
         "no backfill frontend to fill it for the rows written before " +
         "(tools/backfill/README.md): fill it with another frontend's reindex run over " +
         "the same database, such as the Django adapter's `manage.py fieldseal_backfill " +
         "reindex`, or by other means. Only once all four conditions of " +
-        "tools/backfill/PROCEDURE.md §13.4 hold, switch: drop `building` from the new " +
-        "sibling, and delete the old one or mark it `building`.",
+        "tools/backfill/PROCEDURE.md §13.4 hold, switch: " +
+        (hasSibling
+          ? "drop `building` from the new sibling, and delete the old one or mark it `building`."
+          : "drop `building` from the new index."),
+    );
+  }
+  if (hasRepoint) {
+    routes.push(
+      "For an index repointed at another source, the new index is declared over that " +
+        "source, and the old index is not its sibling: it belongs to the old source, which " +
+        "keeps it for as long as it needs equality, and its declaration and column go once " +
+        "it does not.",
     );
   }
   if (hasSourceIdentity) {
@@ -541,6 +608,20 @@ export function renderRefusals(refusals: readonly Refusal[], lockfile: string): 
         "identity (§13.3), which fails until the values are re-encrypted. Rebuild the " +
         "index values by the same means that re-encrypt the column, or move the data to " +
         "a new column, whose indexes are derived as each value is written.",
+    );
+  }
+  if (hasMovedSource) {
+    routes.push(
+      "An index moved to a source the lock did not record under that identity reads " +
+        "the same way, since the lock is keyed by physical name and cannot tell a column " +
+        "renamed or added in this edit from one whose identity changed (docs/13 §1): a " +
+        "source renamed in the same edit as its identity change, or an index repointed " +
+        "at a column renamed or added in this edit. If that column's identity did not " +
+        "change, its values are not stale and nothing needs re-encrypting: the route is " +
+        "a new index over it, under a new index_id and declared `building`, filled by a " +
+        "reindex run and switched once tools/backfill/PROCEDURE.md §13.4 holds, and the " +
+        "old index stays the old source's own. Taken that way, the edit leaves the " +
+        "index's recorded entry as it was, so there is no entry to delete.",
     );
   }
   return (
