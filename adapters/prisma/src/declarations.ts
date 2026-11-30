@@ -150,7 +150,8 @@ export function resolveModel(model: ModelInput, parse: ParseFn): ModelMap {
 
   // Cross-field checks, which is why they are not in `indexField`.
   const encryptedNames = new Set(encrypted.map((e) => e.field));
-  const seenSources = new Map<string, string>();
+  const serving = new Map<string, string>();
+  const idsBySource = new Map<string, Map<string, string>>();
   const indexes: IndexFieldDecl[] = [];
   for (const { decl, site: s } of rawIndexes) {
     if (!encryptedNames.has(decl.source)) {
@@ -161,20 +162,45 @@ export function resolveModel(model: ModelInput, parse: ParseFn): ModelMap {
       );
       continue;
     }
-    // Spec §7.5, the G19 one-equality rule: a column has exactly one equality,
-    // under its own normalizer, and an adapter MUST NOT offer a second. Two
-    // index siblings over one column is precisely that second equality.
-    const prior = seenSources.get(decl.source);
-    if (prior !== undefined) {
+    // Spec §7.2: the index_id is in the index key's derivation context, and
+    // an index_id names one declaration (§7.8). Two siblings of one source
+    // under one index_id would derive under one key -- one declaration stored
+    // twice, or two that §7.2 forbids to share a key.
+    const ids = idsBySource.get(decl.source) ?? new Map<string, string>();
+    idsBySource.set(decl.source, ids);
+    const sameId = ids.get(decl.indexId);
+    if (sameId !== undefined) {
       problems.push(
-        `${siteLabel(s)}: "${decl.source}" already has an index sibling ` +
-          `("${prior}"). Spec §7.5 gives a column exactly one equality, under ` +
-          `its declared normalizer, and forbids offering a second, ` +
-          `differently-folded one beside it. Drop one of the two siblings.`,
+        `${siteLabel(s)}: "${decl.source}" already has an index sibling under ` +
+          `index_id "${decl.indexId}" ("${sameId}"). The index_id is part of the ` +
+          `index key's derivation context (spec §7.2) and names one declaration ` +
+          `(§7.8), so two indexes of one column must not share it. A rebuilt ` +
+          `index is a new declaration under a new index_id, marked building ` +
+          `until it serves.`,
       );
       continue;
     }
-    seenSources.set(decl.source, decl.field);
+    ids.set(decl.indexId, decl.field);
+    // Spec §7.5, the G19 one-equality rule: a column has exactly one equality,
+    // under its own normalizer. That is the SERVING index's. A building index
+    // (spec §7.8, #330) is derived on every write and serves no lookup, so it
+    // offers no second equality; a second serving one would.
+    if (decl.building !== true) {
+      const prior = serving.get(decl.source);
+      if (prior !== undefined) {
+        problems.push(
+          `${siteLabel(s)}: "${decl.source}" already has a serving index sibling ` +
+            `("${prior}"). Spec §7.5 gives a column exactly one equality, and ` +
+            `only one index may serve its lookups. An index beside it that is ` +
+            `being rebuilt is declared \`building: true\`: it is derived on ` +
+            `every write and never queried until the reindex job has filled it ` +
+            `(spec §7.8, tools/backfill/PROCEDURE.md §13). Mark one of the two ` +
+            `building, or drop it.`,
+        );
+        continue;
+      }
+      serving.set(decl.source, decl.field);
+    }
     indexes.push(decl);
   }
 
@@ -269,6 +295,24 @@ function encryptedField(ann: Annotation, f: FieldInput, site: Site): EncryptedFi
   };
 }
 
+/** Every `key: value` an index annotation takes (`docs/13` §1, README *Blind indexes*). */
+const INDEX_KEYS: ReadonlySet<string> = new Set([
+  "index",
+  "index_id",
+  "suite_id",
+  "idf",
+  "normalize",
+  "truncate_bits",
+  "projected_population",
+  "skewed",
+  "on_unindexable",
+  "argon2_time_cost",
+  "argon2_memory_kib",
+  "building",
+]);
+/** Every bare flag an index annotation takes. */
+const INDEX_FLAGS: ReadonlySet<string> = new Set(["building"]);
+
 function indexField(ann: Annotation, f: FieldInput, site: Site): IndexFieldDecl {
   // Spec §7.11: an index column is raw bytes of exactly ceil(b/8), or lowercase
   // hex. Base64 is not among the alternatives, because index bytes are
@@ -301,6 +345,26 @@ function indexField(ann: Annotation, f: FieldInput, site: Site): IndexFieldDecl 
         `collisions, so a UNIQUE constraint here starts rejecting legitimate ` +
         `distinct values as the table fills -- a delayed data-loss bug, and ` +
         `spec §7.10 forbids it outright. Use a plain @@index.`,
+    );
+  }
+
+  // The set of keys an index annotation takes is closed, and one it does not
+  // know is refused rather than ignored. Ignoring it is what made a misspelled
+  // `building` (`bulding`, `Building`) declare an index that SERVES lookups
+  // before it is filled, missing every row the reindex has not reached with
+  // nothing raised (spec §7.8, §10.2; #336 review).
+  const unknownValues = [...ann.values.keys()].filter((k) => !INDEX_KEYS.has(k));
+  const unknownFlags = [...ann.flags].filter((k) => !INDEX_FLAGS.has(k));
+  if (unknownValues.length > 0 || unknownFlags.length > 0) {
+    const named = [...unknownValues.map((k) => `${k}:`), ...unknownFlags].join(", ");
+    throw new FieldsealConfigurationError(
+      `${siteLabel(site)}: the index annotation has ${
+        unknownValues.length + unknownFlags.length > 1 ? "keys" : "a key"
+      } it does not know: ${named}. An index takes ` +
+        `${[...INDEX_KEYS].join(", ")}, and the bare flag building. A key it ` +
+        `ignored would leave the index declared some other way than you wrote, ` +
+        `and a misspelled building would make it serve lookups before it is ` +
+        `filled (spec §7.8).`,
     );
   }
 
@@ -337,6 +401,24 @@ function indexField(ann: Annotation, f: FieldInput, site: Site): IndexFieldDecl 
     );
   }
 
+  // `building: true`, or the bare flag `building`: both read the same, because
+  // a flag the index annotation ignored would leave the index SERVING lookups
+  // before it is filled -- the silent miss spec §7.8 exists to prevent.
+  const buildingValue = ann.values.get("building");
+  if (buildingValue !== undefined && buildingValue !== "true" && buildingValue !== "false") {
+    throw new FieldsealConfigurationError(
+      `${siteLabel(site)}: building must be true or false, not ` +
+        `${JSON.stringify(buildingValue)}.`,
+    );
+  }
+  if (buildingValue !== undefined && ann.flags.has("building")) {
+    throw new FieldsealConfigurationError(
+      `${siteLabel(site)}: building is given both as a flag and as ` +
+        `building: ${String(buildingValue)}. Give it once.`,
+    );
+  }
+  const building = ann.flags.has("building") || buildingValue === "true";
+
   const decl: IndexFieldDecl = {
     field: f.name,
     source: requiredString(ann, "index", site),
@@ -352,6 +434,7 @@ function indexField(ann: Annotation, f: FieldInput, site: Site): IndexFieldDecl 
     ...(argon2Time !== undefined && argon2Mem !== undefined
       ? { argon2: { timeCost: argon2Time, memoryKib: argon2Mem } }
       : {}),
+    ...(building ? { building: true as const } : {}),
   };
   return decl;
 }

@@ -207,11 +207,11 @@ COL_TWO_EMAIL = "018f3c2e-0000-7000-8000-000000000041"
 
 
 class TwoIndexColumns(models.Model):
-    """Two index columns over one source (#242 review).
+    """Two index columns over one source (#242 review), each storing its own
+    declaration since #327: the serving index and a building one.
 
-    No system check forbids it, and `pre_save` derives each column on its
-    own, so every path that writes the index outside `pre_save` has to write
-    both as well.
+    `pre_save` derives each column under its own declaration, so every path
+    that writes the index outside `pre_save` has to write both as well.
     """
 
     email = Encrypted(
@@ -225,9 +225,17 @@ class TwoIndexColumns(models.Model):
             truncate_bits=15,
             projected_population=100_000,
         ),
+        building=[BlindIndex(
+            suite_id=0xFF01,
+            index_id="exact2",
+            idf="hmac-sha512",
+            normalize="nfc-casefold-v1",
+            truncate_bits=14,
+            projected_population=100_000,
+        )],
     )
-    email_bidx = Encrypted.index_column("email")
-    email_bidx2 = Encrypted.index_column("email")
+    email_bidx = Encrypted.index_column("email", index_id="exact")
+    email_bidx2 = Encrypted.index_column("email", index_id="exact2")
 
     fieldseal = FieldsealMeta(table_uuid=TABLE_TWO_INDEXES)
 
@@ -504,3 +512,141 @@ class TenantMixed(models.Model):
     b_bidx = Encrypted.index_column("b")
 
     fieldseal = FieldsealMeta(table_uuid=TABLE_TENANT_MIXED)
+
+
+# -- building indexes (#327; spec §7.8's rebuild, PROCEDURE §13) --------------
+
+TABLE_BUILDING_FIRST = "018f3c2e-0000-7000-8000-000000327001"
+COL_BUILDING_FIRST_EMAIL = "018f3c2e-0000-7000-8000-000000327002"
+TABLE_BUILDING_ONLY = "018f3c2e-0000-7000-8000-000000327003"
+COL_BUILDING_ONLY_HANDLE = "018f3c2e-0000-7000-8000-000000327004"
+
+
+def _hmac_index(index_id: str, truncate_bits: int) -> BlindIndex:
+    return BlindIndex(
+        suite_id=0xFF01,
+        index_id=index_id,
+        idf="hmac-sha512",
+        normalize="nfc-casefold-v1",
+        truncate_bits=truncate_bits,
+        projected_population=100_000,
+    )
+
+
+class BuildingFirst(models.Model):
+    """A serving index and a building one, with the building index's column
+    declared first: a lookup must still compile onto the serving column
+    (spec §7.5, one equality per column). The serving column states no
+    `index_id`, the form every model written before #327 has."""
+
+    email = Encrypted(
+        models.EmailField(),
+        column_uuid=COL_BUILDING_FIRST_EMAIL,
+        null=True,
+        index=_hmac_index("exact", 15),
+        building=[_hmac_index("exact2", 14)],
+    )
+    email_next = Encrypted.index_column("email", index_id="exact2")
+    email_bidx = Encrypted.index_column("email")
+
+    fieldseal = FieldsealMeta(table_uuid=TABLE_BUILDING_FIRST)
+
+
+class BuildingOnly(models.Model):
+    """A first index on a column that already holds envelopes: building only,
+    so it is written and never queried until the switch."""
+
+    handle = Encrypted(
+        models.CharField(max_length=100),
+        column_uuid=COL_BUILDING_ONLY_HANDLE,
+        null=True,
+        building=[_hmac_index("exact2", 14)],
+    )
+    handle_next = Encrypted.index_column("handle", index_id="exact2")
+
+    fieldseal = FieldsealMeta(table_uuid=TABLE_BUILDING_ONLY)
+
+
+# -- the `reindex` job (#328; PROCEDURE §13) ---------------------------------
+
+TABLE_REINDEX_DOC = "018f3c2e-0000-7000-8000-000000328001"
+COL_REINDEX_EMAIL = "018f3c2e-0000-7000-8000-000000328002"
+COL_REINDEX_HANDLE = "018f3c2e-0000-7000-8000-000000328003"
+TABLE_REINDEX_TENANT = "018f3c2e-0000-7000-8000-000000328004"
+COL_REINDEX_TENANT_SECRET = "018f3c2e-0000-7000-8000-000000328005"
+TABLE_REINDEX_REFUSE = "018f3c2e-0000-7000-8000-000000328006"
+COL_REINDEX_REFUSE_NAME = "018f3c2e-0000-7000-8000-000000328007"
+
+
+def _reindexed(column_uuid: str) -> "Encrypted":
+    """A column with its serving index A (`exact`) and a building one B
+    (`exact2`), the shape a `reindex` run fills (PROCEDURE §13)."""
+    return Encrypted(
+        models.CharField(max_length=100),
+        column_uuid=column_uuid,
+        null=True,
+        index=_hmac_index("exact", 15),
+        building=[_hmac_index("exact2", 14)],
+    )
+
+
+class ReindexDoc(models.Model):
+    """Two columns, each with A serving and B building. Every index column
+    states its `index_id`, so a test can make the switch by moving the
+    declarations alone (`docs/12` §7): `email_next` keeps storing B when B
+    starts to serve."""
+
+    email = _reindexed(COL_REINDEX_EMAIL)
+    email_bidx = Encrypted.index_column("email", index_id="exact")
+    email_next = Encrypted.index_column("email", index_id="exact2")
+    handle = _reindexed(COL_REINDEX_HANDLE)
+    handle_bidx = Encrypted.index_column("handle", index_id="exact")
+    handle_next = Encrypted.index_column("handle", index_id="exact2")
+
+    fieldseal = FieldsealMeta(table_uuid=TABLE_REINDEX_DOC)
+
+
+class ReindexTenant(models.Model):
+    """`ReindexDoc`'s shape over a tenant-bound column, the tenant in a plain
+    nullable integer column of the row (PROCEDURE §5.5), and a second one
+    for a run that names another tenant column (BF-43)."""
+
+    tenant = models.IntegerField(null=True)
+    region = models.IntegerField(null=True)
+    secret = _reindexed(COL_REINDEX_TENANT_SECRET)
+    secret_bidx = Encrypted.index_column("secret", index_id="exact")
+    secret_next = Encrypted.index_column("secret", index_id="exact2")
+
+    fieldseal = FieldsealMeta(table_uuid=TABLE_REINDEX_TENANT,
+                              tenant_bound=True)
+
+
+class ReindexRefuse(models.Model):
+    """A serving index that buckets an unindexable value, under an approved
+    override, beside a building one that refuses it (BF-41)."""
+
+    name = Encrypted(
+        models.CharField(max_length=100),
+        column_uuid=COL_REINDEX_REFUSE_NAME,
+        null=True,
+        index=BlindIndex(
+            suite_id=0xFF01,
+            index_id="exact",
+            idf="hmac-sha512",
+            normalize="nfc-casefold-v1",
+            truncate_bits=15,
+            projected_population=100_000,
+            on_unindexable="bucket",
+            unindexable_override=Override(
+                reason="the serving index must keep every row findable; the "
+                       "building one is declared with refuse on purpose",
+                approved_by="tests",
+                date="2026-11-29",
+            ),
+        ),
+        building=[_hmac_index("exact2", 14)],
+    )
+    name_bidx = Encrypted.index_column("name", index_id="exact")
+    name_next = Encrypted.index_column("name", index_id="exact2")
+
+    fieldseal = FieldsealMeta(table_uuid=TABLE_REINDEX_REFUSE)

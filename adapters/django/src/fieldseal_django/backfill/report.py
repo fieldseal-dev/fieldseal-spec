@@ -33,8 +33,19 @@ recoverable from this table. Confirm that each column was converted by a route
 its adapter's documentation says keeps the value, then re-run with
 --acknowledge-in-place-conversion to proceed."""
 
+#: PROCEDURE §9 text 7, verbatim.
+REINDEX_END = """\
+This run is not proof that every row has the new index. Switch lookups to it
+only when this run recorded no failure in the column, every writer derived the
+index before this run started, and a new reindex run of it writes no value and
+records no failure. A sample check should find no mismatch first. Until the
+switch the old index serves every lookup; remove it only after the switch."""
+
 NOT_CONVERTED = ("The table is NOT fully converted: this run left values it "
                  "did not encrypt.")
+
+NOT_INDEXED = ("The index is NOT complete: this run recorded failures, and "
+               "a row it failed has no value in the target index.")
 
 
 def start_lines(run: state.Run, resumed: bool, limits: Limits) -> list[str]:
@@ -56,12 +67,10 @@ def final(outcome: Outcome) -> dict[str, Any]:
     run = outcome.run
     run_seconds = max(0.0, (state.parse_time(run.updated_at)
                             - state.parse_time(run.started_at)).total_seconds())
-    return {
+    doc: dict[str, Any] = {
         "run_id": run.run_id,
         "job": run.job,
         "status": run.status,
-        "fully_converted": run.status == "complete"
-        and run.values_failed == 0 and run.values_anomalous == 0,
         "stopped_by_max_failures": outcome.stopped_by_max_failures,
         "batch_seq": run.batch_seq,
         "rows_scanned": run.rows_scanned,
@@ -84,6 +93,16 @@ def final(outcome: Outcome) -> dict[str, Any]:
             "rows_per_second": _rate(run.rows_scanned, run_seconds),
         },
     }
+    if run.job == "reindex":
+        # §9 item 4: for `reindex`, failures alone decide; an anomaly is a
+        # value `encrypt` has not converted, reported as a count only.
+        doc["index_complete"] = (run.status == "complete"
+                                 and run.values_failed == 0)
+    else:
+        doc["fully_converted"] = (run.status == "complete"
+                                  and run.values_failed == 0
+                                  and run.values_anomalous == 0)
+    return doc
 
 
 def _rate(rows: int, seconds: float) -> float | None:
@@ -94,7 +113,11 @@ def final_lines(outcome: Outcome) -> list[str]:
     """§9 item 4, human-readable, then the same report as one JSON line."""
     doc = final(outcome)
     lines = []
-    if doc["values_failed"] or doc["values_anomalous"]:
+    reindex = doc["job"] == "reindex"
+    if reindex:
+        if doc["values_failed"]:
+            lines.append(NOT_INDEXED)
+    elif doc["values_failed"] or doc["values_anomalous"]:
         lines.append(NOT_CONVERTED)
     if outcome.stopped_by_max_failures:
         lines.append(
@@ -124,6 +147,45 @@ def final_lines(outcome: Outcome) -> list[str]:
     if doc["status"] == "complete":
         lines.append(
             "`complete` means the cursor reached the end of the table, not "
-            "that every value was converted.")
+            + ("that every row has the index." if reindex
+               else "that every value was converted."))
+    if reindex:
+        # §9 item 7, at the end of every `reindex` run: the last of the
+        # human-readable report, so that the JSON line stays the last line,
+        # as it is for every job.
+        lines.append(REINDEX_END)
+    lines.append(json.dumps(doc, sort_keys=True))
+    return lines
+
+
+def sample_lines(result: Any) -> list[str]:
+    """§13.5's report: per target, counts only, with the method and N."""
+    lines = [f"sample check: N={result.n}, method: {result.method}",
+             f"rows scanned {result.rows_scanned}"]
+    doc: dict[str, Any] = {"n": result.n, "method": result.method,
+                           "rows_scanned": result.rows_scanned, "targets": []}
+    for t in result.targets:
+        lines.append(
+            f"  {t.column} -> {t.index_id}: sampled {t.sampled} of "
+            f"{t.eligible} eligible; matched {t.matched}, mismatched "
+            f"{t.mismatched}, failed {sum(t.failed.values())}")
+        for code, n in sorted(t.failed.items()):
+            lines.append(f"    failed with {code}: {n}")
+        if not t.eligible:
+            lines.append(
+                f"    no row has a value in {t.index_id} over an envelope, "
+                "so nothing was sampled: this proves nothing about the "
+                "index. Run reindex first.")
+        doc["targets"].append({
+            "column": t.column, "index_id": t.index_id, "eligible": t.eligible,
+            "sampled": t.sampled, "matched": t.matched,
+            "mismatched": t.mismatched, "failed_by_code": t.failed})
+    if any(t.mismatched for t in result.targets):
+        lines.append(
+            "A mismatch is a row whose stored index value is not what the "
+            "adapter derives now. Find the cause before the switch, then "
+            "clear the target index column outside the tool and run reindex "
+            "again, or declare the index again under another index_id "
+            "(PROCEDURE §13.5).")
     lines.append(json.dumps(doc, sort_keys=True))
     return lines

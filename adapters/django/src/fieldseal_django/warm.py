@@ -52,8 +52,10 @@ def warm_contexts(*, tenants: list[str] | None = None,
 def _for_column(field: Any) -> list[FieldContext]:
     base = field.fieldseal_context()
     out = [base]
-    if field.index is not None:
+    for decl in field.indexes:
         # spec §5.2: the index key is a *sibling* of the tenant DEK, not
         # derived from it, so warming the data key does not warm this one.
-        out.append(base.for_index(field.index.index_id))
+        # Every index, building ones included (#327): each write derives
+        # them all.
+        out.append(base.for_index(decl.index_id))
     return out

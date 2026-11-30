@@ -38,7 +38,15 @@ import type { ResolvedMap } from "./fieldmap.ts";
 /** A §7.6 / §7.2 override, keyed to the column it applies to. */
 export interface ScopedOverride extends CardinalityOverride {
   readonly model: string;
+  /** The encrypted source field the index is over, as a `where` names it. */
   readonly field: string;
+  /**
+   * Which of the field's indexes it approves (#330). Optional while the field
+   * has one index; required once it has two -- a serving one and a building
+   * one beside it -- because each is its own declaration, and an approval
+   * given for one was not given for the other.
+   */
+  readonly indexId?: string | undefined;
 }
 
 export interface ClientOptions {
@@ -60,7 +68,7 @@ export function buildIndexRegistry(map: ResolvedMap, opts: ClientOptions): Index
   const out: IndexDeclaration[] = [];
   for (const model of map.source.models) {
     for (const idx of model.indexes) {
-      const key = `${model.model}.${idx.source}`;
+      const key = overrideKey(model.model, idx.source, idx.indexId);
       // The generator guarantees both of these on any model that carries an
       // index; a miss here means the map was edited or a map-shape change
       // regressed, and the failure should say so rather than surface as a
@@ -195,8 +203,8 @@ function indexOverrides(
   if (list === undefined) return out;
   for (const o of list) {
     const model = map.byModel.get(o.model);
-    const idx = model?.indexBySource.get(o.field);
-    if (idx === undefined) {
+    const all = model?.indexesBySource.get(o.field) ?? [];
+    if (all.length === 0) {
       throw new FieldsealConfigurationError(
         `fieldseal: ${option} names ${o.model}.${o.field}, which has no declared ` +
           `blind index. An override that matches no column is refused rather ` +
@@ -204,13 +212,42 @@ function indexOverrides(
           `does not apply, while the column it was meant for stays ungated.`,
       );
     }
-    const key = `${o.model}.${o.field}`;
+    let idx;
+    if (o.indexId === undefined) {
+      if (all.length > 1) {
+        throw new FieldsealConfigurationError(
+          `fieldseal: ${option} names ${o.model}.${o.field} with no indexId, and ` +
+            `that field has ${String(all.length)} blind indexes (` +
+            `${all.map((i) => `"${i.indexId}"${i.building === true ? ", building" : ""}`).join("; ")}). ` +
+            `Each is its own declaration and each override is a human approval ` +
+            `of one of them, so say which with indexId: an approval given for ` +
+            `one index is not carried to an index beside it.`,
+        );
+      }
+      idx = all[0]!;
+    } else {
+      idx = all.find((i) => i.indexId === o.indexId);
+      if (idx === undefined) {
+        throw new FieldsealConfigurationError(
+          `fieldseal: ${option} names ${o.model}.${o.field} index "${o.indexId}", ` +
+            `and that field declares no index with that index_id (it has ` +
+            `${all.map((i) => `"${i.indexId}"`).join(", ")}). An override that ` +
+            `matches no index is refused rather than ignored.`,
+        );
+      }
+    }
+    const key = overrideKey(o.model, o.field, idx.indexId);
     if (out.has(key)) {
       throw new FieldsealConfigurationError(
-        `fieldseal: ${option} lists ${key} more than once.`,
+        `fieldseal: ${option} lists ${o.model}.${o.field} (index "${idx.indexId}") ` +
+          `more than once.`,
       );
     }
     out.set(key, o);
   }
   return out;
+}
+
+function overrideKey(model: string, field: string, indexId: string): string {
+  return JSON.stringify([model, field, indexId]);
 }

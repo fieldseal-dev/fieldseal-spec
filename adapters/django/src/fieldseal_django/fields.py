@@ -81,13 +81,15 @@ def _is_bulk_update_case(value: Any) -> bool:
 
 
 class _IndexedHook:
-    """A method that exists only on an `Encrypted` field with a blind index.
+    """A method that exists only on an `Encrypted` field with a blind index,
+    serving or building (#327).
 
     Django decides whether to call a field hook with `hasattr`, and its
     PostgreSQL INSERT compiler gives up the UNNEST bulk insert for any field
     that has `get_placeholder_sql`. Raising `AttributeError` on a column
     without an index keeps that path for every model that has nothing for
-    the hook to check.
+    the hook to check. A building index is written on every write like the
+    serving one, so it can go stale the same way and the hook stays.
     """
 
     def __init__(self, func: Any) -> None:
@@ -99,7 +101,7 @@ class _IndexedHook:
     def __get__(self, obj: Any, objtype: Any = None) -> Any:
         if obj is None:
             return self
-        if obj.index is None:
+        if obj.index is None and not obj.building:
             raise AttributeError(self.name)
         return self.func.__get__(obj, objtype)
 
@@ -123,9 +125,11 @@ class Encrypted(models.Field):
     #: attributes still count. Without this, two identical declarations
     #: compared unequal, because the inner field is a `Field` instance and
     #: `Field.__eq__` compares creation order, and SQLite rebuilt the table
-    #: for every `AlterField` on an encrypted column (#283).
+    #: for every `AlterField` on an encrypted column (#283). `building`
+    #: (#327) is there for the same reason as `index`: adding a building
+    #: index, or the switch that moves one into `index=`, changes no column.
     non_db_attrs = (*models.Field.non_db_attrs, "inner", "column_uuid",
-                    "index", "tenant_bound", "unindexable_noun")
+                    "index", "building", "tenant_bound", "unindexable_noun")
 
     def __init__(
         self,
@@ -133,6 +137,7 @@ class Encrypted(models.Field):
         *,
         column_uuid: str | bytes,
         index: BlindIndex | None = None,
+        building: list[BlindIndex] | tuple[BlindIndex, ...] | None = None,
         tenant_bound: bool | None = None,
         storage: str = "binary",
         unindexable_noun: str = "value",
@@ -159,7 +164,22 @@ class Encrypted(models.Field):
         self.inner = inner
         self.column_uuid = parse_uuid(column_uuid, "column_uuid")
         self.column_uuid_raw = column_uuid
+        #: The serving index (spec §7.5): the one equality lookups use.
         self.index = index
+        #: Building indexes (spec §7.8's rebuild, #315, #327): derived and
+        #: written on every write of this column, never queried. A tuple,
+        #: so a declaration cannot be changed in place after the fact.
+        if isinstance(building, BlindIndex):
+            raise FieldsealConfigurationError(
+                "Encrypted(building=...) takes a list of BlindIndex "
+                "declarations; got a single BlindIndex. Write "
+                "building=[BlindIndex(...)].")
+        self.building: tuple[BlindIndex, ...] = tuple(building or ())
+        for decl in (index, *self.building):
+            if decl is not None and not isinstance(decl, BlindIndex):
+                raise FieldsealConfigurationError(
+                    "Encrypted(index=..., building=[...]) takes BlindIndex "
+                    f"declarations; got {type(decl).__name__}")
         self.tenant_bound = tenant_bound
         self.storage = storage
         #: What this column holds, for the `docs/12` §10.2 refusal message.
@@ -197,6 +217,8 @@ class Encrypted(models.Field):
         kwargs["column_uuid"] = self.column_uuid_raw
         if self.index is not None:
             kwargs["index"] = self.index
+        if self.building:
+            kwargs["building"] = list(self.building)
         if self.tenant_bound is not None:
             kwargs["tenant_bound"] = self.tenant_bound
         if self.storage != "binary":
@@ -217,6 +239,31 @@ class Encrypted(models.Field):
 
     def get_internal_type(self) -> str:
         return "TextField" if self.storage == "base64" else "BinaryField"
+
+    # -- the blind indexes (#327) -----------------------------------------
+
+    @property
+    def indexes(self) -> tuple[BlindIndex, ...]:
+        """Every blind index declared on this column, the serving one first,
+        then the building ones in declaration order."""
+        serving = () if self.index is None else (self.index,)
+        return (*serving, *self.building)
+
+    def index_declaration(self, index_id: str | None) -> BlindIndex | None:
+        """The declaration an `EncryptedIndex` with this `index_id` stores.
+
+        `None` is the serving index, which is what an `EncryptedIndex` that
+        states no `index_id` stores: every model written before building
+        indexes existed means that. A stated id is looked up across
+        `index=` and `building=`, so a sibling that names its index keeps
+        storing it when the switch moves it between the two.
+        """
+        if index_id is None:
+            return self.index
+        for decl in self.indexes:
+            if decl.index_id == index_id:
+                return decl
+        return None
 
     def db_type(self, connection: Any) -> str | None:
         if self.storage == "base64":
@@ -242,20 +289,24 @@ class Encrypted(models.Field):
         is documented in the package README rather than pretended away.
         """
         super().validate(value, model_instance)
-        if self.index is None or value is None:
+        if value is None:
             return
         from fieldseal import normalize
         from fieldseal.errors import InvalidArgument
 
-        if self.index.on_unindexable == "bucket":
-            return
-        try:
-            normalize(self.index.normalize, self.index_operand(value))
-        except InvalidArgument as e:
-            raise ValidationError(
-                unindexable.validation_error(
-                    self.index.normalize, value, self.unindexable_noun)
-            ) from e
+        # Every index, building ones included: `pre_save` derives each of
+        # them, so a value one of them refuses fails the write either way,
+        # and here it fails as a form error.
+        for decl in self.indexes:
+            if decl.on_unindexable == "bucket":
+                continue
+            try:
+                normalize(decl.normalize, self.index_operand(value))
+            except InvalidArgument as e:
+                raise ValidationError(
+                    unindexable.validation_error(
+                        decl.normalize, value, self.unindexable_noun)
+                ) from e
 
     def index_operand(self, value: Any) -> Any:
         """What to hand `blind_index` for this column.
@@ -779,22 +830,41 @@ class Encrypted(models.Field):
 
     @property
     def fieldseal_index_field(self) -> EncryptedIndex:
-        """The sibling column this field's equality lookups compile against.
+        """The sibling column this field's equality lookups compile against:
+        the one that stores the serving index, `index=` (spec §7.5: one
+        equality per column). A building index's column is never returned,
+        whatever order the siblings are declared in (#327).
 
         System check E001 already guarantees it exists whenever a BlindIndex
         is declared, so a failure here is a configuration the checks would
         have refused at startup.
         """
-        for f in self.model._meta.fields:
-            if isinstance(f, EncryptedIndex) and f.source == self.name:
-                return f
+        serving = None if self.index is None else self.index.index_id
+        if serving is not None:
+            for f in self.model._meta.fields:
+                if (isinstance(f, EncryptedIndex) and f.source == self.name
+                        and resolved_index_id(f, self) == serving):
+                    return f
         raise FieldsealConfigurationError(
             f"{self.model.__name__}.{self.name} declares a BlindIndex but no "
-            f"sibling index column (system check fieldseal.E001)"
+            f"sibling index column stores it (system check fieldseal.E001)"
         )
 
     def get_lookup(self, lookup_name: str) -> Any:
         if lookup_name in ("exact", "in"):
+            if self.index is None and self.building:
+                raise FieldsealNotSupported(
+                    f"`{self.model.__name__}.{self.name}__{lookup_name}` is "
+                    "not available yet: this column declares only building "
+                    "indexes (building=[...]), which are written on every "
+                    "write but never queried until the switch moves one "
+                    "into index= (spec §7.8; tools/backfill/PROCEDURE.md "
+                    "§13). Until then there is no index to match against, "
+                    "and a direct comparison of the randomized ciphertext "
+                    "would return an empty queryset rather than an error, "
+                    "which spec §10.2 forbids. Filter in Python after "
+                    "fetching, or finish the reindex and switch."
+                )
             if self.index is None:
                 raise FieldsealNotSupported(
                     f"`{self.model.__name__}.{self.name}__{lookup_name}` is "
@@ -834,19 +904,34 @@ class EncryptedIndex(models.BinaryField):
     #: As `Encrypted.non_db_attrs` (#283): `source` names the encrypted field
     #: this column indexes, and the column is `bytea` whatever it names, so
     #: renaming that field must not make SQLite rebuild the table for it.
-    non_db_attrs = (*models.BinaryField.non_db_attrs, "source")
+    #: `index_id` (#327) names which of its indexes, and is no more the
+    #: column's than `source` is.
+    non_db_attrs = (*models.BinaryField.non_db_attrs, "source", "index_id")
 
-    def __init__(self, source: str, **kwargs: Any) -> None:
+    def __init__(self, source: str, *, index_id: str | None = None,
+                 **kwargs: Any) -> None:
         self.source = source
+        #: Which of the source's index declarations this column stores, by
+        #: its `index_id`, serving or building (#327). `None` is the
+        #: serving index, `index=`, which keeps every model written before
+        #: building indexes valid. Name it explicitly on a column whose
+        #: source has building indexes: the switch moves the serving index,
+        #: and an unstated id would follow it to a column that holds the
+        #: other index's values (the migrate walk refuses that, #303).
+        self.index_id = index_id
         kwargs.setdefault("editable", False)
         kwargs.setdefault("null", True)
         super().__init__(**kwargs)
 
     def deconstruct(self) -> tuple[str, str, list[Any], dict[str, Any]]:
         """`source` as a keyword, so `non_db_attrs` can drop it; a migration
-        written with it first still loads, as `Encrypted`'s inner field."""
+        written with it first still loads, as `Encrypted`'s inner field.
+        `index_id` only when stated, so a migration written before it
+        existed and one written after for the same model are the same."""
         name, path, args, kwargs = super().deconstruct()
         kwargs["source"] = self.source
+        if self.index_id is not None:
+            kwargs["index_id"] = self.index_id
         return name, path, args, kwargs
 
     @property
@@ -894,12 +979,21 @@ class EncryptedIndex(models.BinaryField):
         """
         source = self.source_field
         if value is None:
+            # Spec §10.2: each index is NULL exactly when its source is,
+            # building ones included.
             return None
-        decl = source.index
+        # Under the declaration this column names, never always the serving
+        # one: two siblings of one source derive under their own (#327).
+        decl = source.index_declaration(self.index_id)
         if decl is None:
+            named = ("declares no serving BlindIndex (index=)"
+                     if self.index_id is None else
+                     f"declares no BlindIndex with index_id "
+                     f"{self.index_id!r} in index= or building=")
             raise FieldsealConfigurationError(
                 f"{self.model.__name__}.{self.name} indexes "
-                f"{self.source!r}, which declares no BlindIndex"
+                f"{self.source!r}, which {named} (system check "
+                "fieldseal.E001)"
             )
         ctx = source.fieldseal_context().for_index(decl.index_id)
         try:
@@ -1143,12 +1237,26 @@ class EncryptedIn(_IndexedLookup):
 _INDEXED_LOOKUPS = {"exact": EncryptedExact, "in": EncryptedIn}
 
 
+def resolved_index_id(sibling: Any, source: Any) -> str | None:
+    """The `index_id` an `EncryptedIndex` stores: its own when stated, else
+    the serving index's of `source` (or `None` when there is none).
+
+    Takes the two fields rather than reading `sibling.source_field`, so the
+    migrate walk (#303) can resolve the fields of a migration state too.
+    """
+    if sibling.index_id is not None:
+        return str(sibling.index_id)
+    serving = getattr(source, "index", None)
+    return None if serving is None else str(serving.index_id)
+
+
 @functools.cache
 def index_siblings(model: Any) -> dict[str, tuple[EncryptedIndex, ...]]:
     """Each indexed encrypted column's name, mapped to its index columns.
 
-    A tuple, because nothing stops a model declaring two index columns over
-    one source, and each is a column that goes stale on its own. Cached per
+    A tuple, because a source has one index column per declared index, the
+    serving one and each building one (#327), and each is a column that goes
+    stale on its own. Cached per
     model class: the fields are fixed once the class is prepared, and the
     `pre_save` receiver asks on every `save(update_fields=...)` of every
     model in the project.

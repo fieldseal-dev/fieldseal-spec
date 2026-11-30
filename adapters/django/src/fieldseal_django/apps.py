@@ -118,76 +118,99 @@ def index_declarations(
     """`build_index_registry`, with the model and field each declaration came
     from. The system checks use the pairing to name the model field when the
     core refuses a declaration; the core's own message names the index id.
-    """
-    from .declarations import Override
 
+    Every index on a field is registered, the serving one (`index=`) and
+    each building one (`building=[...]`, #327): a building index is derived
+    on every write, so the core must hold its declaration as it holds the
+    serving one's, and a `FIELDSEAL["CLIENT"]` must declare it too (E006).
+    Two indexes of one field under one `index_id` are refused here, naming
+    the field: spec §7.2 puts the `index_id` in the key-derivation context,
+    so they would share a key, and the core refuses the duplicate registry
+    key anyway, with a message that cannot say where it came from.
+    """
     decls: list[tuple[Any, Any, IndexDeclaration]] = []
     for model, field in iter_encrypted_fields(registry):
-        idx = field.index
-        if idx is None:
-            continue
-        if idx.projected_population is None:
-            raise FieldsealConfigurationError(
-                f"{model.__name__}.{field.name} declares a BlindIndex with no "
-                "projected_population. Spec §7.4 sizes the truncation band "
-                "from the number of DISTINCT values the column will hold, so "
-                "there is no defensible default (system check fieldseal.E003)."
-            )
-
-        if idx.suite_id is None:
-            # `None` is "not stated" (the dataclass default, kept so that old
-            # migration files import). The core refuses it too, but its
-            # message cannot name the model field.
-            raise FieldsealConfigurationError(
-                f"{model.__name__}.{field.name} declares a BlindIndex with no "
-                "suite_id. State the suite explicitly, e.g. "
-                "BlindIndex(suite_id=0xFF01, ...): spec §7.2 derives the "
-                "index under the suite its declaration names, which is fixed "
-                "for the life of the index (§7.8) and is never taken from "
-                "FIELDSEAL['WRITE_SUITE'] (system check fieldseal.E003)."
-            )
-
-        def _override(o: Override | None) -> CardinalityOverride | None:
-            if o is None:
-                return None
-            return CardinalityOverride(
-                reason=o.reason, approved_by=o.approved_by, date=o.date)
-
-        argon2 = None
-        if idx.time_cost is not None or idx.memory_kib is not None:
-            if idx.time_cost is None or idx.memory_kib is None:
+        seen: set[str] = set()
+        for idx in field.indexes:
+            if idx.index_id in seen:
                 raise FieldsealConfigurationError(
-                    f"{model.__name__}.{field.name}: time_cost and memory_kib "
-                    "must be given together when raising the §7.3 Argon2id "
-                    "cost above the minimum"
+                    f"{model.__name__}.{field.name} declares index_id "
+                    f"{idx.index_id!r} more than once across index= and "
+                    "building=. Every index on a column needs its own "
+                    "index_id: spec §7.2 derives each index's key under a "
+                    "context that holds it, so two indexes sharing one would "
+                    "share a key (system check fieldseal.E003)."
                 )
-            argon2 = Argon2Params(
-                time_cost=idx.time_cost, memory_kib=idx.memory_kib)
-
-        meta = getattr(model, "fieldseal", None)
-        if meta is None:
-            raise FieldsealConfigurationError(
-                f"{model.__name__} carries an Encrypted field but no "
-                "`fieldseal = FieldsealMeta(table_uuid=...)` "
-                "(system check fieldseal.E004)"
-            )
-        decl = IndexDeclaration(
-            table_uuid=meta.table_uuid_bytes,
-            column_uuid=field.column_uuid,
-            suite_id=idx.suite_id,
-            index_id=idx.index_id,
-            idf=idx.idf,
-            normalize=idx.normalize,
-            truncate_bits=idx.truncate_bits,
-            projected_population=idx.projected_population,
-            argon2=argon2,
-            cardinality_override=_override(idx.cardinality_override),
-            skewed=idx.skewed,
-            on_unindexable=idx.on_unindexable,
-            unindexable_override=_override(idx.unindexable_override),
-        )
-        decls.append((model, field, decl))
+            seen.add(idx.index_id)
+            decls.append((model, field, _index_declaration(model, field, idx)))
     return decls
+
+
+def _index_declaration(model: Any, field: Any, idx: Any) -> IndexDeclaration:
+    """The core's `IndexDeclaration` for one `BlindIndex` of `field`."""
+    from .declarations import Override
+
+    if idx.projected_population is None:
+        raise FieldsealConfigurationError(
+            f"{model.__name__}.{field.name} declares a BlindIndex with no "
+            "projected_population. Spec §7.4 sizes the truncation band "
+            "from the number of DISTINCT values the column will hold, so "
+            "there is no defensible default (system check fieldseal.E003)."
+        )
+
+    if idx.suite_id is None:
+        # `None` is "not stated" (the dataclass default, kept so that old
+        # migration files import). The core refuses it too, but its
+        # message cannot name the model field.
+        raise FieldsealConfigurationError(
+            f"{model.__name__}.{field.name} declares a BlindIndex with no "
+            "suite_id. State the suite explicitly, e.g. "
+            "BlindIndex(suite_id=0xFF01, ...): spec §7.2 derives the "
+            "index under the suite its declaration names, which is fixed "
+            "for the life of the index (§7.8) and is never taken from "
+            "FIELDSEAL['WRITE_SUITE'] (system check fieldseal.E003)."
+        )
+
+    def _override(o: Override | None) -> CardinalityOverride | None:
+        if o is None:
+            return None
+        return CardinalityOverride(
+            reason=o.reason, approved_by=o.approved_by, date=o.date)
+
+    argon2 = None
+    if idx.time_cost is not None or idx.memory_kib is not None:
+        if idx.time_cost is None or idx.memory_kib is None:
+            raise FieldsealConfigurationError(
+                f"{model.__name__}.{field.name}: time_cost and memory_kib "
+                "must be given together when raising the §7.3 Argon2id "
+                "cost above the minimum"
+            )
+        argon2 = Argon2Params(
+            time_cost=idx.time_cost, memory_kib=idx.memory_kib)
+
+    meta = getattr(model, "fieldseal", None)
+    if meta is None:
+        raise FieldsealConfigurationError(
+            f"{model.__name__} carries an Encrypted field but no "
+            "`fieldseal = FieldsealMeta(table_uuid=...)` "
+            "(system check fieldseal.E004)"
+        )
+    decl = IndexDeclaration(
+        table_uuid=meta.table_uuid_bytes,
+        column_uuid=field.column_uuid,
+        suite_id=idx.suite_id,
+        index_id=idx.index_id,
+        idf=idx.idf,
+        normalize=idx.normalize,
+        truncate_bits=idx.truncate_bits,
+        projected_population=idx.projected_population,
+        argon2=argon2,
+        cardinality_override=_override(idx.cardinality_override),
+        skewed=idx.skewed,
+        on_unindexable=idx.on_unindexable,
+        unindexable_override=_override(idx.unindexable_override),
+    )
+    return decl
 
 
 def build_client(registry: Any = None) -> Fieldseal:
@@ -286,7 +309,9 @@ def _install_manager(sender: Any, **kwargs: Any) -> None:
     from .fields import Encrypted
     from .query import FieldsealManager
 
-    if not any(isinstance(f, Encrypted) and f.index is not None
+    # A building index counts (#327): the manager's `update()` and
+    # `bulk_update()` derive it, and a plain manager's are refused.
+    if not any(isinstance(f, Encrypted) and f.indexes
                for f in sender._meta.fields):
         return
     managers = sender._meta.local_managers

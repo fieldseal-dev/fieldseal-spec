@@ -246,20 +246,44 @@ def load_run(connection: Any, run_id: str) -> Run | None:
 
 
 def converting_runs(connection: Any, table_uuid: str) -> list[Run]:
-    """Every `encrypt` run on the table that wrote a value, in any status.
+    """Every `encrypt` or `reindex` run on the table that wrote a value, in
+    any status, oldest first.
 
-    PROCEDURE §4, *On a new `encrypt` run*: these are the runs whose index
-    declarations a new run must match. A run that wrote nothing converted
-    nothing, and does not count.
+    PROCEDURE §4, *On a new `encrypt` or `reindex` run*: these are the runs
+    whose index declarations and tenant columns a new run must match. A run
+    that wrote nothing converted nothing, and does not count.
     """
     with connection.cursor() as cur:
         cur.execute(
             f"SELECT {', '.join(_RUN_COLUMNS)} FROM {RUNS} "
-            "WHERE table_uuid = %s AND job = 'encrypt' "
+            "WHERE table_uuid = %s AND job IN ('encrypt', 'reindex') "
             "AND values_written > 0 ORDER BY started_at, run_id",
             [table_uuid])
         rows = cur.fetchall()
     return [Run(*row) for row in rows]
+
+
+def completed_reindex_runs(connection: Any, table_uuid: str) -> list[Run]:
+    """Every `complete` `reindex` run on the table, whatever it wrote.
+
+    PROCEDURE §4: an index added since an earlier run that serves lookups is
+    refused unless one of these filled it. A run that found every value
+    `current` wrote nothing and still counts.
+    """
+    with connection.cursor() as cur:
+        cur.execute(
+            f"SELECT {', '.join(_RUN_COLUMNS)} FROM {RUNS} "
+            "WHERE table_uuid = %s AND job = 'reindex' "
+            "AND status = 'complete' ORDER BY started_at, run_id",
+            [table_uuid])
+        rows = cur.fetchall()
+    return [Run(*row) for row in rows]
+
+
+def ended_at(run: Run) -> str:
+    """When a terminal run ended: `completed_at`, or for an abandoned run
+    the `updated_at` the abandon set."""
+    return run.completed_at or run.updated_at
 
 
 def claim(connection: Any, run_id: str, batch_seq: int) -> bool:

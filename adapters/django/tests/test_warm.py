@@ -32,8 +32,11 @@ class TestContexts:
         # Person.legal_name, Visit.reason, TwoIndexColumns.email, and the
         # backfill fixtures: LegacyInPlace.secret and .memo,
         # LegacyTwoColumn.email and .age, LegacyUuidKey.name, SuiteTwoDoc.handle,
-        # and TenantMixed.a (#291; its tenant-bound `b` is not warmed).
-        assert len(columns) == 14
+        # and TenantMixed.a (#291; its tenant-bound `b` is not warmed), and
+        # BuildingFirst.email and BuildingOnly.handle (#327), and
+        # ReindexDoc.email and .handle and ReindexRefuse.name (#328; the
+        # tenant-bound ReindexTenant.secret is not warmed).
+        assert len(columns) == 19
 
     def test_an_indexed_column_warms_its_index_key_too(self):
         """spec §5.2: the index key is a **sibling** of the tenant DEK, not
