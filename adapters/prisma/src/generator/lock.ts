@@ -568,9 +568,16 @@ export function renderRefusals(refusals: readonly Refusal[], lockfile: string): 
     routes.push(
       "A declaration changed under the same index_id is never the route: the index_id " +
         "names one declaration (spec §7.8) and is part of the index key's derivation " +
-        "context (§7.2). The route is a new index sibling beside the old one, under a " +
-        "new index_id and declared `building`, which every write derives while the old " +
-        "one keeps serving lookups (tools/backfill/PROCEDURE.md §13; docs/13 §1.1, " +
+        "context (§7.2). " +
+        (hasSibling
+          ? "The route is a new index sibling beside the old one, under a new index_id " +
+            "and declared `building`, which every write derives while the old one keeps " +
+            "serving lookups "
+          : // A repoint target may have no index of its own to serve meanwhile
+            // (#344 review): equality on a building-only column is refused.
+            "The route is a new index, under a new index_id and declared `building`, " +
+            "which every write derives ") +
+        "(tools/backfill/PROCEDURE.md §13; docs/13 §1.1, " +
         "https://github.com/fieldseal-dev/fieldseal-spec/issues/330). This package has " +
         "no backfill frontend to fill it for the rows written before " +
         "(tools/backfill/README.md): fill it with another frontend's reindex run over " +
@@ -605,9 +612,15 @@ export function renderRefusals(refusals: readonly Refusal[], lockfile: string): 
   }
   if (hasMovedSource) {
     routes.push(
-      "That includes an index moved to a source the lock did not record under that " +
-        "identity: a source renamed physically in the same edit as its identity change " +
-        "reads that way, and nothing in the lock tells it from a new column (docs/13 §1).",
+      "An index moved to a source the lock did not record under that identity reads " +
+        "the same way, since the lock is keyed by physical name and cannot tell a column " +
+        "renamed or added in this edit from one whose identity changed (docs/13 §1): a " +
+        "source renamed in the same edit as its identity change, or an index repointed " +
+        "at a column renamed or added in this edit. If that column's identity did not " +
+        "change, its values are not stale and nothing needs re-encrypting: the route is " +
+        "a new index over it, under a new index_id and declared `building`, filled by a " +
+        "reindex run and switched once tools/backfill/PROCEDURE.md §13.4 holds, and the " +
+        "old index stays the old source's own; delete the entry once that is done.",
     );
   }
   return (

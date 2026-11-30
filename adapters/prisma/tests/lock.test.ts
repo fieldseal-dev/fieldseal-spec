@@ -477,6 +477,12 @@ describe("renderRefusals: the route (#329)", () => {
     const msg = renderRefusals(compareLocks(old, repointed, next.origins), "fieldseal.lock.json");
     expect(msg).toContain("§13.4 hold, switch: drop `building` from the new index.");
     expect(msg).not.toContain("delete the old one or mark it `building`");
+    // Nothing need serve the new source's lookups meanwhile (#344 review).
+    expect(msg).toContain(
+      "The route is a new index, under a new index_id and declared `building`, which " +
+        "every write derives (tools/backfill/PROCEDURE.md §13;",
+    );
+    expect(msg).not.toContain("sibling beside the old one");
     expect(msg).toContain(
       "For an index repointed at another source, the new index is declared over that " +
         "source, and the old index is not its sibling: it belongs to the old source, which " +
@@ -515,13 +521,52 @@ describe("renderRefusals: the route (#329)", () => {
     expect(r[0]!.repoint).toBeUndefined();
     const msg = renderRefusals(r, "fieldseal.lock.json");
     expect(msg).not.toContain("never the route");
-    expect(msg).not.toContain("§13.4");
+    // The sibling route's switch step is not named; the moved-source sentence
+    // names §13.4 only for a source whose identity did not change.
+    expect(msg).not.toContain("§13.4 hold, switch");
     expect(msg).not.toContain("repointed at another source");
     expect(msg).toContain("the reindex route does not repair them");
     expect(msg).toContain(
-      "That includes an index moved to a source the lock did not record under that " +
-        "identity: a source renamed physically in the same edit as its identity change " +
-        "reads that way, and nothing in the lock tells it from a new column (docs/13 §1).",
+      "An index moved to a source the lock did not record under that identity reads " +
+        "the same way, since the lock is keyed by physical name and cannot tell a column " +
+        "renamed or added in this edit from one whose identity changed (docs/13 §1)",
+    );
+  });
+
+  it("names the route for a repoint at a source renamed with its identity kept (#344 review)", () => {
+    // phone was phone_old under COL2; the index moves to phone, still COL2.
+    // The lock cannot tell the rename from a new column, so it refuses with
+    // the stale note, which must not tell the operator to re-encrypt.
+    const old = lockOf();
+    const base = old.lock.tables["Patient"]!.columns;
+    const was: Lock = {
+      ...old.lock,
+      tables: {
+        Patient: {
+          tableUuid: TABLE,
+          columns: {
+            ...base,
+            phone_old: {
+              kind: "encrypted", columnUuid: COL2, valueType: "string",
+              storage: "binary", tenantBound: false,
+            },
+          },
+        },
+      },
+    };
+    const next = lockOf();
+    const repointed = withPhone(next.lock, { columnUuid: COL2 }, { source: "phone", sourceColumnUuid: COL2 });
+    const r = compareLocks(was, repointed, next.origins);
+    expect(r.map((x) => x.attribute)).toEqual(["index (the source's column_uuid)"]);
+    expect(r[0]).toMatchObject({ sourceIdentity: true, movedSource: true });
+    const msg = renderRefusals(r, "fieldseal.lock.json");
+    expect(msg).toContain("or an index repointed at a column renamed or added in this edit");
+    expect(msg).toContain(
+      "If that column's identity did not change, its values are not stale and nothing " +
+        "needs re-encrypting: the route is a new index over it, under a new index_id and " +
+        "declared `building`, filled by a reindex run and switched once " +
+        "tools/backfill/PROCEDURE.md §13.4 holds, and the old index stays the old " +
+        "source's own; delete the entry once that is done.",
     );
   });
 
