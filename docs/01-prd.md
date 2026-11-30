@@ -116,7 +116,7 @@ Priority: **P0** = required for v1.0 · **P1** = required for a credible v1.0 bu
 |---|---|---|
 | CL-1 | P0 | **Synchronous** primary API: `encrypt(plaintext, ctx)`, `decrypt(ciphertext, ctx)`, `blind_index(plaintext, ctx)`, `is_ciphertext(bytes)`. Synchronous because Django, SQLAlchemy, TypeORM, Hibernate, Rails, and Sequelize cannot await in the value path. |
 | CL-2 | P0 | A separate **async** `warm(contexts)` prefetch API and a documented cache contract, so KMS calls never happen in the value path. |
-| CL-3 | P0 | A pluggable `KeyProvider` interface: `encryption_key(ctx)`, `decryption_keys(envelope_headers)`. Implementations: static, derived, and envelope (KMS-wrapped DEK plus local cache). |
+| CL-3 | P0 | A pluggable `KeyProvider` interface: `encryption_key(ctx)`, `decryption_keys(envelope_headers)`, and (since #332) `index_key(ctx, version)`. Implementations: static, derived, and envelope (KMS-wrapped DEK plus local cache). |
 | CL-4 | P0 | DEK cache with both max-age and max-uses thresholds, zeroization on eviction, and (where the platform allows) `mlock`/no-swap. Cache TTL documented as a security parameter, not a performance knob. |
 | CL-5 | P0 | Three read modes: `strict` (ciphertext only), `permissive` (accept plaintext during migration), `readonly` (decrypt but never encrypt). |
 | CL-6 | P0 | A `previous_schemes` decryption chain so rotation is not a hard cutover. |

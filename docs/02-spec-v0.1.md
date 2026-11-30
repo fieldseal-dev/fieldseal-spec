@@ -326,7 +326,7 @@ The arming mechanism deliberately mirrors the `FIELDSEAL_TEST_MODE` gate that ar
   (per write; never stored)
 ```
 
-An implementation MUST implement all three data-path tiers. A single global DEK MUST NOT be the default configuration. The tenant index key exists only where blind indexes are used.
+An implementation MUST implement all three data-path tiers. A single global DEK MUST NOT be the default configuration. The tenant index key exists only where blind indexes are used. It has versions of its own, independent of the DEK's (§5.6).
 
 *Justification for separation of roles.* NIST SP 800-57 Pt.1 Rev.5 §5.2: "In general, a single key **shall** be used for only one purpose."
 
@@ -346,7 +346,7 @@ The tenant DEK MUST be the crypto-shredding and blast-radius boundary. Deploymen
 
 Per-record *KMS-generated* keys are an anti-pattern at scale: AWS KMS shared cryptographic-operation quota is 100,000 req/s in the largest regions and **1,800 req/s, non-adjustable, for custom key stores**. A per-row KMS call is architecturally impossible. Per-write *derived* keys give per-value isolation at zero KMS cost.
 
-**Index keys are siblings, not derivatives (normative).** The tenant index key (§7.2) MUST be a distinct key wrapped by the KEK and MUST NOT be derived from the tenant DEK. Consequences: (a) rotating or re-encrypting data under a new DEK version never invalidates blind indexes — the failure mode that makes rotation and searchability mutually exclusive in Rails Active Record Encryption; (b) rotating an index key is a separate, explicitly costed operation requiring an index-column rebuild (§7.8) **[open: the provider interface (§8) returns one index key per scope, with no version selection, so the rebuild's old index cannot keep serving under the old key while the new column fills; a rebuild that changes a declaration under a new `index_id` is settled (§7.8), and rotating the tenant index key is not, #315]**; (c) crypto-shredding a tenant MUST destroy both keys, because an index value — a keyed hash of the plaintext — survives destruction of the encryption key alone.
+**Index keys are siblings, not derivatives (normative).** The tenant index key (§7.2) MUST be a distinct key wrapped by the KEK and MUST NOT be derived from the tenant DEK. Consequences: (a) rotating or re-encrypting data under a new DEK version never invalidates blind indexes — the failure mode that makes rotation and searchability mutually exclusive in Rails Active Record Encryption; (b) rotating an index key is a separate, explicitly costed operation requiring an index-column rebuild (§7.8): the scope gains a new index-key version (§5.6), each index is rebuilt under a new declaration that names it, and the old index keeps serving under the old version until lookups move; (c) crypto-shredding a tenant MUST destroy both keys, every version of each, because an index value — a keyed hash of the plaintext — survives destruction of the encryption key alone.
 
 ### 5.3 Record key derivation (normative)
 
@@ -386,6 +386,16 @@ The cache MUST zeroize evicted key material. Where the platform supports it, the
 
 An implementation MUST support multiple simultaneously-decryptable key versions with exactly **one** version marked active-for-write. Rotation without this is a hard cutover and will cause an outage.
 
+**Index-key versions (normative; [#332](https://github.com/fieldseal-dev/fieldseal-spec/issues/332)).** The tenant index key (§5.2) has versions of its own, numbered by an integer `index_key_version` from 1 to 2³¹ − 1 that names the same version in every scope. The bound is set so that every shipped language holds the number in a signed 32-bit integer. Each version is generated fresh and wrapped by the KEK, as a DEK version is (§5.1, §5.4): no version is derived from another. Index-key versions are independent of DEK versions. Making a DEK version active-for-write, or retiring one, MUST NOT change the key any index-key version names.
+
+There is **no active-for-write index-key version**. Every blind-index declaration names the version it derives under (§7.2), as it names its suite, and a provider returns that version and no other (§8). A declaration that names none derives under version 1. That default is a fixed number, not a pointer: the default §7.2 refuses for `suite_id` would follow the write suite, a setting that changes, while version 1 names the same key for the life of the declaration. So every declaration written before this clause keeps deriving the bytes it derived. A declaration's version is part of what §7.8 makes immutable, and the indexes of one scope may name different versions.
+
+A scope with rows in a column whose index declaration names version `v` MUST hold version `v` of its tenant index key. A provider asked for a version the scope does not hold MUST raise `KEY_UNAVAILABLE` (§9), and MUST NOT substitute another version. A version MAY be destroyed, subject to §8.2, once no index declaration that serves lookups or is being built (§7.8) names it, in any table or column of its scope.
+
+*Justification.* A DEK version is chosen per write and recorded in the envelope it produces (`key_id`, §3.1), so the active version above can move: a reader finds the version in the header. A blind-index value records nothing (§7.11), so the version that produced it has to come from somewhere that does not move. If the provider chose it, as an active version, promoting a new one would change the key of every index in the scope at once, and every stored index value would stop matching with nothing raised: the failure §7.8 exists to prevent, reached by a key operation that does not mention indexes. The declaration is that fixed place. It already names every other input to the derivation (§7.2, §7.8), and §7.8's rebuild already moves lookups from one declaration to another, so naming the key version there makes rotating the tenant index key an instance of that rebuild rather than a separate mechanism, with the old index serving under the old version until the move. The alternative considered was a window in which lookups through the column are refused while the new index fills, which is an outage of every lookup on the column for the length of a full backfill. **No precedent is cited.** The AWS Database Encryption SDK's searchable-encryption guide and its multitenant page, read 2026-11-30, create one beacon key per branch key, under the branch key's ID, and say nothing about rotating it or about what a branch-key rotation does to stored beacons ([searchable encryption](https://docs.aws.amazon.com/database-encryption-sdk/latest/devguide/searchable-encryption.html), [multitenant](https://docs.aws.amazon.com/database-encryption-sdk/latest/devguide/searchable-encryption-multitenant.html)). No other shipping product was checked for versioned index keys.
+
+*What breaks, and what does not.* The §8 interface gains `index_key`, and `encryption_key` no longer serves an index purpose, so a provider written to the earlier interface has to add the method. No stored byte changes: the version selects the tenant index key and is not part of `canonical_context`, so a declaration that names version 1, or none, derives exactly what it derived before, and no vector changes (§12).
+
 ### 5.7 Cryptoperiods
 
 Deployments SHOULD target the guidance in SP 800-57 Pt.1 Rev.5 Table 1: symmetric data-encryption keys, originator-usage period **< 2 years**, recipient-usage period **< OUP + 3 years**; symmetric master / key-derivation keys, **about 1 year**.
@@ -400,7 +410,7 @@ Deployments SHOULD target the guidance in SP 800-57 Pt.1 Rev.5 Table 1: symmetri
 | **Full background re-encryption** | Every ciphertext | O(#rows), hours–weeks | True cryptoperiod enforcement; **the only mechanism that permits destroying an old key** | REQUIRED to be available; MUST be resumable, rate-limited, and idempotent |
 | **Lazy on-read re-encryption** | Records touched by reads | Amortized | Converges asymptotically; cold rows never rotate | MAY be offered. If offered, documentation MUST state that it never completes for cold data and therefore never permits old-key destruction on its own. |
 
-None of these strategies affects blind indexes: index keys are siblings of data keys (§5.2, §7.2), so data-key rotation at any tier leaves every index valid. Rotating an *index* key is a distinct operation requiring an index-column rebuild (§7.8). **[open: for the tenant index key, how the old index keeps serving while the new column fills; see §5.2(b).]**
+None of these strategies affects blind indexes: index keys are siblings of data keys (§5.2, §7.2), so data-key rotation at any tier leaves every index valid. Rotating an *index* key is a distinct operation requiring an index-column rebuild (§7.8): the scope gains a new index-key version (§5.6), and each index is rebuilt under a new declaration that names it, while the old index serves under the old version.
 
 An implementation SHOULD prefer on-*write* re-encryption plus a background sweep over on-read.
 
@@ -524,7 +534,8 @@ A blind index supports **equality** and **membership (`IN`)** lookups only. It M
 ### 7.2 Construction (normative)
 
 ```
-index_key  = KDF(ikm   = tenant_index_key,        // sibling of the tenant DEK — §5.2
+index_key  = KDF(ikm   = tenant_index_key,        // sibling of the tenant DEK — §5.2;
+                                                  // the version the declaration names — §5.6
                  salt  = "fieldseal-index-v1",
                  info  = canonical_context(ctx with purpose="index:<index-id>",
                                            row_id = null),
@@ -563,6 +574,8 @@ This clause does not change §4.8, whose arming gate is stated for producing env
 *Justification.* An envelope can change suite one row at a time because its header says which suite produced it, and §4.3's allow-list lets old and new coexist for as long as the §5.9 sweep takes. An index value has no header. If the index context carried the write suite, two clients that differed only in write suite would derive different bytes for the same value, and they differ in exactly that way during every suite migration: across a fleet mid-deploy, and across time on either side of the configuration change. The stored index values would stop matching, lookups would return nothing, and nothing would raise — the failure §7.8 exists to prevent, reached by changing a setting that does not mention indexes. Naming the suite in the declaration makes the immutable thing a declared thing, and lets a value-path migration (§5.9) and an index migration (§7.8) be scheduled separately. It stays inside §4.1: a declaration names a whole registered suite, never an algorithm, and it is fixed at declaration, not chosen per call. NIST CSWP 39 §5.1's requirement, quoted in §5.9, is that a mechanism exist for stored data when an algorithm is replaced; for an index that mechanism is §7.8's new column and backfill. No shipping product was checked for a per-index suite identifier, so this clause cites no precedent for one.
 
 *Compatibility.* An index declared with suite `S` derives the bytes that a client whose write suite was `S` derived before this clause, so no stored index value changes. What changes is the declaration: it gains a required member in every implementation and in the `cross/` document format (§12).
+
+**The index's key version (normative; [#332](https://github.com/fieldseal-dev/fieldseal-spec/issues/332)).** The `tenant_index_key` above is the scope's tenant index key in the version the declaration names as `index_key_version` (§5.6), or version 1 where it names none. The version selects the key and is not part of `canonical_context`. A declared version that is not an integer from 1 to 2³¹ − 1 MUST be refused when the index is declared. The version is obtained through the provider's `index_key` (§8), never as the version active for DEK writes.
 
 ### 7.3 Index derivation function selection (normative)
 
@@ -645,9 +658,11 @@ Two blind indexes MUST NOT be created over correlated fields.
 
 ### 7.8 Immutability after first write (normative)
 
-Once any row has been written with a given blind index, its `IDF`, `normalize` function, truncation length `b`, key-derivation context, and stored representation (§7.11) MUST NOT change. Changing any of them requires creating a new index column and performing a full backfill. The key-derivation context includes the suite the index was declared with (§7.2), so moving an index to another suite is a new index column and a backfill, never a configuration change.
+Once any row has been written with a given blind index, its `IDF`, `normalize` function, truncation length `b`, key-derivation context, index-key version (§5.6), and stored representation (§7.11) MUST NOT change. Changing any of them requires creating a new index column and performing a full backfill. The key-derivation context includes the suite the index was declared with (§7.2), so moving an index to another suite is a new index column and a backfill, never a configuration change.
 
-**The rebuild.** The new index is a new declaration under its own `index_id`, stored in its own column beside the old one: an `index_id` names one declaration, which this section makes immutable, and two indexes MUST NOT share a key (§7.2). Until every row that holds an envelope in the column has a value in the new index, the new index MUST be derived on every write of the column and MUST NOT serve a lookup: a lookup through it would miss each row not yet reached, the silent wrong result §10.2 forbids. The old index serves every lookup until then, and is no longer queried once lookups move to the new one; the move is a change of which index serves, not of either declaration. The same holds for a first index declared on a column that already holds envelopes, with no index serving until the move. `tools/backfill/PROCEDURE.md` §13 defines the backfill (the `reindex` job), and when the move is safe. *(Added 2026-11-29, [#315](https://github.com/fieldseal-dev/fieldseal-spec/issues/315). This makes explicit what §7.8's "new index column" requires of the window in which both columns exist; it changes no stored byte, so no vector is affected. Rotating the tenant index key a provider holds (§5.2, §5.8) changes the key of every index in its scope at once, the old column's included, and the provider interface (§8) returns one index key per scope, so the old index cannot keep serving under its key while the new one fills; that rotation is not this procedure, and is not settled here.)*
+**The rebuild.** The new index is a new declaration under its own `index_id`, stored in its own column beside the old one: an `index_id` names one declaration, which this section makes immutable, and two indexes MUST NOT share a key (§7.2). Until every row that holds an envelope in the column has a value in the new index, the new index MUST be derived on every write of the column and MUST NOT serve a lookup: a lookup through it would miss each row not yet reached, the silent wrong result §10.2 forbids. The old index serves every lookup until then, and is no longer queried once lookups move to the new one; the move is a change of which index serves, not of either declaration. The same holds for a first index declared on a column that already holds envelopes, with no index serving until the move. `tools/backfill/PROCEDURE.md` §13 defines the backfill (the `reindex` job), and when the move is safe. *(Added 2026-11-29, [#315](https://github.com/fieldseal-dev/fieldseal-spec/issues/315). This makes explicit what §7.8's "new index column" requires of the window in which both columns exist; it changes no stored byte, so no vector is affected. At that date rotating the tenant index key a provider holds (§5.2, §5.8) was not this procedure, because the provider interface (§8) returned one index key per scope; #332 made it one, below.)*
+
+**Rotating the tenant index key.** An index-key version (§5.6) is named by a declaration, so rotating the tenant index key is this rebuild, once for each index declared over the scope. Every scope with rows in the column first holds the new version. The new index is declared under its own `index_id`, naming the new version; it is filled and becomes the serving index as above, while the old index serves under the old version. The old version may be destroyed once no index declaration that serves or is being built names it (§5.6, §8.2). Rotating one scope's index key, after a compromise for example, is the same rebuild over the whole column, because a declaration names one version for every scope. A declaration's version is never changed in place: that would change the key of an index that already holds values, the silent miss this section forbids. *(Added 2026-11-30, [#332](https://github.com/fieldseal-dev/fieldseal-spec/issues/332). It changes no stored byte: the version selects a key and is not part of the derivation context, so no vector is affected.)*
 
 ### 7.9 Prefix indexes (OPTIONAL, gated)
 
@@ -704,6 +719,9 @@ interface KeyProvider {
     // Returns candidate keys for a read, in preference order.
     decryption_keys(header: EnvelopeHeader) -> [bytes]
 
+    // Returns the scope's tenant index key in the version an index declaration names (§5.6).
+    index_key(ctx: FieldContext, version: index_key_version) -> bytes
+
     // Optional: async prefetch. MUST NOT be required for correctness.
     warm(contexts: Iterable<FieldContext>) -> void
 }
@@ -717,7 +735,7 @@ Implementations MUST provide at minimum:
 
 `decryption_keys` MUST return keys for all currently-valid versions, enabling §5.6.
 
-When `ctx.purpose` names an index derivation (§7.2), `encryption_key` MUST return the tenant **index key**, never the tenant DEK. Blind-index values carry no envelope; the key and parameters that produced them are identified by schema metadata (§7.8) — which is why §7.8's immutability rule exists.
+`index_key` is how an index derivation (§7.2) obtains its key: `ctx.purpose` names the index, and `version` is the declaration's `index_key_version` (§5.6). It MUST return the tenant **index key** of the context's scope in exactly that version: never the tenant DEK, never another version, and never a version chosen as active for DEK writes. A scope that does not hold that version is `KEY_UNAVAILABLE` (§9). It runs in the value path, under the rule §11.1 sets for `encryption_key`. An implementation MUST NOT ask `encryption_key` for an index purpose, and a provider MAY refuse one. Blind-index values carry no envelope; the key and parameters that produced them are identified by schema metadata (§7.8) — which is why §7.8's immutability rule exists. *(Changed 2026-11-30, [#332](https://github.com/fieldseal-dev/fieldseal-spec/issues/332): until then `encryption_key` returned the tenant index key for an index purpose, with no version to select, so a provider could hold only one; a provider that kept it beside each DEK version returned the one beside the version active for writes, and promoting a DEK version changed every index key of the scope.)*
 
 ### 8.1 KMS availability is a hard dependency (normative)
 

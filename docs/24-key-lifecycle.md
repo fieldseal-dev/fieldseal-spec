@@ -15,7 +15,7 @@
 [Open the diagram at full size.](figures/key-hierarchy.svg)
 
 1. **The root KEK never leaves the KMS.** It wraps the tenant keys; the deployment stores them wrapped ([§5.1](02-spec-v0.1.md#51-structure-normative)).
-2. **Two tenant keys, siblings.** The tenant DEK encrypts; the tenant index key indexes. The index key is its own key under the KEK and is never derived from the DEK ([§5.2](02-spec-v0.1.md#52-tenant-dek-granularity-normative)). That is what lets data keys rotate without invalidating a single index. It is also why crypto-shredding a tenant must destroy both: an index value is a keyed hash of the plaintext and outlives the DEK.
+2. **Two tenant keys, siblings.** The tenant DEK encrypts; the tenant index key indexes. The index key is its own key under the KEK and is never derived from the DEK ([§5.2](02-spec-v0.1.md#52-tenant-dek-granularity-normative)). That is what lets data keys rotate without invalidating a single index. The index key has versions of its own, and each index declaration names the one it derives under, so no data-key version change reaches it ([§5.6](02-spec-v0.1.md#56-key-versions-normative)). It is also why crypto-shredding a tenant must destroy both, every version of each: an index value is a keyed hash of the plaintext and outlives the DEK.
 3. **The tenant is the blast radius.** The tenant DEK is the crypto-shredding unit, and a single global DEK must not be the default. A deployment without tenants still has to define a DEK scope ([§5.2](02-spec-v0.1.md#52-tenant-dek-granularity-normative)).
 4. **Unwrapped only by `warm()`, held only in the cache.** `warm()` asks the KMS to unwrap every version of a scope's keys into the in-memory cache. That cache evicts on age and on use count, at most 2³² uses, and zeroes what it evicts ([§5.5](02-spec-v0.1.md#55-dek-caching-normative)). Both cores keep cached keys in mutable buffers so that they can. Neither has `mlock`, so swap and core dumps remain a documented residual risk.
 5. **Per-write and per-index keys are derived, never stored.** Each write derives a record key from the DEK, `key_id ‖ msg_seed` and the context ([§5.3](02-spec-v0.1.md#53-record-key-derivation-normative)); each (table, column, index) derives its own blind-index key from the index key ([§7.2](02-spec-v0.1.md#72-construction-normative)). The envelope carries the `key_id` that names which version to derive from again on read.
@@ -37,7 +37,7 @@
 ### What rotation is not
 
 - **Re-wrapping under a new KEK** replaces the wrapped blobs, in seconds to minutes. It is the required default posture. It does not limit how much data sits under any one DEK, so it moves nothing along this lifecycle ([§5.8](02-spec-v0.1.md#58-rotation-strategies)).
-- **Rotating an index key** is a separate operation. It needs the index column rebuilt, because index parameters are fixed after the first write ([§7.8](02-spec-v0.1.md#78-immutability-after-first-write-normative)). Data-key rotation at any tier leaves every index valid.
+- **Rotating an index key** is a separate operation. The scope gains a new index-key version, and each index is rebuilt under a new declaration that names it, while the old index serves lookups under the old version until the switch ([§5.6](02-spec-v0.1.md#56-key-versions-normative), [§7.8](02-spec-v0.1.md#78-immutability-after-first-write-normative)). There is no active index-key version to promote: a declaration's version never changes in place. Data-key rotation at any tier leaves every index valid.
 - **Rotation on a schedule** is guidance, not a mandate. SP 800-57's cryptoperiods are non-binding, and this specification does not claim NIST requires annual rotation ([§5.7](02-spec-v0.1.md#57-cryptoperiods)).
 
 ## 3. What exists today
@@ -45,6 +45,7 @@
 | Lifecycle part | Status at 0.1.3 |
 |---|---|
 | Key versions, one active version, lookup by `key_id` | In both cores (`KeyDirectory`, `EnvelopeKeyProvider`) |
+| Index-key versions, named by the index declaration (spec §5.6, #332) | In the three cores' providers and declarations; no adapter lets a declaration name a version other than 1 yet |
 | `warm()` and the §5.5 cache | In both cores |
 | `rotate()` — one envelope to the active version | In both cores |
 | The re-encryption sweep | Not built. [`docs/15-tooling.md`](15-tooling.md) §1 is its design and `tools/backfill/PROCEDURE.md` its procedure (2026-09-30); no frontend implements it yet |

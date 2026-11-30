@@ -246,7 +246,7 @@ Not a target adapter (Ruby is out of the initial scope) but the most mature impl
 - The message envelope with headers (`{p: payload, h: headers}`).
 - `previous_schemes` as a first-class list — this is the rotation mechanism.
 - `support_unencrypted_data` / permissive-read and `extend_queries` as explicit, defaulted-off migration flags.
-- The key-provider interface shape (`encryption_key`, `decryption_keys(encrypted_message)`).
+- The key-provider interface shape (`encryption_key`, `decryption_keys(encrypted_message)`; spec §8 has since added `index_key(ctx, version)`, #332).
 - `ignore_case: true` auto-creating a second column `original_email` via `preserve_original_encrypted`, and **raising `Errors::Configuration` at boot if the column is missing** — a shipped, working shadow-column pattern with a boot-time check.
 - The honest scoping of query support.
 
@@ -276,7 +276,8 @@ The right layer is a custom `DataTypes` subclass with `toBindableValue`/parsers,
 │  warm(contexts) -> None                        [ASYNC OK]    │
 │                                                              │
 │  KeyProvider: encryption_key(ctx),                           │
-│               decryption_keys(header)                        │
+│               decryption_keys(header),                       │
+│               index_key(ctx, version)                        │
 │  Envelope + suite registry + previous-schemes chain          │
 │  Modes: strict | permissive | readonly                       │
 └──────────────────────────────────────────────────────────────┘
