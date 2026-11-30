@@ -59,15 +59,40 @@ final class Fixtures {
         final byte[] indexKey = INDEX_KEY.clone();
         final byte[] keyId = KEY_ID.clone();
         final List<Object> calls = new ArrayList<>();
+        /** The version of each {@link #indexKey} call, in order. */
+        final List<Integer> indexVersions = new ArrayList<>();
         RuntimeException failWith;
 
+        /**
+         * The DEK only. spec §8 (#332): the core never asks {@code encryptionKey} for an index
+         * purpose, so one that does fails the test outright, as an {@code Error} the client's
+         * provider boundary does not map.
+         */
         @Override
         public KeyMaterial encryptionKey(KeyRequest request) {
+            if (request.isIndex()) {
+                throw new AssertionError("the core asked encryptionKey for " + request);
+            }
             calls.add(request);
             if (failWith != null) {
                 throw failWith;
             }
-            return new KeyMaterial(request.isIndex() ? indexKey : dek, keyId);
+            return new KeyMaterial(dek, keyId);
+        }
+
+        /** Index-key version 1 only, as its own array; any other version is unavailable. */
+        @Override
+        public byte[] indexKey(KeyRequest request, int version) {
+            calls.add(request);
+            indexVersions.add(version);
+            if (failWith != null) {
+                throw failWith;
+            }
+            if (version != 1) {
+                throw new dev.fieldseal.core.errors.KeyUnavailableError("the spy holds index-key"
+                        + " version 1 only, not " + version);
+            }
+            return indexKey;
         }
 
         @Override
