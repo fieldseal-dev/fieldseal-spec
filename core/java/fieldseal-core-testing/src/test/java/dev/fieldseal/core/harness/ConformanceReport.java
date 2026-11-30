@@ -142,8 +142,9 @@ public final class ConformanceReport {
                 WRONG_TYPED + "#configurationRefusalsPrecedeTheOperandAndTheOperandPrecedesTheContext",
                 WRONG_TYPED + "#bucketNeverCatchesANull",
                 WRONG_TYPED + "#rotateOfNullIsOutsideTheDomainNotNonEnvelopeInput"));
-        // #279: where decrypt checks the context is measured, not inferred. This core's own
-        // backing: docs/14 §4 does not make decrypt-order test-backed.
+        // #279: where decrypt checks the context is measured, not inferred. docs/14 §4 makes
+        // decrypt-order's context position test-backed in every core (2026-11-30); this core
+        // backed it first.
         m.put("decrypt-order", List.of(
                 "dev.fieldseal.core.ApiBoundaryOrderTest#decrypt",
                 CONTEXT_STEP + "#anIndexContextIsInvalidArgumentBeforeKeyAcquisition",

@@ -231,7 +231,7 @@ def test_decrypt_order_is_worded_by_the_spec_s_outcomes():
     import test_parity
     text = REPORT["pinned_decisions"]["decrypt-order"]
     assert text.startswith("an operand that is not bytes"), text
-    assert "len<" not in text and "len≥" not in text, text
+    assert not re.search(r"len\s*(<|>|≤|≥|<=|>=)", text), text
     for outcome in ("NOT_CIPHERTEXT", "UNKNOWN_FORMAT_VERSION",
                     "minimum envelope length", "111"):
         assert outcome in text, outcome
