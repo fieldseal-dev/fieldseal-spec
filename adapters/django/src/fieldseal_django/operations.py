@@ -893,6 +893,8 @@ def _check(migration: Any, op: AlterField, state: Any, connection: Any,
     if index_changes:
         problems.append(_index_message(
             migration, op, index_changes, backwards,
+            stale=any(c[0] in ("column_uuid", "tenant_bound")
+                      for c in changes),
             model=model_state.name,
             renamed=not _in_app(app_label, model_state.name),
             source=_source_of(old if backwards else new, op.name),
@@ -1151,13 +1153,20 @@ def _source_of(field: Any, name: str) -> str:
 def _index_message(migration: Any, op: AlterField,
                    changes: list[tuple[str, str, str]],
                    backwards: bool, *, model: str, source: str,
-                   repoint: bool = False, renamed: bool = False) -> str:
+                   repoint: bool = False, renamed: bool = False,
+                   stale: bool = False) -> str:
     """The #303 refusal, naming the rebuild route #315 built (#329).
 
     `model` is the model's name as its state spells it, for the `reindex`
     command line (`APP.Model`); `source` is the encrypted field whose index
     changed, in the state the column arrives at, which is the `--target`
-    field and the one whose `building=[...]` holds the new declaration."""
+    field and the one whose `building=[...]` holds the new declaration.
+
+    `stale`: the same `AlterField` changes the column's `column_uuid` or
+    `tenant_bound`, so the index goes stale with the column and the route is
+    not its own: a `reindex` run would read the source under the new identity
+    and fail (PROCEDURE.md §13.3). The #288 message, which comes first, says
+    how its values are rebuilt (#340 re-review)."""
     where = (f"{migration.app_label}.{migration.name}: "
              f"{'unapplying ' if backwards else ''}AlterField {op.name} on "
              f"{op.model_name}")
@@ -1170,24 +1179,22 @@ def _index_message(migration: Any, op: AlterField,
     # that is the one to keep; forwards, the one before it.
     keep = ("keep this migration's declaration as it is" if backwards else
             "drop this AlterField, put the old declaration back as it was")
-    # A repointed index column: the old source's index is that field's own,
-    # and it may still need it (#329 review).
     rename_note = (f" ({migration.app_label}.{model} is the model's name in "
                    "this migration and is not in the app now: use the name it "
                    "has now)" if renamed else "")
+    # A repointed index column: the old source's index is that field's own,
+    # and it may still need it (#329 review).
     retire = ("the old source keeps its own index for as long as it needs "
               "equality, and its declaration and column go once it does not"
               if repoint else "remove the old declaration and its column")
-    return (
-        f"{where} changes a blind index's declaration: {'; and '.join(parts)}"
-        ". By spec §7.8 the IDF, the normalize function, the truncation "
-        "length and the key-derivation context (the index_id and the "
-        "declared suite_id, §7.2) MUST NOT change once an index is written. "
-        "This AlterField runs no SQL, so the stored index values stay those "
-        "of the old declaration; an equality lookup derives its value under "
-        "the new one, matches none of them and returns no rows, the silent "
-        "empty result spec §10.2 says the adapter MUST refuse, and migrate "
-        "--fake would record the change without running anything. "
+    route = (
+        "The column's identity changes in this AlterField too, so its index "
+        "goes stale with it and the reindex route is not this index's: a "
+        "reindex run reads each source value under the new identity "
+        "(tools/backfill/PROCEDURE.md §13.3) and never rewrites an index "
+        "value that is present (§13.2). Rebuild the index values as the "
+        "identity refusal above says. "
+        if stale else
         "A declaration changed under the same index_id is never the route: "
         "the index_id names one declaration (spec §7.8) and is part of the "
         "index key's derivation context (§7.2). The route is a new index "
@@ -1203,8 +1210,18 @@ def _index_message(migration: Any, op: AlterField,
         f"command with --check{rename_note}; (4) once all four conditions of "
         "tools/backfill/PROCEDURE.md §13.4 hold, move the new declaration "
         "into index= (the switch), with index_id= stated on every index "
-        f"column; (5) {retire}. If the "
-        "index column was instead rebuilt under the new declaration by "
+        f"column; (5) {retire}. ")
+    return (
+        f"{where} changes a blind index's declaration: {'; and '.join(parts)}"
+        ". By spec §7.8 the IDF, the normalize function, the truncation "
+        "length and the key-derivation context (the index_id and the "
+        "declared suite_id, §7.2) MUST NOT change once an index is written. "
+        "This AlterField runs no SQL, so the stored index values stay those "
+        "of the old declaration; an equality lookup derives its value under "
+        "the new one, matches none of them and returns no rows, the silent "
+        "empty result spec §10.2 says the adapter MUST refuse, and migrate "
+        f"--fake would record the change without running anything. {route}"
+        "If the index column was instead rebuilt under the new declaration by "
         "other means, record the change in a SeparateDatabaseAndState whose "
         "state_operations carry this AlterField, which is your statement "
         "that it was. Nothing has run: migrate refused the plan before any "

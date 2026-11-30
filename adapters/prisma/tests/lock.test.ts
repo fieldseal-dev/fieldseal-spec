@@ -379,6 +379,52 @@ describe("renderRefusals: the route (#329)", () => {
     expect(msg).toContain("reads each source value under the new identity (§13.3)");
   });
 
+  it("names no route for an index whose source and own declaration both changed (#340 re-review)", () => {
+    // column_uuid and index_id in one edit: the index_id refusal is the
+    // index's own, but the index is still stale with its source.
+    const old = lockOf();
+    const next = lockOf({ columnUuid: COL2, indexId: "other" });
+    const r = compareLocks(old.lock, next.lock, next.origins);
+    expect(r.map((x) => x.attribute)).toEqual([
+      "column_uuid", "index (the source's column_uuid)", "index_id",
+    ]);
+    const msg = renderRefusals(r, "fieldseal.lock.json");
+    expect(msg).not.toContain("never the route");
+    expect(msg).not.toContain("§13.4");
+    expect(msg).toContain("the reindex route does not repair them");
+  });
+
+  it("names the sibling route for another index beside a stale one (#340 re-review)", () => {
+    // Patient's source changed identity; Doctor's index changed normalize.
+    const other = (o: Opts) =>
+      model({
+        modelName: "Doctor", tableUuid: "018f3c2e-0000-7000-8000-0000000000bb",
+        columnUuid: "018f3c2e-0000-7000-8000-000000000003", ...o,
+      });
+    const build = (ms: ModelInput[]) => buildLock({ models: ms }, buildFieldMap({ models: ms }, "t"), SCHEMA);
+    const old = build([model(), other({})]);
+    const next = build([model({ columnUuid: COL2 }), other({ normalize: "identity" })]);
+    const r = compareLocks(old.lock, next.lock, next.origins);
+    expect(r.map((x) => `${x.model}:${x.attribute}`)).toEqual([
+      "Doctor:normalize", "Patient:column_uuid", "Patient:index (the source's column_uuid)",
+    ]);
+    const msg = renderRefusals(r, "fieldseal.lock.json");
+    expect(msg).toContain("never the route");
+    expect(msg).toContain("§13.4");
+    expect(msg).toContain("the reindex route does not repair them");
+  });
+
+  it("names no reindex route for an index whose source changed tenant_bound", () => {
+    const old = lockOf();
+    const next = lockOf({ tenantBound: true });
+    const r = compareLocks(old.lock, next.lock, next.origins);
+    expect(r.map((x) => x.attribute)).toEqual(["tenant_bound", "index (the source's tenant_bound)"]);
+    expect(r[1]!.sourceIdentity).toBe(true);
+    const msg = renderRefusals(r, "fieldseal.lock.json");
+    expect(msg).not.toContain("never the route");
+    expect(msg).toContain("the reindex route does not repair them");
+  });
+
   it("still names the sibling route for an index repointed to another source", () => {
     const old = lockOf();
     const next = lockOf();

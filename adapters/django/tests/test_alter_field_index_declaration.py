@@ -364,6 +364,57 @@ def test_the_identity_and_the_index_refusals_are_both_in_one_message(case):
     assert "issues/288" in msg and "issues/303" in msg
 
 
+def tenant_bound(source: str) -> str:
+    return source.replace("null=True", "null=True, tenant_bound=True")
+
+
+@pytest.mark.parametrize("new", [
+    enc(index(index_id="exact2"), uuid=UUID_B),
+    tenant_bound(enc(index(index_id="exact2"))),
+], ids=["column_uuid", "tenant_bound"])
+def test_an_index_stale_with_its_column_is_not_given_the_route(case, new):
+    """#340 re-review: one AlterField that changes the column's identity and
+    its index's declaration. The index is stale with the column, so a
+    reindex run would read the source under the new identity and fail
+    (PROCEDURE.md §13.3): the #303 half names no route and points to the
+    #288 half, which says how the index values are rebuilt."""
+    c = refused(case, new)
+    with pytest.raises(FieldsealNotSupported) as e:
+        c.migrate("0002")
+    msg = str(e.value)
+    assert "blind index is derived under the same column_uuid" in msg
+    assert "index_id from exact to exact2" in msg
+    assert "never the route" not in msg
+    assert "fieldseal_backfill reindex" not in msg
+    assert "§13.4" not in msg
+    assert ("so its index goes stale with it and the reindex route is not "
+            "this index's") in msg
+    assert "rebuilt under the new declaration by other means" in msg
+
+
+def test_a_model_in_the_app_now_gets_no_rename_note(case, monkeypatch):
+    """#340 re-review: the common case, a model the app still has under the
+    migration's name. `tests.app252` has no models, so `_in_app` is answered
+    for it here; `_in_app` itself is the next test's."""
+    from fieldseal_django import operations
+
+    monkeypatch.setattr(operations, "_in_app", lambda app, name: True)
+    c = refused(case, enc(index(normalize="nfc-v1")))
+    with pytest.raises(FieldsealNotSupported) as e:
+        c.migrate("0002")
+    msg = str(e.value)
+    assert "the same command with --check; (4)" in msg
+    assert "is not in the app now" not in msg
+
+
+def test_in_app_finds_a_model_the_app_has_and_not_one_it_has_not():
+    from fieldseal_django.operations import _in_app
+
+    assert _in_app("tests", "Patient")
+    assert _in_app("tests", "patient")
+    assert not _in_app("app252", "Thing")
+
+
 def test_an_identity_change_on_an_indexed_column_names_the_index_too(case):
     """The column_uuid is in the index's key-derivation context, so the #288
     escape hatch (re-encrypt, then record) leaves the index stale unless it

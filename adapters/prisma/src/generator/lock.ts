@@ -493,8 +493,14 @@ export function renderRefusals(refusals: readonly Refusal[], lockfile: string): 
       `  To accept it, delete ${lockPath(r)} from ${lockfile}.`
     );
   });
-  const hasIndex = refusals.some((r) => r.index && r.sourceIdentity !== true);
-  const hasSourceIdentity = refusals.some((r) => r.index && r.sourceIdentity === true);
+  // An index whose source changed identity takes the note below, not the
+  // sibling route, even where the same edit also changed its own declaration:
+  // the route would read the source under the new identity and fail (§13.3).
+  const stale = new Set(
+    refusals.filter((r) => r.index && r.sourceIdentity === true).map(lockPath),
+  );
+  const hasIndex = refusals.some((r) => r.index && !stale.has(lockPath(r)));
+  const hasSourceIdentity = stale.size > 0;
   const hasIdentity = refusals.some((r) => !r.index);
   const routes: string[] = [];
   // The identity route first: the source-identity note below is its index
