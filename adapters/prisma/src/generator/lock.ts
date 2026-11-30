@@ -620,7 +620,8 @@ export function renderRefusals(refusals: readonly Refusal[], lockfile: string): 
         "change, its values are not stale and nothing needs re-encrypting: the route is " +
         "a new index over it, under a new index_id and declared `building`, filled by a " +
         "reindex run and switched once tools/backfill/PROCEDURE.md §13.4 holds, and the " +
-        "old index stays the old source's own; delete the entry once that is done.",
+        "old index stays the old source's own. Taken that way, the edit leaves the " +
+        "index's recorded entry as it was, so there is no entry to delete.",
     );
   }
   return (
