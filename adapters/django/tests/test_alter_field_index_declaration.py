@@ -284,7 +284,7 @@ def test_the_message_names_the_rebuild_route(case):
     assert "spec §7.8" in msg and "§7.2" in msg
     # The five steps, in order.
     steps = [
-        "(1) drop this migration, put the old declaration back as it was, and "
+        "(1) drop this AlterField, put the old declaration back as it was, and "
         "declare the new one in "
         "v's building=[...] under a new index_id, with its own column, "
         "Encrypted.index_column('v', index_id=...)",
@@ -309,6 +309,19 @@ def test_the_message_names_the_rebuild_route(case):
     assert hatch > at[-1]
 
 
+def test_a_model_not_in_the_app_now_is_named_as_the_migration_names_it(
+        case):
+    """`tests.app252` has no models.py, so `Thing` is in its migrations and
+    not in the app, as a model renamed since would be: the command line says
+    so rather than name a model `fieldseal_backfill` will not find."""
+    c = refused(case, enc(index(normalize="nfc-v1")))
+    with pytest.raises(FieldsealNotSupported) as e:
+        c.migrate("0002")
+    assert ("--check (app252.Thing is the model's name in this migration "
+            "and is not in the app now: use the name it has now);"
+            ) in str(e.value)
+
+
 def test_a_repointed_index_names_the_source_it_arrives_at(case):
     """The reindex target is the source field, which for a repointed
     `EncryptedIndex` is the one the column arrives at: `u` forwards, `v`
@@ -319,6 +332,10 @@ def test_a_repointed_index_names_the_source_it_arrives_at(case):
         c.migrate("0002")
     assert "--target u=<new index_id>" in str(e.value)
     assert "u's building=[...]" in str(e.value)
+    # The old source, v, may still need its own index.
+    assert ("(5) the old source keeps its own index for as long as it needs "
+            "equality") in str(e.value)
+    assert "remove the old declaration and its column" not in str(e.value)
     with guard_off():
         c.migrate("0002")
     with pytest.raises(FieldsealNotSupported) as e:
@@ -326,7 +343,7 @@ def test_a_repointed_index_names_the_source_it_arrives_at(case):
     assert "--target v=<new index_id>" in str(e.value)
     # Unapplying, the stored values are the migration's declaration's.
     assert "(1) keep this migration's declaration as it is" in str(e.value)
-    assert "drop this migration" not in str(e.value)
+    assert "drop this AlterField" not in str(e.value)
 
 
 def test_when_the_idf_differs_the_cost_is_not_reported(case):

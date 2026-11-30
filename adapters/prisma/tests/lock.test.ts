@@ -349,10 +349,55 @@ describe("renderRefusals: the route (#329)", () => {
         "reindex`, or by other means.",
     );
     expect(msg).toContain(
-      "Switch to it (drop `building`) only once all four conditions of " +
-        "tools/backfill/PROCEDURE.md §13.4 hold.",
+      "Only once all four conditions of tools/backfill/PROCEDURE.md §13.4 hold, switch: " +
+        "drop `building` from the new sibling, and delete the old one or mark it `building`.",
     );
     expect(msg).not.toContain("re-encrypted by other means, or the data moved");
+    expect(msg).not.toContain("the reindex route does not repair them");
+  });
+
+  it("names no reindex route for an index whose source changed identity (#329 review)", () => {
+    // compareLocks refuses both: the source's column_uuid, and the index's
+    // record of it. The index half is not the sibling route's case.
+    const old = lockOf();
+    const next = buildLock({ models: [model({ columnUuid: COL2 })] },
+      buildFieldMap({ models: [model({ columnUuid: COL2 })] }, "t"), SCHEMA);
+    const r = compareLocks(old.lock, next.lock, next.origins);
+    expect(r.map((x) => x.attribute)).toEqual(["column_uuid", "index (the source's column_uuid)"]);
+    const msg = renderRefusals(r, "fieldseal.lock.json");
+    expect(msg).not.toContain("never the route");
+    expect(msg).not.toContain("§13.4");
+    expect(msg).not.toContain("keeps serving lookups");
+    const identity = msg.indexOf("re-encrypted by other means, or the data moved");
+    const note = msg.indexOf(
+      "An index whose source column's identity changed is derived under the source's " +
+        "column_uuid and tenant (spec §7.2), so its stored values go stale with the " +
+        "source's, and the reindex route does not repair them",
+    );
+    expect(identity).toBeGreaterThan(-1);
+    expect(note).toBeGreaterThan(identity);
+    expect(msg).toContain("reads each source value under the new identity (§13.3)");
+  });
+
+  it("still names the sibling route for an index repointed to another source", () => {
+    const old = lockOf();
+    const next = lockOf();
+    const col = next.lock.tables["Patient"]!.columns;
+    const bidx = col["emailBidx"]! as IndexLockEntry;
+    const repointed: Lock = {
+      version: 1, schema: SCHEMA,
+      tables: {
+        Patient: {
+          tableUuid: TABLE,
+          columns: { ...col, emailBidx: { ...bidx, source: "phone", sourceColumnUuid: COL2 } },
+        },
+      },
+    };
+    const r = compareLocks(old.lock, repointed, next.origins);
+    expect(r.map((x) => x.attribute)).toContain("index (the source's column_uuid)");
+    const msg = renderRefusals(r, "fieldseal.lock.json");
+    expect(msg).toContain("never the route");
+    expect(msg).not.toContain("the reindex route does not repair them");
   });
 
   it("names neither route where it does not apply", () => {

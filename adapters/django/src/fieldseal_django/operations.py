@@ -892,8 +892,11 @@ def _check(migration: Any, op: AlterField, state: Any, connection: Any,
                          or getattr(new, "indexes", None))))
     if index_changes:
         problems.append(_index_message(
-            migration, op, index_changes, backwards, model=model_state.name,
-            source=_source_of(old if backwards else new, op.name)))
+            migration, op, index_changes, backwards,
+            model=model_state.name,
+            renamed=not _in_app(app_label, model_state.name),
+            source=_source_of(old if backwards else new, op.name),
+            repoint=_is_index_column(new)))
     if casts:
         problems.append(_cast_message(migration, op, old, connection,
                                       backwards))
@@ -1118,6 +1121,25 @@ def _declared_text(value: int | None) -> str:
     return "not declared" if value is None else str(value)
 
 
+def _in_app(app_label: str, name: str) -> bool:
+    """Whether the app has a model of this name now. The `reindex` command
+    line names the model as this migration's state does, and a model renamed
+    since is not found under it (#329 review)."""
+    from django.apps import apps
+
+    try:
+        apps.get_model(app_label, name)
+    except LookupError:
+        return False
+    return True
+
+
+def _is_index_column(field: Any) -> bool:
+    from .fields import EncryptedIndex
+
+    return isinstance(field, EncryptedIndex)
+
+
 def _source_of(field: Any, name: str) -> str:
     """The encrypted field whose index a refused `AlterField` changes: the
     field itself, or an `EncryptedIndex`'s `source`."""
@@ -1128,7 +1150,8 @@ def _source_of(field: Any, name: str) -> str:
 
 def _index_message(migration: Any, op: AlterField,
                    changes: list[tuple[str, str, str]],
-                   backwards: bool, *, model: str, source: str) -> str:
+                   backwards: bool, *, model: str, source: str,
+                   repoint: bool = False, renamed: bool = False) -> str:
     """The #303 refusal, naming the rebuild route #315 built (#329).
 
     `model` is the model's name as its state spells it, for the `reindex`
@@ -1146,7 +1169,15 @@ def _index_message(migration: Any, op: AlterField,
     # Unapplying, the stored values are this migration's declaration's, so
     # that is the one to keep; forwards, the one before it.
     keep = ("keep this migration's declaration as it is" if backwards else
-            "drop this migration, put the old declaration back as it was")
+            "drop this AlterField, put the old declaration back as it was")
+    # A repointed index column: the old source's index is that field's own,
+    # and it may still need it (#329 review).
+    rename_note = (f" ({migration.app_label}.{model} is the model's name in "
+                   "this migration and is not in the app now: use the name it "
+                   "has now)" if renamed else "")
+    retire = ("the old source keeps its own index for as long as it needs "
+              "equality, and its declaration and column go once it does not"
+              if repoint else "remove the old declaration and its column")
     return (
         f"{where} changes a blind index's declaration: {'; and '.join(parts)}"
         ". By spec §7.8 the IDF, the normalize function, the truncation "
@@ -1169,10 +1200,10 @@ def _index_message(migration: Any, op: AlterField,
         f"{migration.app_label}.{model} --target {source}=<new index_id>, "
         "then a second reindex run, started after the first completed, that "
         "writes nothing and fails nothing, then the sample check, the same "
-        "command with --check; (4) once all four conditions of "
+        f"command with --check{rename_note}; (4) once all four conditions of "
         "tools/backfill/PROCEDURE.md §13.4 hold, move the new declaration "
         "into index= (the switch), with index_id= stated on every index "
-        "column; (5) remove the old declaration and its column. If the "
+        f"column; (5) {retire}. If the "
         "index column was instead rebuilt under the new declaration by "
         "other means, record the change in a SeparateDatabaseAndState whose "
         "state_operations carry this AlterField, which is your statement "
