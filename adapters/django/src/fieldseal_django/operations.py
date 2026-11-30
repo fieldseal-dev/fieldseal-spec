@@ -105,9 +105,12 @@ change to `projected_population`, `cardinality_override`, `skewed`,
 `on_unindexable` or `unindexable_override`, and a `suite_id` going from
 unstated to a value or back. The last is what #213 made every project with an
 index generate, an `AlterField` that records the suite the index was always
-derived under, and unapplying it must work too. No supported rebuild of an
-index exists yet (#315), so the escape hatch is a statement that it was
-rebuilt by other means.
+derived under, and unapplying it must work too. The supported route to a
+changed index is a new one beside it (#315): the new declaration under a new
+`index_id` in `building=[...]` (#327), filled by the backfill's `reindex` job
+(#328, `tools/backfill/PROCEDURE.md` §13), then the switch. The message names
+it step by step (#329); the escape hatch is the statement that the index was
+rebuilt under the new declaration by other means.
 
 **What #319 adds.** The exit. An `AlterField` from `Encrypted` to a plain
 field leaves the stored envelopes where they are, and the field stops
@@ -176,7 +179,6 @@ from .errors import FieldsealNotSupported
 _ISSUE = "https://github.com/fieldseal-dev/fieldseal-spec/issues/252"
 _ISSUE_288 = "https://github.com/fieldseal-dev/fieldseal-spec/issues/288"
 _ISSUE_303 = "https://github.com/fieldseal-dev/fieldseal-spec/issues/303"
-_ISSUE_315 = "https://github.com/fieldseal-dev/fieldseal-spec/issues/315"
 _ISSUE_319 = "https://github.com/fieldseal-dev/fieldseal-spec/issues/319"
 
 #: The PostgreSQL column types `convert_to` reads as characters: what
@@ -889,8 +891,14 @@ def _check(migration: Any, op: AlterField, state: Any, connection: Any,
             indexed=bool(getattr(old, "indexes", None)
                          or getattr(new, "indexes", None))))
     if index_changes:
-        problems.append(_index_message(migration, op, index_changes,
-                                       backwards))
+        problems.append(_index_message(
+            migration, op, index_changes, backwards,
+            stale=any(c[0] in ("column_uuid", "tenant_bound")
+                      for c in changes),
+            model=model_state.name,
+            renamed=not _in_app(app_label, model_state.name),
+            source=_source_of(old if backwards else new, op.name),
+            repoint=_is_index_column(new)))
     if casts:
         problems.append(_cast_message(migration, op, old, connection,
                                       backwards))
@@ -981,11 +989,18 @@ def _identity_message(migration: Any, op: AlterField,
         parts.append(f"{attribute} from {before} to {after}: {why}")
     # The column_uuid and the tenant are in the blind index's key-derivation
     # context too (`for_index`, spec §7.2), so re-encrypting the values is
-    # not all the escape hatch states.
+    # not all the escape hatch states. The `reindex` job (#315) is no route
+    # here: it classifies a present index value as `current` (PROCEDURE.md
+    # §13.2), and every stale value is present (#329).
     index_note = (
         " The column's blind index is derived under the same column_uuid "
-        "and tenant, so its stored values must be rebuilt as well, for which "
-        f"no supported route exists yet ({_ISSUE_315})."
+        "and tenant (spec §7.2), so its stored values go stale with the "
+        "column's. The reindex job does not repair them: it fills an index "
+        "value that is missing and never rewrites one that is present "
+        "(tools/backfill/PROCEDURE.md §13.2). In the two-column shape the "
+        "new column's indexes are derived as each value is written to it; "
+        "values re-encrypted in place by other means need their index "
+        "values rebuilt by the same means."
         if indexed and any(c[0] in ("column_uuid", "tenant_bound")
                            for c in changes) else "")
     return (
@@ -1009,7 +1024,8 @@ def _index_changes(old: Any, new: Any) -> list[tuple[str, str, str]]:
 
     Between two `Encrypted` declarations that both carry a `BlindIndex`: a
     declaration added or removed is not a change here (adding one leaves the
-    column to be filled by a backfill; the rebuild of a changed one is #315).
+    column to be filled by a backfill; a changed one is rebuilt beside the
+    old under a new `index_id`, #315, which the message names, #329).
     Between two `EncryptedIndex` fields: `source`. The walk's state keeps the
     old side's `source` following renames of the field it names (`_advance`),
     so a rename passes and a repoint is refused. A swap of two names by three
@@ -1107,9 +1123,50 @@ def _declared_text(value: int | None) -> str:
     return "not declared" if value is None else str(value)
 
 
+def _in_app(app_label: str, name: str) -> bool:
+    """Whether the app has a model of this name now. The `reindex` command
+    line names the model as this migration's state does, and a model renamed
+    since is not found under it (#329 review)."""
+    from django.apps import apps
+
+    try:
+        apps.get_model(app_label, name)
+    except LookupError:
+        return False
+    return True
+
+
+def _is_index_column(field: Any) -> bool:
+    from .fields import EncryptedIndex
+
+    return isinstance(field, EncryptedIndex)
+
+
+def _source_of(field: Any, name: str) -> str:
+    """The encrypted field whose index a refused `AlterField` changes: the
+    field itself, or an `EncryptedIndex`'s `source`."""
+    from .fields import EncryptedIndex
+
+    return field.source if isinstance(field, EncryptedIndex) else name
+
+
 def _index_message(migration: Any, op: AlterField,
                    changes: list[tuple[str, str, str]],
-                   backwards: bool) -> str:
+                   backwards: bool, *, model: str, source: str,
+                   repoint: bool = False, renamed: bool = False,
+                   stale: bool = False) -> str:
+    """The #303 refusal, naming the rebuild route #315 built (#329).
+
+    `model` is the model's name as its state spells it, for the `reindex`
+    command line (`APP.Model`); `source` is the encrypted field whose index
+    changed, in the state the column arrives at, which is the `--target`
+    field and the one whose `building=[...]` holds the new declaration.
+
+    `stale`: the same `AlterField` changes the column's `column_uuid` or
+    `tenant_bound`, so the index goes stale with the column and the route is
+    not its own: a `reindex` run would read the source under the new identity
+    and fail (PROCEDURE.md §13.3). The #288 message, which comes first, says
+    how its values are rebuilt (#340 re-review)."""
     where = (f"{migration.app_label}.{migration.name}: "
              f"{'unapplying ' if backwards else ''}AlterField {op.name} on "
              f"{op.model_name}")
@@ -1118,6 +1175,42 @@ def _index_message(migration: Any, op: AlterField,
         if backwards:
             before, after = after, before
         parts.append(f"{attribute} from {before} to {after}")
+    # Unapplying, the stored values are this migration's declaration's, so
+    # that is the one to keep; forwards, the one before it.
+    keep = ("keep this migration's declaration as it is" if backwards else
+            "drop this AlterField, put the old declaration back as it was")
+    rename_note = (f" ({migration.app_label}.{model} is the model's name in "
+                   "this migration and is not in the app now: use the name it "
+                   "has now)" if renamed else "")
+    # A repointed index column: the old source's index is that field's own,
+    # and it may still need it (#329 review).
+    retire = ("the old source keeps its own index for as long as it needs "
+              "equality, and its declaration and column go once it does not"
+              if repoint else "remove the old declaration and its column")
+    route = (
+        "The column's identity changes in this AlterField too, so its index "
+        "goes stale with it and the reindex route is not this index's: a "
+        "reindex run reads each source value under the new identity "
+        "(tools/backfill/PROCEDURE.md §13.3) and never rewrites an index "
+        "value that is present (§13.2). Rebuild the index values as the "
+        "identity refusal above says. "
+        if stale else
+        "A declaration changed under the same index_id is never the route: "
+        "the index_id names one declaration (spec §7.8) and is part of the "
+        "index key's derivation context (§7.2). The route is a new index "
+        "beside the old one (tools/backfill/PROCEDURE.md §13; docs/12 §1.3, "
+        f"§7): (1) {keep}, and declare the new one "
+        f"in {source}'s building=[...] under a new index_id, with its own "
+        f"column, Encrypted.index_column({source!r}, index_id=...); "
+        "(2) deploy, so every writer derives both while the old one serves "
+        "every lookup; (3) run manage.py fieldseal_backfill reindex "
+        f"{migration.app_label}.{model} --target {source}=<new index_id>, "
+        "then a second reindex run, started after the first completed, that "
+        "writes nothing and fails nothing, then the sample check, the same "
+        f"command with --check{rename_note}; (4) once all four conditions of "
+        "tools/backfill/PROCEDURE.md §13.4 hold, move the new declaration "
+        "into index= (the switch), with index_id= stated on every index "
+        f"column; (5) {retire}. ")
     return (
         f"{where} changes a blind index's declaration: {'; and '.join(parts)}"
         ". By spec §7.8 the IDF, the normalize function, the truncation "
@@ -1127,13 +1220,12 @@ def _index_message(migration: Any, op: AlterField,
         "of the old declaration; an equality lookup derives its value under "
         "the new one, matches none of them and returns no rows, the silent "
         "empty result spec §10.2 says the adapter MUST refuse, and migrate "
-        "--fake would record the change without running anything. If the "
-        "index column was rebuilt under the new declaration by other means, "
-        "record the change in a SeparateDatabaseAndState whose "
+        f"--fake would record the change without running anything. {route}"
+        "If the index column was instead rebuilt under the new declaration by "
+        "other means, record the change in a SeparateDatabaseAndState whose "
         "state_operations carry this AlterField, which is your statement "
-        f"that it was. No supported rebuild exists yet ({_ISSUE_315}). "
-        "Nothing has run: migrate refused the plan before any DDL "
-        f"({_ISSUE_303}).")
+        "that it was. Nothing has run: migrate refused the plan before any "
+        f"DDL ({_ISSUE_303}).")
 
 
 def _cast_message(migration: Any, op: AlterField, before: Any,
