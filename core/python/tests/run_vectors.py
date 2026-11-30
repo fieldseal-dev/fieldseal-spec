@@ -79,19 +79,28 @@ PINNED_DECISIONS = {
         "candidate) → per candidate: HKDF record key, constant-time "
         "commitment verify, then AEAD open; open failure after a verified "
         "commitment → TAG_INVALID; no candidate's commitment verifies → "
-        "COMMITMENT_INVALID. The context (#279, measured, not chosen: G5 "
-        "decides its position): decrypt has no context step. A context "
-        "whose UUIDs are not 16 long or whose purpose is outside the §6.1 "
-        "grammar cannot be built -- CONFIGURATION_ERROR (non-§9) at "
-        "FieldContext construction, for_index and dataclasses.replace "
-        "included (tests/test_parity.py::"
-        "test_a_malformed_field_context_is_refused_at_construction). The "
-        "check is of length and grammar, not type: a mistyped context (a "
-        "str UUID, a non-bytes tenant_id or row_id) builds, and on a valid "
-        "envelope fails at the first candidate's record-key derivation, "
-        "after one decryption_keys call, as a raw TypeError, not a "
-        "fieldseal code (#338; tests/test_parity.py::"
-        "test_a_mistyped_field_context_builds_and_fails_at_derivation). An "
+        "COMMITMENT_INVALID. The context (#279, measured; G5 decides its "
+        "position at Gate 0b): decrypt has one context step, between "
+        "SUITE_NOT_ALLOWED and KEY_UNAVAILABLE, where it first reads the "
+        "context. A context that is not a FieldContext, None included, is "
+        "INVALID_ARGUMENT (non-§9) there, in every mode, with no "
+        "decryption_keys call (#338, added 2026-11-30 on the project "
+        "owner's decision not to wait for G5; the position is this core's, "
+        "the one the Java core declares for a null context; tests/"
+        "test_parity.py::"
+        "test_decrypt_refuses_a_missing_context_before_key_acquisition, "
+        "tests/test_parity.py::"
+        "test_decrypt_reaches_a_missing_context_only_after_the_earlier_steps"
+        "). A FieldContext whose UUIDs are not bytes of length 16, whose "
+        "tenant_id or row_id is neither bytes nor None, or whose purpose is "
+        "not a str inside the §6.1 grammar cannot be built -- "
+        "CONFIGURATION_ERROR (non-§9) at FieldContext construction, "
+        "for_index and dataclasses.replace included (tests/test_parity.py::"
+        "test_a_malformed_field_context_is_refused_at_construction, "
+        "tests/test_parity.py::"
+        "test_a_mistyped_field_context_is_refused_at_construction; until "
+        "#338 a mistyped one built and failed at record-key derivation as a "
+        "raw TypeError). An "
         "index-purpose context builds, and on a valid envelope reaches the "
         "first candidate's record-key derivation, which refuses any purpose "
         "but 'encrypt' (spec §5.3): CONFIGURATION_ERROR (non-§9), in every "
@@ -108,9 +117,9 @@ PINNED_DECISIONS = {
         "test_decrypt_refuses_the_operand_before_reading_the_context, "
         "tests/test_parity.py::"
         "test_a_non_envelope_under_an_index_context_is_recognised_not_refused"
-        "). The report generator runs these six tests and claims no level if "
+        "). The report generator runs these eight tests and claims no level if "
         "one is missing or red (docs/14 §4, test-backed since 2026-11-30)  "
-        "[docs/09 §3.2; D-02, D-11; #254, #279]"),
+        "[docs/09 §3.2; D-02, D-11; #254, #279, #338]"),
     "aad-mismatch": (
         "AAD_MISMATCH is never raised on the 0xFF01 decrypt path: under §6.3 "
         "dual binding a context mismatch changes the record key and is "
@@ -121,11 +130,13 @@ PINNED_DECISIONS = {
         "encrypt/rotate: MODE_VIOLATION → SUITE_PROVISIONAL → an operand "
         "that is not bytes (INVALID_ARGUMENT, non-§9) → LENGTH_EXCEEDED "
         "(encrypt; rotate's operand is an envelope, bounded on the decrypt "
-        "side) → context validation (INVALID_ARGUMENT, non-§9); all before "
+        "side) → context validation: not a FieldContext (None included, "
+        "#338), then a purpose other than 'encrypt' (INVALID_ARGUMENT, "
+        "non-§9); all before "
         "key acquisition. The operand step's answer, what bytes means, "
         "where blind_index refuses a wrong-typed operand, and the §11.1 "
         "rotate reading are stated under wrong-typed-operand (docs/14 §4)  "
-        "[D-04; #254]"),
+        "[D-04; #254, #338]"),
     "unimplemented-registered-suite": (
         "0xFF02 is registered (is_ciphertext → True) but refused at "
         "construction if allow-listed or set as write_suite "
@@ -249,7 +260,9 @@ PINNED_TESTS: dict[str, tuple[str, ...]] = {
     "decrypt-order": tuple(
         f"tests/test_parity.py::{name}" for name in (
             "test_a_malformed_field_context_is_refused_at_construction",
-            "test_a_mistyped_field_context_builds_and_fails_at_derivation",
+            "test_a_mistyped_field_context_is_refused_at_construction",
+            "test_decrypt_refuses_a_missing_context_before_key_acquisition",
+            "test_decrypt_reaches_a_missing_context_only_after_the_earlier_steps",
             "test_decrypt_refuses_an_index_context_at_record_key_derivation",
             "test_decrypt_reaches_the_index_context_only_after_the_earlier_steps",
             "test_decrypt_refuses_the_operand_before_reading_the_context",

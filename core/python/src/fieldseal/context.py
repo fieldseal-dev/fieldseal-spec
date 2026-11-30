@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, replace
 
 from .errors import ConfigurationError
+from .registry import is_byte_string
 
 PRESENCE_TENANT_ID = 0x01
 PRESENCE_ROW_ID = 0x02
@@ -15,6 +16,15 @@ _PURPOSE_RE = re.compile(r"\A(encrypt|index:[a-z0-9-]{1,32})\Z")
 
 def _u64be(n: int) -> bytes:
     return n.to_bytes(8, "big")
+
+
+def _type_name(value: object) -> str:
+    """The refused member, for a CONFIGURATION_ERROR message. A memoryview
+    that `is_byte_string` refuses is named by its shape, which is the fix."""
+    if isinstance(value, memoryview):
+        return ("a memoryview that is not a one-dimensional, contiguous view "
+                "of format 'B'")
+    return type(value).__name__
 
 
 def _lv(value: bytes) -> bytes:
@@ -33,6 +43,27 @@ class FieldContext:
     suite_id: int | None = None
 
     def __post_init__(self) -> None:
+        # Types first (#338): `len()` alone let a 16-character `str` UUID
+        # through, and a `str` `tenant_id` was not looked at, so a mistyped
+        # context built and failed later inside canonical encoding with a raw
+        # TypeError that no caller catching FieldsealError would see.
+        for name, optional in (("table_uuid", False), ("column_uuid", False),
+                               ("tenant_id", True), ("row_id", True)):
+            value = getattr(self, name)
+            if value is None and optional:
+                continue
+            if not is_byte_string(value):
+                raise ConfigurationError(
+                    f"{name} must be bytes{' or None' if optional else ''}, "
+                    f"not {_type_name(value)} (spec §6.1)")
+            # Kept as an immutable copy: a bytearray checked here could be
+            # resized afterwards, and a context is hashed and compared.
+            if not isinstance(value, bytes):
+                object.__setattr__(self, name, bytes(value))
+        if not isinstance(self.purpose, str):
+            raise ConfigurationError(
+                f"purpose must be str, not {_type_name(self.purpose)} "
+                "(spec §6.1)")
         if len(self.table_uuid) != 16:
             raise ConfigurationError("table_uuid must be 16 bytes (spec §6.1)")
         if len(self.column_uuid) != 16:
