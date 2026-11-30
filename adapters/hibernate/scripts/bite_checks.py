@@ -131,6 +131,28 @@ MUTATIONS = [
     ("startup: FS-H004, the registry, not compared", M / "FieldsealIntegrator.java",
      "        if (!client.indexes().equals(want)) {", "        if (false) {",
      [T + "*StartupChecksTest"], "red"),
+    # ---- serving and building indexes (docs/29 §2.3, #331) ----------------------------------
+    ("building: the listener does not derive a building index", M / "SealingListener.java",
+     "            int src = s.sources[i];\n            Object value = plain(state[src]);",
+     "            if (ix.building) {\n                continue;\n            }\n"
+     "            int src = s.sources[i];\n            Object value = plain(state[src]);",
+     [T + "*BuildingIndexTest"], "red"),
+    ("building: the walker lets the finder's statement match a building index",
+     M / "RefusalWalker.java",
+     "                    if (i.building) {", "                    if (false) {",
+     [T + "*BuildingIndexTest"], "red"),
+    # The walker refuses the same statement with the same message, one layer down: the finder's
+    # own check only spares the derivation. Kept so that the refusal does not rest on one layer.
+    ("building: the finder queries a building index", M / "FieldsealQueries.java",
+     "        if (ix.building) {", "        if (false) {", [T + "*BuildingIndexTest"], "none"),
+    ("building: two serving indexes over one source are accepted",
+     M / "FieldsealIntegrator.java",
+     "                    if (!other.building && !a.building()) {", "                    if (false) {",
+     [T + "*BuildingIndexTest"], "red"),
+    ("building: one id twice over one source is left to the core (FS-H004, no attribute)",
+     M / "FieldsealIntegrator.java",
+     "                    if (other.indexId.equals(decl.indexId())) {",
+     "                    if (false) {", [T + "*BuildingIndexTest"], "red"),
 ]
 
 RED, GREEN, BROKEN = 1, 0, 2

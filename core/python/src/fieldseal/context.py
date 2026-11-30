@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, replace
 
 from .errors import ConfigurationError
+from .registry import describe_operand, is_byte_string
 
 PRESENCE_TENANT_ID = 0x01
 PRESENCE_ROW_ID = 0x02
@@ -33,6 +34,27 @@ class FieldContext:
     suite_id: int | None = None
 
     def __post_init__(self) -> None:
+        # Types first (#338): `len()` alone let a 16-character `str` UUID
+        # through, and a `str` `tenant_id` was not looked at, so a mistyped
+        # context built and failed later inside canonical encoding with a raw
+        # TypeError that no caller catching FieldsealError would see.
+        for name, optional in (("table_uuid", False), ("column_uuid", False),
+                               ("tenant_id", True), ("row_id", True)):
+            value = getattr(self, name)
+            if value is None and optional:
+                continue
+            if not is_byte_string(value):
+                raise ConfigurationError(
+                    f"{name} must be bytes{' or None' if optional else ''}, "
+                    f"not {describe_operand(value)} (spec §6.1)")
+            # Kept as an immutable copy: a bytearray checked here could be
+            # resized afterwards, and a context is hashed and compared.
+            if not isinstance(value, bytes):
+                object.__setattr__(self, name, bytes(value))
+        if not isinstance(self.purpose, str):
+            raise ConfigurationError(
+                f"purpose must be str, not {type(self.purpose).__name__} "
+                "(spec §6.1)")
         if len(self.table_uuid) != 16:
             raise ConfigurationError("table_uuid must be 16 bytes (spec §6.1)")
         if len(self.column_uuid) != 16:

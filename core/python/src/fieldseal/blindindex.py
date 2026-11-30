@@ -13,7 +13,7 @@ from . import unicode
 from .errors import ConfigurationError, InvalidArgument
 from .kdf import hkdf_sha512
 from .keyprovider import MAX_INDEX_KEY_VERSION
-from .registry import SUITES, is_byte_string
+from .registry import SUITES, describe_operand, is_byte_string
 
 # Spec §7.3's Argon2id invocation. `version`, `p`, `output_len` and the salt
 # derivation MUST NOT vary; `t` and `m` are stated there as *minima* a
@@ -61,20 +61,6 @@ def truncate(raw: bytes, b_bits: int) -> bytes:
 
 
 # -- normalizers (docs/09 §7: a closed, versioned set; portability surface) ---
-
-def describe_operand(operand: object) -> str:
-    """The refused operand, for an INVALID_ARGUMENT message. A released view
-    is named as such: its fix (do not release what you pass) is not the fix
-    for a view of the wrong shape."""
-    if isinstance(operand, memoryview):
-        try:
-            _ = operand.format
-        except ValueError:
-            return "a released memoryview"
-        return ("a memoryview that is not a one-dimensional, contiguous view "
-                "of format 'B'")
-    return type(operand).__name__
-
 
 def require_index_operand(value: object, op: str) -> None:
     """An index operand is text or bytes (`is_byte_string`), and

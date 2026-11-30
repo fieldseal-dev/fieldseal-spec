@@ -130,8 +130,29 @@ public final class FieldsealIntegrator implements Integrator {
                     throw new FieldsealConfigurationException("FS-H003: " + label + ": the core "
                             + "refused the index declaration: " + ce.getMessage(), ce);
                 }
+                for (IndexSpec other : indexes) {
+                    if (other.source != source) {
+                        continue;
+                    }
+                    if (other.indexId.equals(decl.indexId())) {
+                        throw new FieldsealConfigurationException("FS-H003: " + label + " and "
+                                + other.label + " both index " + source.label + " under id '"
+                                + decl.indexId() + "'. The id is in the index's key context "
+                                + "(spec §7.2), so the two would hold the same bytes under one "
+                                + "key; a rebuilt index takes a new id (spec §7.8; docs/29 §2.3)");
+                    }
+                    if (!other.building && !a.building()) {
+                        throw new FieldsealConfigurationException("FS-H003: " + label + " and "
+                                + other.label + " both serve lookups over " + source.label
+                                + ". A column has one equality, and one index serves it (spec "
+                                + "§7.5). To rebuild an index, declare the new one building = "
+                                + "true under a new id: every write derives it and no lookup "
+                                + "reads it until the switch (spec §7.8; "
+                                + "tools/backfill/PROCEDURE.md §13; docs/29 §2.3)");
+                    }
+                }
                 declarations.add(decl);
-                indexes.add(new IndexSpec(p.getName(), label, source, decl));
+                indexes.add(new IndexSpec(p.getName(), label, source, decl, a.building()));
             }
             plans.put(d.pc.getEntityName(),
                     new FieldsealRuntime.EntityPlan(d.pc.getEntityName(), columns, indexes));

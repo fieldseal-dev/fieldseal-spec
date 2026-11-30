@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import array
 import ctypes
+import dataclasses
 import mmap
 import os
 import sys
@@ -739,12 +740,15 @@ def test_rotate_checks_the_context_before_recognition():
         _client().rotate(b"x", CTX)
 
 
-# -- #279: where `decrypt` refuses a bad field context, measured ------------------
+# -- #279 and #338: where `decrypt` refuses a bad field context ------------------
 #
 # docs/09 §3.2's pipeline has no context step, and where `decrypt` validates the
-# context is G5's question, not this core's to choose (#254 decision note §4).
-# These tests do not choose it: they measure where this core refuses one today,
-# so that `pinned_decisions.decrypt-order` states a measurement, not a reading.
+# context is G5's question at Gate 0b (#254 decision note §4). #338 added one
+# step on the project owner's decision not to wait: a context that is not a
+# FieldContext is refused where `decrypt` first reads it, after the allow-list
+# and before key acquisition. G5 can still move it. Everything else here is
+# measured, not chosen, so that `pinned_decisions.decrypt-order` states a
+# measurement, not a reading.
 
 
 class _CountingProvider(StaticKeyProvider):
@@ -785,27 +789,189 @@ def test_a_malformed_field_context_is_refused_at_construction(build):
         build()
 
 
+# #338: every member's type, refused at construction. A wrong length was
+# refused there already; a wrong type built and failed later, raw.
+MISTYPED_MEMBERS = [
+    ("table_uuid", "a" * 16), ("table_uuid", None), ("table_uuid", 16),
+    ("column_uuid", list(range(16))),
+    ("column_uuid", memoryview(bytes(32)).cast("H")),
+    ("column_uuid", memoryview(bytes(16)).cast("c")),
+    ("column_uuid", memoryview(bytes(16)).cast("B", (4, 4))),
+    ("column_uuid", _released_view()),
+    ("tenant_id", "tenant"), ("tenant_id", 7),
+    ("row_id", 5), ("row_id", "row-7"),
+    ("purpose", b"encrypt"), ("purpose", None),
+    ("purpose", memoryview(b"encrypt")),
+]
+_MISTYPED_IDS = ["str-table-uuid", "none-table-uuid", "int-table-uuid",
+                 "list-column-uuid", "wide-view-column-uuid",
+                 "char-view-column-uuid", "2d-view-column-uuid",
+                 "released-view-column-uuid",
+                 "str-tenant-id", "int-tenant-id", "int-row-id",
+                 "str-row-id", "bytes-purpose", "none-purpose",
+                 "view-purpose"]
+
+
+@pytest.mark.parametrize("field, value", MISTYPED_MEMBERS, ids=_MISTYPED_IDS)
+def test_a_mistyped_field_context_is_refused_at_construction(field, value):
+    """#338: `__post_init__` checks each member's type before its length or
+    grammar: the UUIDs are bytes (`registry.is_byte_string`), `tenant_id`
+    and `row_id` are bytes or None, `purpose` is a str. A wrong type is
+    CONFIGURATION_ERROR, the code a wrong length already gets, whether the
+    context is spelled directly or reached through `dataclasses.replace`.
+    Until #338 a 16-character `str` UUID, a non-bytes `tenant_id` or
+    `row_id` built, and failed on a valid envelope at the first candidate's
+    record-key derivation as a raw TypeError, after one `decryption_keys`
+    call."""
+    kw = dict(table_uuid=CTX.table_uuid, column_uuid=CTX.column_uuid,
+              tenant_id=CTX.tenant_id)
+    kw[field] = value
+    # The type's message, not the length's: a mutation that let a view of
+    # the wrong shape through to the length check would otherwise still
+    # match (#345 review). The view cases are 16 bytes long, so only the
+    # type check can refuse them.
+    expected = f"{field} must be (bytes|str)"
+    with pytest.raises(ConfigurationError, match=expected):
+        FieldContext(**kw)
+    with pytest.raises(ConfigurationError, match=expected):
+        dataclasses.replace(CTX, **{field: value})
+
+
+@pytest.mark.parametrize("field, value, says", [
+    ("column_uuid", _released_view(), "not a released memoryview"),
+    ("column_uuid", memoryview(bytes(16)).cast("c"),
+     "not a memoryview that is not a one-dimensional"),
+    ("purpose", memoryview(b"encrypt"), "purpose must be str, not memoryview "),
+], ids=["released-view", "char-view", "view-purpose"])
+def test_a_mistyped_member_is_named_by_what_is_wrong_with_it(field, value,
+                                                             says):
+    """#345 review: a released view is named as released, as the operations
+    name it (`registry.describe_operand`), and `purpose`, which takes no
+    view at all, names the type rather than a view's shape."""
+    with pytest.raises(ConfigurationError, match=says):
+        dataclasses.replace(CTX, **{field: value})
+
+
+@pytest.mark.parametrize("wrap", [bytearray, memoryview])
+def test_a_bytes_like_member_is_kept_as_an_immutable_copy(wrap):
+    """#338: a context accepts the bytes-like types every byte operand does
+    (`registry.is_byte_string`) and keeps `bytes`, so a member checked at
+    construction cannot be resized afterwards, and the context stays
+    hashable and equal to its `bytes` spelling."""
+    table = bytearray(CTX.table_uuid)
+    ctx = FieldContext(table_uuid=wrap(table), column_uuid=wrap(
+        bytearray(CTX.column_uuid)), tenant_id=wrap(bytearray(b"t1")),
+        row_id=wrap(bytearray(b"r")))
+    assert all(type(getattr(ctx, f)) is bytes
+               for f in ("table_uuid", "column_uuid", "tenant_id", "row_id"))
+    if wrap is bytearray:
+        table.extend(b"!")
+    assert len(ctx.table_uuid) == 16
+    assert hash(ctx) == hash(dataclasses.replace(CTX, row_id=b"r"))
+    blob = _client().encrypt(b"secret", ctx)
+    assert _client().decrypt(blob, dataclasses.replace(CTX, row_id=b"r")) \
+        == b"secret"
+
+
+NOT_A_CONTEXT = [None, "ctx", {"table_uuid": bytes(16)}, (bytes(16),) * 2]
+_NOT_A_CONTEXT_IDS = ["none", "str", "dict", "tuple"]
+
+
 @pytest.mark.parametrize("mode", ["strict", "permissive", "readonly"])
-@pytest.mark.parametrize("field, value", [
-    ("table_uuid", "a" * 16), ("tenant_id", "tenant"), ("row_id", 5),
-], ids=["str-table-uuid", "str-tenant-id", "int-row-id"])
-def test_a_mistyped_field_context_builds_and_fails_at_derivation(
-        mode, field, value):
-    """#279 (a), measured, and #338: `__post_init__` checks lengths and the
-    purpose grammar, not types, so a 16-character `str` UUID or a non-bytes
-    `tenant_id`/`row_id` builds. On a valid envelope it then fails where the
-    index-purpose context does, at the first candidate's record-key
-    derivation, after one `decryption_keys` call, in every mode, but as a
-    raw `TypeError` rather than a fieldseal error. This pins today's
-    behaviour so the docs state it; #338 tracks making it a fieldseal code,
-    and this test changes with that fix."""
-    import dataclasses
-    mistyped = dataclasses.replace(CTX, **{field: value})
+@pytest.mark.parametrize("ctx", NOT_A_CONTEXT, ids=_NOT_A_CONTEXT_IDS)
+def test_decrypt_refuses_a_missing_context_before_key_acquisition(mode, ctx):
+    """#338, and this core's context step on `decrypt` (#279; G5 decides
+    the position at Gate 0b): a context that is not a `FieldContext`,
+    `None` included, on a valid, allow-listed envelope is INVALID_ARGUMENT
+    in every read mode, with no `decryption_keys` call -- where `decrypt`
+    first reads the context. Until #338 it was a raw AttributeError (or
+    TypeError) from that same read."""
     blob = _client().encrypt(b"secret", CTX)
     provider = _CountingProvider(KEY_ID, DEK, INDEX_KEY)
-    with pytest.raises(TypeError):
-        _client(mode, provider=provider).decrypt(blob, mistyped)
-    assert provider.decryption_key_calls == 1
+    with pytest.raises(InvalidArgument, match="decrypt takes a FieldContext"):
+        _client(mode, provider=provider).decrypt(blob, ctx)
+    assert provider.decryption_key_calls == 0
+
+
+@pytest.mark.parametrize("mode", ["strict", "permissive", "readonly"])
+def test_decrypt_reaches_a_missing_context_only_after_the_earlier_steps(mode):
+    """#338's context step, the position: the operand, recognition, the
+    decrypt-side LENGTH_EXCEEDED and the allow-list each answer before a
+    missing context, and key acquisition comes after it, so KEY_UNAVAILABLE
+    does not. The same position the Java core declares for a null context
+    (docs/27 §4); TypeScript checks the context first (docs/11 §4)."""
+    fs = _client(mode, provider=_Untouchable())
+    with pytest.raises(InvalidArgument, match="decrypt takes bytes"):
+        fs.decrypt(42, None)
+    junk = b"plain text"
+    if mode == "strict":
+        with pytest.raises(NotCiphertext):
+            fs.decrypt(junk, None)
+    else:
+        assert fs.decrypt(junk, None) is junk
+    with pytest.raises(UnknownFormatVersion):
+        fs.decrypt(_with_fmt_ver(0x02), None)
+    with pytest.raises(SuiteNotAllowed):
+        fs.decrypt(_ff02_blob(123), None)
+    buf = mmap.mmap(-1, 111 + MAX_PLAINTEXT + 1)
+    mv = memoryview(buf)
+    try:
+        buf[:51] = serialize_header(0xFF01, KEY_ID, bytes(32))
+        with pytest.raises(LengthExceeded):
+            fs.decrypt(mv, None)
+    finally:
+        mv.release()
+        buf.close()
+    blob = _client().encrypt(b"secret", CTX)
+    with pytest.raises(InvalidArgument, match="decrypt takes a FieldContext"):
+        fs.decrypt(blob, None)
+
+
+@pytest.mark.parametrize("mode", ["strict", "permissive"])
+@pytest.mark.parametrize("op", ["encrypt", "rotate"])
+@pytest.mark.parametrize("ctx", NOT_A_CONTEXT, ids=_NOT_A_CONTEXT_IDS)
+def test_a_write_refuses_a_missing_context_last_at_the_boundary(mode, op, ctx):
+    """#338: `encrypt` and `rotate` refuse a context that is not a
+    `FieldContext` with INVALID_ARGUMENT, with no key acquisition, as the
+    last boundary step -- after MODE_VIOLATION, SUITE_PROVISIONAL, the
+    operand and LENGTH_EXCEEDED (`api-boundary-order`), where the index
+    purpose was already refused. readonly refuses either before looking."""
+    blob = _client().encrypt(b"secret", CTX)
+    operand = b"x" if op == "encrypt" else blob
+    call = lambda fs, v=operand: getattr(fs, op)(v, ctx)  # noqa: E731
+    with pytest.raises(InvalidArgument, match=f"{op} takes a FieldContext"):
+        call(_client(mode, provider=_Untouchable()))
+    with pytest.raises(ModeViolation):
+        call(_client("readonly", provider=_Untouchable()))
+    with pytest.raises(SuiteProvisional):
+        call(_client(mode, provider=_Untouchable(),
+                     arm_provisional_suites=False))
+    with pytest.raises(InvalidArgument, match=f"{op} takes bytes"):
+        call(_client(mode, provider=_Untouchable()), 42)
+    if op == "encrypt":
+        with pytest.raises(LengthExceeded):
+            call(_client(mode, provider=_Untouchable()),
+                 bytes(MAX_PLAINTEXT + 1))
+
+
+@pytest.mark.parametrize("mode", ["strict", "permissive", "readonly"])
+@pytest.mark.parametrize("op", ["blind_index", "unindexable_marker"])
+@pytest.mark.parametrize("ctx", NOT_A_CONTEXT, ids=_NOT_A_CONTEXT_IDS)
+def test_an_index_operation_refuses_a_missing_context_first(mode, op, ctx):
+    """#338: `blind_index` and `unindexable_marker` refuse a context that is
+    not a `FieldContext` with INVALID_ARGUMENT, in every mode (an index is
+    not a write), with no key acquisition. It is their first step: the
+    declaration is resolved from the context, and `blind_index` refuses its
+    operand after the declaration
+    (`test_blind_index_refuses_the_operand_after_resolving_the_declaration`),
+    so a bad operand under a missing context is the context's refusal."""
+    fs = _client(mode, provider=_Untouchable(), indexes=[_decl()])
+    args = (("alice@example.com",) if op == "blind_index" else ())
+    with pytest.raises(InvalidArgument, match=f"{op} takes a FieldContext"):
+        getattr(fs, op)(*args, ctx)
+    if op == "blind_index":
+        with pytest.raises(InvalidArgument, match="takes a FieldContext"):
+            fs.blind_index(42, ctx)
 
 
 @pytest.mark.parametrize("mode", ["strict", "permissive", "readonly"])
