@@ -49,7 +49,12 @@ import { inCandidateScope } from "./candidates.ts";
 import { buildClient, type ClientOptions, type ScopedOverride } from "./client.ts";
 import type { ContextOptions, TenantResolver } from "./context.ts";
 import { FieldsealConfigurationError, FieldsealNotSupported } from "./errors.ts";
-import { FIELD_MAP_VERSION, type FieldMap, resolveMap } from "./fieldmap.ts";
+import {
+  FIELD_MAP_VERSION,
+  type FieldMap,
+  READABLE_FIELD_MAP_VERSIONS,
+  resolveMap,
+} from "./fieldmap.ts";
 import { Journal } from "./journal.ts";
 import { analyzeOperation } from "./visitor/reject.ts";
 import { applyReads } from "./visitor/read.ts";
@@ -407,10 +412,11 @@ function validateMap(fieldMap: FieldMap): ReturnType<typeof resolveMap> {
         `annotations at runtime, so there is nothing to fall back to.`,
     );
   }
-  if (fieldMap.version !== FIELD_MAP_VERSION) {
+  if (!READABLE_FIELD_MAP_VERSIONS.includes(fieldMap.version)) {
     throw new FieldsealConfigurationError(
       `fieldseal: the field map is version ${String(fieldMap.version)} and this ` +
-        `release reads version ${String(FIELD_MAP_VERSION)}. Re-run \`prisma ` +
+        `release reads versions ${READABLE_FIELD_MAP_VERSIONS.join(" and ")} ` +
+        `(it writes ${String(FIELD_MAP_VERSION)}). Re-run \`prisma ` +
         `generate\`. A map is refused rather than read optimistically because a ` +
         `half-understood map means a column quietly treated as plaintext.`,
     );

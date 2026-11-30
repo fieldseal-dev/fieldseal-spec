@@ -136,10 +136,13 @@ function encryptRow(
 
     if (written === null) {
       if (ctx.check === true) continue;
-      // NULL is an absence, not a value: it stays NULL, and the sibling with
-      // it, so `where: { field: null }` keeps working as plain SQL.
-      const idx = model.indexBySource.get(enc.field);
-      if (idx !== undefined) ctx.journal.set(row, idx.field, null);
+      // NULL is an absence, not a value: it stays NULL, and every sibling with
+      // it -- a building one too (spec §10.2's invariant; the rebuild's
+      // exception is only for rows it has not reached, and this row is being
+      // written now) -- so `where: { field: null }` keeps working as plain SQL.
+      for (const idx of model.indexesBySource.get(enc.field) ?? []) {
+        ctx.journal.set(row, idx.field, null);
+      }
       continue;
     }
 
@@ -174,8 +177,10 @@ function encryptRow(
     const plaintext = toBytes(written, enc, label);
     ctx.journal.set(row, enc.field, toColumn(ctx.client.encrypt(plaintext, fieldCtx), enc));
 
-    const idx = model.indexBySource.get(enc.field);
-    if (idx !== undefined) {
+    // Every sibling, the serving index and each building one (spec §7.8,
+    // #330): a building index is derived on every write of its source, or the
+    // rows written during the rebuild would be the ones the switch loses.
+    for (const idx of model.indexesBySource.get(enc.field) ?? []) {
       ctx.journal.set(
         row,
         idx.field,
