@@ -529,7 +529,11 @@ class EnvelopeProviderTest {
         // The read's listing checks the version's age (the first call), its copy again (the
         // second), and the clock jumps on the second.
         callsUntilAgeOut.set(1);
-        assertThrows(KeyUnavailableError.class, () -> fs.decrypt(env, ctx()));
+        KeyUnavailableError e =
+                assertThrows(KeyUnavailableError.class, () -> fs.decrypt(env, ctx()));
+        // Only the mid-read branch says this; a key that aged out at the listing instead reads
+        // as "has no key for this envelope", so this pins the test to the path it is named for.
+        assertTrue(e.getMessage().contains("left the provider's cache"), e.getMessage());
         assertTrue(deksSeen.isEmpty(), "a key was read after its eviction");
     }
 

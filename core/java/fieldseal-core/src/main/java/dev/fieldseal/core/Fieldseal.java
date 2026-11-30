@@ -500,6 +500,9 @@ public final class Fieldseal {
                 byte[][] opened = new byte[1][];
                 boolean tried = false;
                 for (String v : versions) {
+                    // Outside the provider-boundary catch above (docs/27 §4) on purpose:
+                    // withCandidate throws only what attempt throws, and slot() already passed
+                    // for this header in candidateVersions. Keep it that way, or wrap this call.
                     if (ep.withCandidate(h, v, dek -> opened[0] = attempt.apply(dek))) {
                         tried = true;
                         if (opened[0] != null) {

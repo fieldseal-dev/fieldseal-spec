@@ -42,9 +42,9 @@ import java.util.function.Supplier;
  *       §3.6). Unwraps run outside the lock, so the value path never waits on another key's
  *       refresh.
  *   <li><b>Erasure.</b> The cache holds its own copy of each key and zeroes it on eviction.
- *       Callers get copies: {@link #withKey}'s it erases itself once its caller is done, the
- *       others' are the caller's. What that achieves on a JVM is limited, and docs/27 §5.4 says
- *       how.
+ *       Callers get copies. The cache erases the copy {@link #withKey} hands out once the
+ *       caller is done; the copies the other methods return are the caller's. What that
+ *       achieves on a JVM is limited, and docs/27 §5.4 says how.
  * </ul>
  *
  * <p>Keys are {@link Key}s: a {@link Slot} (provider scope, tenant, role) and a key version.
@@ -265,8 +265,7 @@ public final class DekCache {
     /**
      * Copies of key material the cache has handed out so far: one per {@link #takeForEncrypt}
      * hit, one per key {@link #candidates} returns, and one per {@link #withKey} that found its
-     * key. docs/27 §5.4 counts them, and #200's tests
-     * read the count.
+     * key. docs/27 §5.4 counts them, and #200's tests read the count.
      */
     public long copies() {
         return copies.get();
