@@ -19,6 +19,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /**
  * The envelope provider, bound to a {@link DekCache} of its own when {@link KeyProviders#envelope}
@@ -103,20 +104,56 @@ final class EnvelopeProvider implements KeyProvider {
         return new KeyMaterial(hit[0], hit[1]);
     }
 
-    /** The envelope's version first, then the active one, then any other fresh version. */
+    /**
+     * The envelope's version first, then the active one, then any other fresh version: a fresh
+     * copy of each. The client does not call this (#200): it reads through {@link
+     * #candidateVersions} and {@link #withCandidate}, which copy only the keys it tries. It stays
+     * for any other caller of the SPI, which spec §8 has return every currently valid version.
+     */
     @Override
     public List<byte[]> decryptionKeys(EnvelopeHeader header) {
         DekCache.Slot slot = slot(header.context());
         Map<String, byte[]> fresh = cache.candidates(slot);
         List<byte[]> out = new ArrayList<>();
-        String wanted = HEX.formatHex(header.keyId());
-        String current = active.get(slot);
-        for (String v : new String[] {wanted, current}) {
-            if (v != null && fresh.containsKey(v)) {
-                out.add(fresh.remove(v));
+        for (String v : order(header, slot, List.copyOf(fresh.keySet()))) {
+            out.add(fresh.get(v));
+        }
+        return out;
+    }
+
+    /**
+     * The client's read path (#200): the versions {@link #decryptionKeys} would return keys for,
+     * in its order, with no key copied. The client then takes them one at a time through {@link
+     * #withCandidate}, and in the usual case the first, the version the envelope names, opens it.
+     */
+    List<String> candidateVersions(EnvelopeHeader header) {
+        DekCache.Slot slot = slot(header.context());
+        return order(header, slot, cache.freshVersions(slot));
+    }
+
+    /**
+     * Calls {@code use} with a copy of {@code version}'s key, which this provider erases when
+     * {@code use} returns or throws (docs/09 §8.1: a provider that wants its material erased
+     * erases it itself). False, without calling {@code use}, when the version has left the cache
+     * since {@link #candidateVersions} listed it.
+     */
+    boolean withCandidate(EnvelopeHeader header, String version, Consumer<byte[]> use) {
+        return cache.withKey(new DekCache.Key(slot(header.context()), version), use);
+    }
+
+    /** The envelope's version first, then the active one, then the rest in {@code fresh}'s order. */
+    private List<String> order(EnvelopeHeader header, DekCache.Slot slot, List<String> fresh) {
+        List<String> out = new ArrayList<>(fresh.size());
+        for (String v : new String[] {HEX.formatHex(header.keyId()), active.get(slot)}) {
+            if (v != null && fresh.contains(v) && !out.contains(v)) {
+                out.add(v);
             }
         }
-        out.addAll(fresh.values());
+        for (String v : fresh) {
+            if (!out.contains(v)) {
+                out.add(v);
+            }
+        }
         return out;
     }
 

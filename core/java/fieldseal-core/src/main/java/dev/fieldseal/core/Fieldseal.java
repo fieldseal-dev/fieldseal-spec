@@ -380,18 +380,18 @@ public final class Fieldseal {
         FieldContext c = requireContext(ctx);
         // docs/09 §3.2 step 4: the context's suite_id is the envelope's, never the write suite.
         byte[] cc = CanonicalContext.encode(fields(c, suite.id()));
-        List<byte[]> candidates = decryptionKeys(
+        Candidates candidates = candidates(
                 new EnvelopeHeader(suite.id(), p.keyId(), request(c, Purpose.ENCRYPT)), p, c);
         Aead aead = Aead.forSuite(suite).orElseThrow(
                 () -> new IllegalStateException("allow-listed suite " + suite.hexId()
                         + " is not built"));
         byte[] aad = CanonicalContext.aad(EnvelopeCodec.FMT_VER, p.keyId(), p.msgSeed(), cc);
         byte[] env = bytes(operand);
-        for (byte[] dek : candidates) {
+        byte[] plaintext = candidates.firstOpened(dek -> {
             byte[] recordKey = recordKeys.derive(suite, dek, p.keyId(), p.msgSeed(), cc);
             try {
                 if (!Commitment.verify(suite, recordKey, p.commitment(), KDF)) {
-                    continue;
+                    return null;
                 }
                 Aead.Opened opened = aead.open(recordKey, p.nonce(), aad, env,
                         (int) p.ctOffset(), (int) p.ctAndTagLen());
@@ -403,6 +403,9 @@ public final class Fieldseal {
             } finally {
                 Arrays.fill(recordKey, (byte) 0);
             }
+        });
+        if (plaintext != null) {
+            return plaintext;
         }
         throw new CommitmentInvalidError("no candidate key's commitment verified (spec §4.6):"
                 + " the key or the context is not the one this envelope was written under; "
@@ -458,6 +461,73 @@ public final class Fieldseal {
                     + " bytes for " + r + " (spec §3.1)");
         }
         return km;
+    }
+
+    /**
+     * A read's candidate keys, tried in preference order until one opens the envelope. {@code
+     * attempt} returns the plaintext, or null when the key's commitment does not verify.
+     */
+    private interface Candidates {
+        /** The first non-null result of {@code attempt}, or null if every candidate gave null. */
+        byte[] firstOpened(Function<byte[], byte[]> attempt);
+    }
+
+    /**
+     * The read's candidates (#200). From the shipped envelope provider, versions rather than
+     * keys: each key is copied only when it is tried, and erased by the provider once tried, so a
+     * read whose envelope names a cached version copies one key, not one per cached version. The
+     * candidates and their order are {@link KeyProvider#decryptionKeys}'s, and so are the
+     * failures up to the first attempt. A version that leaves the cache after it was listed is
+     * skipped, as if it had left before the read; if every one did, the read is {@code
+     * KEY_UNAVAILABLE}, as an empty list is. Any other provider is read through the SPI.
+     */
+    private Candidates candidates(EnvelopeHeader h, ParsedEnvelope p, FieldContext c) {
+        if (provider instanceof EnvelopeProvider ep) {
+            List<String> versions;
+            try {
+                versions = ep.candidateVersions(h);
+            } catch (KeyUnavailableError e) {
+                throw e;
+            } catch (RuntimeException e) {
+                throw new KeyUnavailableError("the key provider failed: "
+                        + e.getClass().getName() + "; " + describe(p, c), e);
+            }
+            if (versions.isEmpty()) {
+                throw new KeyUnavailableError("the key provider has no key for this envelope; "
+                        + describe(p, c));
+            }
+            return attempt -> {
+                byte[][] opened = new byte[1][];
+                boolean tried = false;
+                for (String v : versions) {
+                    // Outside the provider-boundary catch above (docs/27 §4) on purpose:
+                    // withCandidate throws only what attempt throws, and slot() already passed
+                    // for this header in candidateVersions. Keep it that way, or wrap this call.
+                    if (ep.withCandidate(h, v, dek -> opened[0] = attempt.apply(dek))) {
+                        tried = true;
+                        if (opened[0] != null) {
+                            return opened[0];
+                        }
+                    }
+                }
+                if (!tried) {
+                    throw new KeyUnavailableError("every candidate key left the provider's cache"
+                            + " during this read (aged out or evicted to make room); warm it"
+                            + " again (spec §5.5, §8.1); " + describe(p, c));
+                }
+                return null;
+            };
+        }
+        List<byte[]> keys = decryptionKeys(h, p, c);
+        return attempt -> {
+            for (byte[] dek : keys) {
+                byte[] opened = attempt.apply(dek);
+                if (opened != null) {
+                    return opened;
+                }
+            }
+            return null;
+        };
     }
 
     private List<byte[]> decryptionKeys(EnvelopeHeader h, ParsedEnvelope p, FieldContext c) {

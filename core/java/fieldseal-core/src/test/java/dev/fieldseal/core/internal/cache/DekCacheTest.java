@@ -241,6 +241,71 @@ class DekCacheTest {
         assertArrayEquals(key(5), c.candidates(SLOT).get("01"), "a caller changed the cache");
     }
 
+    // --- #200: the read that takes its keys one at a time ---------------------------------------
+
+    /** freshVersions lists without copying; withKey copies the one key, then erases its copy. */
+    @Test
+    void aOneAtATimeReadCopiesOnlyTheKeyItUsesAndErasesIt() {
+        DekCache c = cache(1_000, 1_000, 10);
+        c.load(K1, ID, () -> key(1)).join();
+        c.load(K2, ID, () -> key(2)).join();
+        long before = c.copies();
+        assertEquals(java.util.Set.of("01", "02"), java.util.Set.copyOf(c.freshVersions(SLOT)));
+        assertEquals(before, c.copies(), "listing the versions copied a key");
+        byte[][] seen = new byte[1][];
+        assertTrue(c.withKey(K2, k -> {
+            assertArrayEquals(key(2), k);
+            seen[0] = k;
+        }));
+        assertEquals(before + 1, c.copies());
+        assertArrayEquals(new byte[32], seen[0], "the copy outlived its use");
+        assertArrayEquals(key(2), c.heldArray(K2), "the cache's own key was erased");
+    }
+
+    /** The copy is erased when the caller's use throws, too. */
+    @Test
+    void withKeyErasesItsCopyWhenTheUseThrows() {
+        DekCache c = cache(1_000, 1_000, 10);
+        c.load(K1, ID, () -> key(1)).join();
+        byte[][] seen = new byte[1][];
+        assertThrows(IllegalStateException.class, () -> c.withKey(K1, k -> {
+            seen[0] = k;
+            throw new IllegalStateException("tag invalid");
+        }));
+        assertArrayEquals(new byte[32], seen[0], "the copy outlived a use that threw");
+    }
+
+    /** A one-at-a-time read counts no use, as candidates does not (docs/09 §8.1). */
+    @Test
+    void aOneAtATimeReadCountsNoUse() {
+        DekCache c = cache(1_000, 2, 10);
+        c.load(K1, ID, () -> key(1)).join();
+        for (int i = 0; i < 10; i++) {
+            assertEquals(List.of("01"), c.freshVersions(SLOT));
+            assertTrue(c.withKey(K1, k -> { }));
+        }
+        assertTrue(c.takeForEncrypt(K1).isPresent(), "first encryption");
+        assertTrue(c.takeForEncrypt(K1).isPresent(), "second encryption: reads spent the budget");
+    }
+
+    /**
+     * The use-after-zero guard: a key that is gone or past its age when withKey asks for it is
+     * not handed out, so a read never runs on the zeroes its eviction left.
+     */
+    @Test
+    void withKeyRefusesAKeyThatHasLeftOrAgedOut() {
+        DekCache c = cache(100, 1_000, 10);
+        c.load(K1, ID, () -> key(1)).join();
+        assertEquals(List.of("01"), c.freshVersions(SLOT));
+        now.set(101);
+        java.util.concurrent.atomic.AtomicBoolean called =
+                new java.util.concurrent.atomic.AtomicBoolean();
+        assertTrue(!c.withKey(K1, k -> called.set(true)), "an aged key was handed out");
+        assertTrue(!c.withKey(K2, k -> called.set(true)), "a key never cached was handed out");
+        assertTrue(!called.get());
+        assertEquals(1, c.evictions(DekCache.Cause.AGE));
+    }
+
     /** docs/09 §8.3: N concurrent misses on one key cause one unwrap. */
     @Test
     void concurrentLoadsShareOneUnwrap() throws Exception {
