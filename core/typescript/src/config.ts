@@ -115,6 +115,15 @@ export function validateConfig(config: FieldsealConfig, arming: ArmingOptions = 
     if (indexes.has(v.key)) throw new ConfigurationError(`duplicate index declaration ${v.key}`);
     indexes.set(v.key, v);
   }
+  // Spec §8 (#332): an index derivation obtains its key only through
+  // `indexKey`. A provider object written to the earlier interface served
+  // index keys from `encryptionKey`; it is refused here, before any
+  // derivation could reach it, rather than failing per lookup later.
+  if (indexes.size > 0 && typeof kp.indexKey !== "function") {
+    throw new ConfigurationError(
+      "config.keyProvider must implement indexKey(ctx, version) when blind indexes are declared; encryptionKey no longer serves an index purpose (spec §8, #332)",
+    );
+  }
   const onWarning = config.onWarning ?? (() => {});
   if (config.onWarning !== undefined && typeof config.onWarning !== "function") {
     throw new ConfigurationError("config.onWarning must be a function");

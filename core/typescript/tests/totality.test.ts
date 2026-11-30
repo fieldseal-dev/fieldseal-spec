@@ -10,7 +10,7 @@ import { describe, expect, it } from "vitest";
 import { recognize, serialize } from "../src/envelope.ts";
 import { ERROR_CODES, FieldsealError } from "../src/errors.ts";
 import { SUITE_FF01, getSuite } from "../src/registry.ts";
-import { bytes, codeOf, CTX, DEK, KEY_ID, makeClient } from "./helpers.ts";
+import { bytes, codeOf, CTX, DEK, KEY_ID, makeClient, noIndexKey } from "./helpers.ts";
 
 /** A byte array whose length is uniform on 0..max (fast-check's default biases short). */
 const uniformBytes = (max: number) =>
@@ -170,11 +170,12 @@ describe("pinned decrypt precedence (G5) -- the errors/ cases, field by field", 
         decryptionKeys: () => {
           throw new Error("KMS SDK blew up");
         },
+        indexKey: noIndexKey,
       },
     });
     expect(decryptCode(ENVELOPE, throwing)).toBe("KEY_UNAVAILABLE");
     const garbage = makeClient({
-      keyProvider: { encryptionKey: () => ({ key: DEK, keyId: KEY_ID }), decryptionKeys: () => [new Uint8Array(5), "x" as unknown as Uint8Array] },
+      keyProvider: { encryptionKey: () => ({ key: DEK, keyId: KEY_ID }), decryptionKeys: () => [new Uint8Array(5), "x" as unknown as Uint8Array], indexKey: noIndexKey },
     });
     expect(decryptCode(ENVELOPE, garbage)).toBe("KEY_UNAVAILABLE");
   });
@@ -197,7 +198,7 @@ describe("pinned decrypt precedence (G5) -- the errors/ cases, field by field", 
   });
 
   it("wrong key with correct structure → COMMITMENT_INVALID", () => {
-    const other = makeClient({ keyProvider: { encryptionKey: () => ({ key: DEK, keyId: KEY_ID }), decryptionKeys: () => [new Uint8Array(32).fill(7)] } });
+    const other = makeClient({ keyProvider: { encryptionKey: () => ({ key: DEK, keyId: KEY_ID }), decryptionKeys: () => [new Uint8Array(32).fill(7)], indexKey: noIndexKey } });
     expect(decryptCode(ENVELOPE, other)).toBe("COMMITMENT_INVALID");
   });
 

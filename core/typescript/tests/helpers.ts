@@ -3,6 +3,7 @@ import { StaticKeyProvider } from "../src/keyprovider.ts";
 import type { FieldContext, ResolvedContext } from "../src/context.ts";
 import type { EnvelopeHeader } from "../src/envelope.ts";
 import type { EncryptionKey, KeyProvider } from "../src/keyprovider.ts";
+import { KeyUnavailableError } from "../src/errors.ts";
 import { SUITE_FF01 } from "../src/registry.ts";
 import { codeOfError } from "./errcode.ts";
 
@@ -105,14 +106,31 @@ export const hex = (s: string): Uint8Array => new Uint8Array(Buffer.from(s, "hex
  */
 export class BorrowingProvider implements KeyProvider {
   readonly dek = new Uint8Array(DEK);
-  readonly indexKey = new Uint8Array(INDEX_KEY);
+  readonly tenantIndexKey = new Uint8Array(INDEX_KEY);
   readonly keyId = new Uint8Array(KEY_ID);
   encryptionKey(ctx: ResolvedContext): EncryptionKey {
-    return { key: ctx.purpose === "encrypt" ? this.dek : this.indexKey, keyId: this.keyId };
+    // Spec §8 (#332): the core never asks for an index purpose here. Refusing
+    // one makes a core that did fail loudly instead of deriving from the DEK.
+    if (ctx.purpose !== "encrypt") throw new KeyUnavailableError(null, "BorrowingProvider serves encrypt only");
+    return { key: this.dek, keyId: this.keyId };
+  }
+  indexKey(_ctx: ResolvedContext, version: number): Uint8Array {
+    if (version !== 1) throw new KeyUnavailableError(null, `BorrowingProvider holds index key version 1 only, not ${version}`);
+    return this.tenantIndexKey;
   }
   decryptionKeys(_header: EnvelopeHeader): Uint8Array[] {
     return [this.dek];
   }
+}
+
+/**
+ * `indexKey` for a test provider that has no index key: the core reaches it
+ * only through a declared index, and none of the clients that use it declare
+ * one, so it is here to satisfy the §8 interface (#332) and fails closed if
+ * ever called.
+ */
+export function noIndexKey(): never {
+  throw new KeyUnavailableError(null, "this test provider holds no index key");
 }
 
 /**

@@ -212,6 +212,28 @@ export class Fieldseal {
     return { key: new Uint8Array(ek.key), keyId: new Uint8Array(ek.keyId) };
   }
 
+  /**
+   * The tenant index key in the declaration's version (spec §5.6, §8; #332),
+   * on the same terms `#encryptionKey` sets for the DEK: a provider failure
+   * that is not already a §9 error surfaces as KEY_UNAVAILABLE, a malformed
+   * return is KEY_UNAVAILABLE, and the result is the core's own copy, so the
+   * caller's `.fill(0)` never reaches the provider's buffer (docs/09 §8.1).
+   * The only route to an index key: `encryptionKey` is never asked for one.
+   */
+  #tenantIndexKey(ctx: ResolvedContext, version: number): Uint8Array {
+    let key: Uint8Array;
+    try {
+      key = this.#cfg.keyProvider.indexKey(ctx, version);
+    } catch (e) {
+      if (e instanceof FieldsealError) throw e;
+      throw new KeyUnavailableError(null, `key provider failed: ${errorMessage(e)}`);
+    }
+    if (!(key instanceof Uint8Array) || key.length !== 32) {
+      throw new KeyUnavailableError(null, `key provider returned an index key of the wrong length (expected 32 bytes)`);
+    }
+    return new Uint8Array(key);
+  }
+
   // -------------------------------------------------------------------------
   // decrypt (docs/09 §3.2; order pinned under G5, declared in the report)
 
@@ -390,12 +412,15 @@ export class Fieldseal {
     // path: an index value carries no header, so a write suite that followed
     // the deployment would silently re-key every stored index.
     const resolved: ResolvedContext = { ...ctx, suiteId: decl.suiteId };
-    const material = this.#encryptionKey(resolved, 32); // the tenant INDEX key (spec §8)
+    // Spec §5.6, §7.2 (#332): the tenant index key in the version the
+    // declaration names, through `indexKey` -- never `encryptionKey`, and
+    // never a version the provider holds active for DEK writes.
+    const material = this.#tenantIndexKey(resolved, decl.indexKeyVersion);
     let indexKey: Uint8Array;
     try {
-      indexKey = deriveIndexKey(material.key, resolved);
+      indexKey = deriveIndexKey(material, resolved);
     } finally {
-      material.key.fill(0); // the line above is its only read
+      material.fill(0); // the line above is its only read
     }
     try {
       let normalized: Uint8Array;

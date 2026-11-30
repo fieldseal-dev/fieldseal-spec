@@ -271,6 +271,7 @@ describe("onPlaintextRead agrees with the core's plaintext-read count (#293)", (
     let warms = 0;
     const provider: KeyProvider = {
       encryptionKey: (ctx) => inner.encryptionKey(ctx),
+      indexKey: (ctx, version) => inner.indexKey(ctx, version),
       decryptionKeys: (header) => {
         if (cold) throw new KeyUnavailableError(header.keyId, "staged: cold");
         return inner.decryptionKeys(header);
@@ -467,6 +468,7 @@ describe("a throwing onPlaintextRead never fails the read (#298)", () => {
     let cold = true;
     const provider: KeyProvider = {
       encryptionKey: (ctx) => inner.encryptionKey(ctx),
+      indexKey: (ctx, version) => inner.indexKey(ctx, version),
       decryptionKeys: (header) => {
         if (cold) throw new KeyUnavailableError(header.keyId, "staged: cold");
         return inner.decryptionKeys(header);

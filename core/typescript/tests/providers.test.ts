@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 import { DekCache } from "../src/cache.ts";
 import { DerivedKeyProvider, EnvelopeKeyProvider, InMemoryKeyDirectory, StaticKeyProvider, type Wrapper } from "../src/keyprovider.ts";
 import { Fieldseal, SUITE_FF01, type Warning } from "../src/index.ts";
-import { BorrowingProvider, bytes, codeOf, COLUMN, CTX, DEK, INDEX_KEY, KEY_ID, makeClient, messageOf, TABLE, withEnv } from "./helpers.ts";
+import { BorrowingProvider, bytes, codeOf, COLUMN, CTX, DEK, INDEX_KEY, KEY_ID, makeClient, messageOf, noIndexKey, TABLE, withEnv } from "./helpers.ts";
 
 const PT = bytes("123456789");
 
@@ -146,8 +146,8 @@ describe("DerivedKeyProvider (docs/09 §8.2)", () => {
     // key_id carries the version; v1 and v2 differ; index key ≠ dek.
     const ek2 = p.encryptionKey({ ...ctxA, suiteId: SUITE_FF01 });
     expect(ek2.keyId.subarray(12, 16)).toEqual(new Uint8Array([0, 0, 0, 2]));
-    const ik = p.encryptionKey({ ...ctxA, suiteId: SUITE_FF01, purpose: "index:exact" });
-    expect(Buffer.from(ik.key).equals(Buffer.from(ek2.key))).toBe(false);
+    const ik = p.indexKey({ ...ctxA, suiteId: SUITE_FF01, purpose: "index:exact" }, 1);
+    expect(Buffer.from(ik).equals(Buffer.from(ek2.key))).toBe(false);
     // A v1 envelope (written by an older configuration) still decrypts with v2 active.
     const old = new DerivedKeyProvider({ rootSecret: root, versions: [1], activeVersion: 1 });
     const envV1 = makeClient({ keyProvider: old }).encrypt(PT, ctxA);
@@ -191,7 +191,7 @@ describe("EnvelopeKeyProvider (docs/09 §8.2)", () => {
   };
   const wrap = (k: Uint8Array): Uint8Array => k.map((b) => b ^ 0x55);
   const directory = new InMemoryKeyDirectory([
-    { scope, activeVersion: 1, versions: [{ version: 1, keyId: KEY_ID, wrappedDek: wrap(dekPlain), wrappedIndexKey: wrap(ikPlain) }] },
+    { scope, activeVersion: 1, versions: [{ version: 1, keyId: KEY_ID, wrappedDek: wrap(dekPlain) }], indexKeys: [{ version: 1, wrapped: wrap(ikPlain) }] },
   ]);
   const provider = (): EnvelopeKeyProvider => new EnvelopeKeyProvider({ wrapper, directory, cache: { maxAgeMs: 60_000, maxUses: 1000, capacity: 16 } });
   // An `hmac-sha512` equality index on CTX's column: cheap enough that the
@@ -353,8 +353,8 @@ describe("EnvelopeKeyProvider (docs/09 §8.2)", () => {
     const dekB = new Uint8Array(32).fill(0x33);
     const ikB = new Uint8Array(32).fill(0x44);
     const twoTenants = new InMemoryKeyDirectory([
-      { scope, activeVersion: 1, versions: [{ version: 1, keyId: KEY_ID, wrappedDek: wrap(dekPlain), wrappedIndexKey: wrap(ikPlain) }] },
-      { scope: scopeB, activeVersion: 1, versions: [{ version: 1, keyId: keyIdB, wrappedDek: wrap(dekB), wrappedIndexKey: wrap(ikB) }] },
+      { scope, activeVersion: 1, versions: [{ version: 1, keyId: KEY_ID, wrappedDek: wrap(dekPlain) }], indexKeys: [{ version: 1, wrapped: wrap(ikPlain) }] },
+      { scope: scopeB, activeVersion: 1, versions: [{ version: 1, keyId: keyIdB, wrappedDek: wrap(dekB) }], indexKeys: [{ version: 1, wrapped: wrap(ikB) }] },
     ]);
     const p = new EnvelopeKeyProvider({ wrapper, directory: twoTenants, cache: { maxAgeMs: 60_000, maxUses: 1000, capacity: 2 } });
     const a = makeClient({ keyProvider: p }); // serves tenant A (CTX)
@@ -456,9 +456,9 @@ describe("construction-time configuration gates (docs/09 §2, §7)", () => {
   });
 
   it("a provider returning malformed material is KEY_UNAVAILABLE", () => {
-    const c = makeClient({ keyProvider: { encryptionKey: () => ({ key: new Uint8Array(16), keyId: KEY_ID }), decryptionKeys: () => [] } });
+    const c = makeClient({ keyProvider: { encryptionKey: () => ({ key: new Uint8Array(16), keyId: KEY_ID }), decryptionKeys: () => [], indexKey: noIndexKey } });
     expect(codeOf(() => c.encrypt(PT, CTX))).toBe("KEY_UNAVAILABLE");
-    const c2 = makeClient({ keyProvider: { encryptionKey: () => ({ key: DEK, keyId: new Uint8Array(3) }), decryptionKeys: () => [] } });
+    const c2 = makeClient({ keyProvider: { encryptionKey: () => ({ key: DEK, keyId: new Uint8Array(3) }), decryptionKeys: () => [], indexKey: noIndexKey } });
     expect(codeOf(() => c2.encrypt(PT, CTX))).toBe("KEY_UNAVAILABLE");
   });
 
@@ -545,7 +545,7 @@ describe("key-material ownership (docs/09 §8.1; G17, issue #67)", () => {
     const p = new BorrowingProvider();
     const c = makeClient({ keyProvider: p, indexes: [INDEX] });
     const first = c.blindIndex(PT, IDX_CTX);
-    expect(p.indexKey).toEqual(INDEX_KEY);
+    expect(p.tenantIndexKey).toEqual(INDEX_KEY);
     expect(c.blindIndex(PT, IDX_CTX)).toEqual(first);
   });
 
