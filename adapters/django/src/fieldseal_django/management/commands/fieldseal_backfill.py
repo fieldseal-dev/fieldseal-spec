@@ -380,7 +380,8 @@ class Command(BaseCommand):  # type: ignore[misc]
         from ...backfill import report
 
         for line in report.start_lines(run, runner.resumed, limits,
-                                       runner.plan.prefilter_line):
+                                       runner.plan.prefilter_line,
+                                       sqlite=bool(runner.sqlite_yield)):
             self.stdout.write(line)
         outcome = runner.run()
         for line in report.final_lines(outcome):
@@ -429,6 +430,11 @@ def _add_limits(parser: Any) -> None:
         "--max-failures", type=int, default=100,
         help="Stop, leaving the run running, once this process has recorded "
              "this many value failures.")
+    parser.add_argument(
+        "--sqlite-yield", type=float, default=0.25, metavar="SECONDS",
+        help="On SQLite, the pause between one batch's commit and the next "
+             "batch's begin, in which a waiting application write takes "
+             "the database lock. At least 0.1. Has no effect on other databases.")
 
 
 def _limits(options: dict[str, Any]) -> Any:
@@ -436,4 +442,5 @@ def _limits(options: dict[str, Any]) -> Any:
 
     return Limits(batch_size=options["batch_size"],
                   rows_per_second=options["rows_per_second"],
-                  max_failures=options["max_failures"])
+                  max_failures=options["max_failures"],
+                  sqlite_yield=options["sqlite_yield"])
