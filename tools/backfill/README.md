@@ -1,6 +1,6 @@
 # backfill
 
-Resumable, rate-limited, idempotent migration tooling: the initial encryption of a table that holds plaintext, the re-encryption sweep that moves envelopes off an old key version or suite (spec §5.8, PRD AD-6), and the rebuild of a blind index in a new index column (spec §7.8).
+Resumable, rate-limited, idempotent migration tooling: the initial encryption of a table that holds plaintext, the re-encryption sweep that moves envelopes off an old key version or suite (spec §5.8, PRD AD-6), the rebuild of a blind index in a new index column (spec §7.8), and the clearing of one scope's blind-index values, so that a crypto-shred also ends the scope's lookups (`PROCEDURE.md` §14).
 
 | | |
 |---|---|

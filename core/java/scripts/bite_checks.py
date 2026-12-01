@@ -21,6 +21,11 @@ Usage, from anywhere, with JAVA_HOME set to a JDK 21:
 
     python core/java/scripts/bite_checks.py              # every entry
     python core/java/scripts/bite_checks.py cache warm   # entries whose name contains a word
+    python core/java/scripts/bite_checks.py --anchors    # no JDK, no Gradle: see below
+
+`--anchors` only counts: it reads each entry's file and reports every entry whose old text does
+not occur exactly once, which is how an entry goes stale when the source moves. It runs in under
+a second, so it can run where the full script cannot.
 
 Exit status 0 when every verdict is as expected; 1 otherwise; 3 when the control fails.
 """
@@ -302,8 +307,9 @@ MUTATIONS = [
      [CORE + "*FieldsealTest"], "red"),
 
     # ---- #192: the cache indexed by slot ---------------------------------------------------
-    # The three read mutations are anchored in candidates(), the read the SPI's decryptionKeys
-    # makes: since #200, freshVersions walks the slot with the same lines.
+    # The first three read mutations are anchored in candidates(), the read the SPI's
+    # decryptionKeys makes: since #200, freshVersions walks the slot with the same lines, and
+    # has entries of its own below.
     ("192 cache: the pre-index read (every slot walked, no recency)", I / "cache/DekCache.java",
      "        Map<String, byte[]> out = new LinkedHashMap<>();\n        synchronized (entries) {\n"
      "            lastWalked = 0;\n"
@@ -337,6 +343,57 @@ MUTATIONS = [
      "            for (Key o : List.copyOf(entries.keySet())) {\n"
      "                fresh(o, entries.get(o));\n            }\n"
      "            lastWalked = 0;\n",
+     [CORE + "*DekCacheTest"], "red"),
+    # The same three on freshVersions, the read the client makes through the envelope provider
+    # since #200, and one for its recency. Until #360 only the third bit, and only through
+    # EnvelopeProviderTest: DekCacheTest's #192 tests called candidates() alone.
+    ("192 cache: freshVersions walks every slot, no recency", I / "cache/DekCache.java",
+     "        List<String> out = new ArrayList<>();\n        synchronized (entries) {\n"
+     "            lastWalked = 0;\n"
+     "            for (Key k : keysOf(slot)) {\n"
+     "                lastWalked++;\n"
+     "                Entry e = entries.get(k);\n",
+     "        List<String> out = new ArrayList<>();\n        synchronized (entries) {\n"
+     "            lastWalked = 0;\n"
+     "            for (Key k : List.copyOf(entries.keySet())) {\n"
+     "                lastWalked++;\n"
+     "                Entry e = entries.get(k);\n"
+     "                if (!k.slot().equals(slot)) {\n                    continue;\n                }\n",
+     [CORE + "*DekCacheTest"], "red"),
+    ("192 cache: freshVersions walks every slot, recency kept", I / "cache/DekCache.java",
+     "        List<String> out = new ArrayList<>();\n        synchronized (entries) {\n"
+     "            lastWalked = 0;\n"
+     "            for (Key k : keysOf(slot)) {\n"
+     "                lastWalked++;\n"
+     "                Entry e = entries.get(k);\n",
+     "        List<String> out = new ArrayList<>();\n        synchronized (entries) {\n"
+     "            lastWalked = 0;\n"
+     "            for (Key k : List.copyOf(entries.keySet())) {\n"
+     "                lastWalked++;\n"
+     "                if (!k.slot().equals(slot)) {\n                    continue;\n                }\n"
+     "                Entry e = entries.get(k);\n",
+     [CORE + "*DekCacheTest"], "red"),
+    ("192 cache: freshVersions age-checks other slots", I / "cache/DekCache.java",
+     "        List<String> out = new ArrayList<>();\n        synchronized (entries) {\n"
+     "            lastWalked = 0;\n",
+     "        List<String> out = new ArrayList<>();\n        synchronized (entries) {\n"
+     "            for (Key o : List.copyOf(entries.keySet())) {\n"
+     "                fresh(o, entries.get(o));\n            }\n"
+     "            lastWalked = 0;\n",
+     [CORE + "*DekCacheTest"], "red"),
+    # As the 212 entry: an entrySet lookup finds the key without marking it recently used.
+    ("192 cache: freshVersions does not mark its keys recently used", I / "cache/DekCache.java",
+     "        List<String> out = new ArrayList<>();\n        synchronized (entries) {\n"
+     "            lastWalked = 0;\n"
+     "            for (Key k : keysOf(slot)) {\n"
+     "                lastWalked++;\n"
+     "                Entry e = entries.get(k);\n",
+     "        List<String> out = new ArrayList<>();\n        synchronized (entries) {\n"
+     "            lastWalked = 0;\n"
+     "            for (Key k : keysOf(slot)) {\n"
+     "                lastWalked++;\n"
+     "                Entry e = entries.entrySet().stream().filter(x -> x.getKey().equals(k))"
+     ".map(Map.Entry::getValue).findFirst().orElse(null);\n",
      [CORE + "*DekCacheTest"], "red"),
     ("192 cache: eviction leaves the key in its slot's index", I / "cache/DekCache.java",
      "            if (keys != null && keys.remove(key) && keys.isEmpty()) {",
@@ -801,7 +858,19 @@ def gradle(task):
     return BROKEN
 
 
+def moved_anchors():
+    """Every entry whose old text does not occur exactly once in its file, as (name, count)."""
+    return [(m[0], n) for m in MUTATIONS
+            if (n := m[1].read_text(encoding="utf-8").count(m[2])) != 1]
+
+
 def main():
+    if sys.argv[1:] == ["--anchors"]:
+        moved = moved_anchors()
+        for name, n in moved:
+            print(f"ANCHOR x{n}        {name}: the source moved; update this entry")
+        print(f"{len(MUTATIONS)} entries, {len(moved)} anchors moved")
+        sys.exit(1 if moved else 0)
     if not os.environ.get("JAVA_HOME"):
         sys.exit("JAVA_HOME must point at a JDK 21")
     words = sys.argv[1:]
