@@ -296,12 +296,17 @@ class BuildingIndexTest {
                 .whereIndex("emailIndexV2", "a@example.com").list()));
     }
 
-    /** HQL over a building index is refused like any index predicate outside the finder. */
+    /**
+     * HQL over a building index outside the finder is refused, but by the rule for every index
+     * outside the finder, not by anything about building: the message is that rule's.
+     */
     @Test
-    void hqlOverABuildingIndexIsRefused() {
-        refused(() -> sf.fromTransaction(s -> s.createSelectionQuery(
+    void hqlOverABuildingIndexIsRefusedAsAnyIndexOutsideTheFinder() {
+        String m = refused(() -> sf.fromTransaction(s -> s.createSelectionQuery(
                 "from Rebuild r where r.emailIndexV2 = :v", Rebuild.class)
-                .setParameter("v", new byte[] {1}).getResultList()));
+                .setParameter("v", new byte[] {1}).getResultList())).getMessage();
+        assertTrue(m.contains("is queried outside FieldsealQueries"), m);
+        assertFalse(m.contains("is building"), m);
     }
 
     /** The walker refuses it even inside a finder's own statement: a second layer, not the first. */
@@ -359,15 +364,32 @@ class BuildingIndexTest {
         }
     }
 
-    /** The switch changes no stored value: both mappings derive the same bytes per declaration. */
+    /**
+     * The switch changes no stored byte: the two mappings register the same index declarations
+     * with the core, and the same value written through each stores the same bytes in every index
+     * column. So rows written before the switch need no rewrite after it.
+     */
     @Test
     void theSwitchChangesNoStoredByte() {
         Map<String, Object> same = new HashMap<>(settings);
         same.put("hibernate.hbm2ddl.auto", "none");
         try (SessionFactory switched = TestSupport.build(same, RebuildSwitched.class)) {
-            Fieldseal before = FieldsealHibernate.client(sf);
-            Fieldseal after = FieldsealHibernate.client(switched);
-            assertEquals(before.indexes(), after.indexes());
+            assertEquals(FieldsealHibernate.client(sf).indexes(),
+                    FieldsealHibernate.client(switched).indexes());
+
+            Rebuild r = persisted("Same@Example.com", "C-9");
+            RebuildSwitched w = new RebuildSwitched();
+            w.id = UUID.randomUUID();
+            w.email = "Same@Example.com";
+            w.code = "C-9";
+            switched.inTransaction(s -> s.persist(w));
+            sf.inTransaction(s -> {
+                for (String column : List.of("emailIndex", "emailIndexV2", "codeIndex")) {
+                    byte[] before = raw(s, column, r.id);
+                    assertNotNull(before, column);
+                    assertArrayEquals(before, raw(s, column, w.id), column);
+                }
+            });
         }
     }
 }
