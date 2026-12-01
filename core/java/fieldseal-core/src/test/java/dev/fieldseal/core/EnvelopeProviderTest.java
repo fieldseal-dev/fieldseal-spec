@@ -318,6 +318,28 @@ class EnvelopeProviderTest {
     }
 
     /**
+     * #347 review, point 7: a version the store stops listing is evicted from the cache and its
+     * key erased, not only refused. Refusing alone would leave the key in memory until it aged
+     * out, past the moment the deployment retired it.
+     */
+    @Test
+    void anIndexKeyVersionNoLongerListedIsEvictedFromTheCache() {
+        DekCache own = new DekCache(POLICY.toLimits(), now::get);
+        var keys = new EnvelopeProvider(kms, store, own, EnvelopeProvider.WARM_POOL);
+        var r = indexRequest();
+        store.indexKeys = List.of(store.indexVersion(1, store.index),
+                store.indexVersion(2, store.index2));
+        keys.warm(List.of(r)).join();
+        int cached = own.size();
+        long retired = own.evictions(DekCache.Cause.RETIRED);
+        store.indexKeys = List.of(store.indexVersion(2, store.index2));
+        keys.warm(List.of(r)).join();
+        assertEquals(retired + 1, own.evictions(DekCache.Cause.RETIRED), "version 1 retired");
+        assertEquals(cached - 1, own.size());
+        assertArrayEquals(store.index2, keys.indexKey(r, 2));
+    }
+
+    /**
      * #192 item 3: the provider {@code KeyProviders.envelope} returns is bound to its own cache
      * when it is made, so called directly it works. It used to refuse every call until a client
      * bound a copy of it.
