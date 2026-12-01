@@ -72,6 +72,8 @@ from the rate runs (their rates were 14.4–14.6 rows/s, in line).
    waits for during an Argon2id run unless the rate binds, and
    `PROCEDURE.md` §1's "`batch_size` bounds it proportionally" does not hold
    there.
+   [#370](https://github.com/fieldseal-dev/fieldseal-spec/issues/370) tracks
+   correcting §1 and §5.2.
 
 ## Caveats
 
