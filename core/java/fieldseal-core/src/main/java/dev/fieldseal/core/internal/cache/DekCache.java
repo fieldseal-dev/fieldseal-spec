@@ -60,7 +60,11 @@ public final class DekCache {
     /** One tenant's key for one role, under one provider scope; versions share a slot. */
     public record Slot(String scope, String tenant, Role role) {}
 
-    /** One key version in a slot. {@code version} is the hex of its {@code key_id}. */
+    /**
+     * One key version in a slot. {@code version} is, for a {@link Role#DEK} key, the hex of its
+     * {@code key_id}; for a {@link Role#INDEX} key, its tenant index-key version (spec §5.6,
+     * #332), which is independent of every DEK version and has no {@code key_id}.
+     */
     public record Key(Slot slot, String version) {}
 
     /**
@@ -147,7 +151,8 @@ public final class DekCache {
     }
 
     /**
-     * For the value path's {@code encryption_key}: copies of the key and its {@code key_id}. A
+     * For the value path's {@code encryption_key} and, for an {@link Role#INDEX} key, its {@code
+     * index_key} (#332): copies of the key and its {@code key_id} (empty for an index key). A
      * {@link Role#DEK} key counts one use, an encryption; an {@link Role#INDEX} key counts none
      * (docs/09 §8.3). Empty when the key is not cached, too old, or, for a DEK, out of uses; the
      * last two are evicted and erased.

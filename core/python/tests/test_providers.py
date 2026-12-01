@@ -35,6 +35,7 @@ from fieldseal.keyprovider import (  # noqa: E402
     EnvelopeKeyProvider,
     InMemoryKeyDirectory,
     StaticKeyProvider,
+    WrappedIndexKey,
     WrappedKeySet,
     WrappedKeyVersion,
 )
@@ -225,8 +226,8 @@ DIRECTORY = InMemoryKeyDirectory([
     WrappedKeySet(
         scope=SCOPE, active_version=1,
         versions=[WrappedKeyVersion(version=1, key_id=KEY_ID,
-                                    wrapped_dek=wrap(DEK),
-                                    wrapped_index_key=wrap(INDEX_KEY))]),
+                                    wrapped_dek=wrap(DEK))],
+        index_keys=[WrappedIndexKey(version=1, wrapped=wrap(INDEX_KEY))]),
 ])
 
 
@@ -250,13 +251,15 @@ def _two_tenant_provider(
         WrappedKeySet(
             scope=SCOPE, active_version=1,
             versions=[WrappedKeyVersion(version=1, key_id=KEY_ID,
-                                        wrapped_dek=wrap(DEK),
-                                        wrapped_index_key=wrap(INDEX_KEY))]),
+                                        wrapped_dek=wrap(DEK))],
+            index_keys=[WrappedIndexKey(version=1,
+                                        wrapped=wrap(INDEX_KEY))]),
         WrappedKeySet(
             scope=SCOPE_B, active_version=1,
             versions=[WrappedKeyVersion(version=1, key_id=KEY_ID_B,
-                                        wrapped_dek=wrap(DEK_B),
-                                        wrapped_index_key=wrap(INDEX_KEY_B))]),
+                                        wrapped_dek=wrap(DEK_B))],
+            index_keys=[WrappedIndexKey(version=1,
+                                        wrapped=wrap(INDEX_KEY_B))]),
     ])
     provider = EnvelopeKeyProvider(
         wrapper=wrapper, directory=directory,
@@ -476,11 +479,11 @@ class TestEnvelopeKeyProvider:
         assert list(p.decryption_keys(header)) == []
 
     def test_missing_index_key_is_not_reported_as_a_cache_miss(self):
-        """When the active version has no wrapped index key, no warm() can
-        ever fill the cache slot (`_unwrap_scope` skips it), so the error
-        must name the configuration instead of prescribing "call warm()
-        first" (PR #57 review; cf. StaticKeyProvider's message in the TS
-        core)."""
+        """When the scope lists no such index-key version, no warm() can
+        ever fill the cache slot (`_unwrap_scope` unwraps listed versions
+        only), so the error must name the configuration instead of
+        prescribing "call warm() first" (PR #57 review; cf.
+        StaticKeyProvider's message in the TS core)."""
         d = InMemoryKeyDirectory([WrappedKeySet(
             scope=SCOPE, active_version=1,
             versions=[WrappedKeyVersion(version=1, key_id=KEY_ID,
@@ -490,8 +493,9 @@ class TestEnvelopeKeyProvider:
             cache=CachePolicy(max_age=timedelta(seconds=60),
                               max_uses=1000, capacity=16))
         _run(p.warm([CTX]))
-        with pytest.raises(KeyUnavailable, match="no wrapped index key"):
-            p.encryption_key(CTX.for_index("email"))
+        with pytest.raises(KeyUnavailable,
+                           match="no index key version 1 is registered"):
+            p.index_key(CTX.for_index("email"), 1)
         p.encryption_key(CTX)  # the DEK role is warmed and unaffected
 
     def test_cancelled_warm_caller_does_not_break_the_single_flight(self):
@@ -554,19 +558,21 @@ class TestKeyMaterialOwnership:
 
         def __init__(self) -> None:
             self.dek = bytearray(DEK)
-            self.index_key = bytearray(INDEX_KEY)
+            self.index_material = bytearray(INDEX_KEY)
             self.key_id = bytes(KEY_ID)
 
         def encryption_key(self, ctx):
             # The bytearray itself, not a copy -- otherwise this provider
             # could not detect the core mutating what it was handed, which is
             # the only thing these tests are for.
-            material = (self.dek if ctx.purpose == "encrypt"
-                        else self.index_key)
-            return material, self.key_id
+            return self.dek, self.key_id
 
         def decryption_keys(self, header):
             return [self.dek]
+
+        def index_key(self, ctx, version):
+            # Spec §8 (#332): the index key's own method, same ownership rule.
+            return self.index_material
 
     def test_encrypt_leaves_the_provider_material_intact(self):
         p = self.Borrowing()
@@ -601,7 +607,7 @@ class TestKeyMaterialOwnership:
         c = _client(p, indexes=(decl,))
         ictx = CTX.for_index("exact")
         first = c.blind_index(PT, ictx)
-        assert bytes(p.index_key) == INDEX_KEY
+        assert bytes(p.index_material) == INDEX_KEY
         assert c.blind_index(PT, ictx) == first
 
     def test_record_key_erasure_is_a_no_op_here_and_is_declared(self):

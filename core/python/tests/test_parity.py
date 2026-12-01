@@ -99,8 +99,10 @@ class _VersionedProvider:
         self.key_id, self.deks = key_id, list(deks)
 
     def encryption_key(self, ctx):
-        return (INDEX_KEY if ctx.purpose != "encrypt" else self.deks[0],
-                self.key_id)
+        return self.deks[0], self.key_id
+
+    def index_key(self, ctx, version):
+        return INDEX_KEY
 
     def decryption_keys(self, header: EnvelopeHeader):
         return self.deks if header.key_id == self.key_id else []
@@ -218,6 +220,9 @@ class _Untouchable:
         raise AssertionError("provider consulted before the boundary")
 
     def decryption_keys(self, header):
+        raise AssertionError("provider consulted before the boundary")
+
+    def index_key(self, ctx, version):
         raise AssertionError("provider consulted before the boundary")
 
 
@@ -1075,9 +1080,9 @@ def test_blind_index_drops_the_callers_row_id():
     seen = []
 
     class _Recording(StaticKeyProvider):
-        def encryption_key(self, ctx):
+        def index_key(self, ctx, version):
             seen.append(ctx)
-            return super().encryption_key(ctx)
+            return super().index_key(ctx, version)
 
     fs = _client(provider=_Recording(KEY_ID, DEK, INDEX_KEY), indexes=[_decl()])
     rowless = CTX.for_index("email-eq")
@@ -1128,8 +1133,12 @@ def test_unknown_idf_or_normalizer_fails_closed():
 def test_index_derivation_never_sees_the_dek():
     class Strict:
         def encryption_key(self, ctx):
+            raise AssertionError("an index derivation asked for the DEK")
+
+        def index_key(self, ctx, version):
             assert ctx.purpose == "index:email-eq" and ctx.row_id is None
-            return INDEX_KEY, KEY_ID
+            assert version == 1
+            return INDEX_KEY
 
         def decryption_keys(self, header):
             return []

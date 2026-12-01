@@ -133,7 +133,11 @@ function recording(seen: ResolvedContext[]): KeyProvider {
   return {
     encryptionKey(ctx: ResolvedContext): EncryptionKey {
       seen.push(ctx);
-      return { key: new Uint8Array(ctx.purpose === "encrypt" ? DEK : INDEX_KEY), keyId: new Uint8Array(KEY_ID) };
+      return { key: new Uint8Array(DEK), keyId: new Uint8Array(KEY_ID) };
+    },
+    indexKey(ctx: ResolvedContext, _version: number): Uint8Array {
+      seen.push(ctx);
+      return new Uint8Array(INDEX_KEY);
     },
     decryptionKeys: () => [new Uint8Array(DEK)],
   };
@@ -209,6 +213,9 @@ describe("the context handed to the key provider carries the declared suite, not
   it("a failing provider still surfaces as KEY_UNAVAILABLE on the index path (precedence unchanged)", async () => {
     const p: KeyProvider = {
       encryptionKey: () => {
+        throw new Error("boom");
+      },
+      indexKey: () => {
         throw new Error("boom");
       },
       decryptionKeys: () => [],

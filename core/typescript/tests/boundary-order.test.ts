@@ -47,6 +47,10 @@ class CountingProvider {
     this.calls++;
     return this.#inner.encryptionKey(ctx);
   }
+  indexKey(ctx: ResolvedContext, version: number) {
+    this.calls++;
+    return this.#inner.indexKey(ctx, version);
+  }
   decryptionKeys(header: EnvelopeHeader) {
     this.calls++;
     return this.#inner.decryptionKeys(header);

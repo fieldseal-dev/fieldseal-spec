@@ -193,6 +193,115 @@ class EnvelopeProviderTest {
         fs.warm(List.of()).join();
     }
 
+    // --- #332: index-key versions, independent of DEK versions ---------------------------------
+
+    private static dev.fieldseal.core.keyprovider.KeyRequest indexRequest() {
+        return new dev.fieldseal.core.keyprovider.KeyRequest(Fixtures.TABLE, Fixtures.COLUMN,
+                Fixtures.TENANT, null, "index:email-eq");
+    }
+
+    /**
+     * The regression #332 fixes (spec §5.6): promoting a new DEK version to active, and retiring
+     * the old one, leaves every blind index and every index key as it was. Before #332 nothing in
+     * the SPI said which index key a blind index used, and a provider that kept one beside each
+     * DEK version served the active one's.
+     */
+    @Test
+    void promotingADekVersionLeavesEveryBlindIndexUnchanged() {
+        var keys = KeyProviders.envelopeWithClock(kms, store, POLICY, EnvelopeProvider.WARM_POOL,
+                now::get);
+        Fieldseal fs = builder(keys).indexes(List.of(Fixtures.emailIndex().build())).build();
+        FieldContext ix = ctx().forIndex("email-eq");
+        fs.warm(List.of(ctx())).join();
+        assertArrayEquals(store.v1Id, java.util.Arrays.copyOfRange(fs.encrypt(PT, ctx()), 3, 19));
+        byte[] before = fs.blindIndex("ada@example.com", ix);
+        byte[] keyBefore = keys.indexKey(indexRequest(), 1);
+        store.deks = List.of(store.version(store.v2Id, store.v2),
+                store.version(store.v1Id, store.v1));
+        fs.warm(List.of(ctx())).join();
+        assertArrayEquals(store.v2Id, java.util.Arrays.copyOfRange(fs.encrypt(PT, ctx()), 3, 19),
+                "the new DEK version is active");
+        assertArrayEquals(before, fs.blindIndex("ada@example.com", ix));
+        assertArrayEquals(keyBefore, keys.indexKey(indexRequest(), 1));
+        store.deks = List.of(store.version(store.v2Id, store.v2));
+        fs.warm(List.of(ctx())).join();
+        assertArrayEquals(before, fs.blindIndex("ada@example.com", ix), "after retiring v1");
+        assertArrayEquals(store.index, keyBefore, "version 1 is the store's version 1");
+    }
+
+    @Test
+    void indexKeyVersionsAreServedByNumberAndNoOtherIsSubstituted() {
+        store.indexKeys = List.of(store.indexVersion(2, store.index2),
+                store.indexVersion(1, store.index));
+        var keys = KeyProviders.envelope(kms, store, POLICY);
+        var r = indexRequest();
+        KeyUnavailableError cold = assertThrows(KeyUnavailableError.class,
+                () -> keys.indexKey(r, 1), "listed by the store but never warmed");
+        assertTrue(cold.getMessage().contains("warm"), cold.getMessage());
+        keys.warm(List.of(r)).join();
+        assertArrayEquals(store.index, keys.indexKey(r, 1), "the first listed is not active");
+        assertArrayEquals(store.index2, keys.indexKey(r, 2));
+        KeyUnavailableError missing = assertThrows(KeyUnavailableError.class,
+                () -> keys.indexKey(r, 3));
+        assertTrue(missing.getMessage().contains("no index key version 3 is registered"),
+                missing.getMessage());
+        // The store drops version 1: it is no longer registered, and version 2 still serves.
+        store.indexKeys = List.of(store.indexVersion(2, store.index2));
+        keys.warm(List.of(r)).join();
+        assertThrows(KeyUnavailableError.class, () -> keys.indexKey(r, 1));
+        assertArrayEquals(store.index2, keys.indexKey(r, 2));
+    }
+
+    /** Through the client: two indexes of one scope naming different versions (spec §5.6). */
+    @Test
+    void twoIndexesOfOneScopeMayNameDifferentVersions() {
+        store.indexKeys = List.of(store.indexVersion(1, store.index),
+                store.indexVersion(2, store.index2));
+        Fieldseal fs = client(1000, Duration.ofMinutes(5), Fixtures.emailIndex().build(),
+                Fixtures.emailIndex().indexId("email-v2").indexKeyVersion(2).build());
+        fs.warm(List.of(ctx())).join();
+        byte[] v1 = fs.blindIndex("ada@example.com", ctx().forIndex("email-eq"));
+        byte[] v2 = fs.blindIndex("ada@example.com", ctx().forIndex("email-v2"));
+        Fieldseal reference = builder(KeyProviders.staticKeys(Fixtures.DEK,
+                java.util.Map.of(1, store.index, 2, store.index2), Fixtures.KEY_ID))
+                .indexes(List.of(Fixtures.emailIndex().build(),
+                        Fixtures.emailIndex().indexId("email-v2").indexKeyVersion(2).build()))
+                .build();
+        assertArrayEquals(reference.blindIndex("ada@example.com", ctx().forIndex("email-eq")), v1);
+        assertArrayEquals(reference.blindIndex("ada@example.com", ctx().forIndex("email-v2")), v2);
+        store.indexKeys = List.of(store.indexVersion(1, store.index));
+        fs.warm(List.of(ctx())).join();
+        assertArrayEquals(v1, fs.blindIndex("ada@example.com", ctx().forIndex("email-eq")));
+        assertThrows(KeyUnavailableError.class,
+                () -> fs.blindIndex("ada@example.com", ctx().forIndex("email-v2")),
+                "a scope without the declared version is KEY_UNAVAILABLE");
+    }
+
+    /** A malformed index-key list fails the warm and leaves the slot as it was. */
+    @Test
+    void aMalformedIndexKeyListFailsTheWarmAndChangesNothing() {
+        var keys = KeyProviders.envelope(kms, store, POLICY);
+        var r = indexRequest();
+        keys.warm(List.of(r)).join();
+        for (var bad : List.of(
+                List.of(store.indexVersion(1, store.index), store.indexVersion(1, store.index2)),
+                List.of(store.indexVersion(0, store.index2)),
+                List.of(new dev.fieldseal.core.keyprovider.WrappedKeyStore.WrappedIndexKey(2,
+                        null)))) {
+            store.indexKeys = bad;
+            assertThrows(CompletionException.class, () -> keys.warm(List.of(r)).join(), "" + bad);
+            assertArrayEquals(store.index, keys.indexKey(r, 1));
+        }
+    }
+
+    /** A store that keeps no index keys (the default {@code indexKeys}) serves no index key. */
+    @Test
+    void aStoreWithoutIndexKeysServesNone() {
+        var keys = KeyProviders.envelope(kms, r -> store.keys(r), POLICY);
+        keys.warm(List.of(indexRequest())).join();
+        assertThrows(KeyUnavailableError.class, () -> keys.indexKey(indexRequest(), 1));
+    }
+
     /**
      * #192 item 3: the provider {@code KeyProviders.envelope} returns is bound to its own cache
      * when it is made, so called directly it works. It used to refuse every call until a client

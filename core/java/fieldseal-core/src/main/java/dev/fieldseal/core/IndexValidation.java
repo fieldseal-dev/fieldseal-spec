@@ -27,6 +27,9 @@ final class IndexValidation {
 
     static final String DEFAULT_INDEX_ID = "exact";
 
+    /** spec §5.6, §7.2 (#332): a declaration that names no index-key version names version 1. */
+    static final int DEFAULT_INDEX_KEY_VERSION = 1;
+
     private static final int MIN_T = dev.fieldseal.core.internal.blindindex.Idf.ARGON2_MIN_TIME_COST;
     private static final int MIN_M =
             dev.fieldseal.core.internal.blindindex.Idf.ARGON2_MIN_MEMORY_KIB;
@@ -53,6 +56,7 @@ final class IndexValidation {
             throw new ConfigurationError(where + ": normalize is required (spec §7.2)");
         }
         int suite = suite(where, d.suiteId());
+        int keyVersion = indexKeyVersion(where, d.indexKeyVersion());
         Argon2Params cost = argon2(where, d.idf(), d.argon2());
         band(where, d.truncateBits(), d.projectedPopulation());
         // spec §7.6's two halves: too few distinct values, or declared heavily skewed.
@@ -86,8 +90,8 @@ final class IndexValidation {
         if (d.unindexableOverride() != null) {
             override(where, "unindexableOverride", d.unindexableOverride());
         }
-        return new ValidatedIndex(d.tableUuid(), d.columnUuid(), suite, id, d.idf(), cost,
-                d.normalize(), d.truncateBits(), d.projectedPopulation(), d.skewed(),
+        return new ValidatedIndex(d.tableUuid(), d.columnUuid(), suite, keyVersion, id, d.idf(),
+                cost, d.normalize(), d.truncateBits(), d.projectedPopulation(), d.skewed(),
                 d.cardinalityOverride(), policy, d.unindexableOverride());
     }
 
@@ -120,6 +124,23 @@ final class IndexValidation {
                     + " is not a registered suite (spec §4.2, §7.2)");
         }
         return suiteId;
+    }
+
+    /**
+     * spec §5.6, §7.2 (#332): the tenant index-key version is an integer from 1 to 2³¹ − 1, and
+     * absent means 1, a fixed number rather than any provider's notion of an active version.
+     * Java's {@code Integer} holds nothing above 2³¹ − 1 and nothing that is not an integer, so
+     * only the lower bound needs a check here.
+     */
+    private static int indexKeyVersion(String where, Integer version) {
+        if (version == null) {
+            return DEFAULT_INDEX_KEY_VERSION;
+        }
+        if (version < 1) {
+            throw new ConfigurationError(where + ": indexKeyVersion " + version + " is outside"
+                    + " 1..2^31-1 (spec §5.6, §7.2)");
+        }
+        return version;
     }
 
     /**

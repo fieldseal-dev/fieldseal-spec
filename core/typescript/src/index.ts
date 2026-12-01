@@ -51,12 +51,13 @@ export type {
   Wrapper,
   WrappedKeySet,
   WrappedKeyVersion,
+  WrappedIndexKey,
   KeyDirectory,
 } from "./keyprovider.ts";
 export { DekCache } from "./cache.ts";
 export type { CachePolicy, CacheHooks, CacheMetrics, EvictionCause } from "./cache.ts";
 export type { IndexDeclaration, IdfId, Argon2Params, CardinalityOverride, ValidatedIndex, OnUnindexable } from "./blindindex.ts";
-export { indexRegistryKey, validateIndexDeclaration } from "./blindindex.ts";
+export { indexRegistryKey, validateIndexDeclaration, MAX_INDEX_KEY_VERSION } from "./blindindex.ts";
 export { NORMALIZER_IDS, normalize } from "./normalize.ts";
 export type { NormalizerId } from "./normalize.ts";
 // docs/09 §7.1, normative: "Cores MUST still export the assigned-code-point

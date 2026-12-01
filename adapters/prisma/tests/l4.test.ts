@@ -98,15 +98,17 @@ function rig(opts: { warmable?: boolean; warmDoesNothing?: boolean } = {}): Rig 
       scope: NO_TENANT,
       activeVersion: 1,
       versions: [
-        { version: 1, keyId: KEY_ID, wrappedDek: wrap(DEK_A), wrappedIndexKey: wrap(IK_A) },
+        { version: 1, keyId: KEY_ID, wrappedDek: wrap(DEK_A) },
       ],
+      indexKeys: [{ version: 1, wrapped: wrap(IK_A) }],
     },
     {
       scope: TENANT,
       activeVersion: 1,
       versions: [
-        { version: 1, keyId: KEY_ID_B, wrappedDek: wrap(DEK_B), wrappedIndexKey: wrap(IK_B) },
+        { version: 1, keyId: KEY_ID_B, wrappedDek: wrap(DEK_B) },
       ],
+      indexKeys: [{ version: 1, wrapped: wrap(IK_B) }],
     },
   ]);
 
@@ -129,6 +131,14 @@ function rig(opts: { warmable?: boolean; warmDoesNothing?: boolean } = {}): Rig 
       state.inSyncCoreCall = true;
       try {
         return inner.decryptionKeys(header);
+      } finally {
+        state.inSyncCoreCall = false;
+      }
+    },
+    indexKey(ctx: ResolvedContext, version: number) {
+      state.inSyncCoreCall = true;
+      try {
+        return inner.indexKey(ctx, version);
       } finally {
         state.inSyncCoreCall = false;
       }
@@ -166,13 +176,22 @@ function staged(opts: { serveEncrypts?: number; serveDecrypts?: number }): {
   let decrypts = 0;
   let open = false;
   const counters = { warms: 0 };
+  // One count for both key requests: the value key and the index key
+  // (`indexKey`, spec §8 #332) are served from the same budget, so a miss can
+  // land on either.
+  const gate = (): void => {
+    if (!open && encrypts++ >= (opts.serveEncrypts ?? 0)) {
+      throw new KeyUnavailableError(KEY_ID, "staged provider: not warmed yet");
+    }
+  };
   const provider: KeyProvider = {
-    encryptionKey(ctx: ResolvedContext) {
-      if (!open && encrypts++ >= (opts.serveEncrypts ?? 0)) {
-        throw new KeyUnavailableError(KEY_ID, "staged provider: not warmed yet");
-      }
-      const index = ctx.purpose.startsWith("index:");
-      return { key: new Uint8Array(index ? INDEX_KEY : DEK), keyId: new Uint8Array(KEY_ID) };
+    encryptionKey(_ctx: ResolvedContext) {
+      gate();
+      return { key: new Uint8Array(DEK), keyId: new Uint8Array(KEY_ID) };
+    },
+    indexKey(_ctx: ResolvedContext, _version: number) {
+      gate();
+      return new Uint8Array(INDEX_KEY);
     },
     decryptionKeys(_header: EnvelopeHeader) {
       if (!open && decrypts++ >= (opts.serveDecrypts ?? 0)) return [];
@@ -320,13 +339,19 @@ describe("L4: warm() in the value path (docs/13 §5)", () => {
     // were never marked warmed.
     let phase = 0; // 0 = cold; 1 = encrypt keys cached; 2 = cached again
     let served = 0;
+    const gate = (): void => {
+      if (phase < 1 && served++ >= 1) {
+        throw new KeyUnavailableError(KEY_ID, "staged: evicted");
+      }
+    };
     const provider: KeyProvider = {
-      encryptionKey(ctx: ResolvedContext) {
-        if (phase < 1 && served++ >= 1) {
-          throw new KeyUnavailableError(KEY_ID, "staged: evicted");
-        }
-        const index = ctx.purpose.startsWith("index:");
-        return { key: new Uint8Array(index ? INDEX_KEY : DEK), keyId: new Uint8Array(KEY_ID) };
+      encryptionKey(_ctx: ResolvedContext) {
+        gate();
+        return { key: new Uint8Array(DEK), keyId: new Uint8Array(KEY_ID) };
+      },
+      indexKey(_ctx: ResolvedContext, _version: number) {
+        gate();
+        return new Uint8Array(INDEX_KEY);
       },
       decryptionKeys(_header: EnvelopeHeader) {
         return phase < 2 ? [] : [new Uint8Array(DEK)];
@@ -362,13 +387,19 @@ describe("L4: warm() in the value path (docs/13 §5)", () => {
     const key = (ctx: ResolvedContext): string =>
       `${Buffer.from(ctx.columnUuid).toString("hex")}/${ctx.purpose}`;
     let warms = 0;
+    const gate = (ctx: ResolvedContext): void => {
+      if (!available.has(key(ctx))) {
+        throw new KeyUnavailableError(KEY_ID, "staged: this context is not warmed yet");
+      }
+    };
     const provider: KeyProvider = {
       encryptionKey(ctx: ResolvedContext) {
-        if (!available.has(key(ctx))) {
-          throw new KeyUnavailableError(KEY_ID, "staged: this context is not warmed yet");
-        }
-        const index = ctx.purpose.startsWith("index:");
-        return { key: new Uint8Array(index ? INDEX_KEY : DEK), keyId: new Uint8Array(KEY_ID) };
+        gate(ctx);
+        return { key: new Uint8Array(DEK), keyId: new Uint8Array(KEY_ID) };
+      },
+      indexKey(ctx: ResolvedContext, _version: number) {
+        gate(ctx);
+        return new Uint8Array(INDEX_KEY);
       },
       decryptionKeys(_header: EnvelopeHeader) {
         return [new Uint8Array(DEK)];
@@ -401,6 +432,9 @@ describe("L4: warm() in the value path (docs/13 §5)", () => {
     const provider: KeyProvider = {
       encryptionKey() {
         throw new KeyUnavailableError(KEY_ID, "staged: cold");
+      },
+      indexKey() {
+        throw new KeyUnavailableError(null, "staged: cold");
       },
       decryptionKeys(_header: EnvelopeHeader) {
         return [];

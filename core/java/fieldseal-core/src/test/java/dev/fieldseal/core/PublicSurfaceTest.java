@@ -55,7 +55,9 @@ class PublicSurfaceTest {
         assertEquals(new TreeSet<>(Set.of("derived(byte[])",
                 "envelope(Wrapper,WrappedKeyStore,CachePolicy)",
                 "envelope(Wrapper,WrappedKeyStore,CachePolicy,Executor)",
-                "staticKeys(byte[],byte[],byte[])")),
+                "staticKeys(byte[],byte[],byte[])",
+                // #332: several tenant index-key versions, by number.
+                "staticKeys(byte[],Map,byte[])")),
                 signatures(KeyProviders.class));
     }
 

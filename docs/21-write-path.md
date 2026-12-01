@@ -26,7 +26,7 @@ The diagram follows one model with one encrypted field (`ssn`) and one blind ind
 ### Index — `pre_save`
 
 7. **The index field reads the plaintext.** `pre_save` is the only Django field hook that receives the model instance, so the index field reads its sibling's plaintext there and asks the core for a blind index ([§7.2](02-spec-v0.1.md#72-construction-normative)).
-8. **A different key.** The same `encryption_key` call, with an index purpose, returns the tenant *index* key — a sibling of the DEK under the KEK, never the DEK and never derived from it ([§5.2](02-spec-v0.1.md#52-tenant-dek-granularity-normative)). Rotating data keys therefore never invalidates an index.
+8. **A different key.** A separate call, `index_key(ctx, version)`, returns the tenant *index* key at the version the index declaration names — a sibling of the DEK under the KEK, never the DEK and never derived from it ([§5.2](02-spec-v0.1.md#52-tenant-dek-granularity-normative), [§5.6](02-spec-v0.1.md#56-key-versions-normative), [§8](02-spec-v0.1.md#8-key-provider-interface)). Index-key versions are independent of DEK versions, so rotating data keys never invalidates an index.
 9. **Normalize, derive, truncate.** The value is normalized as the column declares, run through the declared index function — Argon2id for enumerable domains ([§7.3](02-spec-v0.1.md#73-index-derivation-function-selection-normative)) — and truncated so that collisions are certain by design ([§7.4](02-spec-v0.1.md#74-truncation-length-normative)).
 
 ### Store
