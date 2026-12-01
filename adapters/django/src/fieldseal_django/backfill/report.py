@@ -70,6 +70,15 @@ NOT_CONVERTED = ("The table is NOT fully converted: this run left values it "
 NOT_INDEXED = ("The index is NOT complete: this run recorded failures, and "
                "a row it failed has no value in the target index.")
 
+#: §14.5: zero rows is the gate once the scope's rows are deleted, and also
+#: what a mistyped tenant gives, so it is said apart from the gate.
+NO_ROW_IN_SCOPE = (
+    "No row of the table is in this scope. That is the gate if the scope's "
+    "rows were deleted. If they were not, the scope names no tenant in this "
+    "table: compare the digest above with the SHA-256 of the tenant you "
+    "meant, as the tenant column renders it (for text, UTF-8 in the "
+    "normalization the rows hold; PROCEDURE §5.5, §14.5).")
+
 NOT_CLEARED = ("The scope is NOT cleared: this run recorded failures, and a "
                "row it failed still holds its index values.")
 
@@ -189,6 +198,14 @@ def final_lines(outcome: Outcome) -> list[str]:
             + ("that every row has the index." if reindex
                else "that the scope holds no index value." if clear
                else "that every value was converted."))
+    if clear and doc["status"] == "complete" and not (
+            doc["values_written"] + doc["values_current"]
+            + doc["values_null"]):
+        # §14.5: a run that found no value of the scope says so too.
+        lines.append("This run found no value of the scope. "
+                     + NO_ROW_IN_SCOPE.split(". ", 1)[1].replace(
+                         "the digest above", "the scope digest in the "
+                         "run's configuration"))
     if reindex:
         # §9 item 7, at the end of every `reindex` run: the last of the
         # human-readable report, so that the JSON line stays the last line,
@@ -238,10 +255,17 @@ def check_lines(result: Any) -> list[str]:
     """§14.5's report: per covered column, counts only. Never the tenant,
     which the operator gave and which is a value (§9 item 5)."""
     scope = "every row" if result.all_rows else "one tenant's rows"
-    lines = [f"clear check over {scope}",
-             f"rows scanned {result.rows_scanned}"]
+    lines = [f"clear check over {scope}"]
+    if result.scope is not None:
+        # §14.5: the digest `config.scope` holds, never the tenant.
+        lines.append(f"scope: the tenant whose rendering has SHA-256 "
+                     f"{result.scope}")
+    lines.append(f"rows scanned {result.rows_scanned}; rows in the scope "
+                 f"{result.rows_in_scope}")
     doc: dict[str, Any] = {"all_rows": result.all_rows,
+                           "scope": result.scope,
                            "rows_scanned": result.rows_scanned,
+                           "rows_in_scope": result.rows_in_scope,
                            "at_gate": result.at_gate, "columns": []}
     for c in result.columns:
         lines.append(
@@ -256,6 +280,8 @@ def check_lines(result: Any) -> list[str]:
             "column": c.column, "values": c.values, "null": c.null,
             "envelopes": c.envelopes, "not_envelopes": c.not_envelopes,
             "index_values": c.index_values, "at_gate": c.at_gate})
+    if result.rows_in_scope == 0:
+        lines.append(NO_ROW_IN_SCOPE)
     if result.at_gate:
         lines.append(
             "At the gate: the scope's rows hold no index value and no value "

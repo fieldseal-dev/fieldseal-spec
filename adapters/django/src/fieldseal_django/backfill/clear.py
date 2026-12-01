@@ -21,7 +21,7 @@ from django.db import connections
 
 from ..apps import get_client
 from . import BackfillError, cursor
-from .encrypt import Limits, Plan
+from .encrypt import Limits, Plan, check_clear_tenant
 from .ratelimit import TokenBucket
 
 
@@ -53,6 +53,11 @@ class CheckResult:
     all_rows: bool
     rows_scanned: int
     columns: list[ColumnResult]
+    #: The scope as `config.scope` records it: the SHA-256 of the tenant's
+    #: rendering, hex, or None for every row. Never the tenant (§14.5).
+    scope: str | None = None
+    #: The table's rows in the scope.
+    rows_in_scope: int = 0
 
     @property
     def at_gate(self) -> bool:
@@ -65,6 +70,9 @@ def check(p: Plan, limits: Limits | None = None, *,
     """§14.5 over `p`, a `clear` plan built with `check=True`."""
     if p.job != "clear":
         raise BackfillError("the clear check is a check of a clear scope.")
+    # The scope is read through the tenant column: one that differs from
+    # the earlier runs' names other rows (§14.6).
+    check_clear_tenant(p)
     limits = limits or Limits()
     connection = connections[p.alias]
     client = get_client()
@@ -80,6 +88,7 @@ def check(p: Plan, limits: Limits | None = None, *,
         offsets.append((at, at + len(group)))
         at += len(group)
     scanned = 0
+    in_scope = 0
     after = None
     while True:
         bucket.take(limits.batch_size)
@@ -92,6 +101,7 @@ def check(p: Plan, limits: Limits | None = None, *,
         for row in rows:
             if not p.in_scope(row):
                 continue
+            in_scope += 1
             for i, (target, _) in enumerate(p.targets):
                 result = results[i]
                 result.values += 1
@@ -115,4 +125,5 @@ def check(p: Plan, limits: Limits | None = None, *,
             break
         after = rows[-1].key
     return CheckResult(all_rows=p.scope is None, rows_scanned=scanned,
-                       columns=results)
+                       columns=results, scope=p.config["scope"],
+                       rows_in_scope=in_scope)

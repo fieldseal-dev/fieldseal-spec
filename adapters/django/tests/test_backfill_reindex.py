@@ -710,6 +710,27 @@ def test_bf40_an_added_serving_index_filled_by_a_reindex_run_starts():
 
 
 @pytest.mark.usefixtures("permissive")
+def test_bf40_a_version_4_reindex_run_lifts_the_refusal_too():
+    """A reindex run recorded under version 4, when the job appeared, fills
+    the index as a version-5 one does (§12): a table switched to the index
+    under version 4 is not refused by a version-5 `encrypt`."""
+    plant_run(ReindexDoc, encrypt_config(without={"exact2"}),
+              {column_hex("email"): 5})
+    seed(rows=values(4))
+    filled = go()
+    assert filled.run.status == "complete"
+    with connection.cursor() as c:
+        c.execute(f"UPDATE {state.RUNS} SET procedure_version = 4 "
+                  "WHERE run_id = %s", [filled.run.run_id])
+    legacy_rows(2)
+
+    with switched():
+        outcome, _ = encrypt_go()
+
+    assert outcome.run.values_written == 2
+
+
+@pytest.mark.usefixtures("permissive")
 def test_bf40_a_reindex_run_with_a_failure_does_not_lift_the_refusal():
     earlier = plant_run(ReindexDoc, encrypt_config(without={"exact2"}),
                         {column_hex("email"): 5})

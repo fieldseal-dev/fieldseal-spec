@@ -732,6 +732,9 @@ def _refusal(run_id: str, members: list[str]) -> str:
 
 #: The earlier-run versions this frontend can compare (PROCEDURE §4, §12).
 _COMPARABLE = (1, 2, 3, 4, PROCEDURE_VERSION)
+#: The versions whose `reindex` runs lift §4's refusal of an added serving
+#: index: every version that has the job.
+_REINDEX_VERSIONS = (4, PROCEDURE_VERSION)
 
 
 def check_earlier_runs(p: Plan) -> list[str]:
@@ -908,6 +911,74 @@ def check_earlier_runs(p: Plan) -> list[str]:
     return lines
 
 
+def check_clear_tenant(p: Plan) -> None:
+    """PROCEDURE §14.6: refuse a `clear` scope read through a tenant column
+    other than the one an earlier `encrypt` or `reindex` run recorded for a
+    column it wrote.
+
+    The scope is a tenant's rows, so a wrong tenant column names other
+    rows: `--tenant region --scope 7` would clear every row whose region is
+    7, whatever tenant it belongs to. The earlier runs recorded which column
+    their values were bound to, and that is the scope's column. Index
+    declarations are not compared: `clear` writes no index value. A
+    version-1 run recorded no tenant and is skipped; a version this frontend
+    cannot read refuses, as it does for the other jobs (§4). Called by
+    `new_run`, inside its transaction, and by the check (§14.5), which
+    reads the same scope.
+    """
+    live = {c["column_uuid"]: c for c in p.config["columns"]}
+    connection = connections[p.alias]
+    for run in state.converting_runs(connection, p.config["table_uuid"]):
+        if run.procedure_version not in _COMPARABLE:
+            raise BackfillError(
+                f"refused: run {run.run_id} ({run.status}) wrote "
+                f"{run.values_written} values of this table under procedure "
+                f"version {run.procedure_version}. This frontend implements "
+                f"version {PROCEDURE_VERSION} and cannot read which tenant "
+                "column that run bound its values to, so it cannot tell "
+                "whether the scope names that tenant's rows (PROCEDURE §4, "
+                "§14.6). Nothing was written.")
+        if run.procedure_version == 1:
+            continue
+        try:
+            columns = json.loads(run.config)["columns"]
+            recorded = {c["column_uuid"]: c for c in columns}
+        except (ValueError, TypeError, KeyError, AttributeError):
+            raise BackfillError(
+                f"refused: run {run.run_id} wrote values of this table and "
+                "its recorded configuration cannot be read, so whether the "
+                "scope's tenant column is the one that run bound its values "
+                "to cannot be checked (PROCEDURE §14.6). Nothing was "
+                "written.") from None
+        written: dict[str, int] | None = None
+        if run.procedure_version >= 3:
+            per_column = state.load_column_counts(connection, run.run_id)
+            if (sum(c["values_written"] for c in per_column.values())
+                    == run.values_written):
+                written = {u: c["values_written"]
+                           for u, c in per_column.items()}
+        members: list[str] = []
+        for uuid_hex, column in recorded.items():
+            if uuid_hex not in live:
+                continue
+            if written is not None and written.get(uuid_hex, 0) == 0:
+                continue  # covered, never written: it bound nothing (§4)
+            members.extend(config.differences(
+                {k: column[k] for k in ("tenant",) if k in column},
+                {"tenant": live[uuid_hex]["tenant"]},
+                f"columns[{uuid_hex}]"))
+        if members:
+            raise BackfillError(
+                f"refused: run {run.run_id} ({run.status}), a {run.job} "
+                f"run, wrote {run.values_written} values of this table bound "
+                "to a tenant column other than the one named here. The "
+                "scope is read through that column, so this run would clear "
+                "the index values of rows that are not the tenant's, and "
+                "leave the tenant's own (PROCEDURE §14.6). Name the tenant "
+                f"column that run recorded. Differs: {', '.join(members)}. "
+                "Nothing was written.")
+
+
 def _route(members: list[str]) -> str:
     """The way out a refusal names, for the kind of member that differs."""
     if any(m.endswith("serves lookups)") for m in members):
@@ -928,9 +999,12 @@ def _filled(connection: Any, reindexes: list[state.Run], uuid_hex: str,
             index_id: str, ended: str) -> bool:
     """PROCEDURE §4's exception: a complete `reindex` run that targeted
     `index_id` on the column, started after the earlier run ended, with no
-    failure in the column."""
+    failure in the column. A version-4 run counts as a version-5 one does:
+    `reindex` appeared in version 4, and its runs mean the same in both
+    (§12)."""
     for run in reindexes:
-        if run.procedure_version != PROCEDURE_VERSION or run.started_at < ended:
+        if (run.procedure_version not in _REINDEX_VERSIONS
+                or run.started_at < ended):
             continue
         try:
             columns = json.loads(run.config)["columns"]
@@ -1043,9 +1117,13 @@ def new_run(p: Plan, warn: Callable[[str], None] | None = None) -> state.Run:
                 cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         state.insert_run(connection, run,
                          [c["column_uuid"] for c in p.config["columns"]])
-        # A `clear` run writes no value an earlier run's declarations
-        # bear on, so it is not compared (PROCEDURE §14.6).
-        lines = check_earlier_runs(p) if p.job != "clear" else []
+        # A `clear` run writes no value an earlier run's index declarations
+        # bear on, so only its tenant column is compared (PROCEDURE §14.6).
+        if p.job == "clear":
+            check_clear_tenant(p)
+            lines = []
+        else:
+            lines = check_earlier_runs(p)
     if warn is not None:
         for line in lines:
             warn(line)

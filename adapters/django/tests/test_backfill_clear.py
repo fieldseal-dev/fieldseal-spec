@@ -17,6 +17,7 @@ import datetime as dt
 import hashlib
 import itertools
 import json
+import unicodedata
 
 import pytest
 from django.conf import settings
@@ -26,7 +27,11 @@ from django.test import override_settings
 from fieldseal_django import tenant_scope
 from fieldseal_django.apps import reset_client
 from fieldseal_django.backfill import BackfillError, clear, config, encrypt, state
-from fieldseal_django.backfill.report import CLEAR_END, CLEAR_START
+from fieldseal_django.backfill.report import (
+    CLEAR_END,
+    CLEAR_START,
+    NO_ROW_IN_SCOPE,
+)
 from tests.models import (
     ReindexDoc,
     ReindexTenant,
@@ -51,7 +56,7 @@ from .test_backfill import (
     state_dump,
     state_tables,  # noqa: F401 - the autouse fixture
 )
-from .test_backfill_reindex import b_changed, column_hex, runs, table
+from .test_backfill_reindex import b_changed, column_hex, plant_run, runs, table
 from .test_backfill_reindex import go as reindex_go
 from .test_backfill_reindex import seed as reindex_seed
 from .test_backfill_reindex import values as reindex_values
@@ -508,6 +513,28 @@ def test_a_uuid_tenant_stored_in_either_form_is_in_the_scope():
     assert check(TenantUuidInPlace, scope=tenant.hex).columns[0].values == 2
 
 
+def test_a_tenant_that_is_a_prefix_of_another_is_its_own_scope():
+    """Tenants 1 and 12: membership is the whole rendering, never a prefix.
+    The check takes no prefilter, so it is the membership test alone; the
+    run is given one that lets both tenants through."""
+    ones = seed([(1, "p1@x.example"), (1, "p2@x.example")])
+    twelves = seed([(12, "q1@x.example")])
+
+    result = check(scope="1")
+
+    assert result.columns[0].values == 2
+    assert result.columns[0].index_values == {"exact": 2, "exact2": 2}
+    p, run = begin(scope="1")
+    q = connection.ops.quote_name
+    p = dataclasses.replace(
+        p, scope_where=(f"{q('tenant')} IN (%s, %s)", [1, 12]))
+    outcome = drive(p, run)
+    assert outcome.run.values_written == 2
+    assert all(raw(ReindexTenant, k, c) is None for k in ones for c in INDEXES)
+    assert all(raw(ReindexTenant, k, c) is not None
+               for k in twelves for c in INDEXES)
+
+
 def test_a_binary_tenant_is_named_in_hex():
     keys = []
     for t in (b"\x00t1", b"\x00t2"):
@@ -692,6 +719,115 @@ def test_bf54_a_batch_killed_before_commit_moves_no_count():
         column_hex("email"): dict.fromkeys(state.VALUE_COUNTS, 0),
         column_hex("handle"): dict.fromkeys(state.VALUE_COUNTS, 0)}
     assert table() == before
+
+
+# -- BF-55: the tenant column, against earlier runs --
+
+def _earlier_encrypt_run():
+    """A complete version-4 `encrypt` run that wrote the column bound to
+    `tenant`, as a deployment that converted the table has."""
+    p = encrypt.clear_plan(ReindexTenant, None, "tenant", scope="1",
+                           check=True)
+    document = {**p.config, "job": "encrypt"}
+    del document["scope"]
+    return plant_run(ReindexTenant, document,
+                     {p.config["columns"][0]["column_uuid"]: 5})
+
+
+def test_bf55_a_tenant_column_other_than_the_earlier_runs_is_refused():
+    """Every row's region is 7: naming it as the tenant column would clear
+    both tenants' index values, and leave nothing of the scope meant."""
+    two_tenants()
+    earlier = _earlier_encrypt_run()
+    before = (table(ReindexTenant), runs())
+
+    with pytest.raises(BackfillError, match="tenant column other than") as no:
+        begin(tenant="region", scope="7")
+    assert earlier in str(no.value) and ".tenant" in str(no.value)
+    with pytest.raises(BackfillError, match="tenant column other than"):
+        check(tenant="region", scope="7")
+    out, _, error = clear_command("--tenant", "region", "--scope", "7",
+                                  "--acknowledge-lookups-end")
+    assert error is not None and earlier in str(error)
+    out, _, error = clear_command("--tenant", "region", "--scope", "7",
+                                  "--check")
+    assert error is not None and earlier in str(error)
+
+    assert (table(ReindexTenant), runs()) == before
+    # The column the earlier run recorded starts.
+    assert go(scope="1").run.values_written == 12
+
+
+def test_bf55_a_version_1_run_recorded_no_tenant_and_is_skipped():
+    two_tenants()
+    earlier = _earlier_encrypt_run()
+    with connection.cursor() as cur:
+        cur.execute(f"UPDATE {state.RUNS} SET procedure_version = 1 "
+                    "WHERE run_id = %s", [earlier])
+
+    p, run = begin(tenant="region", scope="7")
+
+    assert run.status == "running"
+
+
+def test_bf55_a_column_an_earlier_run_never_wrote_binds_nothing():
+    two_tenants()
+    earlier = _earlier_encrypt_run()
+    with connection.cursor() as cur:
+        cur.execute(f"UPDATE {state.COLUMNS} SET values_written = 0 "
+                    "WHERE run_id = %s", [earlier])
+        cur.execute(f"UPDATE {state.RUNS} SET values_written = 0 "
+                    "WHERE run_id = %s", [earlier])
+
+    assert check(tenant="region", scope="7").rows_in_scope == 19
+
+
+# -- BF-56: a scope no row is in --
+
+def test_bf56_a_mistyped_scope_is_named_and_said_apart():
+    two_tenants()
+    before = (table(ReindexTenant), runs())
+
+    out, _, error = clear_command("--tenant", "tenant", "--scope", "11",
+                                  "--check")
+
+    assert error is None
+    document = report_of(out)
+    digest = hashlib.sha256(b"11").hexdigest()
+    assert document["scope"] == digest and document["rows_in_scope"] == 0
+    assert document["at_gate"] is True
+    assert digest in out.splitlines()[1]
+    assert NO_ROW_IN_SCOPE in out
+    assert (table(ReindexTenant), runs()) == before
+
+    out, _, error = clear_command("--tenant", "tenant", "--scope", "11",
+                                  "--acknowledge-lookups-end")
+    assert error is None
+    assert "This run found no value of the scope." in out
+    assert report_of(out)["scope_cleared"] is True
+
+
+def test_bf56_a_text_tenant_in_another_normalization_is_no_row():
+    nfc = unicodedata.normalize("NFC", "caf\u00e9")
+    nfd = unicodedata.normalize("NFD", nfc)
+    assert nfc != nfd
+    with tenant_scope(nfc):
+        TenantTextInPlace.objects.create(tenant=nfc, secret="c@x.example")
+
+    meant = check(TenantTextInPlace, scope=nfc)
+    other = check(TenantTextInPlace, scope=nfd)
+
+    assert meant.rows_in_scope == 1 and not meant.at_gate
+    assert other.rows_in_scope == 0 and other.at_gate
+    assert other.scope == hashlib.sha256(nfd.encode()).hexdigest()
+
+
+def test_the_check_names_the_scope_when_rows_are_in_it():
+    two_tenants()
+    out, _, _ = clear_command("--tenant", "tenant", "--scope", "1", "--check")
+    assert NO_ROW_IN_SCOPE not in out
+    assert report_of(out)["rows_in_scope"] == 13
+    assert hashlib.sha256(b"1").hexdigest() in out
 
 
 # -- BF-17: the third worked example --
