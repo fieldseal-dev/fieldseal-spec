@@ -55,6 +55,15 @@ reserves. The ones an operator will meet:
   not depend on the interpreter's `unicodedata`. That closed D-10, which this
   file used to describe as open: CPython 3.14 ships Unicode 16.0, so folding
   with the interpreter's tables was a cross-core risk for shared indexes.
+- **An index derivation asks `index_key(ctx, version)` (spec §5.6, §8; #332).**
+  The version is the declaration's `index_key_version`, 1 where it names none,
+  and is not part of `canonical_context`, so version 1 derives the bytes every
+  pinned vector holds. The core never asks `encryption_key` for an index
+  purpose, and the shipped providers refuse one with `KEY_UNAVAILABLE`.
+  `EnvelopeKeyProvider` keeps index-key versions apart from DEK versions and
+  serves exactly the one asked for, so promoting a DEK version changes no index
+  (`tests/test_index_key_versions.py`). A version that is not an integer from 1
+  to 2<sup>31</sup> − 1 is a `CONFIGURATION_ERROR` when the client is built.
 - **The index role has no use budget (docs/09 §8.3).** `max_uses` counts
   DEK-role key returns only; index keys are still retired by `max_age` and
   the capacity LRU. `pinned_decisions.index-role-use-budget` says so, and

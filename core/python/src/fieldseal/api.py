@@ -272,6 +272,16 @@ class Fieldseal:
                 raise ConfigurationError(
                     f"duplicate index declaration {v.key}")
             self._indexes[v.key] = v
+        # Spec §8 (#332): an index derivation obtains its key only through
+        # `index_key(ctx, version)`. A provider written to the earlier
+        # interface is refused here, not at the first lookup.
+        if self._indexes and not callable(
+                getattr(key_provider, "index_key", None)):
+            raise ConfigurationError(
+                "key_provider has no index_key(ctx, version), and this client "
+                "declares blind indexes: the tenant index key is obtained "
+                "only through it, never through encryption_key (spec §8, "
+                "#332)")
         # Spec §4.8: arming is an affirmative out-of-band act. It is a separate
         # constructor argument or an environment variable, deliberately not a
         # member of the configuration carrying allowed_suites/write_suite, so
@@ -587,12 +597,13 @@ class Fieldseal:
     def _derive_index(self, decl: ValidatedIndex, normalized: bytes,
                       ctx: FieldContext) -> bytes:
         # Spec §7.2: the index context is the field's with purpose retargeted
-        # and row_id dropped; spec §8: a provider handed that purpose returns
-        # the tenant INDEX key, never the DEK.
+        # and row_id dropped; spec §8 (#332): `index_key` returns the tenant
+        # INDEX key in the version the declaration names, never the DEK.
         # Spec §7.2 (#213): the context's suite is the index's DECLARED suite.
         # The write suite is not read anywhere on this path.
         bound = ctx.for_index(decl.index_id).with_suite(decl.suite_id)
-        tenant_index_key, _ = self._provider.encryption_key(bound)
+        tenant_index_key = self._provider.index_key(bound,
+                                                    decl.index_key_version)
         ik = index_key(tenant_index_key, bound, decl.index_id)
         # Every IDF parameter comes from the declaration, the Argon2id cost
         # included (spec §7.3 states t and m as minima a deployment may raise).

@@ -25,6 +25,12 @@ import java.util.HexFormat;
  *     context, and the suite whose KDF derives the index key. Required, with no default: null (the
  *     caller named none) and an unregistered id are both refused at validation. It need not be the
  *     client's write suite nor on its allow-list; it is never taken from either
+ * @param indexKeyVersion the version of the tenant index key the index derives under (spec §5.6,
+ *     §7.2, #332), from 1 to 2³¹ − 1; null means 1. A fixed number, not "the active version":
+ *     there is none. It selects the key and is not part of the derivation context, so version 1
+ *     derives exactly what a declaration written before #332 derived. Part of what spec §7.8
+ *     makes immutable: rotating the tenant index key is a new index under a new {@code indexId}
+ *     naming the new version, never a change of this member in place
  * @param indexId the spec §6.1 {@code index-id}, {@code [a-z0-9-]{1,32}}; null means {@code "exact"}
  * @param idf spec §7.3: {@link Idf#ARGON2ID} for an enumerable domain, {@link Idf#HMAC_SHA512}
  *     only for a high-entropy one
@@ -41,7 +47,7 @@ import java.util.HexFormat;
  * @param unindexableOverride required for {@link OnUnindexable#BUCKET} (docs/09 §7.2)
  */
 public record IndexDeclaration(byte[] tableUuid, byte[] columnUuid, Integer suiteId,
-        String indexId, Idf idf, Argon2Params argon2, Normalizer normalize, int truncateBits, long projectedPopulation,
+        Integer indexKeyVersion, String indexId, Idf idf, Argon2Params argon2, Normalizer normalize, int truncateBits, long projectedPopulation,
         boolean skewed, ReviewedOverride cardinalityOverride, OnUnindexable onUnindexable,
         ReviewedOverride unindexableOverride) {
 
@@ -70,6 +76,7 @@ public record IndexDeclaration(byte[] tableUuid, byte[] columnUuid, Integer suit
         return o instanceof IndexDeclaration d && Arrays.equals(tableUuid, d.tableUuid)
                 && Arrays.equals(columnUuid, d.columnUuid)
                 && java.util.Objects.equals(suiteId, d.suiteId)
+                && java.util.Objects.equals(indexKeyVersion, d.indexKeyVersion)
                 && java.util.Objects.equals(indexId, d.indexId) && idf == d.idf
                 && java.util.Objects.equals(argon2, d.argon2) && normalize == d.normalize
                 && truncateBits == d.truncateBits && projectedPopulation == d.projectedPopulation
@@ -82,7 +89,7 @@ public record IndexDeclaration(byte[] tableUuid, byte[] columnUuid, Integer suit
     @Override
     public int hashCode() {
         return java.util.Objects.hash(Arrays.hashCode(tableUuid), Arrays.hashCode(columnUuid),
-                suiteId, indexId, idf, argon2, normalize, truncateBits, projectedPopulation,
+                suiteId, indexKeyVersion, indexId, idf, argon2, normalize, truncateBits, projectedPopulation,
                 skewed, cardinalityOverride, onUnindexable, unindexableOverride);
     }
 
@@ -92,6 +99,7 @@ public record IndexDeclaration(byte[] tableUuid, byte[] columnUuid, Integer suit
         return "IndexDeclaration[table=" + (tableUuid == null ? null : h.formatHex(tableUuid))
                 + ", column=" + (columnUuid == null ? null : h.formatHex(columnUuid))
                 + ", suiteId=" + (suiteId == null ? null : String.format("0x%04X", suiteId))
+                + ", indexKeyVersion=" + indexKeyVersion
                 + ", indexId=" + indexId + ", idf=" + idf + ", argon2=" + argon2 + ", normalize="
                 + normalize + ", truncateBits=" + truncateBits + ", projectedPopulation="
                 + projectedPopulation + ", skewed=" + skewed + ", cardinalityOverride=" + cardinalityOverride
@@ -228,6 +236,7 @@ public record IndexDeclaration(byte[] tableUuid, byte[] columnUuid, Integer suit
         private final byte[] tableUuid;
         private final byte[] columnUuid;
         private Integer suiteId;
+        private Integer indexKeyVersion;
         private String indexId;
         private Idf idf;
         private Argon2Params argon2;
@@ -252,6 +261,15 @@ public record IndexDeclaration(byte[] tableUuid, byte[] columnUuid, Integer suit
          */
         public Builder suiteId(int suiteId) {
             this.suiteId = suiteId;
+            return this;
+        }
+
+        /**
+         * Default 1 (spec §5.6, §7.2, #332): the tenant index-key version the index derives
+         * under. Validation refuses a value below 1; an {@code int} cannot exceed 2³¹ − 1.
+         */
+        public Builder indexKeyVersion(int version) {
+            this.indexKeyVersion = version;
             return this;
         }
 
@@ -314,7 +332,7 @@ public record IndexDeclaration(byte[] tableUuid, byte[] columnUuid, Integer suit
         }
 
         public IndexDeclaration build() {
-            return new IndexDeclaration(tableUuid, columnUuid, suiteId, indexId, idf, argon2, normalize,
+            return new IndexDeclaration(tableUuid, columnUuid, suiteId, indexKeyVersion, indexId, idf, argon2, normalize,
                     truncateBits, projectedPopulation, skewed, cardinalityOverride,
                     onUnindexable, unindexableOverride);
         }

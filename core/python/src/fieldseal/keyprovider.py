@@ -8,11 +8,15 @@ Two shipped providers:
 
 (docs/10 §3 lists a third, DerivedKeyProvider; it is not yet ported.)
 
-The interface is spec §8's, by name: `encryption_key(ctx)` for a write and
-`decryption_keys(header)` for a read. Purpose routing matters in the first: an
-index purpose MUST be served the tenant index key and never the DEK (spec §8).
-The index key material is a sibling of the DEK under the KEK, not derived from
-it (spec §5.2).
+The interface is spec §8's, by name: `encryption_key(ctx)` for a write,
+`decryption_keys(header)` for a read, and `index_key(ctx, version)` for a
+blind-index derivation. The tenant index key is a sibling of the DEK under the
+KEK, not derived from it (spec §5.2), and has versions of its own, independent
+of the DEK's (spec §5.6, #332): `index_key` returns exactly the version the
+index declaration names, never the DEK, never another version and never one
+chosen as active for DEK writes. `encryption_key` serves purpose "encrypt"
+only; the shipped providers refuse an index purpose there with
+`KEY_UNAVAILABLE`, and the core never asks it for one (spec §8).
 
 `decryption_keys` returns *every* currently-valid version the header could
 have been written under, in preference order (spec §8, §5.6). The core tries
@@ -27,7 +31,7 @@ The value-path methods are synchronous and MUST NOT perform network I/O
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -38,6 +42,10 @@ from .errors import ConfigurationError, KeyUnavailable
 
 KEY_ID_LEN = 16  # spec §3.1
 
+#: The largest index-key version (spec §5.6): every shipped language holds the
+#: number in a signed 32-bit integer.
+MAX_INDEX_KEY_VERSION = 2**31 - 1
+
 
 def _scope_of(ctx: FieldContext) -> bytes:
     """The DEK scope (spec §5.2): the tenant id, or the empty scope for
@@ -45,11 +53,25 @@ def _scope_of(ctx: FieldContext) -> bytes:
     return ctx.tenant_id if ctx.tenant_id is not None else b""
 
 
+def _is_index_key_version(v: object) -> bool:
+    """An integer from 1 to 2^31 - 1 (spec §5.6). `bool` is an `int` in
+    Python, and `True` would otherwise find version 1 in a dict."""
+    return (isinstance(v, int) and not isinstance(v, bool)
+            and 1 <= v <= MAX_INDEX_KEY_VERSION)
+
+
+def _refuse_index_purpose(provider: str) -> KeyUnavailable:
+    return KeyUnavailable(
+        f"{provider}.encryption_key serves purpose 'encrypt' only; a "
+        "blind-index derivation obtains the tenant index key through "
+        "index_key(ctx, version) (spec §8, #332)")
+
+
 class KeyProvider(Protocol):
     def encryption_key(self, ctx: FieldContext) -> tuple[bytes, bytes]:
-        """Returns (key_material, key_id) for a write. For purpose "encrypt"
-        the material is the tenant DEK; for "index:<id>" it is the tenant
-        INDEX key -- never the DEK (spec §8)."""
+        """Returns (key_material, key_id) for a write: the tenant DEK, for
+        purpose "encrypt". The core never asks it for an index purpose, and a
+        provider MAY refuse one (spec §8, #332)."""
 
     def decryption_keys(self, header: EnvelopeHeader) -> Sequence[bytes]:
         """Candidate DEKs for the envelope `header` names, preference-ordered,
@@ -57,38 +79,85 @@ class KeyProvider(Protocol):
         resolvable (spec §9 `KEY_UNAVAILABLE`). MUST NOT perform network I/O
         (spec §11.1): this runs in the value path."""
 
+    def index_key(self, ctx: FieldContext, version: int) -> bytes:
+        """The tenant INDEX key of `ctx`'s scope in exactly `version`, the
+        index declaration's `index_key_version` (spec §5.6, §8). Never the
+        DEK, never another version, never a version chosen as active for DEK
+        writes. A scope without that version is `KEY_UNAVAILABLE`. MUST NOT
+        perform network I/O (spec §11.1). The returned material is the
+        provider's, under the same ownership rule as `encryption_key`'s
+        (docs/09 §8.1)."""
+
+
+_BYTES_LIKE = (bytes, bytearray, memoryview)
+
 
 class StaticKeyProvider:
-    """Test-only provider holding one DEK and one index key in memory.
+    """Test-only provider holding one DEK and its index keys in memory.
 
     Not for production: it performs no KMS call, no caching, no rotation, and
     holds key material for the process lifetime. Its one "currently-valid
     version" is the key it was built with, so `decryption_keys` returns that
     key for its own `key_id` and nothing for any other.
+
+    `tenant_index_key` is either one key, which is index-key version 1, or a
+    mapping from index-key version to key (spec §5.6, #332). Every scope is
+    served the same keys. Each version must differ from the DEK (spec §5.2)
+    and from every other version.
     """
 
     def __init__(self, key_id: bytes, tenant_dek: bytes,
-                 tenant_index_key: bytes) -> None:
+                 tenant_index_key: bytes | Mapping[int, bytes]) -> None:
         if len(key_id) != KEY_ID_LEN:
             raise ConfigurationError(
                 f"key_id is {KEY_ID_LEN} bytes (spec §3.1)")
-        if tenant_dek == tenant_index_key:
-            raise ConfigurationError(
-                "the tenant index key must not equal the DEK (spec §5.2)")
+        dek = bytes(tenant_dek)
+        if isinstance(tenant_index_key, Mapping):
+            given = dict(tenant_index_key)
+            if not given:
+                raise ConfigurationError(
+                    "tenant_index_key names no index-key version (spec §5.6)")
+        else:
+            given = {1: tenant_index_key}
+        index_keys: dict[int, bytes] = {}
+        for version, material in given.items():
+            if not _is_index_key_version(version):
+                raise ConfigurationError(
+                    f"index-key version {version!r} is not an integer from 1 "
+                    f"to {MAX_INDEX_KEY_VERSION} (spec §5.6)")
+            if not isinstance(material, _BYTES_LIKE):
+                raise ConfigurationError(
+                    f"index-key version {version} must be bytes, not "
+                    f"{type(material).__name__}")
+            k = bytes(material)
+            if k == dek:
+                raise ConfigurationError(
+                    "the tenant index key must not equal the DEK (spec §5.2)")
+            if k in index_keys.values():
+                raise ConfigurationError(
+                    f"index-key version {version} repeats another version's "
+                    "key; each version is generated fresh (spec §5.6)")
+            index_keys[version] = k
         self._key_id = bytes(key_id)
-        self._dek = bytes(tenant_dek)
-        self._index_key = bytes(tenant_index_key)
+        self._dek = dek
+        self._index_keys = index_keys
 
     def encryption_key(self, ctx: FieldContext) -> tuple[bytes, bytes]:
         if ctx.purpose == "encrypt":
             return self._dek, self._key_id
-        if ctx.purpose.startswith("index:"):
-            return self._index_key, self._key_id
-        raise ConfigurationError(  # pragma: no cover - FieldContext forbids it
-            f"purpose {ctx.purpose!r} is outside the §6.1 grammar")
+        raise _refuse_index_purpose("StaticKeyProvider")
 
     def decryption_keys(self, header: EnvelopeHeader) -> Sequence[bytes]:
         return [self._dek] if header.key_id == self._key_id else []
+
+    def index_key(self, ctx: FieldContext, version: int) -> bytes:
+        key = (self._index_keys.get(version)
+               if _is_index_key_version(version) else None)
+        if key is None:
+            raise KeyUnavailable(
+                f"no index key version {version!r} is registered for this "
+                "scope (spec §5.6)")
+        return key
 
 
 # ---------------------------------------------------------------------------
@@ -108,20 +177,57 @@ class Wrapper(Protocol):
 
 @dataclass(frozen=True)
 class WrappedKeyVersion:
-    """One wrapped (scope, version): the directory's record of what the KMS
-    holds. `wrapped_index_key` is optional where no blind index exists."""
+    """One wrapped DEK (scope, version): the directory's record of what the
+    KMS holds. The tenant index key is not here: its versions are independent
+    of the DEK's (spec §5.6, #332) and are listed in `WrappedKeySet.index_keys`.
+    """
 
     version: int
     key_id: bytes
     wrapped_dek: bytes
-    wrapped_index_key: bytes | None = None
+
+
+@dataclass(frozen=True)
+class WrappedIndexKey:
+    """One wrapped tenant index key in index-key version `version` (spec
+    §5.6): an integer from 1 to 2^31 - 1, named by index declarations."""
+
+    version: int
+    wrapped: bytes
 
 
 @dataclass(frozen=True)
 class WrappedKeySet:
+    """A scope's wrapped keys. `versions` and `active_version` are the DEK's;
+    `index_keys` are the tenant index key's versions, which have no active
+    version -- each declaration names the one it derives under (spec §5.6).
+    Empty where the scope has no blind index."""
+
     scope: bytes
     versions: tuple[WrappedKeyVersion, ...]
     active_version: int
+    index_keys: Sequence[WrappedIndexKey] = ()
+
+
+def _index_key_problem(s: WrappedKeySet) -> str | None:
+    """What is wrong with `s.index_keys`, or None (spec §5.6): every entry a
+    WrappedIndexKey with a version in range and wrapped bytes, no version
+    listed twice."""
+    seen: set[int] = set()
+    for ik in s.index_keys:
+        if not isinstance(ik, WrappedIndexKey):
+            return (f"index_keys entries must be WrappedIndexKey, not "
+                    f"{type(ik).__name__}")
+        if not _is_index_key_version(ik.version):
+            return (f"index-key version {ik.version!r} is not an integer from "
+                    f"1 to {MAX_INDEX_KEY_VERSION} (spec §5.6)")
+        if not isinstance(ik.wrapped, _BYTES_LIKE):
+            return f"index-key version {ik.version} has no wrapped bytes"
+        if ik.version in seen:
+            return (f"index-key version {ik.version} is listed twice for one "
+                    "scope (spec §5.6)")
+        seen.add(ik.version)
+    return None
 
 
 class KeyDirectory(Protocol):
@@ -148,6 +254,9 @@ class InMemoryKeyDirectory:
                 raise ConfigurationError(
                     "InMemoryKeyDirectory: active_version must be one of "
                     "the key set's versions (spec §5.6)")
+            problem = _index_key_problem(s)
+            if problem is not None:
+                raise ConfigurationError(f"InMemoryKeyDirectory: {problem}")
             self._by_scope[s.scope] = s
             for v in s.versions:
                 if len(v.key_id) != KEY_ID_LEN:
@@ -223,6 +332,8 @@ class EnvelopeKeyProvider:
     # -- spec §8 interface ---------------------------------------------------
 
     def encryption_key(self, ctx: FieldContext) -> tuple[bytes, bytes]:
+        if ctx.purpose != "encrypt":
+            raise _refuse_index_purpose("EnvelopeKeyProvider")
         scope = _scope_of(ctx)
         s = self._directory.by_scope(scope)
         if s is None:
@@ -237,28 +348,44 @@ class EnvelopeKeyProvider:
             raise KeyUnavailable(
                 "the key set registered for this scope declares no active "
                 "version")
-        role = "index" if ctx.purpose != "encrypt" else "dek"
-        if role == "index" and active.wrapped_index_key is None:
-            # Not a cache miss: `_unwrap_scope` never fills this slot, so no
-            # number of warm() calls could satisfy it. Prescribing "call
-            # warm() first" here would be a remedy that cannot work (cf. the
-            # TS StaticKeyProvider's honest message).
-            raise KeyUnavailable(
-                f"key_id {active.key_id.hex()}: active version "
-                f"{active.version} has no wrapped index key registered for "
-                "this scope; warm() cannot provide one")
         # The role is in the cache key and the budget was decided at `put`
-        # (docs/09 §8.3: `max_uses` counts DEK-role returns; an index entry has
-        # none), so there is nothing to pass here and nothing to forget.
-        key = self.cache.get(_cache_key(scope, active.version, role))
+        # (docs/09 §8.3: `max_uses` counts DEK-role returns), so there is
+        # nothing to pass here and nothing to forget.
+        key = self.cache.get(_cache_key(scope, active.version, "dek"))
         if key is None:
             # docs/09 §9: messages carry the key_id (public envelope
             # content).
             raise KeyUnavailable(
-                f"{role} key for version {active.version} (key_id "
+                f"dek key for version {active.version} (key_id "
                 f"{active.key_id.hex()}) is not in the cache (call warm() "
                 "first; the value path never unwraps)")
         return key, active.key_id
+
+    def index_key(self, ctx: FieldContext, version: int) -> bytes:
+        """Exactly index-key `version` of the scope (spec §5.6, §8). The DEK's
+        `active_version` is not read on this path: promoting a DEK version
+        changes no index key (#332)."""
+        scope = _scope_of(ctx)
+        s = self._directory.by_scope(scope)
+        if s is None:
+            raise KeyUnavailable(
+                "no key set is registered for this tenant scope")
+        if not (_is_index_key_version(version)
+                and any(ik.version == version for ik in s.index_keys)):
+            # Not a cache miss: warm() unwraps only listed versions, so
+            # prescribing "call warm() first" would be a remedy that cannot
+            # work (PR #57 review).
+            raise KeyUnavailable(
+                f"no index key version {version!r} is registered for this "
+                "scope (spec §5.6); warm() cannot provide one")
+        # docs/09 §8.3: the index role was put with no use budget at warm, so
+        # this `get` spends nothing.
+        key = self.cache.get(_cache_key(scope, version, "index"))
+        if key is None:
+            raise KeyUnavailable(
+                f"index key version {version} is not in the cache (call "
+                "warm() first; the value path never unwraps)")
+        return key
 
     def decryption_keys(self, header: EnvelopeHeader) -> Sequence[bytes]:
         hit = self._directory.by_key_id(header.key_id)
@@ -343,21 +470,32 @@ class EnvelopeKeyProvider:
         if s is None:
             raise KeyUnavailable(
                 "no key set is registered for this tenant scope")
+        # A directory other than InMemoryKeyDirectory has not been validated;
+        # a version listed twice would leave the slot to whichever unwrap ran
+        # last, so it is refused before anything is unwrapped.
+        problem = _index_key_problem(s)
+        if problem is not None:
+            raise KeyUnavailable(
+                f"the key set registered for this scope is malformed: "
+                f"{problem}")
         for v in s.versions:
             dek = await self._wrapper.unwrap(v.wrapped_dek, scope)
             self.cache.put(_cache_key(scope, v.version, "dek"), dek)
-            if v.wrapped_index_key is not None:
-                ik = await self._wrapper.unwrap(v.wrapped_index_key, scope)
-                # docs/09 §8.3: the index role is cached with no §5.5 use
-                # budget. Decided here, where the role is known, so the value
-                # path cannot reintroduce #212 by leaving a flag off.
-                self.cache.put(_cache_key(scope, v.version, "index"), ik,
-                               counted=False)
-            # Zeroization honesty: `dek`/`ik` are typically immutable `bytes`
-            # returned by the wrapper; CPython gives us nothing to overwrite.
-            # A wrapper returning `bytearray` precisely to permit erasure is
-            # deliberately not erased here either (the TS warm path zeroizes
-            # its buffers); recording or closing that asymmetry is a
-            # cross-core follow-up on PR #57. The long-lived copy is the
-            # cache's bytearray, zeroized on eviction (cache.py).
+        # Every index-key version the scope lists, independent of the DEK's
+        # versions (spec §5.6, #332), keyed by (scope, index-key version,
+        # "index").
+        for iv in s.index_keys:
+            ik = await self._wrapper.unwrap(iv.wrapped, scope)
+            # docs/09 §8.3: the index role is cached with no §5.5 use
+            # budget. Decided here, where the role is known, so the value
+            # path cannot reintroduce #212 by leaving a flag off.
+            self.cache.put(_cache_key(scope, iv.version, "index"), ik,
+                           counted=False)
+        # Zeroization honesty: `dek`/`ik` are typically immutable `bytes`
+        # returned by the wrapper; CPython gives us nothing to overwrite.
+        # A wrapper returning `bytearray` precisely to permit erasure is
+        # deliberately not erased here either (the TS warm path zeroizes
+        # its buffers); recording or closing that asymmetry is a
+        # cross-core follow-up on PR #57. The long-lived copy is the
+        # cache's bytearray, zeroized on eviction (cache.py).
 

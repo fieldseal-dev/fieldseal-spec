@@ -115,8 +115,9 @@ what makes the answer correct. The ORM adapters do this for you.
 Each index is declared up front in `indexes=[IndexDeclaration(...)]`. An
 invalid declaration is refused when the `Fieldseal` client is built, not at
 the first lookup. Choose the options before the first write: changing `idf`,
-`argon2`, `normalize`, `truncate_bits`, `index_id` or `suite_id` later changes
-every stored hash, so the index has to be rebuilt.
+`argon2`, `normalize`, `truncate_bits`, `index_id`, `suite_id` or
+`index_key_version` later changes every stored hash, so the index has to be
+rebuilt.
 
 | Field | Default | Accepted values |
 |---|---|---|
@@ -132,6 +133,7 @@ every stored hash, so the index has to be rebuilt.
 | `cardinality_override` | `None` | `CardinalityOverride(reason=..., approved_by=..., date=...)`. A column with fewer than 1,024 distinct values, or a skewed one, is refused without it: an index over so few values reveals too much. |
 | `on_unindexable` | `"refuse"` | For a value containing a character `"nfc-casefold-v1"` cannot index: `"refuse"` it, or `"bucket"` it under the column's reserved hash (`unindexable_marker`). |
 | `unindexable_override` | `None` | A `CardinalityOverride`, required for `"bucket"`. |
+| `index_key_version` | `1` | Which version of the tenant index key the index derives under, an integer from 1 to 2<sup>31</sup> − 1. Index-key versions are independent of data-key versions, and there is no "active" one: promoting a data key never changes an index. To rotate the index key, give the provider the new version and rebuild each index under a new `index_id` that names it; the old index keeps serving under the old version until lookups move. Spec §5.6, §7.8; [#332](https://github.com/fieldseal-dev/fieldseal-spec/issues/332). |
 
 `nfc-casefold-v1` uses Unicode 17.0.0 tables bundled with the package
 (`fieldseal.UNICODE_VERSION`), so an index value does not depend on the Python
@@ -170,15 +172,28 @@ them if another implementation will read your data.
 
 ### Keys
 
-- **`StaticKeyProvider`**: one data key and one index key held in memory, for
-  tests and evaluation. Built outside test mode (`FIELDSEAL_TEST_MODE` not
-  `1`), a client over it emits a `StaticKeyProviderWarning` (spec §8); pass
-  `on_warning=` to handle it, or filter it with the `warnings` module.
+- **`StaticKeyProvider(key_id, tenant_dek, tenant_index_key)`**: one data key
+  and its index keys held in memory, for tests and evaluation.
+  `tenant_index_key` is one key, which is index-key version 1, or a mapping
+  `{version: key}` for several. Built outside test mode (`FIELDSEAL_TEST_MODE`
+  not `1`), a client over it emits a `StaticKeyProviderWarning` (spec §8);
+  pass `on_warning=` to handle it, or filter it with the `warnings` module.
 - **`EnvelopeKeyProvider(wrapper=..., directory=..., cache=...)`**: data keys
   stored wrapped by your KMS. `wrapper` is your object with an async
   `unwrap(wrapped, scope)` method; no KMS client ships with the package.
   `directory` lists the wrapped keys per tenant (`InMemoryKeyDirectory`, or
-  your own); `cache` is a `CachePolicy(max_age=..., max_uses=..., capacity=...)`.
+  your own): a `WrappedKeySet` holds the data-key `versions` with their
+  `active_version`, and, separately, `index_keys`, one
+  `WrappedIndexKey(version, wrapped)` per index-key version. `cache` is a
+  `CachePolicy(max_age=..., max_uses=..., capacity=...)`.
+
+A provider of your own implements spec §8's three methods:
+`encryption_key(ctx)` for a write, `decryption_keys(header)` for a read, and
+`index_key(ctx, version)`, which returns the tenant index key in exactly the
+version an index declaration names, never the data key and never another
+version. A client with an index declared refuses, when it is built, a
+provider that has no `index_key`; the shipped providers refuse an index
+purpose in `encryption_key` with `KEY_UNAVAILABLE` (#332).
 
 With `EnvelopeKeyProvider`, keys are unwrapped only by `warm()` or
 `warm_blocking()`, never during `encrypt` or `decrypt`. A cold cache therefore

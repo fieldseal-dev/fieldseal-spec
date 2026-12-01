@@ -26,6 +26,12 @@ import java.util.function.Consumer;
  * makes it (docs/09 §8.2; #192); every client built with it shares that cache. The value path
  * reads the cache and nothing else; {@link #warm} is the only place {@link WrappedKeyStore} and
  * {@link Wrapper} are called.
+ *
+ * <p>Two version lines per tenant (spec §5.6; #332): DEK versions, from {@link
+ * WrappedKeyStore#keys}, in the {@link DekCache.Role#DEK} slot, with one active for writes; and
+ * index-key versions, from {@link WrappedKeyStore#indexKeys}, in the {@link DekCache.Role#INDEX}
+ * slot, cached under their version number and with no active version. Nothing on the index path
+ * reads {@link #active}, so promoting a DEK version changes no blind index.
  */
 final class EnvelopeProvider implements KeyProvider {
 
@@ -67,8 +73,14 @@ final class EnvelopeProvider implements KeyProvider {
     private final WrappedKeyStore store;
     private final DekCache cache;
     private final Executor warmExecutor;
-    /** Per slot, the version {@code warm} last found active-for-write. */
+    /** Per DEK slot, the version {@code warm} last found active-for-write. */
     private final Map<DekCache.Slot, String> active = new ConcurrentHashMap<>();
+    /**
+     * Per index slot, the index-key versions the store listed at the slot's last successful
+     * {@code warm}: what tells "not registered" from "not cached" on the value path (#332).
+     */
+    private final Map<DekCache.Slot, java.util.Set<Integer>> indexListed =
+            new ConcurrentHashMap<>();
 
     EnvelopeProvider(Wrapper wrapper, WrappedKeyStore store, DekCache cache,
             Executor warmExecutor) {
@@ -84,8 +96,14 @@ final class EnvelopeProvider implements KeyProvider {
                 r.isIndex() ? DekCache.Role.INDEX : DekCache.Role.DEK);
     }
 
+    /** The cache's version string for index-key version {@code v}: never a hex key_id. */
+    private static String indexVersion(int v) {
+        return "index-v" + v;
+    }
+
     @Override
     public KeyMaterial encryptionKey(KeyRequest request) {
+        KeyProviders.refuseIndexPurpose(request);
         DekCache.Slot slot = slot(request);
         String version = active.get(slot);
         if (version == null) {
@@ -93,15 +111,48 @@ final class EnvelopeProvider implements KeyProvider {
                     + "; the envelope provider fails closed on a cache miss (spec §8.1)");
         }
         byte[][] hit = cache.takeForEncrypt(new DekCache.Key(slot, version)).orElseThrow(
-                () -> new KeyUnavailableError("the cached key for " + request + " is gone: it"
-                        + (slot.role() == DekCache.Role.DEK
-                                ? " aged out, used up its budget,"
-                                // docs/09 §8.3: an index key has no use budget to use up.
-                                : " aged out")
-                        + " or was evicted to make room for other keys, which every client"
-                        + " sharing this provider's cache can cause; warm it again (spec §5.5,"
-                        + " §8.1)"));
+                () -> gone("the cached key for " + request, slot.role()));
         return new KeyMaterial(hit[0], hit[1]);
+    }
+
+    /** The refusal for a cached key that has left the cache since it was warmed. */
+    private static KeyUnavailableError gone(String what, DekCache.Role role) {
+        return new KeyUnavailableError(what + " is gone: it"
+                + (role == DekCache.Role.DEK
+                        ? " aged out, used up its budget,"
+                        // docs/09 §8.3: an index key has no use budget to use up.
+                        : " aged out")
+                + " or was evicted to make room for other keys, which every client"
+                + " sharing this provider's cache can cause; warm it again (spec §5.5,"
+                + " §8.1)");
+    }
+
+    /**
+     * Index-key version {@code version} of the request's tenant, from the cache (spec §5.6, §8;
+     * #332): exactly that version, with no active version consulted and none substituted. Not
+     * registered (the store did not list it at the slot's last warm) and not cached (never
+     * warmed, aged out or evicted) are both {@code KEY_UNAVAILABLE}, and the message says which.
+     * An index key has no use budget (docs/09 §8.3), so the fetch counts none.
+     */
+    @Override
+    public byte[] indexKey(KeyRequest request, int version) {
+        KeyProviders.requireIndexPurpose(request);
+        DekCache.Slot slot = slot(request);
+        java.util.Set<Integer> listed = indexListed.get(slot);
+        if (listed == null) {
+            throw new KeyUnavailableError("no index key has been warmed for " + request
+                    + "; the envelope provider fails closed on a cache miss: call warm() first"
+                    + " (spec §8.1)");
+        }
+        if (!listed.contains(version)) {
+            throw new KeyUnavailableError("no index key version " + version + " is registered"
+                    + " for this scope: the key store listed " + new java.util.TreeSet<>(listed)
+                    + " for " + request + " (spec §5.6)");
+        }
+        byte[][] hit = cache.takeForEncrypt(new DekCache.Key(slot, indexVersion(version)))
+                .orElseThrow(() -> gone("the cached index key version " + version + " for "
+                        + request, slot.role()));
+        return hit[0];
     }
 
     /**
@@ -163,7 +214,8 @@ final class EnvelopeProvider implements KeyProvider {
      * that key's age and use budget. Only when the whole list has loaded does the slot change:
      * versions the store no longer lists are evicted and erased, so a version dropped from the
      * store stops decrypting, and the first version listed becomes active for writes. A slot the
-     * store lists nothing for is emptied.
+     * store lists nothing for is emptied. An index request asks {@link WrappedKeyStore#indexKeys}
+     * instead, and the same holds except that no version becomes active (#332).
      *
      * <p><b>On failure</b> the future completes exceptionally. Slots completed before the failure
      * keep their new state. The failing slot keeps its active version and every version it had,
@@ -188,6 +240,10 @@ final class EnvelopeProvider implements KeyProvider {
     }
 
     private void warmSlot(KeyRequest r) {
+        if (r.isIndex()) {
+            warmIndexSlot(r);
+            return;
+        }
         DekCache.Slot slot = slot(r);
         List<WrappedKeyStore.WrappedKey> versions = store.keys(r);
         if (versions == null) {
@@ -212,5 +268,42 @@ final class EnvelopeProvider implements KeyProvider {
         } else {
             active.put(slot, listed.iterator().next());
         }
+    }
+
+    /**
+     * The index role's warm (#332): every index-key version the store lists for the tenant is
+     * unwrapped and cached under its version number, then the slot keeps exactly those. No
+     * version is made active: {@link #indexKey} serves the version it is asked for. The list is
+     * checked whole before anything is unwrapped. On a failure the slot keeps the versions it
+     * listed before; versions this warm did unwrap stay cached, as for a DEK slot.
+     */
+    private void warmIndexSlot(KeyRequest r) {
+        DekCache.Slot slot = slot(r);
+        List<WrappedKeyStore.WrappedIndexKey> versions = store.indexKeys(r);
+        if (versions == null) {
+            throw new KeyUnavailableError("the key store returned no index-key list for " + r);
+        }
+        java.util.Set<Integer> numbers = new java.util.LinkedHashSet<>();
+        for (WrappedKeyStore.WrappedIndexKey w : versions) {
+            if (w == null || w.blob() == null || w.version() < 1) {
+                throw new KeyUnavailableError("the key store returned a malformed wrapped index"
+                        + " key for " + r + ": a version must be from 1 to 2^31-1, with a blob"
+                        + " (spec §5.6)");
+            }
+            if (!numbers.add(w.version())) {
+                throw new KeyUnavailableError("the key store listed index-key version "
+                        + w.version() + " twice for " + r + " (spec §5.6)");
+            }
+        }
+        java.util.Set<String> cached = new java.util.HashSet<>();
+        for (WrappedKeyStore.WrappedIndexKey w : versions) {
+            String v = indexVersion(w.version());
+            cached.add(v);
+            // An index key has no key_id (it writes no envelope): the cache keeps an empty one.
+            cache.load(new DekCache.Key(slot, v), new byte[0], () -> wrapper.unwrap(w.blob()))
+                    .join();
+        }
+        cache.retain(slot, java.util.Set.copyOf(cached));
+        indexListed.put(slot, java.util.Set.copyOf(numbers));
     }
 }

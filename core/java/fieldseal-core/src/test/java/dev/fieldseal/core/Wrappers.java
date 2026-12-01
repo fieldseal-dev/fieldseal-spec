@@ -41,8 +41,9 @@ final class Wrappers {
     }
 
     /**
-     * One tenant-agnostic store: by default version 1 active and version 0 still valid. The DEK
-     * list can be replaced between warms, and lookups are counted.
+     * One tenant-agnostic store: by default DEK version 1 active and version 0 still valid, and
+     * index-key version 1 alone. Either list can be replaced between warms, and lookups of both
+     * are counted.
      */
     static final class Store implements WrappedKeyStore {
         final AtomicInteger lookups = new AtomicInteger();
@@ -54,24 +55,41 @@ final class Wrappers {
         final byte[] v1 = Fixtures.bytes(32, 0x31);
         final byte[] v0 = Fixtures.bytes(32, 0x30);
         final byte[] index = Fixtures.bytes(32, 0x49);
+        final byte[] index2 = Fixtures.bytes(32, 0x4A);
         volatile List<WrappedKey> deks;
+        volatile List<WrappedIndexKey> indexKeys;
 
         Store(Identity kms) {
             this.kms = kms;
             this.deks = List.of(version(v1Id, v1), version(v0Id, v0));
+            this.indexKeys = List.of(indexVersion(1, index));
         }
 
         WrappedKey version(byte[] id, byte[] key) {
             return new WrappedKey(id, kms.wrap(key));
         }
 
+        WrappedIndexKey indexVersion(int v, byte[] key) {
+            return new WrappedIndexKey(v, kms.wrap(key));
+        }
+
+        /** The DEK role only (#332): asked for an index purpose, the warm fails. */
         @Override
         public List<WrappedKey> keys(KeyRequest request) {
             lookups.incrementAndGet();
             if (request.isIndex()) {
-                return List.of(new WrappedKey(v1Id, kms.wrap(index)));
+                throw new AssertionError("keys() asked for an index purpose: " + request);
             }
             return deks;
+        }
+
+        @Override
+        public List<WrappedIndexKey> indexKeys(KeyRequest request) {
+            lookups.incrementAndGet();
+            if (!request.isIndex()) {
+                throw new AssertionError("indexKeys() asked for the DEK role: " + request);
+            }
+            return indexKeys;
         }
     }
 }

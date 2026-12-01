@@ -661,7 +661,16 @@ def test_bf21_the_suite_is_read_from_the_validated_registry(shape):
 #: why: `key` is the registry key, which `column_uuid` and `index_id` already
 #: carry; the population and the override flag decide whether a declaration
 #: is accepted, not what is stored (PROCEDURE §4).
-NOT_IN_CONFIG = {"key", "projected_population", "overridden"}
+#:
+#: `index_key_version` (spec §5.6, #332) DOES decide what is stored, and is
+#: left out only because recording it changes how `config` is built, which is
+#: a new `procedure_version` (PROCEDURE §12) -- the gap PROCEDURE's "Not in
+#: this version" flags. It cannot differ from 1 here today: `BlindIndex` names
+#: no version, so every model declaration derives under 1, and E006 refuses a
+#: hand-supplied client whose registry names another
+#: (`test_checks.py::test_client_naming_another_index_key_version_is_E006`).
+NOT_IN_CONFIG = {"key", "projected_population", "overridden",
+                 "index_key_version"}
 
 
 def test_every_validated_index_member_is_recorded_or_excluded(shape):

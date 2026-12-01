@@ -39,6 +39,7 @@ from fieldseal.errors import (  # noqa: E402
     FieldsealError,
     FieldsealWarning,
     InvalidArgument,
+    KeyUnavailable,
     ModeViolation,
     SuiteProvisional,
 )
@@ -222,11 +223,15 @@ def test_purpose_grammar_is_enforced():
 
 
 def test_index_purpose_never_gets_the_dek():
-    """Spec §8: purpose routing is a provider obligation, not a convention."""
+    """Spec §8 (#332): an index derivation's key comes from `index_key`, and
+    `encryption_key` refuses an index purpose rather than serving the DEK or
+    the index key through the write path."""
     p = StaticKeyProvider(KEY_ID, DEK, INDEX_KEY)
-    material, key_id = p.encryption_key(
-        CTX.for_index("email-eq").with_suite(0xFF01))
+    ictx = CTX.for_index("email-eq").with_suite(0xFF01)
+    material = p.index_key(ictx, 1)
     assert material == INDEX_KEY and material != DEK
+    with pytest.raises(KeyUnavailable, match="index_key"):
+        p.encryption_key(ictx)
     assert p.encryption_key(CTX.with_suite(0xFF01)) == (DEK, KEY_ID)
 
 

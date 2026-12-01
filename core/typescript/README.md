@@ -109,9 +109,9 @@ what makes the answer correct. The ORM adapters do this for you.
 
 Each index is declared up front in `indexes: [...]`. An invalid declaration is
 refused when the `Fieldseal` client is constructed, not at the first lookup.
-Choose the options before the first write: changing `suiteId`, `idf`, `argon2`,
-`normalize`, `truncateBits` or `indexId` later changes every stored hash, so
-the index has to be rebuilt.
+Choose the options before the first write: changing `suiteId`,
+`indexKeyVersion`, `idf`, `argon2`, `normalize`, `truncateBits` or `indexId`
+later changes every stored hash, so the index has to be rebuilt.
 
 | Field | Default | Accepted values |
 |---|---|---|
@@ -123,6 +123,7 @@ the index has to be rebuilt.
 | `truncateBits` | **required** | Bits of each hash kept. Must satisfy 2 ≤ P / 2<sup>b</sup> < √P, where P is `projectedPopulation`: 7–11 for 5,000 distinct values, 9–15 for 100,000, 10–18 for 1,000,000. |
 | `argon2` | the minimum | `{ timeCost, memoryKib }`, to raise the Argon2id cost above 3 passes and 32 MiB. It cannot lower it, and it is refused with `"hmac-sha512"`. |
 | `indexId` | `"exact"` | 1–32 lowercase letters, digits and hyphens. Selected with `purpose: "index:<indexId>"`. |
+| `indexKeyVersion` | `1` | The version of the tenant index key the index is derived under, an integer from 1 to 2<sup>31</sup> − 1. The key provider must hold that version for every tenant with rows in the column. To rotate the index key, add a new version to the provider and declare a new index (a new `indexId`) that names it; the old index keeps serving under the old version until you switch lookups over (spec §5.6, §7.8). |
 | `skewed` | `false` | `true` if a few values dominate the column. A skewed column is gated like a small one (next row). |
 | `cardinalityOverride` | none | `{ reason, approvedBy, date }`. A column with fewer than 1,024 distinct values, or a skewed one, is refused without it: an index over so few values reveals too much. |
 | `onUnindexable` | `"refuse"` | For a value containing a character `"nfc-casefold-v1"` cannot index: `"refuse"` it, or `"bucket"` it under the column's reserved hash (`unindexableMarker`). |
@@ -173,9 +174,18 @@ spec §3.6, so follow them if another implementation will read your data.
 
 | Provider | Use |
 |---|---|
-| `StaticKeyProvider({ dek, keyId, indexKey })` | One data key and one index key, for tests. The client warns through `onWarning` unless `FIELDSEAL_TEST_MODE=1`. |
-| `DerivedKeyProvider({ rootSecret, versions, activeVersion })` | Data and index keys derived from one root secret (32 bytes or more) with HKDF-SHA-512. Several versions can be valid at once; `activeVersion` is the one new values are written under. |
-| `EnvelopeKeyProvider({ wrapper, directory, cache })` | Data keys stored wrapped by your KMS. `wrapper` is your object with an `unwrap` method; no KMS client ships with the package. `directory` lists the wrapped keys (`InMemoryKeyDirectory`, or your own), and `cache` is `{ maxAgeMs, maxUses, capacity }`. |
+| `StaticKeyProvider({ dek, keyId, indexKey, indexKeys })` | One data key and one index key, for tests. `indexKey` is index-key version 1; `indexKeys` (`{ 2: key, … }`) adds other versions. The client warns through `onWarning` unless `FIELDSEAL_TEST_MODE=1`. |
+| `DerivedKeyProvider({ rootSecret, versions, activeVersion })` | Data and index keys derived from one root secret (32 bytes or more) with HKDF-SHA-512. Several data-key versions can be valid at once; `activeVersion` is the one new values are written under. Every index-key version exists, and none depends on `activeVersion`. |
+| `EnvelopeKeyProvider({ wrapper, directory, cache })` | Keys stored wrapped by your KMS. `wrapper` is your object with an `unwrap` method; no KMS client ships with the package. `directory` lists the wrapped keys (`InMemoryKeyDirectory`, or your own): per tenant, the data-key `versions` and `activeVersion`, and the index-key versions as `indexKeys: [{ version, wrapped }]`. `cache` is `{ maxAgeMs, maxUses, capacity }`. |
+
+Index keys have versions of their own, separate from the data key's, and no
+active version: each index declaration names the version it uses, and making a
+new data-key version active never changes an index. A custom provider
+implements `encryptionKey(ctx)` (the data key, for writing),
+`decryptionKeys(header)` and `indexKey(ctx, version)`, which returns that tenant's
+index key in exactly `version` or throws `KeyUnavailableError`. A client that
+declares an index refuses a provider without `indexKey`, and the shipped
+providers refuse an index request made through `encryptionKey` (spec §8, #332).
 
 With `EnvelopeKeyProvider`, keys are unwrapped only by `await fs.warm(contexts)`,
 never during `encrypt` or `decrypt`. A cold cache therefore means

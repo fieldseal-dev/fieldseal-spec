@@ -16,7 +16,7 @@ import { describe, expect, it } from "vitest";
 import { ARM_PROVISIONAL_ENV, ModeViolationError, NORMALIZER_IDS, SUITE_FF01, SuiteProvisionalError, indexRegistryKey, normalize, validateIndexDeclaration, type ValidatedIndex, type Warning } from "../src/index.ts";
 import { INTERNALS } from "../src/internal.ts";
 import { encrypt_with_materials, TestModeNotArmedError } from "../src/testing/index.ts";
-import { bytes, codeOf, CTX, makeClient, messageOf, withEnv } from "./helpers.ts";
+import { bytes, codeOf, CTX, makeClient, messageOf, noIndexKey, withEnv } from "./helpers.ts";
 
 const PT = bytes("123456789");
 const SEED = new Uint8Array(32).fill(0x41);
@@ -55,6 +55,7 @@ describe("spec §4.8 provisional-suite gate", () => {
               throw new Error("should not be called");
             },
             decryptionKeys: () => [],
+            indexKey: noIndexKey,
           },
         },
         {},
@@ -157,6 +158,7 @@ describe("spec §10.3 read modes", () => {
               throw new Error("no");
             },
             decryptionKeys: () => [],
+            indexKey: noIndexKey,
           },
         },
         {},

@@ -218,6 +218,26 @@ def test_client_with_different_resolved_parameters_is_E006():
     reset_client()
 
 
+def test_client_naming_another_index_key_version_is_E006():
+    """Spec §5.6 (#332): the tenant index key's version selects the key every
+    value of the index derives under, so a client whose registry names
+    another version than the models (which name none, so 1) stores different
+    values under the same registry key."""
+    from dataclasses import replace
+
+    from fieldseal_django.apps import reset_client
+
+    decls = _model_declarations()
+    rekeyed = [replace(d, index_key_version=2) for d in decls]
+    reset_client()
+    with override_settings(FIELDSEAL={"CLIENT": _client(rekeyed)}):
+        issues = run_checks()
+        assert "fieldseal.E006" in ids(issues)
+        assert "different resolved parameters" in next(
+            i.msg for i in issues if i.id == "fieldseal.E006")
+    reset_client()
+
+
 def test_W004_is_withdrawn():
     """The stopgap must be gone, not merely superseded: two ids reporting the
     same condition is how a check suite starts lying about coverage."""
