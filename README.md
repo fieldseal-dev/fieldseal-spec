@@ -140,7 +140,8 @@ tools/
   ucd-gen/             regenerates the vendored Unicode 17.0.0 tables
   release/             builds, checks and smoke-tests the four packages
   figures/             extracts the static SVGs in docs/figures/
-  backfill/            PROCEDURE.md, the shared backfill procedure; no frontend yet
+  backfill/            PROCEDURE.md, the shared backfill procedure (version 5); the Django
+                       frontend is in adapters/django
   leakage-estimator/   placeholder (docs/15)
 examples/
   patient-directory/   Django + Prisma over one Postgres table (docs/20)

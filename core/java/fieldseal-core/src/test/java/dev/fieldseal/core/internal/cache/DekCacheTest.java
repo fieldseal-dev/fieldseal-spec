@@ -306,6 +306,50 @@ class DekCacheTest {
         assertEquals(1, c.evictions(DekCache.Cause.AGE));
     }
 
+    /**
+     * #192's three read properties, on the read the client makes since #200. {@code
+     * freshVersions} walks the slot with its own copy of {@code candidates}' loop, so the tests
+     * above, which call {@code candidates}, say nothing about it.
+     */
+    @Test
+    void freshVersionsTouchesOnlyItsOwnSlot() {
+        DekCache c = cache(100, 1_000, 10);
+        c.load(OTHER, ID, () -> key(9)).join();
+        byte[] other = c.heldArray(OTHER);
+        now.set(50);
+        c.load(K1, ID, () -> key(1)).join();
+        now.set(120);
+        assertEquals(List.of("01"), c.freshVersions(SLOT));
+        assertEquals(0, c.evictions(DekCache.Cause.AGE), "the listing reached another slot");
+        assertArrayEquals(key(9), other);
+    }
+
+    @Test
+    void freshVersionsWalksOnlyItsOwnSlotsLiveKeys() {
+        DekCache c = cache(1_000, 1_000, 100);
+        c.load(K1, ID, () -> key(1)).join();
+        c.load(K2, ID, () -> key(2)).join();
+        for (int i = 0; i < 64; i++) {
+            c.load(new DekCache.Key(OTHER.slot(), "v" + i), ID, () -> key(9)).join();
+        }
+        c.freshVersions(SLOT);
+        assertEquals(2, c.lastWalked(), "the listing walked other slots");
+        c.retain(SLOT, java.util.Set.of("02"));
+        c.freshVersions(SLOT);
+        assertEquals(1, c.lastWalked(), "an evicted key stayed in its slot's index");
+    }
+
+    @Test
+    void freshVersionsKeepsItsKeysRecentlyUsed() {
+        DekCache c = cache(1_000, 1_000, 2);
+        c.load(K1, ID, () -> key(1)).join();
+        c.load(OTHER, ID, () -> key(9)).join();
+        c.freshVersions(SLOT);
+        c.load(new DekCache.Key(OTHER.slot(), "03"), ID, () -> key(3)).join();
+        assertEquals(1, c.evictions(DekCache.Cause.CAPACITY));
+        assertEquals(List.of("01"), c.freshVersions(SLOT), "the key just listed was evicted first");
+    }
+
     /** docs/09 §8.3: N concurrent misses on one key cause one unwrap. */
     @Test
     void concurrentLoadsShareOneUnwrap() throws Exception {

@@ -6,10 +6,27 @@ import contextlib
 import sys
 
 import pytest
-from django.db import connection
+from django.db import DEFAULT_DB_ALIAS, connection, connections
 from django.test.utils import override_settings
 
 from .migration_cases import Case, guard_off
+
+
+def set_on_connection(mp: pytest.MonkeyPatch, name: str, value: object,
+                      alias: str = DEFAULT_DB_ALIAS) -> None:
+    """Set `name` on the connection wrapper for `alias` until `mp` undoes.
+
+    Through the wrapper's own `__dict__`, so the undo puts back exactly what
+    was there, and deletes the entry if there was none. `mp.setattr` on the
+    wrapper or on the `connection` proxy writes the same entry, but pytest
+    < 9.2 records the old value with a plain lookup, which finds the class
+    attribute, and its undo writes that onto the instance (pytest #10644).
+    The copy then hides the class attribute for the rest of the session, so
+    a later test that patches the class reads the stale value. The entry
+    also wins over the class here, so the relabel holds whatever an earlier
+    test left behind.
+    """
+    mp.setitem(vars(connections[alias]), name, value)
 
 
 @pytest.fixture

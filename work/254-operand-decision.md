@@ -6,6 +6,7 @@
 
 - **Proposed** in Research on 2026-11-04. It said: `INVALID_ARGUMENT` for a wrong-typed operand on `encrypt`, `decrypt`, `rotate` and `blind_index` in every core and mode; `readonly` keeps `MODE_VIOLATION` first; and `is_ciphertext` returns `false` rather than throwing.
 - **Confirmed by the project owner** on 2026-11-04, with refinements. The owner stated the order rule (configuration first, not only "after readonly"), defined bytes per core, put the `rotate` reading in docs/09, noted that the `is_ciphertext` fix is a code change in two cores, and chose the pin mechanism. Every point below is the confirmed answer. The points the owner left open are in §7, each marked as this card's choice.
+- **Complete** on 2026-12-01: every core carries `wrong-typed-operand`, test-backed, and has made the code changes §6 lists (Python and Java on 2026-11-29; TypeScript on 2026-12-01, with the #241 accessor, [PR #365](https://github.com/fieldseal-dev/fieldseal-spec/pull/365)). The rest of this note is the record of the decision as made.
 
 ## 2. The decision
 

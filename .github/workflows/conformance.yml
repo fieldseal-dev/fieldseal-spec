@@ -12,6 +12,7 @@ on:
       - "tools/release/**"
       - "tools/conformance/**"
       - "examples/**"
+      - "bench/backfill-rate/**"
       - ".github/workflows/conformance.yml"
   pull_request:
     paths:
@@ -23,6 +24,7 @@ on:
       - "tools/release/**"
       - "tools/conformance/**"
       - "examples/**"
+      - "bench/backfill-rate/**"
       - ".github/workflows/conformance.yml"
   workflow_dispatch:
   schedule:
@@ -141,6 +143,14 @@ jobs:
         working-directory: core/java
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # The mutation checks themselves are not run in CI: they take a Gradle
+      # run per entry. This only counts. Each entry names text in the source
+      # that must occur exactly once, and an entry whose text moved is skipped
+      # by the full script. Seven had gone stale that way, unreported, before
+      # #360. It needs no JDK, so it runs first.
+      - name: Every bite-check entry still finds its source
+        run: python3 scripts/bite_checks.py --anchors
 
       - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
         with:
@@ -330,7 +340,7 @@ jobs:
       - name: Install the core and the adapter
         run: |
           python -m pip install --disable-pip-version-check -c core/python/constraints-ci.txt -e "./core/python[argon2]"
-          python -m pip install --disable-pip-version-check -e "./adapters/django[dev]"
+          python -m pip install --disable-pip-version-check -c core/python/constraints-ci.txt -e "./adapters/django[dev]"
           python -m pip install --disable-pip-version-check psycopg[binary]
 
       - name: Run the suite
@@ -342,6 +352,22 @@ jobs:
           PGPASSWORD: postgres
           PGDATABASE: fieldseal_test
         run: python -m pytest tests -q
+
+      # A smoke run of the backfill-rate bench (bench/backfill-rate/, #247),
+      # not a benchmark: a few rows, nothing compared against a number. It
+      # drives `fieldseal_backfill encrypt` and parses its report, so it
+      # breaks when the command's flags or report change, and it exits 1 when
+      # a run did not do the work. docs/14 §7 keeps the measurement itself
+      # off CI.
+      - name: Backfill-rate bench, smoke run
+        working-directory: bench/backfill-rate
+        env:
+          PGHOST: localhost
+          PGUSER: postgres
+          PGPASSWORD: postgres
+        run: >-
+          python run.py --dbs ${{ matrix.db }} --argon-rows 20 --hmac-rows 40
+          --batch-sizes 10 --repeat 1 --primitive-samples 1
 
       # AD-1 (spec §11.3): zero cryptography in an adapter. Asserted rather
       # than asked for in review, because it is the kind of rule that decays
@@ -657,7 +683,7 @@ jobs:
       - name: Install the Python core and the Django adapter
         run: |
           python -m pip install --disable-pip-version-check -c core/python/constraints-ci.txt -e "./core/python[argon2]"
-          python -m pip install --disable-pip-version-check -e "./adapters/django[dev]"
+          python -m pip install --disable-pip-version-check -c core/python/constraints-ci.txt -e "./adapters/django[dev]"
           python -m pip install --disable-pip-version-check psycopg[binary]
 
       - name: Build the TypeScript core
@@ -1044,7 +1070,7 @@ jobs:
         if: matrix.impl == 'django'
         run: |
           python -m pip install --disable-pip-version-check -c core/python/constraints-ci.txt -e "./core/python[argon2]"
-          python -m pip install --disable-pip-version-check -e "./adapters/django[dev]"
+          python -m pip install --disable-pip-version-check -c core/python/constraints-ci.txt -e "./adapters/django[dev]"
       - name: Produce (django)
         if: matrix.impl == 'django'
         working-directory: adapters/django

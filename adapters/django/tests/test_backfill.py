@@ -4,8 +4,9 @@
 and a test for each one this frontend can build cites its id in its name
 (`test_bf01_...`). Not here, and why:
 
-- BF-11, BF-12, BF-13, BF-15k: **blocked** on the header accessor of
-  PROCEDURE §11's D-1 (#241), as in every frontend.
+- BF-11, BF-12, BF-13, BF-15k: the `rotate` job and the census by key
+  are not built. They were blocked on the header accessor of PROCEDURE
+  §11's D-1 (#241) until the Python core shipped `read_header` (2026-12-01).
 - BF-15: `verify` is not built yet.
 - BF-33 to BF-45, the `reindex` job and its sample check (#328), are in
   `test_backfill_reindex.py`, which shares these helpers.
@@ -56,6 +57,7 @@ from fieldseal_django.backfill.report import (
     PREEXISTING_BACKUPS,
 )
 from fieldseal_django.query import FieldsealManager
+from tests.conftest import set_on_connection
 from tests.models import (
     LegacyInPlace,
     LegacyTwoColumn,
@@ -1739,9 +1741,10 @@ def test_a_connection_without_autocommit_is_refused(monkeypatch):
     """With `AUTOCOMMIT = False`, `atomic()` is a savepoint in a transaction
     the connection opened itself and commits nothing, so the start's insert
     and comparison (#308) and each batch would not be transactions of their
-    own. Patched on the wrapper, as below, so the proxy is not touched."""
+    own. Patched on the wrapper, so the proxy is not touched."""
+    set_on_connection(monkeypatch, "get_autocommit", lambda: False,
+                      connection.alias)
     wrapper = connections[connection.alias]
-    monkeypatch.setattr(wrapper, "get_autocommit", lambda: False)
     with pytest.raises(BackfillError, match="autocommit"):
         encrypt.check_connection(wrapper)
 
@@ -2416,12 +2419,11 @@ def test_in_place_conversion_columns_name_every_in_place_target_on_postgres(
     assert real != "sqlite" or encrypt.in_place_conversion_columns(
         base64_plan) == []
 
-    monkeypatch.setattr(type(connections[binary.alias]), "vendor",
-                        "postgresql")
+    set_on_connection(monkeypatch, "vendor", "postgresql", binary.alias)
     assert encrypt.in_place_conversion_columns(binary) == ["secret"]
     assert encrypt.in_place_conversion_columns(base64_plan) == ["name"]
     assert encrypt.in_place_conversion_columns(two) == []
-    monkeypatch.setattr(type(connections[binary.alias]), "vendor", "sqlite")
+    set_on_connection(monkeypatch, "vendor", "sqlite", binary.alias)
     assert encrypt.in_place_conversion_columns(base64_plan) == []
 
 

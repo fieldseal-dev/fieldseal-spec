@@ -22,6 +22,7 @@ import dev.fieldseal.core.internal.envelope.DecryptFront;
 import dev.fieldseal.core.internal.envelope.EnvelopeCodec;
 import dev.fieldseal.core.internal.envelope.Operand;
 import dev.fieldseal.core.internal.envelope.ParsedEnvelope;
+import dev.fieldseal.core.internal.envelope.Recognition;
 import dev.fieldseal.core.internal.kdf.Hkdf;
 import dev.fieldseal.core.internal.kdf.KeyDerivation;
 import dev.fieldseal.core.internal.registry.AllowList;
@@ -709,6 +710,34 @@ public final class Fieldseal {
         }
         int[] u = Normalizers.firstUnassigned(text);
         return u == null ? Optional.empty() : Optional.of(new Unassigned(u[0], u[1]));
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // The header accessor (docs/09 §4, §12; #241): tooling's read of stored header bytes.
+
+    /**
+     * The {@code suite_id} and {@code key_id} of {@code value}, if it is an envelope; empty
+     * otherwise. A value is returned exactly when {@link #isCiphertext} is true (spec §3.4's first
+     * row): a {@code fmt_ver} 0x02 operand of 111 bytes or more, which {@code decrypt} refuses
+     * with {@code UNKNOWN_FORMAT_VERSION}, is empty here, because a future format may move {@code
+     * suite_id}. A {@code 0xFF02} envelope is reported, although no client can be configured for
+     * that suite: recognition is the registry's alone.
+     *
+     * <p>Needs no client and no key: it never decrypts, never calls a key provider, and does not
+     * depend on any client's read mode or allow-list. It never throws, for any operand, and a
+     * null is empty. The result is unauthenticated: a {@code decrypt} of the same bytes that
+     * succeeds is what verifies it, so tooling uses it to classify and count ({@code
+     * tools/backfill/PROCEDURE.md} §7.1, §8), never to conclude that a value is sound. The key id
+     * returned is a copy, not a view of {@code value}.
+     */
+    public static Optional<HeaderFields> readHeader(byte[] value) {
+        if (value == null) {
+            return Optional.empty();
+        }
+        Operand op = Operand.of(value);
+        return EnvelopeCodec.recognize(op) instanceof Recognition.Envelope e
+                ? Optional.of(new HeaderFields(e.suite().id(), EnvelopeCodec.keyIdOf(op)))
+                : Optional.empty();
     }
 
     /**

@@ -23,7 +23,7 @@ import {
 } from "./config.ts";
 import { computeCommitment, verifyCommitment } from "./commitment.ts";
 import { aad as buildAad, canonicalContext, indexIdOf, validateFieldContext, type FieldContext, type ResolvedContext } from "./context.ts";
-import { isCiphertext as recognizeCiphertext, recognize, serialize, type EnvelopeHeader, type ParsedEnvelope } from "./envelope.ts";
+import { isBytes, isCiphertext as recognizeCiphertext, recognize, serialize, type EnvelopeHeader, type ParsedEnvelope } from "./envelope.ts";
 import {
   CommitmentInvalidError,
   ConfigurationError,
@@ -160,7 +160,7 @@ export class Fieldseal {
     // encrypt is refused on exactly the terms a production encrypt is
     // (docs/08 §6: "the full production pipeline except CSPRNG generation").
     this.#apiBoundaryForWrite(operation);
-    if (!(plaintext instanceof Uint8Array)) {
+    if (!isBytes(plaintext)) {
       throw new InvalidArgumentError("plaintext must be a Uint8Array (strings are never accepted; encoding is the adapter's job)");
     }
     if (plaintext.length > MAX_PLAINTEXT_LEN) throw new LengthExceededError("encrypt", plaintext.length, MAX_PLAINTEXT_LEN);
@@ -239,6 +239,12 @@ export class Fieldseal {
 
   decrypt(input: Uint8Array, ctx: FieldContext): Buffer {
     validateFieldContext(ctx, "encrypt");
+    // docs/09 §3.2 step 1 (#254 to-do 3): the operand, before recognition and
+    // in every read mode. A non-`Uint8Array` is not a value the column could
+    // hold, so permissive and readonly never pass it through as "not
+    // ciphertext". The guard lives here rather than in `recognize`, which
+    // `isCiphertext` and `readHeader` share and which must not throw.
+    requireBytes(input);
     const rec = recognize(input);
     if (rec.kind === "not-ciphertext") {
       if (this.#cfg.readMode === "strict") throw new NotCiphertextError(rec.detail);
@@ -381,7 +387,7 @@ export class Fieldseal {
    * no value to check.
    */
   #indexDeclFor(ctx: FieldContext, value?: { readonly plaintext: unknown }): ValidatedIndex {
-    if (value !== undefined && typeof value.plaintext !== "string" && !(value.plaintext instanceof Uint8Array)) {
+    if (value !== undefined && typeof value.plaintext !== "string" && !isBytes(value.plaintext)) {
       throw new InvalidArgumentError("value must be a string or a Uint8Array");
     }
     validateFieldContext(ctx, "index");
@@ -516,6 +522,7 @@ export class Fieldseal {
   // -------------------------------------------------------------------------
   // is_ciphertext (docs/09 §3.4)
 
+  /** Total (docs/09 §3.4): `false` for any non-envelope, a wrong-typed operand included; never raises. */
   isCiphertext(value: Uint8Array): boolean {
     return recognizeCiphertext(value);
   }
@@ -539,6 +546,10 @@ export class Fieldseal {
    */
   rotate(input: Uint8Array, ctx: FieldContext): Buffer {
     this.#apiBoundaryForWrite("rotate");
+    // docs/09 §3.5: the operand as `decrypt` reads it. A non-`Uint8Array` is
+    // outside spec §11.1's bytes signature, so INVALID_ARGUMENT, not the
+    // NOT_CIPHERTEXT that bytes which are not an envelope earn (#254 to-do 3).
+    requireBytes(input);
     const rec = recognize(input);
     if (rec.kind === "not-ciphertext") {
       throw new NotCiphertextError(
@@ -576,6 +587,18 @@ export class Fieldseal {
 
 function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+/**
+ * The operand step of `decrypt` and `rotate` (docs/09 §3.2 step 1, §3.5;
+ * #254 to-do 3): INVALID_ARGUMENT for anything that is not a `Uint8Array`,
+ * never coerced. The message says the operand "must be a Uint8Array", which is
+ * how tests/boundary-order.test.ts tells this refusal from the context's.
+ */
+function requireBytes(input: unknown): asserts input is Uint8Array {
+  if (!isBytes(input)) {
+    throw new InvalidArgumentError("input must be a Uint8Array (strings are never accepted; encoding is the adapter's job)");
+  }
 }
 
 /**

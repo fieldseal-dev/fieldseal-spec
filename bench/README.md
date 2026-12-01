@@ -18,3 +18,15 @@ start of the programme:
   runs in CI: `docs/14` §7 keeps benchmarks off the gate because CI machines
   produce noise. The result of record is the `docs/07` §7 entry dated
   2026-08-31, not a committed artifact.
+
+One more is decision evidence of the same kind, and sits here because it
+belongs to no single package: it drives a frontend in `adapters/django`
+against two databases. It is not the start of the programme either.
+
+- **`backfill-rate/`**, the rate of the Django `encrypt` backfill job over an
+  Argon2id-indexed column (`tools/backfill/PROCEDURE.md` §5.3, D-4,
+  [#247](https://github.com/fieldseal-dev/fieldseal-spec/issues/247)), with
+  an HMAC-indexed control. `run.py` reproduces it; `README.md` there holds
+  the numbers, the machine and the caveats. The measurement is not run in
+  CI, for the reason above; a smoke run with a few rows is, in the Django
+  job, so the script breaks loudly when the command it drives changes.

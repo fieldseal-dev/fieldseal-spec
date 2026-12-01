@@ -4,7 +4,7 @@
  * Design: `docs/13-adapter-prisma.md`.
  *
  * **AD-1 (spec §11.3): this package contains no cryptography.** It calls the
- * core's published operations and nothing else. Installing it pulls in
+ * core only where spec §11.3 permits, and `docs/13` lists each call. Installing it pulls in
  * `@fieldseal/core`, and that is where every cipher, KDF and random draw lives.
  * CI asserts this rather than trusting review, because it is the kind of rule
  * that decays one convenient import at a time.

@@ -25,6 +25,14 @@ from .blindindex import (
     validate_index_declaration,
 )
 from .context import FieldContext
+
+# docs/09 §4, normative (#241): every core exports `read_header` from its public
+# surface, callable without a client, for tooling that must read `suite_id` and
+# `key_id` from stored bytes without a key (the backfill `rotate` job and its
+# key-version census, tools/backfill/PROCEDURE.md §7.1, §8). A package-level
+# function rather than a client method because it needs neither. Its result is
+# unauthenticated until a `decrypt` of the same bytes succeeds.
+from .envelope import HeaderFields, read_header
 from .registry import SUITES, is_provisional
 
 # `ValidatedIndex`, `validate_index_declaration` and `index_registry_key` are
@@ -48,5 +56,5 @@ __all__ = ["Fieldseal", "Metrics", "NullMetrics",
            "validate_index_declaration", "normalize", "NORMALIZER_IDS",
            "first_unassigned", "Unassigned", "UNICODE_VERSION",
            "errors", "SUITES",
-           "is_provisional"]
+           "is_provisional", "read_header", "HeaderFields"]
 __version__ = "0.2.0"

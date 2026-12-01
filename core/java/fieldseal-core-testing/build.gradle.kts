@@ -89,13 +89,16 @@ val unarmedTest = tasks.register<Test>("unarmedTest") {
     environment.remove(testMode)
 }
 // A JVM of its own that has never initialized Fieldseal, armed: what a test in the shared JVM
-// cannot reproduce, because every other test builds a client first (FreshJvmTest).
+// cannot reproduce, because every other test builds a client first (FreshJvmTest). One process
+// per class, so one fresh class cannot initialize Fieldseal before another runs
+// (FreshJvmReadHeaderTest, docs/27 §7 item 6).
 val freshJvmTest = tasks.register<Test>("freshJvmTest") {
     group = "verification"
-    description = "encrypt_with_materials in an armed JVM that never built a client (docs/08 §6)."
+    description = "encrypt_with_materials and readHeader in armed JVMs that never built a client."
     testClassesDirs = sourceSets.test.get().output.classesDirs
     classpath = sourceSets.test.get().runtimeClasspath
     useJUnitPlatform { includeTags("fresh") }
+    forkEvery = 1
     environment(testMode, "1")
     environment.remove(armProvisional)
 }

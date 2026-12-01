@@ -105,6 +105,8 @@ A context (`FieldContext`) names where a value lives: a table UUID, a column UUI
 | `rotate(envelope, ctx)` | Re-encrypts under the current write suite and key |
 | `warm(contexts)` | Fetches and caches keys ahead of time, off the value path |
 
+For tooling such as a backfill's rotation sweep or key-version census, the static `Fieldseal.readHeader(bytes)` returns an envelope's suite id and key id as a `HeaderFields`, without a client or a key, and `Optional.empty()` for anything `isCiphertext` would reject. Its result is unauthenticated: only a `decrypt` that succeeds shows the bytes are sound, so use it to classify and count, never to trust a value. One difference from the Python and TypeScript cores, which have both at package level: here `isCiphertext` is a client method and `readHeader` is static, so `Fieldseal.readHeader(bytes).isPresent()` is the way to ask whether bytes are an envelope without building a client. It answers exactly when `isCiphertext` would.
+
 ### Keys
 
 A `KeyProvider` supplies keys, and `KeyProviders` has the three the specification requires:

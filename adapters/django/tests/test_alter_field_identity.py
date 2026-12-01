@@ -31,6 +31,7 @@ from fieldseal_django import (
 )
 from fieldseal_django import operations as ops
 
+from .conftest import set_on_connection
 from .migration_cases import alter, create, guard_off, mig
 
 pytestmark = [
@@ -431,7 +432,7 @@ def test_the_cast_message_is_reversed_when_unapplying(case, monkeypatch):
     binary = connection.data_types["BinaryField"]
     text = connection.data_types["TextField"]
     with monkeypatch.context() as mp:
-        mp.setattr(connection, "vendor", "postgresql")
+        set_on_connection(mp, "vendor", "postgresql")
         with pytest.raises(FieldsealNotSupported) as e:
             c.migrate("0001")
     msg = str(e.value)
