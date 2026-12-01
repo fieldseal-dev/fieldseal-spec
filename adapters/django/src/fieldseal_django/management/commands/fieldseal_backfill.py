@@ -1,17 +1,22 @@
 """`manage.py fieldseal_backfill` -- the backfill frontend (`docs/12` §7).
 
 The procedure is `tools/backfill/PROCEDURE.md`, version 5, and this command
-implements it unchanged. Built so far: `init`, `encrypt`, `rotate`,
-`reindex` (with its sample check, `reindex --check`), `clear` (with its
-check, `clear --check`), `resume` and `abandon`. `verify` is not built.
+implements it unchanged: `init`, `encrypt`, `rotate`, `reindex` (with its
+sample check, `reindex --check`), `clear` (with its check, `clear --check`),
+`verify`, `resume` and `abandon`.
 
 `rotate` re-encrypts every envelope that is not under the client's write
 suite and the write key id of its context (PROCEDURE §7): the core's own
 `rotate`, written back to that column alone, so the plaintext never passes
 through a codec and no blind index changes. A value that is not an envelope
 is counted and left alone. A run is not proof that an old key is unused;
-the census that would be is `verify`'s, which is not built, as the run says
-at its end.
+the census that would be is `verify`'s, as the run says at its end.
+
+`verify` reads and never writes, under a `readonly` client (PROCEDURE §8):
+a census of every row from its stored bytes, envelopes against the rest
+and envelopes by `(suite_id, key_id)`, and a decrypt of `N` sampled rows,
+compared with the legacy column where `--source` names one. It exits
+non-zero when the sample records a failure or a mismatch.
 
 `reindex` fills an index declared in `building=[...]` (#327) over values that
 are already envelopes (PROCEDURE §13): it writes that index column alone, and
@@ -51,8 +56,9 @@ from django.core.management.base import BaseCommand, CommandError
 
 class Command(BaseCommand):  # type: ignore[misc]
     help = ("Encrypt a table's legacy plaintext, rotate its envelopes to the "
-            "write key, or fill a new blind index, through the adapter, "
-            "resumably and rate-limited (tools/backfill/PROCEDURE.md).")
+            "write key, fill a new blind index or clear a scope's indexes, "
+            "through the adapter, resumably and rate-limited; or verify a "
+            "table, reading only (tools/backfill/PROCEDURE.md).")
 
     def add_arguments(self, parser: Any) -> None:
         sub = parser.add_subparsers(dest="subcommand", required=True)
@@ -159,6 +165,32 @@ class Command(BaseCommand):  # type: ignore[misc]
                  "row; exits non-zero unless the scope is at the gate.")
         _add_limits(clear)
 
+        verify = sub.add_parser(
+            "verify",
+            help="Count every value by kind and by key, and decrypt a "
+                 "sample (PROCEDURE §8). Reads only, under a readonly "
+                 "client; writes nothing, not even a run row.")
+        verify.add_argument("model", metavar="APP_LABEL.MODEL")
+        verify.add_argument(
+            "--columns", metavar="FIELD[,FIELD...]",
+            help="The Encrypted fields to cover. Default: all of them.")
+        verify.add_argument(
+            "--source", action="append", default=[],
+            metavar="FIELD=LEGACY_FIELD",
+            help="Compare FIELD's sampled values with LEGACY_FIELD (the "
+                 "two-column shape, while the legacy column exists). "
+                 "Repeatable.")
+        verify.add_argument(
+            "--tenant", metavar="FIELD",
+            help="The model field that holds each row's tenant, for the "
+                 "tenant-bound columns covered (PROCEDURE §5.5). Required "
+                 "when one is tenant-bound, refused otherwise.")
+        verify.add_argument(
+            "--sample", type=int, metavar="N",
+            help="How many rows to sample (default 1000, or every row if "
+                 "there are fewer).")
+        _add_limits(verify, run=False)
+
         resume = sub.add_parser(
             "resume", help="Continue a run from its stored cursor.")
         resume.add_argument("run_id")
@@ -201,13 +233,7 @@ class Command(BaseCommand):  # type: ignore[misc]
         from ...backfill import BackfillError, encrypt, report, state
 
         model = _model(options["model"])
-        sources = {}
-        for item in options["source"]:
-            target, sep, legacy = item.partition("=")
-            if not sep or not target or not legacy:
-                raise BackfillError(
-                    f"--source takes FIELD=LEGACY_FIELD, not {item!r}.")
-            sources[target] = legacy
+        sources = _sources(options["source"])
         columns = (None if options["columns"] is None
                    else [c for c in options["columns"].split(",") if c])
         limits = _limits(options)
@@ -328,6 +354,29 @@ class Command(BaseCommand):  # type: ignore[misc]
         run = encrypt.new_run(plan, warn=self.stdout.write)
         self._run(encrypt.Runner(plan, run, limits), run, limits)
 
+    def _verify(self, options: dict[str, Any]) -> None:
+        from ...backfill import report, verify
+
+        model = _model(options["model"])
+        columns = (None if options["columns"] is None
+                   else [c for c in options["columns"].split(",") if c])
+        plan = verify.plan(model, columns, _sources(options["source"]),
+                           options["tenant"])
+        result = verify.run(plan, options["sample"] or verify.DEFAULT_N,
+                            _limits(options))
+        for line in report.verify_lines(result):
+            self.stdout.write(line)
+        if not result.sample_clean:
+            # A non-zero exit, so a script gating a switch or a key
+            # destruction on this report stops. The census alone never
+            # sets it: which of its counts matter depends on the decision
+            # (PROCEDURE §8's table), and the report prints them all.
+            mismatched = sum(c.mismatched for c in result.columns)
+            failed = sum(sum(c.failed.values()) for c in result.columns)
+            raise CommandError(
+                f"verify's sample found {mismatched} mismatch(es) and "
+                f"{failed} failure(s).")
+
     def _resume(self, options: dict[str, Any]) -> None:
         from django.apps import apps as django_apps
         from django.db import connections
@@ -404,6 +453,19 @@ def _model(label: str) -> Any:
             "app_label.Model.") from None
 
 
+def _sources(items: list[str]) -> dict[str, str]:
+    from ...backfill import BackfillError
+
+    sources = {}
+    for item in items:
+        target, sep, legacy = item.partition("=")
+        if not sep or not target or not legacy:
+            raise BackfillError(
+                f"--source takes FIELD=LEGACY_FIELD, not {item!r}.")
+        sources[target] = legacy
+    return sources
+
+
 def _add_scope(parser: Any, for_resume: bool = False) -> None:
     what = ("Again, the tenant of the clear run being resumed; it must be "
             "the run's own (PROCEDURE §14.2)." if for_resume else
@@ -417,14 +479,17 @@ def _add_scope(parser: Any, for_resume: bool = False) -> None:
         help="The same, for a binary tenant column, as hexadecimal.")
 
 
-def _add_limits(parser: Any) -> None:
+def _add_limits(parser: Any, run: bool = True) -> None:
     parser.add_argument(
         "--batch-size", type=int, default=200,
-        help="Rows per batch. Also the bound on how long a batch holds its "
-             "locks; the setting to lower first.")
+        help=("Rows per batch. Also the bound on how long a batch holds its "
+              "locks; the setting to lower first." if run else
+              "Rows per select. Nothing is locked."))
     parser.add_argument(
         "--rows-per-second", type=float, default=200.0,
         help="The rate limit. There is no unlimited setting.")
+    if not run:
+        return
     parser.add_argument(
         "--max-failures", type=int, default=100,
         help="Stop, leaving the run running, once this process has recorded "
@@ -434,6 +499,8 @@ def _add_limits(parser: Any) -> None:
 def _limits(options: dict[str, Any]) -> Any:
     from ...backfill.encrypt import Limits
 
+    # `verify` has no --max-failures: it records nothing and never stops
+    # on a value (PROCEDURE §8), so the default stands in, unused.
     return Limits(batch_size=options["batch_size"],
                   rows_per_second=options["rows_per_second"],
-                  max_failures=options["max_failures"])
+                  max_failures=options.get("max_failures") or 100)

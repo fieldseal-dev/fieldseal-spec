@@ -327,3 +327,90 @@ def check_lines(result: Any) -> list[str]:
             "(PROCEDURE §14.5).")
     lines.append(json.dumps(doc, sort_keys=True))
     return lines
+
+
+#: §8: what the census and sample cannot see, said with every report.
+VERIFY_LIMITS = (
+    "verify is not a snapshot: it ran while the application could write, so "
+    "its counts are exact only for rows no one wrote during the pass "
+    "(PROCEDURE §8). It reads this table only: retiring a key version or a "
+    "suite needs the census at zero in every table and column that key or "
+    "suite covers, and nothing here sees backups.")
+
+
+def verify_lines(result: Any) -> list[str]:
+    """§8's report: the census and the sample, per column, counts only.
+
+    A `key_id` is the envelope header's key identifier, which §8 asks the
+    census to report by; it is not key material (§9 item 5).
+    """
+    lines = [f"verify: rows scanned {result.rows_scanned}",
+             "census (every row, from stored bytes, no decrypt):"]
+    doc: dict[str, Any] = {
+        "rows_scanned": result.rows_scanned,
+        "sample": {"n": result.n, "method": result.method,
+                   "rows_sampled": result.rows_sampled,
+                   "rows_gone": result.rows_gone},
+        "strict_gate": result.strict_gate,
+        "columns": [],
+    }
+    for c in result.columns:
+        lines.append(
+            f"  column {c.column} ({c.column_uuid}): null {c.null}, "
+            f"envelopes {c.envelopes}, not envelopes {c.not_envelopes}")
+        for (suite_id, key_id), n in sorted(c.by_key.items()):
+            lines.append(f"    suite_id {suite_id} key_id {key_id}: {n}")
+    lines.append(
+        f"sample: N={result.n}, method: {result.method}; {result.rows_sampled}"
+        f" row(s) sampled of {result.rows_scanned}")
+    for c in result.columns:
+        failed = sum(c.failed.values())
+        line = (f"  column {c.column}: {c.sampled} value(s) sampled; null "
+                f"{c.sampled_null}, not envelopes {c.sampled_not_envelopes}, "
+                f"decrypted {c.decrypted}, failed {failed}")
+        if c.legacy is None:
+            line += "; not compared (no legacy column named)"
+        else:
+            line += (f"; compared with {c.legacy} {c.compared}, mismatched "
+                     f"{c.mismatched}")
+        lines.append(line)
+        for code, n in sorted(c.failed.items()):
+            lines.append(f"    failed with {code}: {n}")
+        doc["columns"].append({
+            "column": c.column, "column_uuid": c.column_uuid,
+            "census": {
+                "null": c.null, "envelopes": c.envelopes,
+                "not_envelopes": c.not_envelopes,
+                "by_key": [{"suite_id": s, "key_id": k, "envelopes": n}
+                           for (s, k), n in sorted(c.by_key.items())]},
+            "sample": {
+                "legacy": c.legacy, "sampled": c.sampled,
+                "null": c.sampled_null,
+                "not_envelopes": c.sampled_not_envelopes,
+                "decrypted": c.decrypted, "compared": c.compared,
+                "mismatched": c.mismatched, "failed_by_code": c.failed}})
+    if result.rows_gone:
+        lines.append(
+            f"{result.rows_gone} sampled row(s) were deleted before their "
+            "legacy value was read; their values were decrypted and not "
+            "compared.")
+    if any(c.mismatched for c in result.columns):
+        lines.append(
+            "A mismatch is an envelope that decrypts to something other than "
+            "its row's legacy value. The application may have rewritten the "
+            "row during the pass: run verify again before acting on it.")
+    if result.strict_gate:
+        lines.append(
+            "Switch to strict (docs/04 §11 step 4): the census shows no "
+            "value that is not an envelope and the sample no failure or "
+            "mismatch. The adapter's plaintext-read count, summed over every "
+            "process that reads these columns, must also be at zero over a "
+            "window you choose; verify cannot see it (PROCEDURE §8).")
+    else:
+        lines.append(
+            "NOT ready to switch to strict: the census shows values that are "
+            "not envelopes, or the sample failures or mismatches, in the "
+            "columns above (PROCEDURE §8).")
+    lines.append(VERIFY_LIMITS)
+    lines.append(json.dumps(doc, sort_keys=True))
+    return lines
