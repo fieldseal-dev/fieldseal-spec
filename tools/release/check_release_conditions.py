@@ -125,9 +125,16 @@ def wheel(path: Path) -> None:
         if not any(n.endswith("licenses/LICENSE") for n in z.namelist()):
             fail(pkg, "wheel carries no LICENSE")
         check_readme(pkg, meta.get_payload() or "")
+        # The adapter and the core release together, and a 0.x minor may
+        # break: the adapter takes the core of its own minor and no other.
+        minor = int(meta["Version"].split(".")[1])
+        floor, ceiling = f">=0.{minor}.0", f"<0.{minor + 1}"
         for dep in meta.get_all("Requires-Dist", []):
-            if dep.startswith("fieldseal") and "<0.2" not in dep.replace(" ", ""):
-                fail(pkg, f"{dep!r} does not pin the core to the 0.1 minor")
+            spec = dep.replace(" ", "")
+            if dep.startswith("fieldseal") and not (
+                    floor in spec and ceiling in spec):
+                fail(pkg, f"{dep!r} does not pin the core to the 0.{minor} "
+                          f"minor ({floor},{ceiling})")
         print(f"ok  {path.name}: {pkg} {meta['Version']}")
 
 
