@@ -542,8 +542,9 @@ const ASYNC_OPS: IndexOps = {
 
 /**
  * On the async pass the refusal half below, with `runRefuse` (suite 0.8.0),
- * is where a companion is required to produce an *error*: `errors/`'s two
- * blind_index vectors are both positive controls. `await`
+ * is one place a companion is required to produce an *error*; since suite
+ * 0.12.0 (G14) `errors/`'s two CONTEXT_LENGTH_EXCEEDED blind_index vectors
+ * are the other (its two older blind_index vectors are positive controls). `await`
  * inside the `try` is what makes the rejection land in `errCode` rather than
  * escaping as an unhandled rejection.
  */
@@ -953,9 +954,11 @@ function runErrors(v: Record<string, unknown>): Result {
  * other four operations re-run their synchronous form, which is what the
  * `#async` twin of an `envelope`-family error vector means.
  *
- * Both `blind_index` error vectors are positive controls -- they expect an
- * index value, not an error -- so this swap on its own proves no error-code
- * parity. That obligation is carried by the `unindexable-bucket` vectors'
+ * Two of the four `blind_index` error vectors are positive controls -- they
+ * expect an index value, not an error. Since suite 0.12.0 (G14) the other two
+ * expect CONTEXT_LENGTH_EXCEEDED (a 4,097-byte tenant_id, and row_id), so this
+ * swap proves the companion's error-code parity for that one condition. The
+ * rest of that obligation is carried by the `unindexable-bucket` vectors'
  * refusal half, the `refuse` vectors (suite 0.8.0), the `#async` out-of-band
  * entry, and `tests/async-companions.test.ts`.
  */
@@ -1083,8 +1086,9 @@ function judgeIndexBoundary(id: string, method: string, high: Refusal, low: Refu
 /**
  * On the async pass this is the pass's only *error* obligation that a vector
  * cannot carry: spec §11.1 requires the companion to raise the same §9 error
- * for the same condition, and every blind-index error vector in the suite is
- * a positive control.
+ * for the same condition, and no vector carries the lone-surrogate condition
+ * (the errors/ blind_index vectors are positive controls apart from suite
+ * 0.12.0's two CONTEXT_LENGTH_EXCEEDED ones).
  *
  * The two refusals are awaited in series rather than with `Promise.all`, and
  * that is deliberate: they share one `Fieldseal`, and the property under test
@@ -1333,11 +1337,12 @@ export const PINNED_DECISIONS: Record<string, string> = {
   "aad-mismatch": "AAD_MISMATCH is never raised on the 0xFF01 decrypt path: under §6.3 dual binding a context mismatch changes the record key and is indistinguishable from key confusion at the commitment check (G5). The optional diagnostic re-derivation docs/09 §3.2 describes is not implemented.",
   "api-boundary-order":
     "encrypt: MODE_VIOLATION → SUITE_PROVISIONAL → the operand (not a Uint8Array, Buffer included: INVALID_ARGUMENT, never coerced; an object whose length exceeds 2^31−1 is still INVALID_ARGUMENT) → " +
-    "LENGTH_EXCEEDED → the context (INVALID_ARGUMENT, non-§9) → key acquisition. " +
+    "LENGTH_EXCEEDED → the context (malformed: INVALID_ARGUMENT, non-§9; then a tenant_id or row_id over the spec §6.1 bound of 4,096 bytes: CONTEXT_LENGTH_EXCEEDED) → key acquisition. " +
     "rotate: MODE_VIOLATION → SUITE_PROVISIONAL → the operand as decrypt reads it (not a Uint8Array: INVALID_ARGUMENT) → recognition, where non-envelope input is NOT_CIPHERTEXT in every read mode, before the context → " +
     "then decrypt-order from the context on (so rotate's LENGTH_EXCEEDED is the §3.5 decrypt-side bound, after the context) → encrypt under writeSuite. " +
-    "readonly answers MODE_VIOLATION, and an unarmed provisional write suite SUITE_PROVISIONAL, for any operand and context; every refusal here precedes key acquisition (#254 to-do 3, docs/09 §3.1, §3.5). Measured by " +
-    "tests/boundary-order.test.ts > api-boundary-order (docs/14 §4; docs/09 §3.1, §3.5; #254 to-do 3), which npm test runs; this key is not test-backed (docs/14 §4)",
+    "readonly answers MODE_VIOLATION, and an unarmed provisional write suite SUITE_PROVISIONAL, for any operand and context; every refusal here precedes key acquisition (#254 to-do 3, docs/09 §3.1, §3.5). " +
+    "CONTEXT_LENGTH_EXCEEDED (spec §6.1, §9; G14) is raised at the context step of every value operation (encrypt, decrypt, rotate, blind_index and the async index companions), after the context's shape checks and before key acquisition; spec §9 does not pin its position among the other boundary refusals, so this states where it is, not a choice. Measured by " +
+    "tests/boundary-order.test.ts > api-boundary-order (docs/14 §4; docs/09 §3.1, §3.5; #254 to-do 3) and tests/boundary-order.test.ts > context-length: CONTEXT_LENGTH_EXCEEDED before key acquisition (spec §6.1, §9; G14), which npm test runs; this key is not test-backed (docs/14 §4)",
   "wrong-typed-operand":
     "bytes are a Uint8Array, Buffer included as its subclass: a value with a typed array's internal slots (ArrayBuffer.isView) that is an instance of Uint8Array and whose length is its own element count, so a Proxy around one, or a subclass whose length throws or misreports, is not bytes; text, for blindIndex only, is a string. " +
     "encrypt, decrypt and rotate refuse anything else, and blindIndex and blindIndexAsync anything that is neither, with INVALID_ARGUMENT (non-§9) in every read mode, never coerced: not an ArrayBuffer, DataView, Int8Array, Uint8ClampedArray, array, array-like, hex string or object with valueOf; " +
@@ -1573,6 +1578,6 @@ export const HARNESS_NOTES: string[] = [
   "Suite 0.11.0-provisional (#213, spec §7.2): a blind-index declaration names its own suite, and the index context's suite_id is that declared suite, never the client's write suite. Every blind-index vector is run through a client whose write suite and decrypt allow-list are 0xFF01 only; the declaration takes the vector's declared suite (top-level suite_id for the primitive shape, inputs.suite_id for the shapes that carry inputs, inputs.declaration.suite_id for 'declaration' vectors), so the 0xFF02-declared vectors are derived by a client that is not configured for 0xFF02. A declaration vector with no suite_id member reaches the client without one and is passed only if refused (declared-suite-missing-refused); nothing completes it. errors/ vectors' index_declaration carries no suite_id member, so the harness declares the vector's own top-level suite_id (0xFF01 in every such vector) and would prefer a declared one.",
   "Assertion vectors (assertion: distinct|equal) carry their inputs since suite 0.2.0; both sides are reproduced and the relation checked.",
   "errors/ vectors run each operation against a client built from the vector's config; a raised FieldsealError is matched by code, anything else is a failure. blind_index cases pass the preimage bytes under the vector's index_declaration.",
-  "'<result-id>#async' is the docs/08 §5 item 10 pass: the entire suite run a second time with every operation that has a spec §11.1 asynchronous companion routed through it, asserting identical bytes and identical error codes. The suffix is applied to the synchronous result id, so it comes last ('<id>#decrypt#async', '<id>#pipeline#async'). This core ships companions for blind_index and unindexable_marker only: blind-index/ primitives and their #pipeline results derive through idfAsync / Fieldseal.blindIndexAsync / Fieldseal.unindexableMarkerAsync, and errors/ blind_index cases through blindIndexAsync (both are positive controls, so the companions' error-code parity rests on the unindexable refusal check, the blind-index/ refuse vectors, the '#async' out-of-band entry and tests/async-companions.test.ts instead). envelope/, kdf/, context/, commitment/ and the other errors/ operations have no companion, and their '#async' twins re-run the synchronous operation.",
+  "'<result-id>#async' is the docs/08 §5 item 10 pass: the entire suite run a second time with every operation that has a spec §11.1 asynchronous companion routed through it, asserting identical bytes and identical error codes. The suffix is applied to the synchronous result id, so it comes last ('<id>#decrypt#async', '<id>#pipeline#async'). This core ships companions for blind_index and unindexable_marker only: blind-index/ primitives and their #pipeline results derive through idfAsync / Fieldseal.blindIndexAsync / Fieldseal.unindexableMarkerAsync, and errors/ blind_index cases through blindIndexAsync (two positive controls, and since suite 0.12.0 two CONTEXT_LENGTH_EXCEEDED refusals, a 4,097-byte tenant_id and row_id (G14), which are the only errors/ vectors that test the companion's error-code parity; for every other condition that parity rests on the unindexable refusal check, the blind-index/ refuse vectors, the '#async' out-of-band entry and tests/async-companions.test.ts). envelope/, kdf/, context/, commitment/ and the other errors/ operations have no companion, and their '#async' twins re-run the synchronous operation.",
   "blind-index/argon2id.json is pinned as of suite 0.6.0-provisional (docs/07 §7) and is iterated like any other family; Argon2id contributes to this report's summary. Each vector derives at the cost it declares in idf_params, not at this core's default (docs/08 §4.4), and the declared salt is asserted on its own. A vector this core cannot derive at (a missing or non-§7.3 idf_params) is a recorded failure, not an abort.",
 ];

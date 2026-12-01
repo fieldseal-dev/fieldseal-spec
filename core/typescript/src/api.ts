@@ -164,6 +164,9 @@ export class Fieldseal {
       throw new InvalidArgumentError("plaintext must be a Uint8Array (strings are never accepted; encoding is the adapter's job)");
     }
     if (plaintext.length > MAX_PLAINTEXT_LEN) throw new LengthExceededError("encrypt", plaintext.length, MAX_PLAINTEXT_LEN);
+    // The context: its shape (INVALID_ARGUMENT), then the spec §6.1 bound on
+    // tenant_id / row_id (CONTEXT_LENGTH_EXCEEDED, G14). Both before key
+    // acquisition below.
     validateFieldContext(ctx, "encrypt");
 
     const suite = getSuite(this.#cfg.writeSuite) as Suite;
@@ -238,6 +241,9 @@ export class Fieldseal {
   // decrypt (docs/09 §3.2; order pinned under G5, declared in the report)
 
   decrypt(input: Uint8Array, ctx: FieldContext): Buffer {
+    // The context first, CONTEXT_LENGTH_EXCEEDED (spec §6.1, G14) included:
+    // decrypt recomputes canonical_context from the caller's context, so an
+    // over-bound field is refused whatever the input holds, in every mode.
     validateFieldContext(ctx, "encrypt");
     // docs/09 §3.2 step 1 (#254 to-do 3): the operand, before recognition and
     // in every read mode. A non-`Uint8Array` is not a value the column could
@@ -377,7 +383,9 @@ export class Fieldseal {
 
   /**
    * The refusals the four index entry points share, in the order the report
-   * pins: value type, then context, then the fail-closed registry lookup.
+   * pins: value type, then context (its shape, then the spec §6.1 bound on
+   * tenant_id and row_id -- row_id included although §7.2 drops it from the
+   * derivation, G14), then the fail-closed registry lookup.
    * Factored out so a synchronous call and its companion cannot drift in
    * what they refuse or in which order (spec §11.1).
    *

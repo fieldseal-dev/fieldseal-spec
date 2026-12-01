@@ -43,7 +43,8 @@ function requireArmed(fn: string): void {
 
 /**
  * Runs the client's full production encrypt pipeline -- same boundary checks
- * (MODE_VIOLATION, SUITE_PROVISIONAL, LENGTH_EXCEEDED), same KDF, same AAD,
+ * (MODE_VIOLATION, SUITE_PROVISIONAL, LENGTH_EXCEEDED, CONTEXT_LENGTH_EXCEEDED),
+ * same KDF, same AAD,
  * same commitment path -- with the caller's `msg_seed` and `nonce` in place
  * of the two CSPRNG draws, and nothing else replaced.
  */

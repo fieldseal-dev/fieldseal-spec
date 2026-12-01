@@ -13,7 +13,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { ARM_PROVISIONAL_ENV, ModeViolationError, NORMALIZER_IDS, SUITE_FF01, SuiteProvisionalError, indexRegistryKey, normalize, validateIndexDeclaration, type ValidatedIndex, type Warning } from "../src/index.ts";
+import { ARM_PROVISIONAL_ENV, canonicalContext, ContextLengthExceededError, MAX_CONTEXT_FIELD_LEN, ModeViolationError, NORMALIZER_IDS, SUITE_FF01, SuiteProvisionalError, indexRegistryKey, normalize, validateIndexDeclaration, type ValidatedIndex, type Warning } from "../src/index.ts";
 import { INTERNALS } from "../src/internal.ts";
 import { encrypt_with_materials, TestModeNotArmedError } from "../src/testing/index.ts";
 import { bytes, codeOf, CTX, makeClient, messageOf, noIndexKey, withEnv } from "./helpers.ts";
@@ -279,21 +279,26 @@ describe("docs/08 §6 determinism injection", () => {
   });
 });
 
-describe("spec §6.1 unbounded context fields", () => {
+describe("spec §6.1 context field bound (G14)", () => {
   // canonical_context is HKDF's `info` (§5.3, §7.2). Node's built-in HKDF
   // caps `info` at 1024 bytes; an implementation built on it cannot derive
   // the key for a context another core can write once tenant_id + row_id
   // pass ~930 bytes. src/kdf.ts implements RFC 5869 over createHmac so that
-  // no context a caller can express is refused by the primitive.
-  const c = makeClient({ indexes: [INDEX] });
+  // every context within the §6.1 bound (4,096 bytes per field, so up to an
+  // 8,313-byte canonical_context) derives; one byte over is refused at the
+  // API boundary with CONTEXT_LENGTH_EXCEEDED (tests/boundary-order.test.ts
+  // pins that it comes before key acquisition).
+  const LONG_ID = "a".repeat(32);
+  const c = makeClient({ indexes: [INDEX, { ...INDEX, indexId: LONG_ID }] });
 
-  it("encrypt / decrypt / rotate / blindIndex accept a context whose canonical encoding exceeds 1024 bytes", () => {
+  it("encrypt / decrypt / rotate / blindIndex accept every tier up to the bound, including 4,096 + 4,096", () => {
     for (const [tenantLen, rowLen] of [
       [950, 0],
       [2000, 0],
       [0, 2000],
+      [4096, 0],
+      [0, 4096],
       [4096, 4096],
-      [70_000, 0],
     ] as const) {
       const ctx = {
         ...CTX,
@@ -305,15 +310,59 @@ describe("spec §6.1 unbounded context fields", () => {
       expect(Buffer.from(c.decrypt(env, ctx)).equals(Buffer.from(PT))).toBe(true);
       expect(Buffer.from(c.decrypt(c.rotate(env, ctx), ctx)).equals(Buffer.from(PT))).toBe(true);
       expect(c.blindIndex(PT, { ...ctx, purpose: "index:exact" }).length).toBe(2);
+      expect(c.blindIndex(PT, { ...ctx, purpose: `index:${LONG_ID}` }).length).toBe(2);
     }
   });
 
-  it("a large tenant_id still binds: a one-byte change in it is COMMITMENT_INVALID, not a quiet success", () => {
-    const tenantId = new Uint8Array(3000).fill(0x41);
-    const env = c.encrypt(PT, { ...CTX, tenantId });
-    const altered = new Uint8Array(tenantId);
-    altered[2999] = 0x40; // 'A' with bit 0 cleared
-    expect(codeOf(() => c.decrypt(env, { ...CTX, tenantId: altered }))).toBe("COMMITMENT_INVALID");
+  it("the longest canonical_context is 121 + 4,096 + 4,096 = 8,313 bytes, and it derives", () => {
+    const ctx = { ...CTX, tenantId: new Uint8Array(4096).fill(1), rowId: new Uint8Array(4096).fill(2), purpose: `index:${LONG_ID}` };
+    expect(canonicalContext({ ...ctx, suiteId: SUITE_FF01 }).length).toBe(8313);
+    expect(MAX_CONTEXT_FIELD_LEN).toBe(4096);
+  });
+
+  it("a 4,097-byte tenant_id or row_id is refused on every operation; 70,000 bytes too", () => {
+    for (const len of [4097, 70_000]) {
+      for (const field of ["tenantId", "rowId"] as const) {
+        const ctx = { ...CTX, [field]: new Uint8Array(len) };
+        expect(codeOf(() => c.encrypt(PT, ctx)), `${field} ${len}`).toBe("CONTEXT_LENGTH_EXCEEDED");
+        expect(codeOf(() => c.decrypt(c.encrypt(PT, CTX), ctx)), `${field} ${len}`).toBe("CONTEXT_LENGTH_EXCEEDED");
+        expect(codeOf(() => c.rotate(c.encrypt(PT, CTX), ctx)), `${field} ${len}`).toBe("CONTEXT_LENGTH_EXCEEDED");
+        expect(codeOf(() => c.blindIndex(PT, { ...ctx, purpose: "index:exact" })), `${field} ${len}`).toBe("CONTEXT_LENGTH_EXCEEDED");
+      }
+    }
+  });
+
+  it("the message names the field, its length and the bound, never the field's bytes", () => {
+    const marker = "secret-tenant-name-";
+    const tenantId = bytes(marker.repeat(Math.ceil(4097 / marker.length)).slice(0, 4097));
+    const msg = messageOf(() => c.encrypt(PT, { ...CTX, tenantId }));
+    expect(msg).toMatch(/tenant_id/);
+    expect(msg).toMatch(/4097/);
+    expect(msg).toMatch(/4096/);
+    expect(msg).not.toContain("secret-tenant");
+    expect(msg).not.toContain(Buffer.from(tenantId.subarray(0, 8)).toString("hex"));
+    expect(() => c.encrypt(PT, { ...CTX, tenantId })).toThrow(ContextLengthExceededError);
+    expect(messageOf(() => c.encrypt(PT, { ...CTX, rowId: new Uint8Array(5000) }))).toMatch(/row_id of 5000 bytes/);
+  });
+
+  it("a present zero-length field is within the bound, and absent fields are not subject to it", () => {
+    for (const ctx of [
+      { ...CTX, tenantId: new Uint8Array(0), rowId: new Uint8Array(0) },
+      { ...CTX, tenantId: null, rowId: null },
+      { tableUuid: CTX.tableUuid, columnUuid: CTX.columnUuid, purpose: "encrypt" },
+    ]) {
+      expect(Buffer.from(c.decrypt(c.encrypt(PT, ctx), ctx)).equals(Buffer.from(PT))).toBe(true);
+    }
+  });
+
+  it("a ceiling-length field still binds to its last byte: a one-byte change in it is COMMITMENT_INVALID, not a quiet success", () => {
+    for (const field of ["tenantId", "rowId"] as const) {
+      const value = new Uint8Array(4096).fill(0x41);
+      const env = c.encrypt(PT, { ...CTX, [field]: value });
+      const altered = new Uint8Array(value);
+      altered[4095] = 0x40; // 'A' with bit 0 cleared
+      expect(codeOf(() => c.decrypt(env, { ...CTX, [field]: altered })), field).toBe("COMMITMENT_INVALID");
+    }
   });
 });
 

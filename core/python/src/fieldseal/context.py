@@ -5,11 +5,16 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 
-from .errors import ConfigurationError
+from .errors import ConfigurationError, ContextLengthExceeded
 from .registry import describe_operand, is_byte_string
 
 PRESENCE_TENANT_ID = 0x01
 PRESENCE_ROW_ID = 0x02
+
+# Spec §6.1 (G14): `tenant_id` and `row_id`, when present, are each at most
+# this many bytes. With a 32-character index-id that puts the longest
+# `canonical_context` at 121 + 4,096 + 4,096 = 8,313 bytes.
+MAX_CONTEXT_FIELD_LEN = 4096
 
 _PURPOSE_RE = re.compile(r"\A(encrypt|index:[a-z0-9-]{1,32})\Z")
 
@@ -90,6 +95,28 @@ class FieldContext:
         if self.row_id is not None:
             bits |= PRESENCE_ROW_ID
         return bits
+
+
+def check_context_lengths(ctx: FieldContext) -> None:
+    """Spec §6.1, §9 (G14): refuse a `tenant_id` or `row_id` over
+    `MAX_CONTEXT_FIELD_LEN` with CONTEXT_LENGTH_EXCEEDED.
+
+    Not checked in `FieldContext.__post_init__`, which spec §6.1 would
+    allow: the operations refuse instead, so an over-bound context still
+    builds and every operation answers it with the §9 code rather than
+    construction answering it with the non-§9 CONFIGURATION_ERROR, or with a
+    code no other construction-time failure carries. The operations call
+    this on the caller's context before anything else reads it for key
+    acquisition -- `blind_index` before §7.2 drops `row_id`.
+
+    The message names the field, its length and the bound. Never the bytes
+    (spec §9)."""
+    for name in ("tenant_id", "row_id"):
+        value = getattr(ctx, name)
+        if value is not None and len(value) > MAX_CONTEXT_FIELD_LEN:
+            raise ContextLengthExceeded(
+                f"{name} is {len(value)} bytes, over the "
+                f"{MAX_CONTEXT_FIELD_LEN}-byte bound (spec §6.1)")
 
 
 def canonical_context(ctx: FieldContext) -> bytes:

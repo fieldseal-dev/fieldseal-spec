@@ -538,11 +538,12 @@ public final class ConformanceReport {
                 + " 0xFF02 is not built.");
         m.put("api-boundary-order", "encrypt: MODE_VIOLATION (readonly) -> SUITE_PROVISIONAL"
                 + " (write suite provisional and unarmed) -> the operand (null: INVALID_ARGUMENT;"
-                + " longer than 2^31-1 bytes: LENGTH_EXCEEDED) -> the context (INVALID_ARGUMENT)"
-                + " -> key acquisition (KEY_UNAVAILABLE). rotate: MODE_VIOLATION ->"
-                + " SUITE_PROVISIONAL -> the operand as decrypt reads it, except that a"
-                + " non-envelope is NOT_CIPHERTEXT in every read mode (spec §11.1). Tested by"
-                + " ApiBoundaryOrderTest. docs/27 §4.");
+                + " longer than 2^31-1 bytes: LENGTH_EXCEEDED) -> the context (INVALID_ARGUMENT;"
+                + " a tenant_id or row_id over 4,096 bytes: CONTEXT_LENGTH_EXCEEDED, spec §6.1,"
+                + " in every operation) -> key acquisition (KEY_UNAVAILABLE). rotate:"
+                + " MODE_VIOLATION -> SUITE_PROVISIONAL -> the operand as decrypt reads it, except"
+                + " that a non-envelope is NOT_CIPHERTEXT in every read mode (spec §11.1). Tested"
+                + " by ApiBoundaryOrderTest. docs/27 §4.");
         m.put("unimplemented-registered-suite", "0xFF02 is registered and not built (G7)."
                 + " Naming it in allowedSuites or as writeSuite is a ConfigurationError at build()"
                 + " that names G7. A 0xFF02 envelope is still recognized (isCiphertext is true),"

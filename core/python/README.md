@@ -144,7 +144,11 @@ version, and matches the TypeScript core's.
 ### Contexts
 
 A `FieldContext` names where a value lives: `table_uuid` and `column_uuid`
-(16 bytes each), and optionally `tenant_id`. The context is bound into the
+(16 bytes each), and optionally `tenant_id` and `row_id`, each at most 4,096
+bytes. Every operation refuses a longer one with `CONTEXT_LENGTH_EXCEEDED`
+before any key is fetched (the context itself still builds); an identifier that
+can be longer needs a fixed-length surrogate, such as its SHA-256. The context
+is bound into the
 encryption, so decrypting with a different one fails with
 `COMMITMENT_INVALID`. The two UUIDs are part of the key derivation: never
 change one once a value has been written, and never derive one from a table
@@ -251,7 +255,8 @@ count what they pass through in `fs.plaintext_reads`.
 Every failure is a subclass of `fieldseal.errors.FieldsealError` with a
 `code`: `UNKNOWN_FORMAT_VERSION`, `SUITE_NOT_ALLOWED`, `KEY_UNAVAILABLE`,
 `AAD_MISMATCH`, `TAG_INVALID`, `COMMITMENT_INVALID`, `NOT_CIPHERTEXT`,
-`MODE_VIOLATION`, `LENGTH_EXCEEDED` and `SUITE_PROVISIONAL`, plus
+`MODE_VIOLATION`, `LENGTH_EXCEEDED`, `CONTEXT_LENGTH_EXCEEDED` and
+`SUITE_PROVISIONAL`, plus
 `CONFIGURATION_ERROR` and `INVALID_ARGUMENT` for bad setup and arguments.
 Messages never contain plaintext or key material. A wrong key and a wrong
 context look the same and both raise `COMMITMENT_INVALID`, so `AAD_MISMATCH`

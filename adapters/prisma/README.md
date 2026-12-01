@@ -368,6 +368,14 @@ A write to a tenant-bound field with no tenant is refused. A row written for
 one tenant fails to decrypt under another: the binding is cryptographic, not a
 filter.
 
+**Tenant identifiers are at most 4,096 bytes** once encoded (spec §6.1). The core refuses a
+longer one with `CONTEXT_LENGTH_EXCEEDED` on every read and write, before any
+key is fetched. UUIDs, integers, slugs and tenant paths are far below that. If
+your natural tenant identifier can be longer, bind a stable, collision-resistant
+surrogate instead, such as its SHA-256 digest (32 bytes), and use the same
+surrogate everywhere the tenant is set, because a value written under one
+identifier only decrypts under the same one.
+
 ## Querying encrypted columns
 
 The extension can only re-check rows that come back to it. In Prisma that is

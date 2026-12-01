@@ -416,6 +416,21 @@ def test_length_exceeded_is_counted():
     assert m.errors == ["LENGTH_EXCEEDED"]
 
 
+def test_context_length_exceeded_is_counted():
+    # spec §6.1 (G14): a §9 code raised out of decrypt, so `decrypt_error`
+    # counts it like LENGTH_EXCEEDED, unlike the two implementation-local
+    # codes.
+    import dataclasses
+
+    blob = _client().encrypt(b"x", CTX)
+    m = Rec()
+    with pytest.raises(FieldsealError) as ei:
+        _client(metrics=m).decrypt(
+            blob, dataclasses.replace(CTX, row_id=b"r" * 4097))
+    assert ei.value.code == "CONTEXT_LENGTH_EXCEEDED"
+    assert m.errors == ["CONTEXT_LENGTH_EXCEEDED"]
+
+
 def test_a_provider_that_raises_key_unavailable_is_counted():
     class Raises:
         def encryption_key(self, ctx):

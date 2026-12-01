@@ -422,6 +422,8 @@ def generate_policy() -> dict:
         config=_config("readonly", armed=False), input_bytes=pt, context=ctx,
         expected={"error": "MODE_VIOLATION"}, provisional_on=["D-04"]))
 
+    vectors += _context_length_vectors(basis, index_decl)
+
     out = wrapper("errors", vectors)
     out["pinned_order"] = _PINNED_ORDER
     out["withheld"] = [
@@ -431,6 +433,116 @@ def generate_policy() -> dict:
                 "taxonomy (docs/18 D-12; G7)"},
     ]
     return out
+
+
+def _context_length_vectors(basis: _Basis, index_decl: dict) -> list[dict]:
+    """G14 (#43): CONTEXT_LENGTH_EXCEEDED, at the API boundary, through all
+    four value operations, once for each optional field.
+
+    Every vector starts from envelope/ff01/max-context-4096b -- tenant_id and
+    row_id at the 4,096-byte bound -- and extends exactly one field by one
+    byte, to 4,097. So the over-bound field is the only thing wrong: the
+    client is strict and armed, its allow-list holds the write suite, the
+    provider has the key, the plaintext is 9 bytes, the declaration is
+    blind-index/hmac-sha512's `email-eq`, and the decrypt and rotate operand
+    is the valid envelope written under the 4,096-byte context. The refusal's
+    order against the other API-boundary refusals is not pinned (docs/08
+    §4.6), so no vector pairs it with one.
+
+    `decrypt-sealed-under-over-bound-context` is the one whose operand was
+    sealed under the over-bound context itself. Without the bound it would
+    open; with it, decrypt refuses whatever is stored, because the check is on
+    the caller's context (spec §6.1)."""
+    ref = "envelope/ff01/max-context-4096b"
+    env = basis.envelope("max-context-4096b")
+    pt = basis.plaintext("max-context-4096b")
+    base = basis.context("max-context-4096b")
+    assert (bytes.fromhex(base["tenant_id"]) == I.TENANT_ID_4096B
+            and bytes.fromhex(base["row_id"]) == I.ROW_ID_4096B)
+    over = {"tenant_id": I.TENANT_ID_4097B, "row_id": I.ROW_ID_4097B}
+    expected = {"error": "CONTEXT_LENGTH_EXCEEDED"}
+    spec_ref = "§6.1, §9"
+    cfg = _config()
+    tenant_index_key = I.TENANT_INDEX_KEY.hex()
+    vectors: list[dict] = []
+
+    for field in ("tenant_id", "row_id"):
+        other = "row_id" if field == "tenant_id" else "tenant_id"
+        ctx = {**base, field: over[field].hex()}
+        slug_field = field.replace("_", "-")
+        why = (f"{field} of 4,097 bytes, one past G14's 4,096-byte bound "
+               f"({other} at the bound)")
+        vectors.append(_vec(
+            "policy", f"encrypt-{slug_field}-4097b",
+            f"encrypt() with a {why}: CONTEXT_LENGTH_EXCEEDED at the API "
+            "boundary, before key acquisition",
+            spec_ref=spec_ref, operation="encrypt", config=cfg,
+            input_bytes=pt, context=ctx, expected=expected,
+            provisional_on=["G14"]))
+        vectors.append(_vec(
+            "policy", f"decrypt-{slug_field}-4097b",
+            f"decrypt() of a valid envelope with a {why}: "
+            "CONTEXT_LENGTH_EXCEEDED before key acquisition -- the check is "
+            "on the caller's context, whatever the envelope holds",
+            spec_ref=spec_ref, config=cfg, input_bytes=env, context=ctx,
+            derived_from=ref,
+            mutation=f"context {field} extended by one byte on the decrypt "
+                     "side only",
+            expected=expected, provisional_on=["G14"]))
+        vectors.append(_vec(
+            "policy", f"rotate-{slug_field}-4097b",
+            f"rotate() of a valid envelope with a {why}: "
+            "CONTEXT_LENGTH_EXCEEDED before key acquisition",
+            spec_ref=spec_ref + ", §11.1", operation="rotate", config=cfg,
+            input_bytes=env, context=ctx, derived_from=ref,
+            mutation=f"context {field} extended by one byte",
+            expected=expected, provisional_on=["G14"]))
+        vectors.append(_vec(
+            "policy", f"blind-index-{slug_field}-4097b",
+            f"blind_index() with a {why}: CONTEXT_LENGTH_EXCEEDED before key "
+            "acquisition"
+            + (" -- refused although §7.2 drops row_id from the index "
+               "derivation: the check is on the caller's context, before the "
+               "drop" if field == "row_id" else ""),
+            spec_ref=spec_ref + ", §7.2", operation="blind_index", config=cfg,
+            input_bytes=b"alice@example.com", context=ctx,
+            tenant_index_key=tenant_index_key, index_declaration=index_decl,
+            expected=expected, provisional_on=["G14"]))
+
+    # The operand sealed under the over-bound context: a decrypt that would
+    # succeed but for the bound.
+    vid = "errors/policy/decrypt-sealed-under-over-bound-context"
+    sealed_ctx = _ctx(tenant_id=I.TENANT_ID_4097B, row_id=I.ROW_ID_4096B)
+    seed = I.msg_seed_for(vid)
+    nonce = I.nonce_for(vid, SUITES[SUITE]["nonce_len"])
+    sealed = seal(SUITE, I.TENANT_DEK, I.KEY_ID, seed, nonce, sealed_ctx, pt)
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    n = SUITES[SUITE]["nonce_len"]
+    body = sealed.envelope[51 + n:-SUITES[SUITE]["commit_len"]]
+    assert AESGCM(sealed.record_key).decrypt(nonce, body, sealed.aad) == pt
+    vectors.append(_vec(
+        "policy", "decrypt-sealed-under-over-bound-context",
+        "decrypt() of an envelope sealed under the over-bound context itself "
+        "(4,097-byte tenant_id, 4,096-byte row_id), with that same context: "
+        "without the bound it would open and return the 9-byte plaintext; "
+        "with it, CONTEXT_LENGTH_EXCEEDED -- the refusal does not depend on "
+        "what is stored",
+        spec_ref=spec_ref, config=cfg, input_bytes=sealed.envelope,
+        context=ctx_json(sealed_ctx),
+        mutation="constructed: sealed by the generator under a context no "
+                 "conformant core can write",
+        expected=expected, provisional_on=["G14"]))
+
+    # Each refusal's over-bound field is exactly 4,097 bytes and the other
+    # field is at most the bound: one thing wrong per vector.
+    for v in vectors:
+        lens = sorted(len(bytes.fromhex(v["context"][f]))
+                      for f in ("tenant_id", "row_id"))
+        assert lens == [I.CONTEXT_FIELD_MAX, I.CONTEXT_FIELD_MAX + 1], v["id"]
+        assert v["config"]["read_mode"] == "strict" and v["config"]["arm_provisional_suites"]
+        assert v["context"]["purpose"] == "encrypt"
+    assert len(vectors) == 9
+    return vectors
 
 
 # --------------------------------------------------------------------------

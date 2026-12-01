@@ -230,9 +230,17 @@ make the design reviewed: it records that you were told.
 
 Every failure is a `FieldsealError` with a `code`: `UNKNOWN_FORMAT_VERSION`,
 `SUITE_NOT_ALLOWED`, `KEY_UNAVAILABLE`, `AAD_MISMATCH`, `TAG_INVALID`,
-`COMMITMENT_INVALID`, `NOT_CIPHERTEXT`, `MODE_VIOLATION`, `LENGTH_EXCEEDED` and
-`SUITE_PROVISIONAL`, plus `CONFIGURATION_ERROR` and `INVALID_ARGUMENT` for bad
-setup and arguments. Each has its own class (`CommitmentInvalidError`, …).
+`COMMITMENT_INVALID`, `NOT_CIPHERTEXT`, `MODE_VIOLATION`, `LENGTH_EXCEEDED`,
+`CONTEXT_LENGTH_EXCEEDED` and `SUITE_PROVISIONAL`, plus `CONFIGURATION_ERROR`
+and `INVALID_ARGUMENT` for bad setup and arguments. Each has its own class
+(`CommitmentInvalidError`, …).
+
+`CONTEXT_LENGTH_EXCEEDED` means a `tenantId` or `rowId` longer than 4,096 bytes
+(`MAX_CONTEXT_FIELD_LEN`). Every operation that takes a context refuses it,
+`decrypt` and `blindIndex` included, before any key is fetched; 4,096 bytes and
+less is always accepted. If your natural identifier can be longer, bind a
+stable surrogate instead, such as its SHA-256 (32 bytes). This bound is
+provisional and may change before 1.0.
 Messages never contain plaintext or key material. A wrong key and a wrong
 context look the same and both throw `COMMITMENT_INVALID`, so `AAD_MISMATCH`
 is never thrown under this suite. The order in which errors are checked is

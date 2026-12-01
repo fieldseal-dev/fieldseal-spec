@@ -186,12 +186,14 @@ class CrossTest {
     @Test
     void theFloorCheckSeesEachShortfall() {
         Map<String, List<String>> removed = Map.of(
-                "fewer than 16", List.of("cross/java/key-tenant-b-row-present"),
+                "fewer than 16", List.of("cross/java/key-tenant-b-row-present",
+                        "cross/java/shape-max-context-4096b"),
                 "row_id not both", List.of("cross/java/shape-row-present",
                         "cross/java/shape-row-present-one-kib",
                         "cross/java/shape-tenant-absent-row-present",
                         "cross/java/shape-tenant-zero-length-row-present",
                         "cross/java/shape-tenant-row-255b", "cross/java/shape-max-context",
+                        "cross/java/shape-max-context-4096b",
                         "cross/java/key-tenant-b-row-present"),
                 "identity", List.of("cross/java/index/identity-bytes"),
                 "without a marker", List.of("cross/java/index/bucket-marker"),

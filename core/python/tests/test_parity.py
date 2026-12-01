@@ -37,6 +37,7 @@ from fieldseal import (  # noqa: E402
     registry,
 )
 from fieldseal.blindindex import NORMALIZERS  # noqa: E402
+from fieldseal.context import canonical_context  # noqa: E402
 from fieldseal.envelope import (  # noqa: E402
     MAX_PLAINTEXT,
     MIN_ENVELOPE_LEN,
@@ -48,6 +49,7 @@ from fieldseal.envelope import (  # noqa: E402
 from fieldseal.errors import (  # noqa: E402
     CommitmentInvalid,
     ConfigurationError,
+    ContextLengthExceeded,
     FieldsealError,
     FieldsealWarning,
     InvalidArgument,
@@ -1040,6 +1042,222 @@ def test_a_non_envelope_under_an_index_context_is_recognised_not_refused(mode):
     else:
         assert fs.decrypt(junk, CTX.for_index("email-eq")) is junk
         assert fs.plaintext_reads == 1
+
+
+# -- G14 (#43): the spec §6.1 context length bound -------------------------------
+#
+# `tenant_id` and `row_id` are each at most 4,096 bytes. A longer one is
+# CONTEXT_LENGTH_EXCEEDED from every value operation, at the API boundary,
+# before any key acquisition. This core refuses in the operations, at their
+# first read of the context (`api._require_context`), not at FieldContext
+# construction (docs/10 §4): an over-bound context builds.
+
+CONTEXT_FIELDS = ["tenant_id", "row_id"]
+VALUE_OPS = ["encrypt", "decrypt", "rotate", "blind_index",
+             "unindexable_marker"]
+# A fill byte no message would carry by chance, so that a message holding the
+# identifier's bytes is caught (spec §9).
+_FILL = b"Q"
+
+
+def _sized(field: str, n: int, base: FieldContext = CTX) -> FieldContext:
+    return dataclasses.replace(base, **{field: _FILL * n})
+
+
+def _call(fs: Fieldseal, op: str, ctx: FieldContext, blob: bytes) -> object:
+    """Run `op` the way a caller would: an index operation gets the caller's
+    context with only `purpose` retargeted, so `row_id` is still on it."""
+    if op == "encrypt":
+        return fs.encrypt(b"secret", ctx)
+    if op in ("decrypt", "rotate"):
+        return getattr(fs, op)(blob, ctx)
+    ictx = dataclasses.replace(ctx, purpose="index:email-eq")
+    if op == "blind_index":
+        return fs.blind_index("alice@example.com", ictx)
+    return fs.unindexable_marker(ictx)
+
+
+def test_an_over_bound_context_still_builds():
+    """The choice docs/09 §3.2 offers a binding: refuse at construction or
+    in the operations. This one refuses in the operations, so an over-bound
+    context builds, `for_index` and `dataclasses.replace` included."""
+    ctx = FieldContext(table_uuid=bytes(16), column_uuid=bytes(16),
+                       tenant_id=_FILL * 4097, row_id=_FILL * 70_000)
+    assert len(ctx.for_index("email-eq").tenant_id or b"") == 4097
+    assert len(_sized("row_id", 4097).row_id or b"") == 4097
+
+
+# readonly refuses a write with MODE_VIOLATION before any of this.
+_MODES_FOR = [(op, mode) for op in VALUE_OPS
+              for mode in ("strict", "permissive", "readonly")
+              if not (mode == "readonly" and op in ("encrypt", "rotate"))]
+
+
+@pytest.mark.parametrize("field", CONTEXT_FIELDS)
+@pytest.mark.parametrize("op, mode", _MODES_FOR)
+def test_an_over_bound_context_field_is_refused_before_key_acquisition(
+        mode, op, field):
+    """G14: a 4,097-byte `tenant_id` or `row_id` is CONTEXT_LENGTH_EXCEEDED
+    from every operation, in every read mode where the operation runs at all,
+    with no `KeyProvider` call (`_Untouchable` raises on any). `decrypt` and
+    `rotate` get a valid envelope written under a valid context, so the
+    refusal is the caller's context's, not the stored value's.
+    `blind_index` and `unindexable_marker` refuse an over-bound `row_id`
+    although spec §7.2 drops it: the check is on the caller's context."""
+    blob = _client().encrypt(b"secret", CTX)
+    fs = _client(mode, provider=_Untouchable(), indexes=[_decl()])
+    with pytest.raises(ContextLengthExceeded) as ei:
+        _call(fs, op, _sized(field, 4097), blob)
+    assert ei.value.code == "CONTEXT_LENGTH_EXCEEDED"
+    message = str(ei.value)
+    assert field in message and "4097" in message and "4096" in message
+    assert "QQQQQQQQ" not in message and (_FILL * 8).hex() not in message
+
+
+@pytest.mark.parametrize("op", VALUE_OPS)
+def test_far_over_bound_and_both_fields_are_refused_too(op):
+    """The bound is a ceiling, not a band: 70,000 bytes (the Java core's old
+    LargeContextTest size) and both fields over at once are refused the same
+    way, `tenant_id` named first."""
+    blob = _client().encrypt(b"secret", CTX)
+    fs = _client(provider=_Untouchable(), indexes=[_decl()])
+    with pytest.raises(ContextLengthExceeded, match="row_id is 70000 bytes"):
+        _call(fs, op, _sized("row_id", 70_000), blob)
+    both = _sized("row_id", 4097, _sized("tenant_id", 4097))
+    with pytest.raises(ContextLengthExceeded, match="tenant_id"):
+        _call(fs, op, both, blob)
+
+
+class _Recorder(StaticKeyProvider):
+    """Records every context the core hands to key acquisition."""
+
+    def __init__(self) -> None:
+        super().__init__(KEY_ID, DEK, INDEX_KEY)
+        self.seen: list[FieldContext] = []
+
+    def encryption_key(self, ctx):
+        self.seen.append(ctx)
+        return super().encryption_key(ctx)
+
+    def index_key(self, ctx, version):
+        self.seen.append(ctx)
+        return super().index_key(ctx, version)
+
+
+@pytest.mark.parametrize("fields", [("tenant_id",), ("row_id",),
+                                    ("tenant_id", "row_id")],
+                         ids=["tenant_id", "row_id", "both"])
+def test_a_context_field_at_exactly_the_bound_is_accepted(fields):
+    """G14: every length up to and including 4,096 is accepted, each field
+    independently and both at once (spec §6.1). The 4,096-byte value reaches
+    key acquisition whole, an encrypt/decrypt and a rotate/decrypt round trip
+    succeed, and an index is derived (row_id dropped, spec §7.2) -- with a
+    32-character index-id too, the 8,313-byte maximum `canonical_context`."""
+    ctx = CTX
+    for f in fields:
+        ctx = _sized(f, 4096, ctx)
+    rec = _Recorder()
+    long_id = "a" * 32
+    fs = _client(provider=rec, indexes=[_decl(), _decl(index_id=long_id)])
+    blob = fs.encrypt(b"secret", ctx)
+    assert fs.decrypt(blob, ctx) == b"secret"
+    assert fs.decrypt(fs.rotate(blob, ctx), ctx) == b"secret"
+    for f in fields:
+        assert getattr(rec.seen[0], f) == _FILL * 4096
+    for index_id in ("email-eq", long_id):
+        ictx = dataclasses.replace(ctx, purpose=f"index:{index_id}")
+        rowless = dataclasses.replace(ictx, row_id=None)
+        assert (fs.blind_index("alice@example.com", ictx)
+                == fs.blind_index("alice@example.com", rowless))
+        assert fs.unindexable_marker(ictx) == fs.unindexable_marker(rowless)
+    # The 8,313-byte maximum of spec §6.1 is only reached with both fields.
+    if len(fields) == 2:
+        top = dataclasses.replace(ctx, row_id=_FILL * 4096,
+                                  purpose=f"index:{long_id}").with_suite(0xFF01)
+        assert len(canonical_context(top)) == 8313
+
+
+@pytest.mark.parametrize("field", CONTEXT_FIELDS)
+def test_one_byte_over_differs_from_the_bound_only_by_the_refusal(field):
+    """4,096 encrypts and 4,097 is refused on the same client: the bound is
+    `>`, not `>=`, and an envelope written at the bound decrypts under its own
+    context but not under that context with one byte more."""
+    fs = _client(indexes=[_decl()])
+    at = _sized(field, 4096)
+    blob = fs.encrypt(b"secret", at)
+    with pytest.raises(ContextLengthExceeded):
+        fs.decrypt(blob, _sized(field, 4097))
+    assert fs.decrypt(blob, at) == b"secret"
+
+
+@pytest.mark.parametrize("field", CONTEXT_FIELDS)
+def test_where_this_core_refuses_an_over_bound_context(field):
+    """`pinned_decisions.api-boundary-order`, measured. The spec leaves the
+    refusal's order among the boundary refusals, and on `decrypt` against
+    recognition and the allow-list, free (spec §9, docs/09 §3.2); this is
+    this core's. encrypt/rotate: after MODE_VIOLATION, SUITE_PROVISIONAL,
+    the operand and LENGTH_EXCEEDED, before the purpose check. decrypt: at
+    its one context step, after the operand, recognition (a non-envelope is
+    NOT_CIPHERTEXT or passed through), UNKNOWN_FORMAT_VERSION, the
+    decrypt-side LENGTH_EXCEEDED and SUITE_NOT_ALLOWED. blind_index and
+    unindexable_marker: first, before the purpose names an index, before the
+    index's declaration is looked up, and before the operand."""
+    over = _sized(field, 4097)
+    index_over = dataclasses.replace(over, purpose="index:email-eq")
+    blob = _client().encrypt(b"secret", CTX)
+
+    def fs(mode="strict", **kw):
+        return _client(mode, provider=_Untouchable(), **kw)
+
+    for op, operand in (("encrypt", b"x"), ("rotate", blob)):
+        call = getattr
+        with pytest.raises(ModeViolation):
+            call(fs("readonly"), op)(operand, over)
+        with pytest.raises(SuiteProvisional):
+            call(fs(arm_provisional_suites=False), op)(operand, over)
+        with pytest.raises(InvalidArgument, match="takes bytes"):
+            call(fs(), op)(42, over)
+        with pytest.raises(ContextLengthExceeded):
+            call(fs(), op)(operand, index_over)
+    with pytest.raises(LengthExceeded):
+        fs().encrypt(bytes(MAX_PLAINTEXT + 1), over)
+
+    with pytest.raises(InvalidArgument, match="decrypt takes bytes"):
+        fs().decrypt(42, over)
+    with pytest.raises(NotCiphertext):
+        fs().decrypt(b"plain text", over)
+    assert fs("permissive").decrypt(b"plain text", over) == b"plain text"
+    with pytest.raises(UnknownFormatVersion):
+        fs().decrypt(_with_fmt_ver(0x02), over)
+    with pytest.raises(SuiteNotAllowed):
+        fs().decrypt(_ff02_blob(123), over)
+    buf = mmap.mmap(-1, 111 + MAX_PLAINTEXT + 1)
+    mv = memoryview(buf)
+    try:
+        buf[:51] = serialize_header(0xFF01, KEY_ID, bytes(32))
+        with pytest.raises(LengthExceeded):
+            fs().decrypt(mv, over)
+    finally:
+        mv.release()
+        buf.close()
+    with pytest.raises(ContextLengthExceeded):
+        fs().decrypt(blob, index_over)
+
+    for target in (over, index_over,
+                   dataclasses.replace(over, purpose="index:undeclared")):
+        with pytest.raises(ContextLengthExceeded):
+            fs().blind_index(42, target)
+        with pytest.raises(ContextLengthExceeded):
+            fs().unindexable_marker(target)
+
+
+def test_the_testing_seam_refuses_an_over_bound_context():
+    """docs/08 §6: the seam runs the production boundary, this check
+    included, so a harness cannot write an envelope the client refuses."""
+    with pytest.raises(ContextLengthExceeded):
+        encrypt_with_materials(_client(provider=_Untouchable()), b"x",
+                               _sized("tenant_id", 4097), bytes(32),
+                               bytes(12))
 
 
 def test_testing_seam_runs_the_same_boundary(monkeypatch):
