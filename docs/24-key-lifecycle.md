@@ -48,7 +48,7 @@
 | Index-key versions, named by the index declaration (spec §5.6, #332) | In the three cores' providers and declarations; no adapter lets a declaration name a version other than 1 yet |
 | `warm()` and the §5.5 cache | In the three cores |
 | `rotate()` — one envelope to the active version | In the three cores |
-| The re-encryption sweep | Not built. [`docs/15-tooling.md`](15-tooling.md) §1 is its design and `tools/backfill/PROCEDURE.md` §7 its procedure, the `rotate` job (since 2026-09-30); no frontend implements `rotate` yet; the header accessor it needs ([#241](https://github.com/fieldseal-dev/fieldseal-spec/issues/241)) ships in every core since 2026-12-01 |
+| The re-encryption sweep | Not built. [`docs/15-tooling.md`](15-tooling.md) §1 is its design and `tools/backfill/PROCEDURE.md` §7 its procedure, the `rotate` job (since 2026-09-30); no frontend implements `rotate` yet; the header accessor it needs ([#241](https://github.com/fieldseal-dev/fieldseal-spec/issues/241)) has shipped in every core since 2026-12-01 |
 | Proving a version unreferenced | Not built: would be part of the sweep |
 | Key destruction | Not offered by any core; §8.2 constrains any that is added |
 

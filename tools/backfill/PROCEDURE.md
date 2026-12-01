@@ -410,7 +410,7 @@ Reads only, under a `readonly` client (§2). It has two parts and reports both.
 **Census.** A full pass in cursor order, rate-limited as a run is, reading stored bytes and classifying without decrypting:
 
 - For every column: the number of NULL values, envelopes, and non-envelopes.
-- For every column, the number of envelopes per `(suite_id, key_id)`, both in hex. This line uses the core's header accessor (`docs/09` §4; D-1 in §11), which every core ships since 2026-12-01; the line above needs only `is_ciphertext`.
+- For every column, the number of envelopes per `(suite_id, key_id)`, both in hex. This line uses the core's header accessor (`docs/09` §4; D-1 in §11), which every core has shipped since 2026-12-01; the line above needs only `is_ciphertext`.
 
 A value the census counts as a non-envelope may be an envelope of a newer format version (spec §3.4; §7.1). It is not counted under any `(suite_id, key_id)`.
 
@@ -587,7 +587,7 @@ again.
 | BF-56 | The check with a scope no row is in: a tenant that is not in the table, and a text tenant given in another Unicode normalization than its rows hold | The report names the scope's digest, says on a line of its own that no row is in the scope, and is at the gate with exit status zero; not a refusal (§14.5) |
 | BF-57 | A new run after a run that wrote the column with one index's `index_key_version` recorded as another than the live one; the same after a version-5 run whose index element has no `index_key_version`, and after a version-4 one; a resume across a changed `index_key_version` | Refused, naming that index's `index_key_version`, nothing written; after the version-4 run, read as `1` and not refused (§4, §12) |
 
-A frontend reports each scenario in one of three states. **Passed.** **Not applicable**, with the reason, for a scenario its adapter cannot express (an adapter with one shape only, for BF-08's other half). **Blocked**, for a scenario that cannot be built yet for a reason outside the adapter: the rows marked ⏸ (BF-11, BF-12, BF-13 and BF-15k) need the core's header accessor (`docs/09` §4; D-1 in §11, decided by [#241](https://github.com/fieldseal-dev/fieldseal-spec/issues/241)) and are blocked in a frontend until that frontend's core ships it. Every core ships it since 2026-12-01, so the mark now blocks only a frontend over a core yet to be built. A blocked scenario is not a pass and not a gap in the frontend; a coverage report scores it separately so that `docs/26` §6's drift check can tell the two apart.
+A frontend reports each scenario in one of three states. **Passed.** **Not applicable**, with the reason, for a scenario its adapter cannot express (an adapter with one shape only, for BF-08's other half). **Blocked**, for a scenario that cannot be built yet for a reason outside the adapter: the rows marked ⏸ (BF-11, BF-12, BF-13 and BF-15k) need the core's header accessor (`docs/09` §4; D-1 in §11, decided by [#241](https://github.com/fieldseal-dev/fieldseal-spec/issues/241)) and are blocked in a frontend until that frontend's core ships it. Every core has shipped it since 2026-12-01, so the mark now blocks only a frontend over a core yet to be built. A blocked scenario is not a pass and not a gap in the frontend; a coverage report scores it separately so that `docs/26` §6's drift check can tell the two apart.
 
 ## 11. Open decisions and what the cores owe
 
