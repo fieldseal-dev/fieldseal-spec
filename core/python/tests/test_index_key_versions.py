@@ -338,6 +338,27 @@ class TestEnvelopeKeyProvider:
         assert p.index_key(IDX_CTX, 2) == IK_2
         assert p.index_key(IDX_CTX, 2) != p.encryption_key(CTX)[0]
 
+    def test_two_tenants_sharing_a_version_number_each_get_their_own_key(
+            self):
+        """Index-key versions are per scope: two tenants that both list
+        version 1, under different keys, are each served their own. A cache
+        keyed by version alone would hand one tenant the other's key."""
+        other = b"tenant-0002"
+        s1 = WrappedKeySet(scope=SCOPE, active_version=1,
+                           versions=(WrappedKeyVersion(1, KEY_ID, wrap(DEK)),),
+                           index_keys=(WrappedIndexKey(1, wrap(IK_1)),))
+        s2 = WrappedKeySet(scope=other, active_version=1,
+                           versions=(WrappedKeyVersion(1, KEY_ID_2,
+                                                       wrap(DEK_2)),),
+                           index_keys=(WrappedIndexKey(1, wrap(IK_2)),))
+        p, _ = _envelope(InMemoryKeyDirectory([s1, s2]))
+        ctx2 = FieldContext(table_uuid=CTX.table_uuid,
+                            column_uuid=CTX.column_uuid,
+                            purpose="encrypt", tenant_id=other)
+        asyncio.run(p.warm([CTX, ctx2]))
+        assert p.index_key(IDX_CTX, 1) == IK_1
+        assert p.index_key(ctx2.for_index("email-eq"), 1) == IK_2
+
     def test_index_key_versions_need_no_matching_dek_version(self):
         """Independent of DEK versions: one DEK version, index-key version 9
         only."""

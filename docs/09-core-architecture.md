@@ -393,7 +393,7 @@ The corollary for providers is worth stating, because it is where the cost lands
 
 ### 8.2 The three shipped providers
 
-- **StaticKeyProvider** — one key, warning outside test config (spec §8). Its warning fires through `on_warning`, not a log side effect, so embedders can escalate it to a hard failure.
+- **StaticKeyProvider** — one DEK and one index key, or one index key per index-key version (spec §5.6), with a warning outside test config (spec §8). Its warning fires through `on_warning`, not a log side effect, so embedders can escalate it to a hard failure.
 - **DerivedKeyProvider** — tenant DEK = HKDF(root_secret, salt=provider-defined, info=tenant scope); index key derived with a distinct info label so the sibling rule (§5.2) holds even in the derived provider. Index-key version 1 keeps that derivation; every later version is derived under a label of its own that carries the version, from the root and never from another version (spec §5.4). No network I/O by construction.
 - **EnvelopeKeyProvider** — KMS-wrapped DEKs; the production path. Unwrap happens **only** in `warm`/background refresh; `encryption_key`/`decryption_keys` are cache-only and MUST NOT block on network (spec §11.1). On cache miss the behavior is the deployment's §8.1 degradation mode: `fail-closed` → `KEY_UNAVAILABLE`; `serve-cached` is the same thing on the read path (that mode's meaning is *only* "what the cache can decrypt"). KMS SDK integration is per-language and pluggable behind a small `Wrapper` interface (`wrap(dek) / unwrap(blob)`), keeping cloud SDK dependencies optional.
 
