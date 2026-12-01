@@ -1,0 +1,389 @@
+"""Measure the Django `encrypt` job's rate over an Argon2id-indexed column.
+
+The first measurement of the `tools/backfill/PROCEDURE.md` §5.3 rate
+defaults (D-4, #247) covered an HMAC-indexed column only. This measures the
+case the `batch_size` default matters for: a column whose blind index is
+derived with Argon2id at the spec §7.3 minimum cost, where every value costs
+one Argon2id call inside the batch's lock window (PROCEDURE §5.2 step 4).
+
+What one measurement is: a fresh database, `N` rows of the two-column shape
+(`benchapp/models.py`) seeded with plaintext in the legacy column, then
+`manage.py fieldseal_backfill encrypt --source email=email_legacy` with the
+rate limit set high enough not to bind, run once through `call_command`. The
+rate is the command's own report (PROCEDURE §9 item 4, the `process` part).
+Each measurement runs in its own child process, so each gets a fresh Django
+and a fresh database.
+
+Optionally (`--probe`), a second thread on its own connection updates one
+plaintext column of one row in the middle of the table every 20 ms during
+the run, and records how long each update waited. On Postgres that row is
+blocked only while its own batch holds it; on SQLite every batch holds the
+whole database. The longest wait is a direct reading of the lock hold an
+application write sees. Probe runs are reported apart from the rate runs,
+because the probe's writes are themselves load.
+
+It also times the Argon2id primitive alone, at the same parameters, so the
+part of a batch that is derivation can be told from the part that is the
+frontend and the database.
+
+Usage, from this directory, with the core and the adapter installed from
+this checkout (see README.md):
+
+    python run.py --dbs sqlite,postgres --out results.json
+
+Postgres is reached at 127.0.0.1 with the usual PG* variables
+(PGUSER/PGPASSWORD/PGPORT, default postgres/postgres/5432). The script drops
+and recreates the database named by `--pg-database` (default
+`fieldseal_bench`) for every measurement: do not point it at one you keep.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from io import StringIO
+from typing import Any
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# Spec §7.3 minimum, and what an index that declares no cost runs at.
+ARGON2_T, ARGON2_M_KIB, ARGON2_P, ARGON2_LEN = 3, 32768, 1, 64
+
+# High enough that the token bucket never binds (PROCEDURE §5.3 has no
+# unlimited setting, by design).
+UNBOUND_RATE = "1000000"
+
+
+# -- child: one measurement ------------------------------------------------------
+
+def _pg_params(database: str) -> dict[str, str]:
+    return {
+        "host": "127.0.0.1",
+        "port": os.environ.get("PGPORT", "5432"),
+        "user": os.environ.get("PGUSER", "postgres"),
+        "password": os.environ.get("PGPASSWORD", "postgres"),
+        "dbname": database,
+    }
+
+
+def _fresh_pg(database: str) -> None:
+    import psycopg
+
+    admin = _pg_params("postgres")
+    with psycopg.connect(**admin, autocommit=True) as conn:
+        conn.execute(f'DROP DATABASE IF EXISTS "{database}"')
+        conn.execute(f'CREATE DATABASE "{database}"')
+
+
+def _configure(db: str, pg_database: str) -> str | None:
+    import warnings
+
+    import django
+    from django.conf import settings
+
+    # Static keys are the point here (key acquisition is not measured); the
+    # provider warns about them once per client, which is noise in a report.
+    from fieldseal.errors import StaticKeyProviderWarning
+    from fieldseal.keyprovider import StaticKeyProvider
+    warnings.simplefilter("ignore", StaticKeyProviderWarning)
+
+    sqlite_path = None
+    if db == "postgres":
+        _fresh_pg(pg_database)
+        p = _pg_params(pg_database)
+        databases = {"default": {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": p["dbname"], "USER": p["user"], "PASSWORD": p["password"],
+            "HOST": p["host"], "PORT": p["port"],
+        }}
+    else:
+        fd, sqlite_path = tempfile.mkstemp(prefix="fieldseal-bench-",
+                                           suffix=".sqlite3")
+        os.close(fd)
+        databases = {"default": {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": sqlite_path,
+            # PROCEDURE §5.2 step 2: the frontend refuses SQLite without it.
+            # The timeout is the busy handler's, for the probe's writes,
+            # which wait out a whole batch.
+            "OPTIONS": {"transaction_mode": "IMMEDIATE", "timeout": 300},
+        }}
+
+    settings.configure(
+        SECRET_KEY="fieldseal-bench-not-a-real-secret",
+        USE_TZ=True,
+        INSTALLED_APPS=["fieldseal_django", "benchapp"],
+        DATABASES=databases,
+        DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
+        FIELDSEAL={
+            # The same static keys as the adapter's test settings: the
+            # measurement is of derivation and writes, not key acquisition.
+            "KEY_PROVIDER": lambda: StaticKeyProvider(
+                key_id=bytes(range(16)), tenant_dek=bytes(range(32)),
+                tenant_index_key=bytes(range(32, 64))),
+            "ALLOWED_SUITES": {0xFF01},
+            "WRITE_SUITE": 0xFF01,
+            "READ_MODE": "strict",
+            "ARM_PROVISIONAL_SUITES": True,
+        },
+    )
+    django.setup()
+    return sqlite_path
+
+
+def _probe(model: Any, pk: int, stop: threading.Event,
+           waits: list[float], errors: list[str]) -> None:
+    from django.db import connection
+    from django.db.models import F
+
+    try:
+        while not stop.is_set():
+            t0 = time.perf_counter()
+            model.objects.filter(pk=pk).update(touched=F("touched") + 1)
+            waits.append(time.perf_counter() - t0)
+            stop.wait(0.02)
+    except Exception as e:  # noqa: BLE001 -- reported in the result, never swallowed
+        errors.append(f"{type(e).__name__}: {e}")
+    finally:
+        connection.close()
+
+
+def _db_version(connection: Any, db: str) -> str:
+    with connection.cursor() as c:
+        c.execute("SHOW server_version" if db == "postgres"
+                  else "SELECT sqlite_version()")
+        return str(c.fetchone()[0])
+
+
+def one(args: argparse.Namespace) -> dict[str, Any]:
+    sys.path.insert(0, HERE)
+    sqlite_path = _configure(args.db, args.pg_database)
+    try:
+        from django.core.management import call_command
+        from django.db import connection
+
+        from benchapp.models import ArgonDoc, HmacDoc
+
+        model = ArgonDoc if args.idf == "argon2id" else HmacDoc
+        call_command("migrate", run_syncdb=True, verbosity=0)
+        call_command("fieldseal_backfill", "init", stdout=StringIO())
+
+        values = [f"user{i:07d}@example.com" for i in range(args.rows)]
+        model.objects.bulk_create(
+            [model(email_legacy=v) for v in values], batch_size=1000)
+        pks = list(model.objects.order_by("pk").values_list("pk", flat=True))
+
+        stop, waits, errors = threading.Event(), [], []
+        probe = None
+        if args.probe:
+            probe = threading.Thread(
+                target=_probe, args=(model, pks[len(pks) // 2], stop, waits,
+                                     errors))
+            probe.start()
+
+        out, err = StringIO(), StringIO()
+        t0 = time.perf_counter()
+        call_command(
+            "fieldseal_backfill", "encrypt", f"benchapp.{model.__name__}",
+            "--source", "email=email_legacy",
+            "--batch-size", str(args.batch_size),
+            "--rows-per-second", UNBOUND_RATE,
+            "--acknowledge-preexisting-backups",
+            stdout=out, stderr=err)
+        wall = time.perf_counter() - t0
+        stop.set()
+        if probe is not None:
+            probe.join()
+        report = json.loads(out.getvalue().splitlines()[-1])
+
+        # The run has to have done the work, or its rate means nothing.
+        # Raw SQL: the adapter refuses lookups on the index column itself.
+        table = model._meta.db_table
+        column = model._meta.get_field("email_bidx").column
+        with connection.cursor() as c:
+            c.execute(f"SELECT COUNT(*) FROM {table} WHERE {column} IS NOT NULL")
+            indexed = c.fetchone()[0]
+        found = [o.pk for o in model.objects.filter(email=values[len(values) // 3])]
+        ok = (report["status"] == "complete" and report["values_failed"] == 0
+              and report["values_written"] == args.rows
+              and indexed == args.rows and found == [pks[len(pks) // 3]])
+
+        proc = report["process"]
+        batches = report["batch_seq"]
+        result: dict[str, Any] = {
+            "db": args.db, "idf": args.idf, "rows": args.rows,
+            "batch_size": args.batch_size, "probe": args.probe,
+            "status": report["status"], "values_written": report["values_written"],
+            "values_failed": report["values_failed"], "checked": ok,
+            "batches": batches,
+            "process_seconds": proc["seconds"],
+            "rows_per_second": proc["rows_per_second"],
+            # Over the batches that held rows: the last `batch_seq` is the
+            # empty select that finds the end of the table (PROCEDURE §5.2).
+            "mean_batch_seconds": round(
+                proc["seconds"] / -(-args.rows // args.batch_size), 4),
+            "wall_seconds": round(wall, 3),
+            "db_version": _db_version(connection, args.db),
+        }
+        if args.probe:
+            result["probe_writes"] = len(waits)
+            result["probe_max_wait_seconds"] = round(max(waits), 4) if waits else None
+            result["probe_median_wait_seconds"] = (
+                round(statistics.median(waits), 4) if waits else None)
+            result["probe_errors"] = errors
+        return result
+    finally:
+        if sqlite_path:
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                try:
+                    os.remove(sqlite_path + suffix)
+                except FileNotFoundError:
+                    pass
+
+
+# -- parent: the matrix ---------------------------------------------------------
+
+def _primitive(samples: int) -> dict[str, Any]:
+    from argon2.low_level import Type, hash_secret_raw
+
+    times = []
+    for i in range(samples):
+        t0 = time.perf_counter()
+        hash_secret_raw(f"user{i:07d}@example.com".encode(), bytes(16),
+                        time_cost=ARGON2_T, memory_cost=ARGON2_M_KIB,
+                        parallelism=ARGON2_P, hash_len=ARGON2_LEN, type=Type.ID)
+        times.append(time.perf_counter() - t0)
+    return {"samples": samples, "t": ARGON2_T, "m_kib": ARGON2_M_KIB,
+            "p": ARGON2_P,
+            "median_ms": round(statistics.median(times) * 1000, 2),
+            "min_ms": round(min(times) * 1000, 2),
+            "max_ms": round(max(times) * 1000, 2)}
+
+
+def _machine() -> dict[str, Any]:
+    import importlib.metadata as md
+
+    cpu = platform.processor()
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    cpu = line.split(":", 1)[1].strip()
+                    break
+    except OSError:
+        pass
+
+    def ver(dist: str) -> str | None:
+        try:
+            return md.version(dist)
+        except md.PackageNotFoundError:
+            return None
+
+    return {
+        "platform": platform.platform(), "cpu": cpu,
+        "logical_cpus": os.cpu_count(),
+        "python": platform.python_version(),
+        "django": ver("django"), "fieldseal": ver("fieldseal"),
+        "fieldseal-django": ver("fieldseal-django"),
+        "argon2-cffi": ver("argon2-cffi"), "psycopg": ver("psycopg"),
+        "date_utc": time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()),
+    }
+
+
+def _child(db: str, idf: str, rows: int, batch: int, probe: bool,
+           pg_database: str) -> dict[str, Any]:
+    cmd = [sys.executable, os.path.abspath(__file__), "--one", "--db", db,
+           "--idf", idf, "--rows", str(rows), "--batch-size", str(batch),
+           "--pg-database", pg_database]
+    if probe:
+        cmd.append("--probe")
+    done = subprocess.run(cmd, check=False, capture_output=True, text=True,
+                          cwd=HERE)
+    if done.returncode != 0:
+        raise SystemExit(f"measurement failed: {' '.join(cmd)}\n{done.stderr}")
+    return json.loads(done.stdout.splitlines()[-1])
+
+
+def _table(results: list[dict[str, Any]]) -> str:
+    head = ("| Database | Index | Rows | batch_size | Probe | Rate (rows/s) "
+            "| Mean per batch (s) | Probe max wait (s) | Checked |")
+    lines = [head, "|" + "---|" * 9]
+    for r in results:
+        lines.append(
+            f"| {r['db']} | {r['idf']} | {r['rows']} | {r['batch_size']} "
+            f"| {'yes' if r['probe'] else 'no'} | {r['rows_per_second']} "
+            f"| {r['mean_batch_seconds']} "
+            f"| {r.get('probe_max_wait_seconds', '')} | {r['checked']} |")
+    return "\n".join(lines)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--one", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--db", choices=["sqlite", "postgres"], default="sqlite")
+    ap.add_argument("--idf", choices=["argon2id", "hmac-sha512"],
+                    default="argon2id")
+    ap.add_argument("--rows", type=int, default=1000)
+    ap.add_argument("--batch-size", type=int, default=200)
+    ap.add_argument("--probe", action="store_true")
+    ap.add_argument("--dbs", default="sqlite,postgres",
+                    help="Databases for the matrix (comma-separated).")
+    ap.add_argument("--argon-rows", type=int, default=1000)
+    ap.add_argument("--hmac-rows", type=int, default=4000,
+                    help="Rows for the HMAC control, as in #247; 0 skips it.")
+    ap.add_argument("--batch-sizes", default="200,50",
+                    help="Batch sizes for the Argon2id runs (comma-separated).")
+    ap.add_argument("--repeat", type=int, default=2)
+    ap.add_argument("--no-probe", action="store_true",
+                    help="Skip the lock-probe runs.")
+    ap.add_argument("--primitive-samples", type=int, default=50)
+    ap.add_argument("--pg-database", default="fieldseal_bench")
+    ap.add_argument("--out", help="Write the results as JSON to this file.")
+    args = ap.parse_args()
+
+    if args.one:
+        print(json.dumps(one(args)))
+        return
+
+    dbs = [d for d in args.dbs.split(",") if d]
+    sizes = [int(s) for s in args.batch_sizes.split(",") if s]
+    plan: list[tuple[str, str, int, int, bool]] = []
+    for db in dbs:
+        if args.hmac_rows:
+            plan += [(db, "hmac-sha512", args.hmac_rows, 200, False)] * args.repeat
+        for size in sizes:
+            plan += [(db, "argon2id", args.argon_rows, size, False)] * args.repeat
+        if not args.no_probe:
+            plan += [(db, "argon2id", args.argon_rows, size, True)
+                     for size in sizes]
+
+    doc: dict[str, Any] = {"machine": _machine(),
+                           "argon2_primitive": _primitive(args.primitive_samples),
+                           "runs": []}
+    print(json.dumps(doc["machine"]), file=sys.stderr)
+    print(json.dumps(doc["argon2_primitive"]), file=sys.stderr)
+    for i, (db, idf, rows, size, probe) in enumerate(plan, 1):
+        print(f"[{i}/{len(plan)}] {db} {idf} rows={rows} batch_size={size}"
+              f"{' probe' if probe else ''}", file=sys.stderr, flush=True)
+        r = _child(db, idf, rows, size, probe, args.pg_database)
+        print("  " + json.dumps(r), file=sys.stderr, flush=True)
+        doc["runs"].append(r)
+    doc["argon2_primitive_after"] = _primitive(args.primitive_samples)
+
+    if args.out:
+        with open(args.out, "w") as f:
+            json.dump(doc, f, indent=2)
+            f.write("\n")
+    print(_table(doc["runs"]))
+
+
+if __name__ == "__main__":
+    main()
