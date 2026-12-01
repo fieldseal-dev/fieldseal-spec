@@ -250,13 +250,18 @@ class IndexKeyVersionTest {
         Wrappers.Identity kms = new Wrappers.Identity();
         KeyProvider envelope = KeyProviders.envelope(kms, new Wrappers.Store(kms),
                 new CachePolicy(java.time.Duration.ofMinutes(5), 1000, 100));
+        // Warmed for the DEK role, so the envelope provider's refusal below can only come from
+        // its purpose check: without it, the DEK slot is warm and the refusal would read "no
+        // index key has been warmed" instead.
+        envelope.warm(List.of(request(TENANT, "encrypt"))).join();
         for (KeyProvider p : List.of(twoVersions(), KeyProviders.derived(Fixtures.bytes(32, 9)),
                 envelope)) {
             KeyUnavailableError e = assertThrows(KeyUnavailableError.class,
                     () -> p.encryptionKey(request(TENANT, "index:email-eq")), p.toString());
             assertTrue(e.getMessage().contains("indexKey"), e.getMessage());
-            assertThrows(KeyUnavailableError.class, () -> p.indexKey(request(TENANT, "encrypt"), 1),
-                    p.toString());
+            KeyUnavailableError d = assertThrows(KeyUnavailableError.class,
+                    () -> p.indexKey(request(TENANT, "encrypt"), 1), p.toString());
+            assertTrue(d.getMessage().contains("serves an index purpose"), d.getMessage());
         }
     }
 

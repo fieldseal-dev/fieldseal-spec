@@ -30,15 +30,21 @@ public interface WrappedKeyStore {
      * Every index-key version the tenant {@code request} names holds (spec §5.6, §8; #332), in no
      * required order: there is no active one. {@code request}'s purpose is {@code
      * "index:<id>"}, but the versions are the tenant's, shared by every index over it. Each
-     * version appears once. Empty when the tenant holds none, and by default, for a store that
-     * keeps no index keys.
+     * version appears once. Empty when the tenant holds none; a store that keeps no index keys
+     * returns an empty list, and every blind index over it is then {@code KEY_UNAVAILABLE}.
      *
      * <p>As for {@link #keys}, an empty list is an answer: the envelope provider evicts every
      * cached index-key version for the tenant. A store that cannot reach its backend MUST throw.
+     *
+     * <p><b>Abstract on purpose.</b> Before #332 the provider asked {@link #keys} for an index
+     * purpose too, and served the first index key listed. A store written to that shape must not
+     * compile unchanged against this interface, as {@link KeyProvider#indexKey} must not: a
+     * default here would let it compile, list no index key, and fail every blind index at run
+     * time. <b>Migrating such a store:</b> version 1 is the index key it listed first for an
+     * index purpose, the one the provider served. If it ever listed different index keys first
+     * over time, the stored index values are already mixed and the column needs a reindex.
      */
-    default List<WrappedIndexKey> indexKeys(KeyRequest request) {
-        return List.of();
-    }
+    List<WrappedIndexKey> indexKeys(KeyRequest request);
 
     /**
      * One wrapped DEK version. A handle, like {@link KeyMaterial}: {@code equals} compares the

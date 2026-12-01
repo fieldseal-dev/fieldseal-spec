@@ -448,6 +448,49 @@ export interface EnvelopeKeyProviderOptions {
 }
 
 /** A cache slot: (scope, version, role). `version` is a DEK version for "dek" and an index-key version for "index". */
+/**
+ * What `warm` checks of any directory's key set before it unwraps anything
+ * (#347 review). `InMemoryKeyDirectory` refuses the same shapes when it is
+ * built; a custom `KeyDirectory` reaches the provider unchecked, so the
+ * provider checks again rather than serve from a malformed list.
+ *
+ * - A DEK version still carrying `wrappedIndexKey` is the pre-#332 shape.
+ *   Ignoring the member would leave the scope with no index key and every
+ *   lookup `KEY_UNAVAILABLE`, with nothing saying why. Migrating: version 1
+ *   is the index key the *active* DEK version carried (the one the provider
+ *   served); if the carried keys ever differed across promoted DEK versions,
+ *   the stored index values are already mixed and the column needs a reindex.
+ * - An index-key version listed twice would be served by whichever unwrap
+ *   ran last; it is refused, as the Java and Python cores refuse it.
+ */
+function checkWrappedKeySetShape(set: WrappedKeySet): void {
+  for (const v of set.versions) {
+    if ((v as { wrappedIndexKey?: unknown }).wrappedIndexKey !== undefined) {
+      throw new KeyUnavailableError(
+        null,
+        `the key directory's DEK version ${v.version} carries wrappedIndexKey, the shape before #332, which is no longer read; list the scope's index keys in the set's indexKeys as { version, wrapped }, version 1 being the key the active DEK version carried (spec §5.6, #332)`,
+      );
+    }
+  }
+  const indexKeys: unknown = set.indexKeys ?? [];
+  if (!Array.isArray(indexKeys)) {
+    throw new KeyUnavailableError(null, "the key directory's indexKeys is not a list of { version, wrapped } (spec §5.6)");
+  }
+  const seen = new Set<number>();
+  for (const ik of indexKeys as readonly (WrappedIndexKey | undefined)[]) {
+    if (!isIndexKeyVersion(ik?.version) || !(ik.wrapped instanceof Uint8Array)) {
+      throw new KeyUnavailableError(
+        null,
+        `the key directory returned a malformed wrapped index key: a version must be an integer in 1..${MAX_INDEX_KEY_VERSION}, with a wrapped key (spec §5.6)`,
+      );
+    }
+    if (seen.has(ik.version)) {
+      throw new KeyUnavailableError(null, `the key directory listed index-key version ${ik.version} twice for one scope (spec §5.6)`);
+    }
+    seen.add(ik.version);
+  }
+}
+
 function cacheKey(scope: Uint8Array, version: number, role: "dek" | "index"): string {
   return `${Buffer.from(scope).toString("hex")}/${version}/${role}`;
 }
@@ -570,6 +613,7 @@ export class EnvelopeKeyProvider implements KeyProvider {
     const p = (async () => {
       const set = this.#directory.byScope(scope);
       if (set === undefined) throw new KeyUnavailableError(null, "no key set is registered for this tenant scope");
+      checkWrappedKeySetShape(set);
       for (const v of set.versions) {
         const dek = await this.#wrapper.unwrap(v.wrappedDek, scope);
         this.cache.put(cacheKey(scope, v.version, "dek"), dek);
