@@ -4,8 +4,9 @@
 and a test for each one this frontend can build cites its id in its name
 (`test_bf01_...`). Not here, and why:
 
-- BF-11, BF-12, BF-13, BF-15k: **blocked** on the header accessor of
-  PROCEDURE §11's D-1 (#241), as in every frontend.
+- BF-11, BF-12, BF-13, BF-15k: the `rotate` job and the census by key
+  are not built. They were blocked on the header accessor of PROCEDURE
+  §11's D-1 (#241) until the Python core shipped `read_header` (2026-12-01).
 - BF-15: `verify` is not built yet.
 - BF-33 to BF-45, the `reindex` job and its sample check (#328), are in
   `test_backfill_reindex.py`, which shares these helpers.
