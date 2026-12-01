@@ -166,6 +166,23 @@ All of these are synchronous and never touch the network:
 `warm(contexts)` (async) and `warm_blocking(contexts)` load keys ahead of time;
 see *Keys* below.
 
+One function needs no client at all. `fieldseal.read_header(value)` reads the
+two header fields from stored bytes, for tooling such as a key-rotation sweep
+or a census of which key versions a column still uses:
+
+```python
+from fieldseal import read_header
+
+h = read_header(stored)  # HeaderFields(suite_id, key_id), or None
+```
+
+It returns `HeaderFields(suite_id: int, key_id: bytes)` when
+`is_ciphertext(value)` is true and `None` exactly when it is false. It never
+raises, never decrypts, needs no key, and ignores the read mode and the
+allow-list. The fields are **unauthenticated**: only a `decrypt` of the same
+bytes that succeeds verifies them, so use them to sort and count, never as
+evidence that a value is sound.
+
 Values are bytes. Encode text yourself, and encode other types the same way
 every time: the ORM adapters use the canonical forms in spec §3.6, so follow
 them if another implementation will read your data.

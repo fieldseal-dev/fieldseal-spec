@@ -15,6 +15,7 @@ to look at three bytes would have allocated already.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from .errors import UnknownFormatVersion
 from .registry import SUITES, Suite, is_byte_string
@@ -146,3 +147,47 @@ def is_ciphertext(blob: object) -> bool:
         return recognize(blob) is not None
     except UnknownFormatVersion:
         return False
+
+
+class HeaderFields(NamedTuple):
+    """The two header fields `read_header` reports (docs/09 §4, #241).
+
+    `suite_id` is the big-endian u16 at bytes 1-2 and `key_id` the 16 bytes at
+    3-18 (spec §3.1). Nothing else: no `fmt_ver` (always 0x01 when a value is
+    returned), no `msg_seed`, no nonce, no offsets. This is not
+    `EnvelopeHeader`, which is the decrypt pipeline's internal parse and is not
+    public surface (docs/09 §4).
+    """
+
+    suite_id: int
+    key_id: bytes
+
+
+def read_header(value: object) -> HeaderFields | None:
+    """docs/09 §4's header accessor (#241): stored bytes in, `suite_id` and
+    `key_id` out, without a client, a key or a provider.
+
+    Returns `HeaderFields` exactly when `is_ciphertext(value)` is True, and
+    None otherwise, for every operand. Total: it never raises, for any value
+    -- reserved-version input (`fmt_ver 0x02` at a plausible length), which
+    `recognize` raises on, is None here as it is False to `is_ciphertext`,
+    because a future format may move `suite_id` and there is then no
+    `suite_id` to return. Ignores read mode and the allow-list: recognition is
+    registry-only (spec §3.4).
+
+    **Unauthenticated.** `key_id` and `suite_id` are verified only by a
+    `decrypt` of the same bytes that succeeds (they enter the record-key salt,
+    the AAD and the canonical context). Use the result to classify and count
+    (`tools/backfill/PROCEDURE.md` §7.1, §8), never as evidence that a value
+    is sound.
+
+    `key_id` is a `bytes` copy taken by `recognize`, so it aliases neither the
+    operand nor anything the core keeps.
+    """
+    try:
+        header = recognize(value)
+    except UnknownFormatVersion:
+        return None
+    if header is None:
+        return None
+    return HeaderFields(suite_id=header.suite_id, key_id=header.key_id)
