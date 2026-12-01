@@ -70,6 +70,21 @@ reserves. The ones an operator will meet:
   `tests/run_vectors.py` runs the tests that prove it: if one is missing or
   red, the report claims no level and exits 1 (docs/14 §4; #225).
 
+- **The header accessor answers where `is_ciphertext` does (docs/09 §4; #241).**
+  `fieldseal.read_header(value)` returns `HeaderFields(suite_id, key_id)`
+  exactly when `is_ciphertext(value)` is true and `None` otherwise, for every
+  operand, and never raises. So `fmt_ver = 0x02` at a plausible length is
+  `None` here, where `decrypt` raises `UNKNOWN_FORMAT_VERSION` (D-03 above):
+  the accessor has no key and no authorization step to borrow that answer
+  from. It wraps the recognizer `decrypt` runs, so there is no second parser;
+  `key_id` is a `bytes` copy. The result is unauthenticated until a `decrypt`
+  of the same bytes succeeds. `HeaderFields` is a plain `NamedTuple` and
+  does not validate what it is given, so `HeaderFields(70000, b"x")`
+  constructs (the Java core's record refuses both values). That is harmless as
+  long as only `read_header` builds one, which reads a 16-bit `suite_id` and a
+  16-byte `key_id` from the envelope; a caller building its own gets no check.
+  The tests are `tests/test_read_header.py`, docs/10 §6 item 6's ten items.
+
 `fieldseal.testing.encrypt_with_materials` runs the same API boundary as
 `encrypt()` — mode, arming and length gates included — and replaces only the two
 entropy draws (docs/08 §6).

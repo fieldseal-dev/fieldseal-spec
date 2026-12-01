@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 import warnings
 from pathlib import Path
@@ -281,12 +282,13 @@ def test_never_raises_on_arbitrary_operands(value):
 def test_works_with_no_client_constructed(tmp_path):
     """Run in a fresh interpreter, so no client exists anywhere."""
     import subprocess
-    code = ("import fieldseal, sys\n"
+    code = ("import fieldseal\n"
             f"h = fieldseal.read_header(bytes.fromhex('{SMALLEST_FF01.hex()}'))\n"
             "assert h is not None and h.suite_id == 0xFF01, h\n")
-    env ={"PYTHONPATH": str(SRC)}
-    assert subprocess.run([sys.executable, "-c", code], env=env,
-                          cwd=tmp_path).returncode == 0
+    env = {**os.environ, "PYTHONPATH": str(SRC)}
+    run = subprocess.run([sys.executable, "-c", code], env=env, cwd=tmp_path,
+                         capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
 
 
 @pytest.mark.parametrize("mode", ["strict", "permissive", "readonly"])
