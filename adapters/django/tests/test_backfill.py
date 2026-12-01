@@ -56,6 +56,7 @@ from fieldseal_django.backfill.report import (
     PREEXISTING_BACKUPS,
 )
 from fieldseal_django.query import FieldsealManager
+from tests.conftest import set_on_connection
 from tests.models import (
     LegacyInPlace,
     LegacyTwoColumn,
@@ -1739,9 +1740,10 @@ def test_a_connection_without_autocommit_is_refused(monkeypatch):
     """With `AUTOCOMMIT = False`, `atomic()` is a savepoint in a transaction
     the connection opened itself and commits nothing, so the start's insert
     and comparison (#308) and each batch would not be transactions of their
-    own. Patched on the wrapper, as below, so the proxy is not touched."""
+    own. Patched on the wrapper, so the proxy is not touched."""
+    set_on_connection(monkeypatch, "get_autocommit", lambda: False,
+                      connection.alias)
     wrapper = connections[connection.alias]
-    monkeypatch.setattr(wrapper, "get_autocommit", lambda: False)
     with pytest.raises(BackfillError, match="autocommit"):
         encrypt.check_connection(wrapper)
 
@@ -2416,12 +2418,11 @@ def test_in_place_conversion_columns_name_every_in_place_target_on_postgres(
     assert real != "sqlite" or encrypt.in_place_conversion_columns(
         base64_plan) == []
 
-    monkeypatch.setattr(type(connections[binary.alias]), "vendor",
-                        "postgresql")
+    set_on_connection(monkeypatch, "vendor", "postgresql", binary.alias)
     assert encrypt.in_place_conversion_columns(binary) == ["secret"]
     assert encrypt.in_place_conversion_columns(base64_plan) == ["name"]
     assert encrypt.in_place_conversion_columns(two) == []
-    monkeypatch.setattr(type(connections[binary.alias]), "vendor", "sqlite")
+    set_on_connection(monkeypatch, "vendor", "sqlite", binary.alias)
     assert encrypt.in_place_conversion_columns(base64_plan) == []
 
 

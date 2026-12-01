@@ -4,9 +4,11 @@ Design: `docs/12-adapter-django.md`. Conformance target (spec §10.1):
 L0 ✅ · L1 ✅ · L2(a)+(b) ✅ · L3 via a documented contextvar side channel ⚠️ ·
 L3-row ❌ (v0) · L4 ❌.
 
-**AD-1 (spec §11.3): this package contains no cryptography.** It calls the
-core's five sync operations plus `warm`, and nothing else. If a change here
-would need a cipher, a KDF, or a random number, it belongs in the core.
+**AD-1 (spec §11.3): this package contains no cryptography.** It derives no
+key, encrypts and decrypts nothing, computes no index and parses no envelope:
+it calls the core for each, through the surfaces spec §11.3 permits, and
+`docs/12` names every call it makes. If a change here would need a cipher, a
+KDF, or a random number, it belongs in the core.
 
 **Import path.** The distribution is `fieldseal-django` and the import path
 is `fieldseal_django`. `docs/12` §1's example wrote `from fieldseal.django
