@@ -41,7 +41,7 @@ __all__ = [
     "Encrypted",
     "index_column",
 ]
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 def __getattr__(name: str) -> object:
     # `Encrypted` imports `django.db.models`, which requires settings to be

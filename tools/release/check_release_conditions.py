@@ -132,19 +132,24 @@ def wheel(path: Path) -> None:
         check_readme(pkg, meta.get_payload() or "")
         # The adapter and the core release together, and a 0.x minor may
         # break: the adapter takes the core of its own minor and no other.
-        minor = int(meta["Version"].split(".")[1])
+        # Within the minor the floor may rise to the adapter's own version,
+        # when the adapter needs something a later patch of the core added
+        # (0.2.1: `read_header`, which 0.2.0 does not export).
+        version = meta["Version"]
+        minor = int(version.split(".")[1])
         for dep in meta.get_all("Requires-Dist", []):
             req = Requirement(dep)
             if req.name != "fieldseal":
                 continue
             # Read as a version set, not as text: `<0.30` and a missing
-            # floor both contain the wanted bound as a substring. The whole
-            # minor has to be inside, first patch to a late one, so a range
-            # that shuts out later patches fails too; nothing on either side
-            # of it may be; and no bound may name a pre-release, which
-            # `contains` leaves out unless asked.
+            # floor both contain the wanted bound as a substring. The minor
+            # has to be inside from the core released alongside (the
+            # adapter's own version) to a late patch, so a range that shuts
+            # out that core or later patches fails too; nothing on either
+            # side of the minor may be; and no bound may name a pre-release,
+            # which `contains` leaves out unless asked.
             allowed = req.specifier
-            whole = (allowed.contains(f"0.{minor}.0")
+            whole = (allowed.contains(version)
                      and allowed.contains(f"0.{minor}.999"))
             outside = (
                 (minor and allowed.contains(f"0.{minor - 1}.999"))
@@ -155,7 +160,9 @@ def wheel(path: Path) -> None:
                 for s in allowed)
             if not whole or outside or pre:
                 fail(pkg, f"{dep!r} does not pin the core to the 0.{minor} "
-                          f"minor (>=0.{minor}.0,<0.{minor + 1})")
+                          f"minor, at {version} or later "
+                          f"(>=0.{minor}.0,<0.{minor + 1} or a floor up to "
+                          f">={version})")
         print(f"ok  {path.name}: {pkg} {meta['Version']}")
 
 
