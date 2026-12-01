@@ -485,6 +485,10 @@ The specification requires every implementation to state these.
 - **No backfill frontend.** A building index can be declared and is written
   on every write, but filling it for existing rows needs another frontend or
   other means (*Rebuilding an index*).
+- **Every index derives under index-key version 1.** The core lets an index
+  declaration name the version of the tenant index key it derives under
+  (spec §5.6). The schema annotation has no option for it yet, so the index
+  key cannot be rotated through this adapter.
 - **No row binding.** A value is bound to its table, column and tenant, but
   not to its row, so someone with database write access can swap encrypted
   values between rows of the same column.

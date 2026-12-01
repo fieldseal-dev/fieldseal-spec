@@ -39,6 +39,11 @@ import tarfile
 import zipfile
 from pathlib import Path
 
+# `build`, which the release jobs install to make the artifacts, depends on
+# `packaging`, so it is there wherever this script runs after a build.
+from packaging.requirements import Requirement
+from packaging.version import Version
+
 WARN = "EXPERIMENTAL, NOT INDEPENDENTLY REVIEWED, NOT FOR PRODUCTION DATA"
 README_WARN = "**Experimental release: not independently reviewed, not for production data.**"
 README_MUST = ("re-encrypted", "format may change", "arm")
@@ -125,9 +130,32 @@ def wheel(path: Path) -> None:
         if not any(n.endswith("licenses/LICENSE") for n in z.namelist()):
             fail(pkg, "wheel carries no LICENSE")
         check_readme(pkg, meta.get_payload() or "")
+        # The adapter and the core release together, and a 0.x minor may
+        # break: the adapter takes the core of its own minor and no other.
+        minor = int(meta["Version"].split(".")[1])
         for dep in meta.get_all("Requires-Dist", []):
-            if dep.startswith("fieldseal") and "<0.2" not in dep.replace(" ", ""):
-                fail(pkg, f"{dep!r} does not pin the core to the 0.1 minor")
+            req = Requirement(dep)
+            if req.name != "fieldseal":
+                continue
+            # Read as a version set, not as text: `<0.30` and a missing
+            # floor both contain the wanted bound as a substring. The whole
+            # minor has to be inside, first patch to a late one, so a range
+            # that shuts out later patches fails too; nothing on either side
+            # of it may be; and no bound may name a pre-release, which
+            # `contains` leaves out unless asked.
+            allowed = req.specifier
+            whole = (allowed.contains(f"0.{minor}.0")
+                     and allowed.contains(f"0.{minor}.999"))
+            outside = (
+                (minor and allowed.contains(f"0.{minor - 1}.999"))
+                or allowed.contains(f"0.{minor + 1}.0"))
+            pre = any(
+                s.operator != "===" and
+                Version(s.version.removesuffix(".*")).is_prerelease
+                for s in allowed)
+            if not whole or outside or pre:
+                fail(pkg, f"{dep!r} does not pin the core to the 0.{minor} "
+                          f"minor (>=0.{minor}.0,<0.{minor + 1})")
         print(f"ok  {path.name}: {pkg} {meta['Version']}")
 
 
