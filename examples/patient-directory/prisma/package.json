@@ -41,24 +41,37 @@
     "is untested. Drop it when prisma stops depending on mysql2 (8.x already",
     "has) or pins a mysql2 at or above 3.22.0. CI asserts the floor in both",
     "lockfiles (conformance.yml, prisma-adapter job).",
+    "prisma 7.10.1 pins mysql2 3.24.4 itself, which meets the second of those",
+    "conditions. Dropping the override, and its CI assertion with it, is left",
+    "to a change of its own.",
     "",
-    "`npm ls mysql2` here reports the adapter's linked copy as invalid: npm",
-    "checks it against prisma's exact pin without the adapter's own",
-    "override. That is noise, not a fault. Deleting either override to quiet",
-    "it reopens the alert."
+    "overrides.effect: @prisma/config (7.10.0, 7.10.1) pins effect 3.20.0",
+    "exactly, which has GHSA-7589-6fvf-x4pw (ReDoS in Schema.TemplateLiteral).",
+    "effect is devOptional here, for the same reason as mysql2. The floor",
+    "stays on effect 3.x and is the adapter's; see the `//` note in",
+    "adapters/prisma/package.json. Drop it when @prisma/config pins effect",
+    "3.22.1 or later. CI asserts the floor in both lockfiles.",
+    "",
+    "On prisma 7.10.0, `npm ls mysql2` here reported the adapter's linked",
+    "copy as invalid: npm checked it against prisma's exact pin without the",
+    "adapter's own override. On 7.10.1 neither `npm ls mysql2` nor",
+    "`npm ls effect` reports anything invalid (npm 11.19.1). If it comes",
+    "back, it is noise, not a fault: deleting either override to quiet it",
+    "reopens the alert."
   ],
   "dependencies": {
     "@fieldseal/core": "file:../../../core/typescript",
     "@fieldseal/prisma": "file:../../../adapters/prisma",
-    "@prisma/adapter-pg": "7.10.0",
-    "@prisma/client": "7.10.0"
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1"
   },
   "devDependencies": {
     "@types/node": "^24.3.0",
-    "prisma": "7.10.0",
+    "prisma": "7.10.1",
     "typescript": "~5.9.3"
   },
   "overrides": {
-    "mysql2": "^3.22.0"
+    "mysql2": "^3.22.0",
+    "effect": "^3.22.5"
   }
 }
