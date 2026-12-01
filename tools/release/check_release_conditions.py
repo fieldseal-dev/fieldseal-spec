@@ -42,6 +42,7 @@ from pathlib import Path
 # `build`, which the release jobs install to make the artifacts, depends on
 # `packaging`, so it is there wherever this script runs after a build.
 from packaging.requirements import Requirement
+from packaging.version import Version
 
 WARN = "EXPERIMENTAL, NOT INDEPENDENTLY REVIEWED, NOT FOR PRODUCTION DATA"
 README_WARN = "**Experimental release: not independently reviewed, not for production data.**"
@@ -137,13 +138,22 @@ def wheel(path: Path) -> None:
             if req.name != "fieldseal":
                 continue
             # Read as a version set, not as text: `<0.30` and a missing
-            # floor both contain the wanted bound as a substring.
+            # floor both contain the wanted bound as a substring. The whole
+            # minor has to be inside, first patch to a late one, so a range
+            # that shuts out later patches fails too; nothing on either side
+            # of it may be; and no bound may name a pre-release, which
+            # `contains` leaves out unless asked.
             allowed = req.specifier
-            below = (
-                allowed.contains(f"0.{minor}.0.dev0", prereleases=True)
-                or (minor and allowed.contains(f"0.{minor - 1}.999")))
-            if (not allowed.contains(f"0.{minor}.0") or below
-                    or allowed.contains(f"0.{minor + 1}.0")):
+            whole = (allowed.contains(f"0.{minor}.0")
+                     and allowed.contains(f"0.{minor}.999"))
+            outside = (
+                (minor and allowed.contains(f"0.{minor - 1}.999"))
+                or allowed.contains(f"0.{minor + 1}.0"))
+            pre = any(
+                s.operator != "===" and
+                Version(s.version.removesuffix(".*")).is_prerelease
+                for s in allowed)
+            if not whole or outside or pre:
                 fail(pkg, f"{dep!r} does not pin the core to the 0.{minor} "
                           f"minor (>=0.{minor}.0,<0.{minor + 1})")
         print(f"ok  {path.name}: {pkg} {meta['Version']}")
