@@ -2416,12 +2416,16 @@ def test_in_place_conversion_columns_name_every_in_place_target_on_postgres(
     assert real != "sqlite" or encrypt.in_place_conversion_columns(
         base64_plan) == []
 
-    monkeypatch.setattr(type(connections[binary.alias]), "vendor",
-                        "postgresql")
+    # The relabel goes into the wrapper's own `__dict__`, which wins over the
+    # class whatever an earlier test left there: patching the class instead
+    # read a stale `vendor` that another test's patch of the `connection`
+    # proxy left on the instance under pytest < 9.2 (pytest #10644).
+    wrapper = vars(connections[binary.alias])
+    monkeypatch.setitem(wrapper, "vendor", "postgresql")
     assert encrypt.in_place_conversion_columns(binary) == ["secret"]
     assert encrypt.in_place_conversion_columns(base64_plan) == ["name"]
     assert encrypt.in_place_conversion_columns(two) == []
-    monkeypatch.setattr(type(connections[binary.alias]), "vendor", "sqlite")
+    monkeypatch.setitem(wrapper, "vendor", "sqlite")
     assert encrypt.in_place_conversion_columns(base64_plan) == []
 
 
