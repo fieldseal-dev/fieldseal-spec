@@ -524,8 +524,17 @@ python manage.py fieldseal_backfill rotate patients.Patient --tenant tenant_id
 is resumable (`resume RUN_ID`), rate-limited, and changes no blind index. A
 value that is not an envelope is counted and left alone. The run is not
 proof that the old key is unused: an old key version may be destroyed only
-when a census shows no envelope under it, and that census (`verify`) is not
-built yet.
+when a census shows no envelope under it, in every table and column the key
+covers. `verify` gives that census, one table per run, as `current` values by
+`(suite_id, key_id)`:
+
+```sh
+python manage.py fieldseal_backfill verify patients.Patient --in-place email --tenant tenant_id
+```
+
+State each column's shape, `--in-place FIELD` or `--source FIELD=LEGACY_FIELD`:
+with neither, `verify --gate strict` reports the strict switch as not
+determinable for that column (`docs/12` §7).
 
 ## Querying encrypted columns
 
