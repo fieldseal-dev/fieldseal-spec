@@ -650,3 +650,34 @@ class ReindexRefuse(models.Model):
     name_next = Encrypted.index_column("name", index_id="exact2")
 
     fieldseal = FieldsealMeta(table_uuid=TABLE_REINDEX_REFUSE)
+
+
+TABLE_PACED_ARGON = "018f3c2e-0000-7000-8000-000000370001"
+COL_PACED_ARGON_EMAIL = "018f3c2e-0000-7000-8000-000000370002"
+
+
+class PacedArgon(models.Model):
+    """`bench/backfill-rate`'s `ArgonDoc`, for BF-58 (#370): the two-column
+    shape over an Argon2id-indexed column, so a batch's hold is set by the
+    derivations, and a plaintext `touched` column the probe writes, which
+    the run neither reads nor writes. The index declares no cost, so it runs
+    at the spec §7.3 minimum."""
+
+    email_legacy = models.CharField(max_length=200, null=True)
+    email = Encrypted(
+        models.EmailField(),
+        column_uuid=COL_PACED_ARGON_EMAIL,
+        null=True,
+        index=BlindIndex(
+            suite_id=0xFF01,
+            index_id="exact",
+            idf="argon2id",
+            normalize="nfc-casefold-v1",
+            truncate_bits=15,
+            projected_population=100_000,
+        ),
+    )
+    email_bidx = Encrypted.index_column("email")
+    touched = models.IntegerField(default=0)
+
+    fieldseal = FieldsealMeta(table_uuid=TABLE_PACED_ARGON)

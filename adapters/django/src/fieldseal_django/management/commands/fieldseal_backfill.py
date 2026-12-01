@@ -453,7 +453,8 @@ class Command(BaseCommand):  # type: ignore[misc]
         from ...backfill import report
 
         for line in report.start_lines(run, runner.resumed, limits,
-                                       runner.plan.prefilter_line):
+                                       runner.plan.prefilter_line,
+                                       sqlite=bool(runner.sqlite_yield)):
             self.stdout.write(line)
         outcome = runner.run()
         for line in report.final_lines(outcome):
@@ -518,13 +519,20 @@ def _add_limits(parser: Any, run: bool = True) -> None:
         "--max-failures", type=int, default=100,
         help="Stop, leaving the run running, once this process has recorded "
              "this many value failures.")
+    parser.add_argument(
+        "--sqlite-yield", type=float, default=0.25, metavar="SECONDS",
+        help="On SQLite, the pause between one batch's commit and the next "
+             "batch's begin, in which a waiting application write takes "
+             "the database lock. At least 0.1. Has no effect on other databases.")
 
 
 def _limits(options: dict[str, Any]) -> Any:
     from ...backfill.encrypt import Limits
 
-    # `verify` has no --max-failures: it records nothing and never stops
-    # on a value (PROCEDURE §8), so the default stands in, unused.
+    # `verify` has neither --max-failures nor --sqlite-yield: it records
+    # nothing, never stops on a value and holds no lock between its selects
+    # (PROCEDURE §8), so the defaults stand in, unused.
     return Limits(batch_size=options["batch_size"],
                   rows_per_second=options["rows_per_second"],
-                  max_failures=options.get("max_failures") or 100)
+                  max_failures=options.get("max_failures", 100),
+                  sqlite_yield=options.get("sqlite_yield", 0.25))

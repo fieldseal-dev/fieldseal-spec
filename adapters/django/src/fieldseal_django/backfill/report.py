@@ -104,16 +104,19 @@ NOT_CLEARED = ("The scope is NOT cleared: this run recorded failures, and a "
 
 
 def start_lines(run: state.Run, resumed: bool, limits: Limits,
-                prefilter: str | None = None) -> list[str]:
+                prefilter: str | None = None, *,
+                sqlite: bool = False) -> list[str]:
     """§9 item 3; for `clear`, also whether the select is prefiltered and
-    how (§14.2)."""
+    how (§14.2). `sqlite_yield` is named only on SQLite, the one database
+    that takes it (§5.2 step 9)."""
+    yielding = f" sqlite_yield={limits.sqlite_yield:g}" if sqlite else ""
     lines = [
         f"run {run.run_id}: job {run.job}, "
         f"{'resumed' if resumed else 'new'}, table {run.table_name}",
         f"config: {run.config}",
         f"limits: batch_size={limits.batch_size} "
         f"rows_per_second={limits.rows_per_second:g} "
-        f"max_failures={limits.max_failures}",
+        f"max_failures={limits.max_failures}{yielding}",
         "replication-lag throttling: not active (this frontend does not "
         "implement it; throttle with --rows-per-second)",
     ]
