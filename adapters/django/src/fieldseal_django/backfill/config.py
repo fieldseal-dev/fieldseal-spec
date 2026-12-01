@@ -100,6 +100,10 @@ def _index_entry(validated: Any) -> dict[str, Any]:
         # independent of `write_suite`, so it is recorded here rather than
         # covered by it.
         "suite_id": validated.suite_id,
+        # The tenant index key's version the index derives under (spec
+        # §5.6, §7.2; #332), since procedure version 5: it selects the key
+        # every index value is derived under, as `suite_id` does.
+        "index_key_version": validated.index_key_version,
     }
 
 

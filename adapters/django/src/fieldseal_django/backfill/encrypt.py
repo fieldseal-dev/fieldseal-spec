@@ -813,7 +813,8 @@ def check_earlier_runs(p: Plan) -> list[str]:
             columns = stored["columns"]
             covered = {c.get("column_uuid") for c in columns}
             recorded = {c.get("column_uuid"):
-                        {i["index_id"]: i for i in c.get("indexes", [])}
+                        {i["index_id"]: _as_version_5_index(run, i)
+                         for i in c.get("indexes", [])}
                         for c in columns}
         except (ValueError, TypeError, KeyError, AttributeError):
             raise BackfillError(
@@ -977,6 +978,18 @@ def check_clear_tenant(p: Plan) -> None:
                 "leave the tenant's own (PROCEDURE §14.6). Name the tenant "
                 f"column that run recorded. Differs: {', '.join(members)}. "
                 "Nothing was written.")
+
+
+def _as_version_5_index(run: state.Run, index: dict[str, Any]
+                        ) -> dict[str, Any]:
+    """An index element of an earlier run, as version 5 records it. Before
+    version 5 no run recorded `index_key_version`, and no declaration could
+    derive under any version but 1 (spec §5.6, #332), so it is read as 1
+    (PROCEDURE §4, §12). An element of a version-5 run is read as it is: one
+    without the member is a difference, as any unrecorded member is."""
+    if run.procedure_version < 5 and "index_key_version" not in index:
+        return {**index, "index_key_version": 1}
+    return index
 
 
 def _route(members: list[str]) -> str:

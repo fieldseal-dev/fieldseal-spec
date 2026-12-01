@@ -662,15 +662,9 @@ def test_bf21_the_suite_is_read_from_the_validated_registry(shape):
 #: carry; the population and the override flag decide whether a declaration
 #: is accepted, not what is stored (PROCEDURE §4).
 #:
-#: `index_key_version` (spec §5.6, #332) DOES decide what is stored, and is
-#: left out only because recording it changes how `config` is built, which is
-#: a new `procedure_version` (PROCEDURE §12) -- the gap PROCEDURE's "Not in
-#: this version" flags. It cannot differ from 1 here today: `BlindIndex` names
-#: no version, so every model declaration derives under 1, and E006 refuses a
-#: hand-supplied client whose registry names another
-#: (`test_checks.py::test_client_naming_another_index_key_version_is_E006`).
-NOT_IN_CONFIG = {"key", "projected_population", "overridden",
-                 "index_key_version"}
+#: `index_key_version` (spec §5.6, #332) is recorded since procedure
+#: version 5: it selects the key every index value is derived under.
+NOT_IN_CONFIG = {"key", "projected_population", "overridden"}
 
 
 def test_every_validated_index_member_is_recorded_or_excluded(shape):
@@ -1409,8 +1403,11 @@ def _procedure_worked_examples():
 
 
 def _as_version_4(document: str) -> str:
-    """A version-5 example as version 4 wrote it: no `scope` member."""
+    """A version-5 example as version 4 wrote it: no `scope` member, and no
+    `index_key_version` in its index elements (§4, §12)."""
     assert '"procedure_version":5,"scope":null,' in document
+    assert '"index_key_version":' in document
+    document = re.sub(r'"index_key_version":\d+,', "", document)
     return document.replace('"procedure_version":5,"scope":null,',
                             '"procedure_version":4,')
 
@@ -1430,7 +1427,7 @@ def test_bf17_the_worked_example():
     # The pins are literal as well, so that a change to the document that
     # moves an example and its hash together cannot pass unseen.
     assert WORKED_HASH == (
-        "57ad6bdac313084bb1df053278bafea54ae5a93d4d4312c56fa888a7fc0bd7f4")
+        "8c4b8b1de44c78f683b4dde0889c7527d5e44ed9b4e6196c061348f097e72ae1")
     assert '"procedure_version":5' in WORKED_EXAMPLE
     assert hashlib.sha256(WORKED_EXAMPLE.encode("ascii")).hexdigest() \
         == WORKED_HASH
@@ -1474,6 +1471,7 @@ def test_bf17_the_worked_example():
         truncate_bits = 24
         on_unindexable = "refuse"
         suite_id = 0xFF02
+        index_key_version = 1
 
     table = bytes.fromhex("018f3c2e7a1b7c3d8e4f5a6b7c8d9e00")
     registry = {f"{table.hex()}/{Field.column_uuid.hex()}/exact": Validated}
@@ -1497,7 +1495,7 @@ def test_bf17_the_reindex_worked_example():
     """BF-17's second half, for a frontend that implements `reindex`: the
     target alone is recorded, and `write_suite` and `argon2` are null."""
     assert REINDEX_HASH == (
-        "914d7103ac9653655d1c7939a3dff18966135b26d7b096e8f5eb19ee0e0ac2a9")
+        "0280141f8d4aebdd05af7a4376da081d6c47b51a504b900a6a999bc05f1c90ec")
     assert hashlib.sha256(REINDEX_EXAMPLE.encode("ascii")).hexdigest() \
         == REINDEX_HASH
     # Version 4's, by its published hash (§4).
@@ -1522,6 +1520,8 @@ def test_bf17_the_reindex_worked_example():
         truncate_bits = 16
         on_unindexable = "bucket"
         suite_id = 0xFF02
+        # A reindex that rotates the tenant index key: version 2 (§4).
+        index_key_version = 2
 
     table = bytes.fromhex("018f3c2e7a1b7c3d8e4f5a6b7c8d9e00")
     registry = {f"{table.hex()}/{Field.column_uuid.hex()}/exact2": Validated}
@@ -1552,7 +1552,8 @@ def test_the_run_row_stores_the_document_its_hash_is_of(shape):
     assert column["indexes"] == [{
         "argon2": None, "idf": "hmac-sha512", "index_id": "exact",
         "normalize": "nfc-casefold-v1", "on_unindexable": "refuse",
-        "storage": "binary", "suite_id": 0xFF01, "truncate_bits": 15}]
+        "storage": "binary", "suite_id": 0xFF01, "truncate_bits": 15,
+        "index_key_version": 1}]
     assert stored.frontend.startswith("django/")
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", stored.started_at)
 

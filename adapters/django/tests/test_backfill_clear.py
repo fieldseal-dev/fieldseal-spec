@@ -837,7 +837,7 @@ def test_bf17_the_clear_worked_example():
     declared index is recorded, `write_suite` is null, and `scope` is the
     digest of the tenant's `tenant_id`."""
     assert CLEAR_HASH == (
-        "3e63c94e1eef95c8ce3aeea3b67245a6980d9902a830874e1db143b06a3b0a81")
+        "e1db657cc66b6f8547dea57c808e66c1bf6323a4eb918c28bf2d015d2be317ad")
     assert hashlib.sha256(CLEAR_EXAMPLE.encode("ascii")).hexdigest() \
         == CLEAR_HASH
 
@@ -856,6 +856,7 @@ def test_bf17_the_clear_worked_example():
         truncate_bits = 24
         on_unindexable = "refuse"
         suite_id = 0xFF02
+        index_key_version = 1
 
     class Exact2:
         index_id = "exact2"
@@ -865,6 +866,7 @@ def test_bf17_the_clear_worked_example():
         truncate_bits = 16
         on_unindexable = "bucket"
         suite_id = 0xFF02
+        index_key_version = 1
 
     table_uuid = bytes.fromhex("018f3c2e7a1b7c3d8e4f5a6b7c8d9e00")
     prefix = f"{table_uuid.hex()}/{Field.column_uuid.hex()}"
