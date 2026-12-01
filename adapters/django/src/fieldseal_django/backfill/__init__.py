@@ -10,9 +10,11 @@ every `rotate` write an `UPDATE` of the envelope column alone with the
 core's `rotate` output (PROCEDURE §7.3, D-2), and every `clear` write an
 `UPDATE` that sets a scope's index columns to NULL (PROCEDURE §14).
 
-Built so far: the `encrypt` job, the `rotate` job (§7), the `reindex` job
-(§13) and its sample check (§13.5), and the `clear` job and its check
-(§14). `verify`, with its census by key (§8), is not built.
+Built: the `encrypt` job, the `rotate` job (§7), the `reindex` job (§13)
+and its sample check (§13.5), the `clear` job and its check (§14), and
+`verify` (§8), which reads only: its census classifies by §6.2's table
+through `encrypt.classify`, the function a run's batch calls, and counts
+each `current` value by key.
 """
 
 from __future__ import annotations

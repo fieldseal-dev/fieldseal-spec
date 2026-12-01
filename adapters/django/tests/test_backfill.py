@@ -6,7 +6,8 @@ and a test for each one this frontend can build cites its id in its name
 
 - BF-11, BF-12, BF-13, the `rotate` job, are in `test_backfill_rotate.py`,
   which shares these helpers.
-- BF-15 and BF-15k: `verify` and its census by key are not built yet.
+- BF-15, BF-15k and BF-59 to BF-63, `verify`, are in
+  `test_backfill_verify.py`, which shares these helpers.
 - BF-33 to BF-45, the `reindex` job and its sample check (#328), are in
   `test_backfill_reindex.py`, which shares these helpers.
 
