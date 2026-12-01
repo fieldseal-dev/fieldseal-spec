@@ -48,7 +48,7 @@
 | Index-key versions, named by the index declaration (spec §5.6, #332) | In the three cores' providers and declarations; no adapter lets a declaration name a version other than 1 yet |
 | `warm()` and the §5.5 cache | In both cores |
 | `rotate()` — one envelope to the active version | In both cores |
-| The re-encryption sweep | Not built. [`docs/15-tooling.md`](15-tooling.md) §1 is its design and `tools/backfill/PROCEDURE.md` its procedure (2026-09-30); no frontend implements it yet |
+| The re-encryption sweep | Not built. [`docs/15-tooling.md`](15-tooling.md) §1 is its design and `tools/backfill/PROCEDURE.md` §7 its procedure, the `rotate` job (since 2026-09-30); no frontend implements `rotate` yet, and the Django frontend's `rotate` is blocked on the header accessor ([#241](https://github.com/fieldseal-dev/fieldseal-spec/issues/241)) |
 | Proving a version unreferenced | Not built: would be part of the sweep |
 | Key destruction | Not offered by either core; §8.2 constrains any that is added |
 
