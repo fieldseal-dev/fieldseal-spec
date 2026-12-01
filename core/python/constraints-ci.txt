@@ -2,13 +2,14 @@
 # a primitive changing underneath the vectors is exactly what the
 # reproducibility job exists to catch, and it should fail on a chosen bump,
 # not on a background drift. Matched to the versions the suite was built
-# with on 2026-08-23.
+# with on 2026-08-23; pytest, mypy and ruff moved on 2026-12-01 to the
+# versions CI had been resolving before #372 put every install under -c (#369).
 cryptography==50.0.0
 argon2-cffi==25.1.0
 argon2-cffi-bindings==26.1.0
 cffi==2.1.1
-pytest==9.1.1
+pytest==9.2.0
 hypothesis==6.165.10
 jsonschema==4.26.0
-mypy==2.3.1
-ruff==0.16.4
+mypy==2.4.1
+ruff==0.17.6
