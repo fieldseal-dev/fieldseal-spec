@@ -142,6 +142,14 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      # The mutation checks themselves are not run in CI: they take a Gradle
+      # run per entry. This only counts. Each entry names text in the source
+      # that must occur exactly once, and an entry whose text moved is skipped
+      # by the full script. Seven had gone stale that way, unreported, before
+      # #360. It needs no JDK, so it runs first.
+      - name: Every bite-check entry still finds its source
+        run: python3 scripts/bite_checks.py --anchors
+
       - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
         with:
           distribution: temurin
