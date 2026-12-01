@@ -782,6 +782,43 @@ def test_bf55_a_column_an_earlier_run_never_wrote_binds_nothing():
     assert check(tenant="region", scope="7").rows_in_scope == 19
 
 
+def _drop_state_tables(*names):
+    with connection.cursor() as cur:
+        for name in names or (state.RUNS, state.FAILURES, state.COLUMNS):
+            cur.execute(f"DROP TABLE {name}")
+
+
+def test_bf55_the_check_on_a_database_that_never_ran_a_backfill():
+    """No state table: no run was recorded, so there is no tenant column to
+    compare, and the check counts the scope rather than raising a database
+    error. It creates no table."""
+    two_tenants()
+    _drop_state_tables()
+    before = table(ReindexTenant)
+
+    result = check(tenant="tenant", scope="2")
+    out, _, error = clear_command("--tenant", "tenant", "--scope", "2",
+                                  "--check")
+
+    assert result.rows_in_scope == 5 and not result.at_gate
+    assert report_of(out)["rows_in_scope"] == 5
+    # The gate does not hold: the command's refusal, not a database error.
+    assert error is not None and "not at the gate" in str(error)
+    assert table(ReindexTenant) == before
+    assert state.has_no_tables(connection)
+
+
+def test_bf55_the_check_with_some_state_tables_missing_names_init():
+    two_tenants()
+    _drop_state_tables(state.COLUMNS)
+
+    with pytest.raises(BackfillError, match="fieldseal_backfill init"):
+        check(tenant="tenant", scope="2")
+    _, _, error = clear_command("--tenant", "tenant", "--scope", "2",
+                                "--check")
+    assert error is not None and "fieldseal_backfill init" in str(error)
+
+
 # -- BF-56: a scope no row is in --
 
 def test_bf56_a_mistyped_scope_is_named_and_said_apart():

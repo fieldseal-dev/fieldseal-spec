@@ -155,6 +155,14 @@ def init(connection: Any) -> list[str]:
     return created
 
 
+def has_no_tables(connection: Any) -> bool:
+    """True when none of the three state tables exists: no run was ever
+    recorded in this database. A database with some of them is not this
+    case; `require_tables` names what is missing there (§3)."""
+    existing = set(connection.introspection.table_names())
+    return not existing & {RUNS, FAILURES, COLUMNS}
+
+
 def require_tables(connection: Any) -> None:
     """Refuse to run when a table is missing or lacks a column (§3)."""
     existing = set(connection.introspection.table_names())

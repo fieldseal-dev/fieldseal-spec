@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from django.db import connections
 
 from ..apps import get_client
-from . import BackfillError, cursor
+from . import BackfillError, cursor, state
 from .encrypt import Limits, Plan, check_clear_tenant
 from .ratelimit import TokenBucket
 
@@ -70,11 +70,16 @@ def check(p: Plan, limits: Limits | None = None, *,
     """§14.5 over `p`, a `clear` plan built with `check=True`."""
     if p.job != "clear":
         raise BackfillError("the clear check is a check of a clear scope.")
-    # The scope is read through the tenant column: one that differs from
-    # the earlier runs' names other rows (§14.6).
-    check_clear_tenant(p)
-    limits = limits or Limits()
     connection = connections[p.alias]
+    # The scope is read through the tenant column: one that differs from
+    # the earlier runs' names other rows (§14.6). A database with no state
+    # table recorded no run, so there is nothing to compare, and the check
+    # stays usable where no backfill ever ran. One with some of the tables
+    # gets `init`'s message rather than a database error.
+    if not state.has_no_tables(connection):
+        state.require_tables(connection)
+        check_clear_tenant(p)
+    limits = limits or Limits()
     client = get_client()
     bucket = TokenBucket(limits.rows_per_second, limits.batch_size,
                          clock, sleep)
