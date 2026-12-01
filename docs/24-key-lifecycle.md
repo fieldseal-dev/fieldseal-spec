@@ -4,7 +4,7 @@
 
 **This document is informative.** Every statement below cites the section of [`docs/02-spec-v0.1.md`](02-spec-v0.1.md) that requires it. **Where this document and the specification disagree, the specification is right and this one is wrong.** The specification has not been independently reviewed, every registered suite is provisional (§4.8), and nothing here is an invitation to adopt it.
 
-**Much of the lifecycle is not built yet, and this page says which part.** The three cores implement key versions, the active version, the cache and `rotate()`. The re-encryption sweep that moves data off an old version (`tools/backfill`, designed in [`docs/15-tooling.md`](15-tooling.md) §1) is not implemented, and no core offers a key-destruction API. The lifecycle below is what the specification requires of them when they exist; §3 lists what exists today.
+**Much of the lifecycle is not built yet, and this page says which part.** The three cores implement key versions, the active version, the cache and `rotate()`. The re-encryption sweep that moves data off an old version (`tools/backfill`, designed in [`docs/15-tooling.md`](15-tooling.md) §1) has one frontend, the Django adapter's `rotate` job, and the census that would show an old version unused (`verify`) is not built in any; no core offers a key-destruction API. The lifecycle below is what the specification requires of them when they exist; §3 lists what exists today.
 
 ---
 
@@ -48,7 +48,7 @@
 | Index-key versions, named by the index declaration (spec §5.6, #332) | In the three cores' providers and declarations; no adapter lets a declaration name a version other than 1 yet |
 | `warm()` and the §5.5 cache | In the three cores |
 | `rotate()` — one envelope to the active version | In the three cores |
-| The re-encryption sweep | Not built. [`docs/15-tooling.md`](15-tooling.md) §1 is its design and `tools/backfill/PROCEDURE.md` §7 its procedure, the `rotate` job (since 2026-09-30); no frontend implements `rotate` yet; the header accessor it needs ([#241](https://github.com/fieldseal-dev/fieldseal-spec/issues/241)) has shipped in every core since 2026-12-01 |
+| The re-encryption sweep | In the Django adapter only: `manage.py fieldseal_backfill rotate` (2026-12-01; `docs/12` §7). [`docs/15-tooling.md`](15-tooling.md) §1 is its design and `tools/backfill/PROCEDURE.md` §7 its procedure, the `rotate` job (since 2026-09-30). No Prisma or Hibernate frontend. The census by key that would show an old version unused (`verify`, PROCEDURE §8) is not built |
 | Proving a version unreferenced | Not built: would be part of the sweep |
 | Key destruction | Not offered by any core; §8.2 constrains any that is added |
 

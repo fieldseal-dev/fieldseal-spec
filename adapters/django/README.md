@@ -501,6 +501,24 @@ model the tenant has rows in
 §14). The job clears the index columns this adapter declares and nothing else:
 backups, snapshots, replicas and exports keep the values they hold.
 
+### Rotating to a new key
+
+Once the key provider serves a new key version, values written before it stay
+under the old one until something writes them again. `manage.py
+fieldseal_backfill rotate` re-encrypts each one that is not under the
+client's write suite and current key, and leaves the rest as they are:
+
+```sh
+python manage.py fieldseal_backfill rotate patients.Patient --tenant tenant_id
+```
+
+`--tenant` is needed when a column is tenant-bound, as for `clear`. The run
+is resumable (`resume RUN_ID`), rate-limited, and changes no blind index. A
+value that is not an envelope is counted and left alone. The run is not
+proof that the old key is unused: an old key version may be destroyed only
+when a census shows no envelope under it, and that census (`verify`) is not
+built yet.
+
 ## Querying encrypted columns
 
 | Works | Refused |

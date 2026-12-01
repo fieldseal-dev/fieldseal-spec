@@ -16,17 +16,20 @@ elsewhere is a guess (§6.3). Replication-lag throttling is not implemented.
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
 from django.core.exceptions import ValidationError
 from django.db import Error as DatabaseError
 from django.db import connections, router, transaction
+from fieldseal import read_header
 from fieldseal.errors import FieldsealError, InvalidArgument
 
 from .. import __version__
@@ -99,7 +102,7 @@ class Plan:
     #: when no target is tenant-bound.
     tenant: Any = None
     tenant_kind: str | None = None
-    #: `encrypt`, `reindex` or `clear`.
+    #: `encrypt`, `rotate`, `reindex` or `clear`.
     job: str = "encrypt"
     #: For `reindex`, one `(index column, index_id)` per target, in the
     #: order of `targets` (PROCEDURE §13.1). Empty for `encrypt`.
@@ -225,9 +228,10 @@ def _plan(model: Any, columns: list[str] | None, sources: dict[str, str],
 
     # A building index counts (#327): the job's `bulk_update` derives it
     # like the serving one, and only the manager does. `clear` writes NULL
-    # and derives nothing, so the manager is not its concern.
+    # and derives nothing, and `rotate` writes the envelope column alone and
+    # never an index (§7.3, spec §5.8), so the manager is neither's concern.
     indexed = sorted(c for c in names if encrypted[c].indexes)
-    if (indexed and job != "clear"
+    if (indexed and job not in ("clear", "rotate")
             and not isinstance(model._default_manager, FieldsealManager)):
         raise BackfillError(
             f"{name}'s default manager is a "
@@ -311,7 +315,8 @@ def _plan(model: Any, columns: list[str] | None, sources: dict[str, str],
         job=job,
         table_uuid=meta.table_uuid_bytes,
         # `reindex` and `clear` write no envelope (PROCEDURE §4).
-        write_suite=client.write_suite if job == "encrypt" else None,
+        write_suite=(client.write_suite if job in ("encrypt", "rotate")
+                     else None),
         cursor=[(pk.column, key_type)],
         targets=[(f, None if s is None else s.column,
                   members[f.column_uuid.hex()])
@@ -426,6 +431,17 @@ def reindex_plan(model: Any, targets: list[tuple[str, str]],
             "(PROCEDURE §13.1).")
     return _plan(model, list(seen), {}, tenant, job="reindex",
                  reindex=seen, check=check)
+
+
+def rotate_plan(model: Any, columns: list[str] | None,
+                tenant: str | None = None) -> Plan:
+    """Resolve and check a `rotate` run over `model` (PROCEDURE §7).
+    Writes nothing.
+
+    `rotate` reads no legacy column and writes no index, so its `config`
+    records the client's write suite, no `source` and no index (§4).
+    """
+    return _plan(model, columns, {}, tenant, job="rotate")
 
 
 def clear_plan(model: Any, columns: list[str] | None, tenant: str | None,
@@ -588,7 +604,7 @@ def plan_for(run: state.Run, models: list[Any], *,
             f"run {run.run_id} was written under procedure version "
             f"{run.procedure_version}. This frontend implements version "
             f"{PROCEDURE_VERSION} and will not resume it.")
-    if run.job not in ("encrypt", "reindex", "clear"):
+    if run.job not in ("encrypt", "rotate", "reindex", "clear"):
         raise BackfillError(
             f"run {run.run_id} is a `{run.job}` job, which this frontend "
             "does not implement.")
@@ -1132,10 +1148,14 @@ def new_run(p: Plan, warn: Callable[[str], None] | None = None) -> state.Run:
                          [c["column_uuid"] for c in p.config["columns"]])
         # A `clear` run writes no value an earlier run's index declarations
         # bear on, so only its tenant column is compared (PROCEDURE §14.6).
+        # A new `rotate` run is compared with none (§4: the comparison is
+        # for a new `encrypt` or `reindex` run). It writes no index, and a
+        # value it rotates under a tenant other than the one that wrote it
+        # fails to decrypt and is recorded, never rewritten (§7.3).
+        lines: list[str] = []
         if p.job == "clear":
             check_clear_tenant(p)
-            lines = []
-        else:
+        elif p.job != "rotate":
             lines = check_earlier_runs(p)
     if warn is not None:
         for line in lines:
@@ -1319,6 +1339,9 @@ class Runner:
             return counts, by_column, failures
         if p.job == "clear":
             self._clear(rows, counts, by_column, failures)
+            return counts, by_column, failures
+        if p.job == "rotate":
+            self._rotate(rows, counts, by_column, failures)
             return counts, by_column, failures
 
         # §6.2, from the stored bytes alone: no decrypt and no key.
@@ -1551,6 +1574,150 @@ class Runner:
             updated = self._queryset.filter(pk=row.key).update(
                 **{sibling.name: None for sibling in siblings})
         return None if updated == 1 else "INTERNAL"
+
+
+    # -- the `rotate` job (PROCEDURE §7) ------------------------------------
+
+    def _rotate(self, rows: list[cursor.Row], counts: dict[str, int],
+                by_column: dict[str, dict[str, int]],
+                failures: list[tuple[str, str, str]]) -> None:
+        p = self.plan
+        # §7.2: the write key id, at most once per batch for each distinct
+        # context. Django's context has no `row_id`, so a context is the
+        # column and the row's tenant. A new dict per batch, so a key
+        # version activated during the run is picked up at the next batch.
+        probes: dict[tuple[str, bytes | None], bytes | str] = {}
+        for row in rows:
+            for i, (target, _) in enumerate(p.targets):
+                code = None
+                kind = self._rotate_class(row, i, target)
+                if kind == "pending":
+                    result = self._rotate_value(row, i, target, probes)
+                    if result in ("current", "written"):
+                        kind = result
+                    else:
+                        code = result
+                column = by_column[target.column_uuid.hex()]
+                if code is not None:
+                    counts["values_failed"] += 1
+                    column["values_failed"] += 1
+                    failures.append((cursor.encode_key(p.key_type, row.key),
+                                     target.column_uuid.hex(), code))
+                else:
+                    counts[f"values_{kind}"] += 1
+                    column[f"values_{kind}"] += 1
+
+    def _rotate_class(self, row: cursor.Row, i: int, target: Any) -> str:
+        """§7.1's first two rows, from the stored bytes alone: `null`,
+        `anomalous`, or an envelope, which `_rotate_value` classifies
+        `current` or rotates once it has the write key id."""
+        stored = row.stored[i]
+        if stored is None:
+            return "null"
+        blob = cursor.stored_bytes(stored, target.storage)
+        if blob is None or not self._client.is_ciphertext(blob):
+            # Reserved-version input included (spec §3.4): not an envelope
+            # to `is_ciphertext`, so left as it is.
+            return "anomalous"
+        return "pending"
+
+    def _rotate_value(
+        self, row: cursor.Row, i: int, target: Any,
+        probes: dict[tuple[str, bytes | None], bytes | str],
+    ) -> str:
+        """§7.1's last two rows and §7.3 for one envelope. Returns
+        `current`, `written`, or the failure's error code.
+
+        A database error is not caught: it aborts the batch (§5.2 step 6).
+        Nor is §7.3 step 2's key-id mismatch, which stops the process with
+        the batch rolled back and nothing recorded (§7.4).
+        """
+        p = self.plan
+        blob = cursor.stored_bytes(row.stored[i], target.storage)
+        header = None if blob is None else read_header(blob)
+        if blob is None or header is None:
+            return "INTERNAL"
+        tenant = None
+        if target._is_tenant_bound():
+            # The row's own tenant, from the row's own column (§5.5). A
+            # tenant the process already had bound is never used (§6.3).
+            tenant = cursor.tenant_bytes(p.tenant_kind or "", row.tenant)
+            if tenant is None:
+                return "CONTEXT_UNAVAILABLE"
+        try:
+            with (nullcontext() if tenant is None
+                  else tenant_scope(tenant)):
+                ctx = target.fieldseal_context()
+                key = (target.column_uuid.hex(), tenant)
+                if key not in probes:
+                    probes[key] = self._probe(ctx)
+                probe = probes[key]
+                if isinstance(probe, str):
+                    return probe
+                if (header.suite_id == self._client.write_suite
+                        and header.key_id == probe):
+                    return "current"
+                # Step 1: the core's own rotate, under the row's context.
+                out = self._client.rotate(blob, ctx)
+        except DatabaseError:
+            raise
+        except Exception as e:  # noqa: BLE001 - a value failure, by its code
+            return _error_code(e)
+        # Step 2, through the core's header accessor (`is_ciphertext` is
+        # true exactly when it returns a header).
+        written = read_header(out)
+        if written is None:
+            return "INTERNAL"
+        if written.key_id != probe:
+            raise KeyIdMismatch(self._run_id)
+        # Step 3: that row and column alone, in the column's storage form,
+        # as a bound parameter, in the batch's transaction; never the
+        # column's write path, which would encrypt the envelope again and
+        # derive its indexes (§7.3, spec §5.8).
+        value: Any = (base64.b64encode(out).decode("ascii")
+                      if target.storage == "base64" else out)
+        connection = self._connection
+        q = connection.ops.quote_name
+        with connection.cursor() as cur:
+            cur.execute(
+                f"UPDATE {q(p.model._meta.db_table)} SET {q(target.column)} "
+                f"= %s WHERE {q(p.pk.column)} = %s",
+                [value, p.pk.get_db_prep_value(row.key, connection)])
+            updated = cur.rowcount
+        return "written" if updated == 1 else "INTERNAL"
+
+    def _probe(self, ctx: Any) -> bytes | str:
+        """§7.2: the `key_id` a write under `ctx` carries, from an
+        encryption of the empty plaintext, whose output is discarded. A
+        failure is the error code of every envelope under this context in
+        this batch."""
+        try:
+            header = read_header(self._client.encrypt(b"", ctx))
+        except DatabaseError:
+            raise
+        except Exception as e:  # noqa: BLE001 - a value failure, by its code
+            return _error_code(e)
+        return "INTERNAL" if header is None else header.key_id
+
+
+class KeyIdMismatch(BackfillError):
+    """PROCEDURE §7.3 step 2: a rotated envelope's key id is not the write
+    key id the probe found for its context."""
+
+    def __init__(self, run_id: str) -> None:
+        super().__init__(
+            f"run {run_id} stopped: an envelope this run rotated carries a "
+            "key id other than the one this batch's encryption under the "
+            "same context carried (PROCEDURE §7.2, §7.3 step 2). The batch "
+            "was rolled back and nothing was recorded for it; the run is "
+            "still `running`. There are two causes. If a key version was "
+            "activated while this batch ran, nothing is wrong: `resume` "
+            "reads the write key id again and carries on. If the stop comes "
+            "back on `resume` with no new version activated, the key "
+            "provider's key id depends on something the context does not "
+            "carry, and no run could ever find a value current: abandon the "
+            "run, or resume it once the provider's key id depends on the "
+            "context alone.")
 
 
 def _error_code(e: Exception) -> str:
