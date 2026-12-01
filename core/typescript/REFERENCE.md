@@ -29,6 +29,27 @@ and its encoding, because `TextEncoder` silently substitutes U+FFFD for an
 unpaired surrogate — so a caller who encodes first has already collapsed two
 distinct values into one index before this core is entered.
 
+**What counts as bytes** is one function, `isBytes` (`src/envelope.ts`), shared
+by every operation and by `isCiphertext` and `readHeader`: a value for which
+`ArrayBuffer.isView(v) && v instanceof Uint8Array` holds, whose `length` is
+the typed array's own element count. `Buffer` is bytes, as is any subclass that
+leaves `length` alone. Not bytes: a string (except as `blindIndex`'s text), an
+array or array-like, an `ArrayBuffer`, a `DataView`, any other typed array
+(`Int8Array`, `Uint8ClampedArray`, `Uint16Array`), an object with `valueOf`, a
+`Proxy` around a real `Uint8Array` (it lacks the internal slot that
+`ArrayBuffer.isView` reads, and passes only `instanceof`), and a `Uint8Array`
+subclass whose `length` throws or misreports. `encrypt`, `decrypt`, `rotate`,
+`blindIndex` and `blindIndexAsync` refuse what is not bytes with
+`INVALID_ARGUMENT` in every read mode, without coercing it and before any key is
+acquired; `isCiphertext` answers `false` and `readHeader` answers `null`, and
+neither ever throws. The report states this rule as
+`pinned_decisions.wrong-typed-operand` ([#254](https://github.com/fieldseal-dev/fieldseal-spec/issues/254)).
+
+`readHeader(value)` (docs/09 §4) is a package export, not a client method. It
+returns a frozen `{ suiteId, keyId }`, with `keyId` a fresh copy, exactly when
+`isCiphertext(value)` is true, and needs no client, no key and no read mode.
+What it returns is unauthenticated until a `decrypt` of the same bytes succeeds.
+
 `blindIndexAsync` and `unindexableMarkerAsync` are the spec §11.1 companions to
 the two Argon2id derivations: byte-identical output, the same §9 error for the
 same condition (as a rejection), and the synchronous forms are **not**

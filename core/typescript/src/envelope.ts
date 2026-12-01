@@ -73,10 +73,28 @@ export const RESERVED_FUTURE_FMT_VERS: ReadonlySet<number> = new Set([0x02]);
  * `Uint8Array` -- which passes `instanceof` and then fails every typed-array
  * method with a `TypeError` -- is not bytes, and a `Proxy` whose
  * `getPrototypeOf` trap throws never reaches `instanceof` at all.
+ *
+ * The last test is the length. Every operation reads `value.length`, which a
+ * genuine `Uint8Array` subclass may override; one whose `length` throws, or
+ * answers anything but the typed array's own element count, is refused as
+ * not bytes rather than read, so no operation lets a raw `Error` escape from
+ * that accessor or slices by a length the array does not have. The count is
+ * read through the intrinsic `%TypedArray%.prototype.length` getter, which
+ * reads the internal slot and no override.
  */
 export function isBytes(value: unknown): value is Uint8Array {
-  return ArrayBuffer.isView(value) && value instanceof Uint8Array;
+  if (!(ArrayBuffer.isView(value) && value instanceof Uint8Array)) return false;
+  try {
+    return value.length === intrinsicLength.call(value);
+  } catch {
+    return false;
+  }
 }
+
+/** `%TypedArray%.prototype.length`'s getter, captured before any caller code runs. */
+const intrinsicLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype) as object, "length")?.get as (
+  this: Uint8Array,
+) => number;
 
 /**
  * Recognition (spec §3.4) over bytes. It carries no type guard: a wrong-typed

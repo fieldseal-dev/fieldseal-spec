@@ -137,7 +137,18 @@ class ThrowingLength extends Uint8Array {
     throw new Error("hostile length");
   }
 }
-const NEVER_BYTES: readonly [string, unknown][] = [...WRONG_TYPED, ["a Uint8Array subclass whose length throws", new ThrowingLength(ENVELOPE)]];
+/** A genuine Uint8Array subclass whose `length` misreports its element count. */
+class LyingLength extends Uint8Array {
+  override get length(): number {
+    return super.length + 1;
+  }
+}
+/** Bytes by type, not by behaviour: `isBytes` refuses both, so no operation reads their `length`. */
+const HOSTILE_SUBCLASSES: readonly [string, unknown][] = [
+  ["a Uint8Array subclass whose length throws", new ThrowingLength(ENVELOPE)],
+  ["a Uint8Array subclass whose length misreports", new LyingLength(ENVELOPE)],
+];
+const NEVER_BYTES: readonly [string, unknown][] = [...WRONG_TYPED, ...HOSTILE_SUBCLASSES];
 
 class SubclassedBytes extends Uint8Array {}
 
@@ -213,13 +224,11 @@ describe("wrong-typed-operand (docs/14 §4; docs/09 §3.1–3.5, §12; #254 to-d
     }
   });
 
-  it("isCiphertext and readHeader answer false and null for a wrong-typed operand, and never raise", () => {
+  it("isCiphertext answers false for a wrong-typed operand, and never raises", () => {
     const clients = MODES.map((m) => client(m));
     for (const [name, op] of NEVER_BYTES) {
       expect(() => isCiphertext(op as Uint8Array), name).not.toThrow();
       expect(isCiphertext(op as Uint8Array), name).toBe(false);
-      expect(() => readHeader(op as Uint8Array), name).not.toThrow();
-      expect(readHeader(op as Uint8Array), name).toBeNull();
       for (const { fs } of clients) {
         expect(() => fs.isCiphertext(op as Uint8Array), `${name}, ${fs.readMode}`).not.toThrow();
         expect(fs.isCiphertext(op as Uint8Array), `${name}, ${fs.readMode}`).toBe(false);
@@ -229,10 +238,34 @@ describe("wrong-typed-operand (docs/14 §4; docs/09 §3.1–3.5, §12; #254 to-d
     // decrypt refuses every wrong-typed operand above, and the same bytes as a
     // Uint8Array are an envelope.
     expect(isCiphertext(ENVELOPE)).toBe(true);
-    expect(readHeader(ENVELOPE)?.suiteId).toBe(0xff01);
     for (const { fs, provider } of clients) {
       expect(fs.isCiphertext(Buffer.from(ENVELOPE)), fs.readMode).toBe(true);
       expect(provider.calls, fs.readMode).toBe(0);
     }
+  });
+
+  // Not one of the key's backing tests: the key states the rule for values
+  // that are not a Uint8Array, and docs/09 §4 gives the accessor no key (the
+  // G18 pattern). This pins what this core does with the two remaining edges.
+  it("a Uint8Array subclass whose length throws or misreports is not bytes: the operations refuse it with INVALID_ARGUMENT, and readHeader answers null for every operand that is not bytes", async () => {
+    for (const mode of MODES) {
+      const { fs, provider } = client(mode);
+      provider.calls = 0;
+      for (const [name, op] of HOSTILE_SUBCLASSES) {
+        expect(step(() => fs.decrypt(op as Uint8Array, CTX)), `decrypt ${name}, ${mode}`).toBe("INVALID_ARGUMENT(operand)");
+        const write = mode === "readonly" ? "MODE_VIOLATION" : "INVALID_ARGUMENT(operand)";
+        expect(step(() => fs.encrypt(op as Uint8Array, CTX)), `encrypt ${name}, ${mode}`).toBe(write);
+        expect(step(() => fs.rotate(op as Uint8Array, CTX)), `rotate ${name}, ${mode}`).toBe(write);
+        expect(step(() => fs.blindIndex(op as Uint8Array, IDX_CTX)), `blindIndex ${name}, ${mode}`).toBe("INVALID_ARGUMENT(operand)");
+        expect(await stepAsync(() => fs.blindIndexAsync(op as Uint8Array, IDX_CTX)), `blindIndexAsync ${name}, ${mode}`).toBe("INVALID_ARGUMENT(operand)");
+      }
+      expect(provider.calls, mode).toBe(0);
+    }
+    for (const [name, op] of NEVER_BYTES) {
+      expect(() => readHeader(op as Uint8Array), name).not.toThrow();
+      expect(readHeader(op as Uint8Array), name).toBeNull();
+    }
+    // The control: a subclass that does not override length is bytes.
+    expect(readHeader(new SubclassedBytes(ENVELOPE))?.suiteId).toBe(0xff01);
   });
 });

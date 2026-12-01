@@ -165,7 +165,10 @@ describe("readHeader (docs/09 §4, #241; docs/11 §6)", () => {
   });
 
   it("6. needs no client and no key, and answers the same whatever read mode a coexisting client has", () => {
-    // Called before any client exists in this test, and with a provider that fails if touched.
+    // Called before this test builds a client, then beside clients whose provider fails if touched.
+    // Not isolation: earlier tests in this worker have already built clients. The
+    // isolated check is item 10's, whose child process imports readHeader and
+    // calls it with no client ever constructed in that process.
     expect(plain(readHeader(FF01_ENVELOPE))).toEqual(fieldsByOffset(FF01_ENVELOPE));
     const { calls, provider } = untouchable();
     const warnings: Warning[] = [];
