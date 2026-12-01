@@ -155,6 +155,20 @@ def test_decrypt_refuses_an_operand_that_is_not_bytes_in_every_mode(
 
 
 @pytest.mark.parametrize("mode", ["permissive", "readonly"])
+@pytest.mark.parametrize("field", ["tenant_id", "row_id"])
+def test_pass_through_modes_pass_non_envelope_through_an_over_bound_context(
+        mode, field):
+    """Spec §6.1 (#43): in `permissive` and `readonly`, non-envelope input
+    is passed through whatever the context holds, an over-bound field
+    included. The vector `decrypt-pass-through-row-id-4097b-permissive`
+    covers permissive only; this pins readonly too, for each field."""
+    over = dataclasses.replace(CTX, **{field: b"x" * 4097})
+    fs = _client(mode, provider=_Untouchable())
+    assert fs.decrypt(b"123-45-6789", over) == b"123-45-6789"
+    assert fs.plaintext_reads == 1
+
+
+@pytest.mark.parametrize("mode", ["permissive", "readonly"])
 def test_pass_through_modes_still_decrypt_real_envelopes(mode):
     blob = _client().encrypt(b"secret", CTX)
     fs = _client(mode)
