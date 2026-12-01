@@ -35,7 +35,12 @@ from fieldseal.keyprovider import StaticKeyProvider
 from fieldseal_django.apps import reset_client
 from fieldseal_django.backfill import BackfillError, cursor, verify
 from fieldseal_django.backfill.encrypt import Limits
-from fieldseal_django.backfill.report import VERIFY_LIMITS, verify_lines
+from fieldseal_django.backfill.report import (
+    VERIFY_LIMITS,
+    VERIFY_NO_STATE_TABLES,
+    VERIFY_PLAINTEXT_READS,
+    verify_lines,
+)
 from tests.models import (
     LegacyInPlace,
     LegacyTwoColumn,
@@ -199,13 +204,14 @@ def test_bf15_the_census_counts_a_planted_plaintext():
 
     secret = column(result, "secret")
     assert result.rows_scanned == 21
-    assert (secret.null, secret.envelopes, secret.not_envelopes) == (1, 19, 1)
+    assert (secret.current, secret.null, secret.pending, secret.anomalous) == (
+        19, 1, 1, 0)
     # One key and one suite, so every envelope is under one pair.
     assert secret.by_key == {("ff01", OLD.hex()): 19}
     # Every row is sampled (21 < N), and the plaintext is not decrypted:
     # the census is what counts it.
     assert (secret.sampled, secret.sampled_null,
-            secret.sampled_not_envelopes, secret.decrypted) == (21, 1, 1, 19)
+            secret.sampled_not_current, secret.decrypted) == (21, 1, 1, 19)
     assert secret.failed == {} and secret.mismatched == 0
     assert result.sample_clean
     assert not result.strict_gate
@@ -224,7 +230,7 @@ def test_bf15_the_sample_reports_a_planted_mismatch_in_the_two_column_shape():
 
     email = column(result, "email")
     assert result.rows_sampled == 12
-    assert (email.envelopes, email.not_envelopes) == (12, 0)
+    assert (email.current, email.pending, email.anomalous) == (12, 0, 0)
     assert (email.decrypted, email.compared, email.mismatched) == (12, 12, 1)
     assert email.failed == {}
     assert not result.sample_clean
@@ -247,7 +253,9 @@ def test_bf15_through_the_command():
     assert error is not None
     assert "1 mismatch(es) and 0 failure(s)" in str(error)
     assert "column email (" in out
-    assert "envelopes 9, not envelopes 0" in out
+    assert "current 9, null 0, pending 0, anomalous 0" in out
+    assert "column email: verified two columns, legacy column email_legacy" \
+        in out
     assert "compared with email_legacy 9, mismatched 1" in out
     assert "NOT ready to switch to strict" in out
     assert VERIFY_LIMITS in out
@@ -268,20 +276,66 @@ def test_without_a_source_nothing_is_compared():
     assert email.legacy is None
 
 
-def test_a_row_not_yet_converted_is_a_null_in_the_census():
-    """Two columns, mid-migration: the encrypted column is NULL where the
-    run has not reached, which the census shows and the sample does not
-    call a mismatch."""
+def test_bf59_a_row_not_yet_converted_is_pending_in_the_census():
+    """Two columns, mid-migration: the encrypted column is NULL where no
+    run has reached, which §6.2 classes `pending`, not `null`, as encrypt
+    does (§8). The sample does not call it a mismatch, and the strict
+    switch is not met."""
     LegacyTwoColumn.objects.create(email="a@verify.example",
                                    email_legacy="a@verify.example")
     LegacyTwoColumn.objects.create(email_legacy="b@verify.example")
+    LegacyTwoColumn.objects.create()
     with client():
         result = check(LegacyTwoColumn, columns=["email"],
                        sources={"email": "email_legacy"})
     email = column(result, "email")
-    assert (email.null, email.envelopes) == (1, 1)
-    assert (email.sampled_null, email.compared, email.mismatched) == (1, 1, 0)
+    assert (email.current, email.null, email.pending, email.anomalous) == (
+        1, 1, 1, 0)
+    assert (email.sampled_null, email.compared, email.mismatched) == (2, 1, 0)
     assert result.sample_clean
+    assert not result.strict_gate
+
+
+def test_bf59_no_run_has_reached_the_table():
+    """Every legacy value set and every target NULL: before the census
+    classified by §6.2, this table met the strict switch's census half."""
+    values = emails(6)
+    for v in values:
+        LegacyTwoColumn.objects.create(email_legacy=v)
+    with client():
+        out, _, error = verify_command(
+            "--columns", "email", "--source", "email=email_legacy",
+            model="tests.LegacyTwoColumn")
+    # The census never sets the default exit status.
+    assert error is None
+    assert "current 0, null 0, pending 6, anomalous 0" in out
+    assert "NOT ready to switch to strict" in out
+    assert "requirements verify can see hold" not in out
+    doc = last_json(out)
+    assert doc["strict_gate"] is False
+    assert doc["columns"][0]["census"]["pending"] == 6
+    assert doc["columns"][0]["sample"]["mismatched"] == 0
+    with client():
+        _, _, gated = verify_command(
+            "--columns", "email", "--source", "email=email_legacy",
+            "--gate", "strict", model="tests.LegacyTwoColumn")
+    assert gated is not None
+
+
+def test_bf59_after_a_run_that_leaves_one_row_unconverted():
+    from .test_backfill import go
+
+    pks = [LegacyTwoColumn.objects.create(email_legacy=v).pk
+           for v in emails(9)]
+    go(LegacyTwoColumn, columns=["email"], sources={"email": "email_legacy"})
+    plant(LegacyTwoColumn, pks[4], "email", None)
+    with client():
+        result = check(LegacyTwoColumn, columns=["email"],
+                       sources={"email": "email_legacy"})
+    email = column(result, "email")
+    assert (email.current, email.null, email.pending) == (8, 0, 1)
+    assert email.mismatched == 0
+    assert not result.strict_gate
 
 
 def test_a_clean_table_is_at_the_strict_gate_and_exits_zero():
@@ -291,8 +345,12 @@ def test_a_clean_table_is_at_the_strict_gate_and_exits_zero():
     with client():
         out, _, error = verify_command()
     assert error is None
-    assert "Switch to strict" in out
-    assert "plaintext-read count" in out
+    assert ("The strict switch's requirements verify can see hold for "
+            "LegacyInPlace (secret, memo)") in out
+    assert ("also needs the same result for every encrypted column the "
+            "client reads, in every table, and the plaintext-read count at "
+            "zero") in out
+    assert VERIFY_PLAINTEXT_READS in out
     assert last_json(out)["strict_gate"] is True
     assert_no_leak(out, LegacyInPlace, values, ["secret", "secret_bidx"])
 
@@ -331,9 +389,10 @@ def test_bf15k_the_census_by_suite_and_key():
         ("ff01", NEW.hex()): len(new),
         ("ff02", NEW.hex()): 1,
     }
-    # The reserved-version value is not an envelope, and is under no key.
-    assert (secret.envelopes, secret.not_envelopes) == (8, 1)
-    assert sum(secret.by_key.values()) == secret.envelopes
+    # The reserved-version value is not an envelope to `is_ciphertext`, so
+    # in place it is `pending` (§6.2), and under no key (§8).
+    assert (secret.current, secret.pending, secret.anomalous) == (8, 1, 0)
+    assert sum(secret.by_key.values()) == secret.current
     # The patched header is a census entry only: its decrypt fails, as the
     # decrypt of any value whose header was altered does.
     assert sum(secret.failed.values()) == 1
@@ -353,12 +412,12 @@ def test_bf15k_through_the_command():
     with client("readonly", keys):
         out, _, error = verify_command("--columns", "secret")
     assert error is None
-    assert f"suite_id ff01 key_id {OLD.hex()}: 1" in out
-    assert f"suite_id ff01 key_id {NEW.hex()}: 2" in out
+    assert f"current under suite_id ff01 key_id {OLD.hex()}: 1" in out
+    assert f"current under suite_id ff01 key_id {NEW.hex()}: 2" in out
     by_key = last_json(out)["columns"][0]["census"]["by_key"]
     assert by_key == [
-        {"suite_id": "ff01", "key_id": OLD.hex(), "envelopes": 1},
-        {"suite_id": "ff01", "key_id": NEW.hex(), "envelopes": 2},
+        {"suite_id": "ff01", "key_id": OLD.hex(), "current": 1},
+        {"suite_id": "ff01", "key_id": NEW.hex(), "current": 2},
     ]
 
 
@@ -437,38 +496,68 @@ def test_the_sample_is_n_rows_when_there_are_more():
     secret = column(result, "secret")
     assert result.rows_scanned == 30
     assert result.rows_sampled == secret.sampled == 8
-    assert secret.envelopes == 30
+    assert secret.current == 30
+
+
+class Scripted:
+    """An rng whose `randrange` answers from a script, and records what it
+    was asked."""
+
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.asked = []
+
+    def randrange(self, stop):
+        self.asked.append(stop)
+        return self.answers.pop(0)
+
+
+def sampled_keys(p, n, rng):
+    """The keys `verify.run` samples, in the order it samples them."""
+    captured = []
+    original = verify._sample
+
+    def spy(p_, connection_, row, i, *args):
+        if i == 0:
+            captured.append(row.key)
+        return original(p_, connection_, row, i, *args)
+
+    verify._sample = spy
+    try:
+        t = FakeTime()
+        verify.run(p, n, FAST, rng=rng, clock=t.clock, sleep=t.sleep)
+    finally:
+        verify._sample = original
+    return captured
 
 
 def test_the_sample_is_uniform_over_the_rows_scanned():
-    """Algorithm R: every row is equally likely to be sampled. Over many
-    seeded draws of 3 rows from 12, each row's share is near 3/12."""
+    """Algorithm R, checked rule by rule rather than by a frequency band:
+    the first `n` rows fill the reservoir, and the k-th row after them
+    replaces slot j, for j drawn uniformly from [0, k), exactly when
+    j < n. That rule gives every row the same chance, n / rows."""
     pks = [LegacyInPlace.objects.create(secret=v).pk for v in emails(12)]
+    #        k = 4  5  6  7  8  9  10 11  12
+    script = [0, 4, 2, 6, 1, 3, 0, 10, 2]
     with client():
         p = verify.plan(LegacyInPlace, ["secret"])
-        seen = dict.fromkeys(pks, 0)
-        rng = random.Random(11)
-        draws = 300
-        for _ in range(draws):
-            captured = []
-            original = verify._sample
+        rng = Scripted(script)
+        keys = sampled_keys(p, 3, rng)
+    # Each row after the third is drawn for with its own position as the
+    # bound, once.
+    assert rng.asked == list(range(4, 13))
+    # Worked by hand: [1,2,3] -> 4 at slot 0 -> 6 at 2 -> 8 at 1 -> 10 at 0
+    # -> 12 at 2; j = 4, 6, 3 and 10 are not below n and replace nothing.
+    assert keys == [pks[9], pks[7], pks[11]]
 
-            def spy(p_, row, *args, _captured=captured, _original=original):
-                _captured.append(row.key)
-                return _original(p_, row, *args)
 
-            verify._sample = spy
-            try:
-                t = FakeTime()
-                verify.run(p, 3, FAST, rng=rng, clock=t.clock, sleep=t.sleep)
-            finally:
-                verify._sample = original
-            for key in set(captured):
-                seen[key] += 1
-    for count in seen.values():
-        # Expected 75 per row; a generous band, since this is a smoke test
-        # of the method and not a statistical proof.
-        assert 40 <= count <= 110
+def test_with_fewer_rows_than_n_every_row_is_sampled_and_nothing_drawn():
+    pks = [LegacyInPlace.objects.create(secret=v).pk for v in emails(5)]
+    with client():
+        p = verify.plan(LegacyInPlace, ["secret"])
+        rng = Scripted([])
+        assert sampled_keys(p, 5, rng) == pks
+    assert rng.asked == []
 
 
 def test_the_pass_is_rate_limited():
@@ -500,16 +589,314 @@ def test_verify_writes_nothing():
     assert state_dump() == dump == ""
 
 
-def test_verify_needs_no_state_tables():
-    """verify stores nothing, so it runs where `init` never did."""
-    LegacyInPlace.objects.create(secret="a@verify.example")
+def _drop_state_tables(*tables):
     with connection.cursor() as cur:
-        for table in ("fieldseal_backfill_runs", "fieldseal_backfill_failures",
-                      "fieldseal_backfill_columns"):
+        for table in tables or ("fieldseal_backfill_runs",
+                                "fieldseal_backfill_failures",
+                                "fieldseal_backfill_columns"):
             cur.execute(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_bf63_verify_needs_no_state_tables_and_says_so():
+    """verify stores nothing, so it runs where `init` never did. With none
+    of the state tables it compares the shape with no earlier run, refuses
+    nothing, creates nothing, and says so (§8, after §14.6)."""
+    LegacyInPlace.objects.create(secret="a@verify.example")
+    _drop_state_tables()
     with client():
         out, _, error = verify_command()
     assert error is None
+    assert VERIFY_NO_STATE_TABLES in out
+    assert last_json(out)["state_tables"] is False
+    assert "fieldseal_backfill_runs" not in connection.introspection.table_names()
+
+
+def test_some_state_tables_missing_is_refused_naming_init():
+    LegacyInPlace.objects.create(secret="a@verify.example")
+    _drop_state_tables("fieldseal_backfill_columns")
+    with client():
+        out, _, error = verify_command()
+    assert error is not None
+    assert "fieldseal_backfill_columns" in str(error)
+    assert "fieldseal_backfill init" in str(error)
+
+
+def test_bf63_a_recorded_legacy_column_the_operator_did_not_name():
+    """The most recent encrypt run recorded `email_legacy` as email's
+    source; verify without --source verifies in place, where the rows no
+    run has reached would count `null`. The report warns, and the strict
+    gate is not determinable for that column, never met."""
+    from .test_backfill import go
+
+    for v in emails(4):
+        LegacyTwoColumn.objects.create(email_legacy=v)
+    go(LegacyTwoColumn, columns=["email"], sources={"email": "email_legacy"})
+    # A row the application adds without dual-writing: NULL target.
+    LegacyTwoColumn.objects.create(email_legacy="late@verify.example")
+    with client():
+        result = check(LegacyTwoColumn, columns=["email"])
+        out, _, error = verify_command("--columns", "email",
+                                       model="tests.LegacyTwoColumn")
+        _, _, gated = verify_command("--columns", "email", "--gate", "strict",
+                                     model="tests.LegacyTwoColumn")
+    email = column(result, "email")
+    assert email.recorded_source == "email_legacy"
+    assert not email.shape_known
+    # In place, the unreached row is `null`, and the census looks clean:
+    # which is why the gate is not determinable.
+    assert (email.current, email.null, email.pending) == (4, 1, 0)
+    assert result.sample_clean and not result.strict_gate
+    assert error is None
+    assert ("WARNING: column email was verified in place, and the most "
+            "recent encrypt run on this table recorded the legacy column "
+            "email_legacy") in out
+    assert "NOT DETERMINABLE" in out
+    assert "a shape not determinable (email)" in out
+    shape = last_json(out)["columns"][0]["shape"]
+    assert shape == {"verified": "in place", "legacy": None,
+                     "recorded_source": "email_legacy",
+                     "determinable": False}
+    assert gated is not None
+
+
+def test_bf63_no_warning_when_the_source_is_named_or_none_was_recorded():
+    from .test_backfill import go
+
+    for v in emails(3):
+        LegacyTwoColumn.objects.create(email_legacy=v)
+    go(LegacyTwoColumn, columns=["email"], sources={"email": "email_legacy"})
+    with client():
+        named = check(LegacyTwoColumn, columns=["email"],
+                      sources={"email": "email_legacy"})
+        other = check(LegacyTwoColumn, columns=["age"])
+    assert named.strict_gate
+    assert column(named, "email").recorded_source is None
+    # The run covered email only: age has no recorded source.
+    assert column(other, "age").recorded_source is None
+
+
+def test_bf63_the_most_recent_encrypt_run_decides():
+    """An in-place run recorded after a two-column one names no source."""
+    from fieldseal_django.backfill import state
+
+    from .test_backfill import go
+
+    for v in emails(3):
+        LegacyTwoColumn.objects.create(email_legacy=v)
+    go(LegacyTwoColumn, columns=["email"], sources={"email": "email_legacy"})
+    with connection.cursor() as cur:
+        cur.execute(f"SELECT config FROM {state.RUNS}")
+        (config,) = cur.fetchone()
+        doc = json.loads(config)
+        doc["columns"][0]["source"] = None
+        cur.execute(
+            f"INSERT INTO {state.RUNS} SELECT 'later', procedure_version, "
+            "job, table_uuid, NULL, table_name, config_hash, %s, status, "
+            "batch_seq, cursor_value, rows_scanned, values_written, "
+            "values_current, values_null, values_anomalous, values_failed, "
+            "'9999-01-01T00:00:00Z', updated_at, completed_at, frontend "
+            f"FROM {state.RUNS}", [json.dumps(doc)])
+    with client():
+        result = check(LegacyTwoColumn, columns=["email"])
+    assert column(result, "email").recorded_source is None
+
+
+# -- BF-60: compared as the write path converts -----------------------------
+
+def test_bf60_a_typed_legacy_column_after_a_clean_run_has_no_mismatch():
+    """`age` is an encrypted IntegerField and `age_legacy` text. encrypt
+    seals the legacy text as the write path converts it (`"007"` is 7), so
+    verify compares with that and not with the text."""
+    from .test_backfill import go
+
+    ages = ["41", "007", "-3", "0"]
+    pks = [LegacyTwoColumn.objects.create(age_legacy=a).pk for a in ages]
+    run = go(LegacyTwoColumn, columns=["age"],
+             sources={"age": "age_legacy"}).run
+    assert run.values_written == 4
+    with client():
+        clean = check(LegacyTwoColumn, columns=["age"],
+                      sources={"age": "age_legacy"})
+    age = column(clean, "age")
+    assert (age.decrypted, age.compared, age.mismatched) == (4, 4, 0)
+    assert clean.strict_gate
+
+    # The legacy value changes to one the conversion refuses: a failure
+    # under its code, not a mismatch, and printed nowhere (BF-16).
+    refused = "zz-refused-9"
+    plant(LegacyTwoColumn, pks[1], "age_legacy", refused)
+    with client():
+        result = check(LegacyTwoColumn, columns=["age"],
+                       sources={"age": "age_legacy"})
+        out, _, error = verify_command(
+            "--columns", "age", "--source", "age=age_legacy",
+            model="tests.LegacyTwoColumn")
+    age = column(result, "age")
+    assert age.failed == {"RENDERING_REFUSED": 1}
+    assert (age.decrypted, age.compared, age.mismatched) == (4, 3, 0)
+    assert error is not None
+    assert "0 mismatch(es) and 1 failure(s)" in str(error)
+    assert "failed with RENDERING_REFUSED: 1" in out
+    assert_no_leak(out + str(error), LegacyTwoColumn, [refused],
+                   ["age"])
+
+
+def test_bf60_a_legacy_value_that_differs_is_still_a_mismatch():
+    from .test_backfill import go
+
+    pks = [LegacyTwoColumn.objects.create(age_legacy=a).pk
+           for a in ("1", "2")]
+    go(LegacyTwoColumn, columns=["age"], sources={"age": "age_legacy"})
+    plant(LegacyTwoColumn, pks[0], "age_legacy", "11")
+    plant(LegacyTwoColumn, pks[1], "age_legacy", None)
+    with client():
+        result = check(LegacyTwoColumn, columns=["age"],
+                       sources={"age": "age_legacy"})
+    age = column(result, "age")
+    assert (age.compared, age.mismatched, age.failed) == (2, 2, {})
+
+
+# -- BF-61: the sample reads the target and the legacy value together ---------
+
+def test_bf61_a_dual_write_during_the_pass_is_not_a_mismatch():
+    """The application writes both columns of a row the pass has read,
+    from inside the rate limiter's sleep, mid-pass. The sample reads the
+    row's target again with its legacy value, so they agree."""
+    from .test_backfill import go
+
+    pks = [LegacyTwoColumn.objects.create(email_legacy=v).pk
+           for v in emails(20)]
+    go(LegacyTwoColumn, columns=["email"], sources={"email": "email_legacy"})
+    # The new envelope, written by the application under a writing client.
+    scratch = LegacyTwoColumn.objects.create(email="new@verify.example")
+    envelope = raw(LegacyTwoColumn, scratch.pk, "email")
+    scratch.delete()
+
+    class DualWrite(FakeTime):
+        wrote = False
+
+        def sleep(self, seconds):
+            if not self.wrote:
+                self.wrote = True
+                plant(LegacyTwoColumn, pks[0], "email", envelope)
+                plant(LegacyTwoColumn, pks[0], "email_legacy",
+                      "new@verify.example")
+            super().sleep(seconds)
+
+    t = DualWrite()
+    with client():
+        p = verify.plan(LegacyTwoColumn, ["email"],
+                        {"email": "email_legacy"})
+        result = verify.run(p, 1000, Limits(batch_size=7,
+                                             rows_per_second=7),
+                            rng=random.Random(3), clock=t.clock,
+                            sleep=t.sleep)
+    assert t.wrote
+    email = column(result, "email")
+    assert result.rows_sampled == 20
+    assert (email.decrypted, email.compared, email.mismatched) == (20, 20, 0)
+
+
+def test_a_sampled_row_deleted_before_the_sample_is_gone():
+    from .test_backfill import go
+
+    pks = [LegacyTwoColumn.objects.create(email_legacy=v).pk
+           for v in emails(9)]
+    go(LegacyTwoColumn, columns=["email"], sources={"email": "email_legacy"})
+
+    class Delete(FakeTime):
+        done = False
+
+        def sleep(self, seconds):
+            if not self.done:
+                self.done = True
+                LegacyTwoColumn.objects.filter(pk=pks[0]).delete()
+            super().sleep(seconds)
+
+    t = Delete()
+    with client():
+        p = verify.plan(LegacyTwoColumn, ["email"])
+        result = verify.run(p, 1000, Limits(batch_size=7,
+                                             rows_per_second=7),
+                            rng=random.Random(3), clock=t.clock,
+                            sleep=t.sleep)
+    assert result.rows_gone == 1
+    assert column(result, "email").decrypted == 8
+    assert "1 sampled row(s) were deleted" in "\n".join(verify_lines(result))
+
+
+# -- BF-62: the exit status ---------------------------------------------------
+
+def test_bf62_the_default_exit_status():
+    """Non-zero when the sample has a failure or a mismatch; the census
+    never sets it."""
+    values = emails(5)
+    pks = [LegacyInPlace.objects.create(secret=v).pk for v in values]
+    with client():
+        _, _, clean = verify_command("--columns", "secret")
+    plant(LegacyInPlace, pks[2], "secret", b"plain@verify.example")
+    with client():
+        out, _, pending = verify_command("--columns", "secret")
+    assert clean is None
+    assert pending is None
+    assert "pending 1" in out and "NOT ready" in out
+
+    two = [LegacyTwoColumn.objects.create(email=v, email_legacy=v).pk
+           for v in values]
+    plant(LegacyTwoColumn, two[0], "email_legacy", "other@verify.example")
+    with client():
+        _, _, mismatch = verify_command(
+            "--columns", "email", "--source", "email=email_legacy",
+            model="tests.LegacyTwoColumn")
+    assert mismatch is not None
+
+
+def test_bf62_the_strict_gate_mode():
+    """--gate strict: zero only when every requirement of the strict
+    switch verify can see holds."""
+    values = emails(5)
+    pks = [LegacyInPlace.objects.create(secret=v).pk for v in values]
+
+    def gate(*args, model="tests.LegacyInPlace"):
+        with client():
+            out, _, error = verify_command(*args, "--gate", "strict",
+                                           model=model)
+        return out, error
+
+    out, error = gate("--columns", "secret")
+    assert error is None
+    assert "requirements verify can see hold" in out
+    # A planted plaintext: `pending` in place.
+    plant(LegacyInPlace, pks[1], "secret", b"plain@verify.example")
+    out, error = gate("--columns", "secret")
+    assert error is not None and "--gate strict" in str(error)
+    assert_no_leak(out + str(error), LegacyInPlace,
+                   values + ["plain@verify.example"], ["secret"])
+
+    # A `pending` two-column row, and then a mismatch.
+    LegacyTwoColumn.objects.create(email="a@verify.example",
+                                   email_legacy="a@verify.example")
+    late = LegacyTwoColumn.objects.create(email_legacy="b@verify.example")
+    args = ("--columns", "email", "--source", "email=email_legacy")
+    _, error = gate(*args, model="tests.LegacyTwoColumn")
+    assert error is not None
+    LegacyTwoColumn.objects.filter(pk=late.pk).delete()
+    _, error = gate(*args, model="tests.LegacyTwoColumn")
+    assert error is None
+    LegacyTwoColumn.objects.create(email="c@verify.example",
+                                   email_legacy="d@verify.example")
+    _, error = gate(*args, model="tests.LegacyTwoColumn")
+    assert error is not None
+
+
+def test_a_sample_of_zero_is_refused_by_the_command():
+    """`--sample 0` reaches the refusal; it is not replaced by 1000."""
+    LegacyInPlace.objects.create(secret="a@verify.example")
+    with client():
+        out, _, error = verify_command("--sample", "0")
+    assert error is not None
+    assert "at least 1" in str(error)
+    assert "rows scanned" not in out
 
 
 def test_a_base64_column_is_read_as_the_adapter_stores_it(
@@ -523,7 +910,7 @@ def test_a_base64_column_is_read_as_the_adapter_stores_it(
     with client():
         result = check(model, columns=["email"])
     email = column(result, "email")
-    assert (email.envelopes, email.not_envelopes) == (1, 1)
+    assert (email.current, email.pending) == (1, 1)
     assert email.decrypted == 1
     assert email.failed == {}
 
@@ -543,17 +930,48 @@ def test_the_report_never_prints_a_value_and_ends_with_json():
 
 
 def test_census_and_verify_classify_alike():
-    """The envelopes-only census the other tests use counts what verify's
-    census counts."""
+    """In place: the in-place census the other tests use, verify's census
+    and a hand count of what was planted agree."""
     from .test_backfill import non_envelopes
 
     for v in emails(5):
         LegacyInPlace.objects.create(secret=v)
-    pk = LegacyInPlace.objects.create().pk
-    plant(LegacyInPlace, pk, "secret", RESERVED)
+    LegacyInPlace.objects.create()
+    plant(LegacyInPlace, LegacyInPlace.objects.create().pk, "secret",
+          RESERVED)
+    plant(LegacyInPlace, LegacyInPlace.objects.create().pk, "secret",
+          b"plain@verify.example")
     counts = non_envelopes(LegacyInPlace, "secret")
     with client():
         secret = column(check(LegacyInPlace, columns=["secret"]), "secret")
-    assert counts == {"null": 0, "envelope": secret.envelopes,
-                      "non_envelope": secret.not_envelopes}
+    assert (secret.current, secret.null, secret.pending,
+            secret.anomalous) == (5, 1, 2, 0)
+    assert counts == {"null": 1, "envelope": 5, "non_envelope": 2}
     assert cursor.stored_bytes(None, "binary") is None
+
+
+def test_verify_and_encrypt_classify_a_two_column_table_alike():
+    """§8: verify and encrypt MUST classify a row identically. One row of
+    each §6.2 class, counted by hand, by verify's census, and by the run
+    that then converts the table."""
+    from .test_backfill import go
+
+    converted = LegacyTwoColumn.objects.create(
+        email_legacy="c@verify.example", email="c@verify.example")
+    LegacyTwoColumn.objects.create(email_legacy="p@verify.example")
+    LegacyTwoColumn.objects.create(email_legacy="q@verify.example")
+    LegacyTwoColumn.objects.create()
+    odd = LegacyTwoColumn.objects.create(email_legacy="a@verify.example")
+    plant(LegacyTwoColumn, odd.pk, "email", b"not an envelope")
+    assert converted.pk
+
+    with client():
+        email = column(check(LegacyTwoColumn, columns=["email"],
+                             sources={"email": "email_legacy"}), "email")
+    assert (email.current, email.null, email.pending, email.anomalous) == (
+        1, 1, 2, 1)
+    run = go(LegacyTwoColumn, columns=["email"],
+             sources={"email": "email_legacy"}).run
+    assert (run.values_current, run.values_null, run.values_written,
+            run.values_anomalous) == (
+        email.current, email.null, email.pending, email.anomalous)

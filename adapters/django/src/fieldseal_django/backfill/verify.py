@@ -1,35 +1,47 @@
 """`verify` (PROCEDURE §8): a census of every row and a sampled decrypt.
 
 Reads only, under a `readonly` client (PROCEDURE §2 item 4): no run row, no
-lock, no write. One keyset pass over the table, rate-limited as a run is
-(§5.3), does both parts at once:
+lock, no write.
 
-- **The census.** Every value of every covered column is classified from
-  its stored bytes, without a key: NULL, envelope or not an envelope, and
-  each envelope counted under its `(suite_id, key_id)` from the core's
-  header accessor (`read_header`, D-1 in PROCEDURE §11). A reserved-version
-  value is not an envelope to the accessor, so it is counted as a
-  non-envelope and under no key (§7.1).
+- **The shape.** Each covered column is verified in place, or in the two
+  columns shape where the operator names the legacy column. Where the state
+  tables exist, the most recent `encrypt` run on the table is read: if its
+  `config` names a legacy column for a covered column the operator named
+  none for, the report warns and that column's strict gate is not
+  determinable. With none of the state tables, nothing is compared, refused
+  or created, and the report says so (§14.6's precedent).
+- **The census.** One keyset pass over the table, rate-limited as a run is
+  (§5.3), classifies every value of every covered column from its stored
+  bytes, without a key, by §6.2's table: the same `encrypt.classify` a
+  run's batch calls, so `verify` and `encrypt` cannot classify a row
+  differently. Each `current` value is also counted under its
+  `(suite_id, key_id)` from the core's header accessor (`read_header`, D-1
+  in PROCEDURE §11). A reserved-version value is not an envelope to
+  `is_ciphertext`, so it is `pending` in place, `anomalous` in two columns,
+  and under no key (§8).
 - **The sample.** `N` rows chosen uniformly at random among the rows the
-  pass scanned (reservoir sampling, Algorithm R). After the pass, each
-  envelope in a sampled row is decrypted through the adapter's read path,
-  under the row's tenant for a tenant-bound column (§5.5); in the
-  two-column shape, where the operator names the legacy column, the result
-  is compared with the legacy value read through the ORM.
+  pass scanned (reservoir sampling, Algorithm R). After the pass, in chunks:
+  each chunk's stored target values and tenant are read again by key, then
+  its legacy values by the ORM's ordinary read, and each `current` value is
+  decrypted through the adapter's read path, under the row's tenant for a
+  tenant-bound column (§5.5). In the two-column shape, the plaintext is
+  compared with the legacy value as the adapter's write path converts it
+  (`codec.to_bytes`, which `Encrypted.get_db_prep_value` encrypts): the
+  value an `encrypt` run would have sealed.
 
 Only counts, codes and header identifiers leave this module: never a value,
 an envelope or an index value (§9 item 5). A `key_id` is the header's key
 identifier, which §8 asks the census to report; it is not key material.
 
 **Not a snapshot.** The pass runs while the application writes, so its
-counts are exact only for rows no one wrote during it (§8). The sample
-decrypts the bytes the pass read, and reads the legacy value when it
-compares, so a row the application rewrote in between can show as a
-mismatch: run it again before acting on one.
+counts are exact only for rows no one wrote during it (§8). The sample's
+two reads of a chunk are separate statements: a write between them can
+still show as a mismatch, and a second run does not repeat it.
 """
 
 from __future__ import annotations
 
+import json
 import random
 import time
 from collections.abc import Callable
@@ -40,12 +52,13 @@ from django.db import Error as DatabaseError
 from django.db import connections, router
 from fieldseal import read_header
 
+from .. import codec
 from ..apps import get_client, get_settings
 from ..context import tenant_scope
 from ..fields import Encrypted
 from ..query import FieldsealQuerySet
-from . import BackfillError, cursor
-from .encrypt import Limits, _error_code, _tenant_field
+from . import BackfillError, cursor, state
+from .encrypt import Limits, _error_code, _tenant_field, classify
 from .ratelimit import TokenBucket
 
 #: PROCEDURE §8's default `N`.
@@ -73,22 +86,31 @@ class VerifyPlan:
 
 @dataclass
 class ColumnResult:
-    """One covered column's census and sample (§8)."""
+    """One covered column's shape, census and sample (§8)."""
 
     column: str
     column_uuid: str
-    #: The legacy column the sample compares with, or None.
+    #: The legacy column the operator named, which makes the column's shape
+    #: two columns, or None: in place.
     legacy: str | None = None
-    # -- the census, over every row scanned
+    #: The legacy column (its database column name) the most recent
+    #: `encrypt` run on the table recorded for this column, when the
+    #: operator named none: the shape verified may not be the column's, so
+    #: its strict gate is not determinable (§8).
+    recorded_source: str | None = None
+    # -- the census, over every row scanned: §6.2's four classes
+    current: int = 0
     null: int = 0
-    envelopes: int = 0
-    not_envelopes: int = 0
-    #: Envelopes per `(suite_id, key_id)`, both in lowercase hex.
+    pending: int = 0
+    anomalous: int = 0
+    #: `current` values per `(suite_id, key_id)`, both in lowercase hex.
     by_key: dict[tuple[str, str], int] = field(default_factory=dict)
-    # -- the sample, over the sampled rows
+    # -- the sample, over the sampled rows still there when it read them
     sampled: int = 0
     sampled_null: int = 0
-    sampled_not_envelopes: int = 0
+    #: Sampled values that are not `current`: not decrypted, and not a
+    #: mismatch; the census counts them (§8).
+    sampled_not_current: int = 0
     decrypted: int = 0
     #: Of `decrypted`, those compared with the legacy value, and those that
     #: differed from it.
@@ -96,30 +118,49 @@ class ColumnResult:
     mismatched: int = 0
     failed: dict[str, int] = field(default_factory=dict)
 
+    @property
+    def shape(self) -> str:
+        return "in place" if self.legacy is None else "two columns"
+
+    @property
+    def shape_known(self) -> bool:
+        return self.recorded_source is None
+
+    @property
+    def census_clean(self) -> bool:
+        """The census half of §8's strict-switch row."""
+        return not (self.pending or self.anomalous)
+
 
 @dataclass
 class VerifyResult:
+    table: str
     n: int
     method: str
     rows_scanned: int
     rows_sampled: int
-    #: Sampled rows gone by the time the legacy value was read: their
-    #: decrypt counts, and nothing was compared for them.
+    #: Sampled rows gone by the time the sample read them again: nothing was
+    #: decrypted or compared for them.
     rows_gone: int
     columns: list[ColumnResult]
+    #: False when none of the state tables exists, so the shape was compared
+    #: with no earlier run (§8, after §14.6). The report says so.
+    state_tables: bool = True
 
     @property
     def sample_clean(self) -> bool:
-        """No failure and no mismatch in the sample."""
+        """No failure and no mismatch in the sample: the default exit."""
         return not any(c.mismatched or c.failed for c in self.columns)
 
     @property
     def strict_gate(self) -> bool:
-        """The two parts of §8's first row this command can see: zero
-        non-envelopes in every column, and a clean sample. The third, the
-        plaintext-read count, is per process and not visible here."""
-        return (self.sample_clean
-                and not any(c.not_envelopes for c in self.columns))
+        """Every requirement of §8's strict-switch row this command can
+        see, in every covered column: zero `pending` and zero `anomalous`,
+        a clean sample, and a shape that is not undeterminable. The third
+        input, the plaintext-read count, is per process and not visible
+        here."""
+        return self.sample_clean and all(
+            c.census_clean and c.shape_known for c in self.columns)
 
 
 def plan(model: Any, columns: list[str] | None,
@@ -205,7 +246,7 @@ def run(p: VerifyPlan, n: int = DEFAULT_N, limits: Limits | None = None, *,
         rng: random.Random | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep) -> VerifyResult:
-    """§8 over `p`: the census and the sample, in one pass."""
+    """§8 over `p`: the shape, the census in one pass, then the sample."""
     if n < 1:
         raise BackfillError("--sample must be at least 1 (PROCEDURE §8).")
     limits = limits or Limits()
@@ -216,12 +257,13 @@ def run(p: VerifyPlan, n: int = DEFAULT_N, limits: Limits | None = None, *,
         # Checked again here: a client rebuilt since `plan` could write.
         raise BackfillError(
             "verify runs under a `readonly` client (PROCEDURE §2 item 4).")
-    bucket = TokenBucket(limits.rows_per_second, limits.batch_size,
-                         clock, sleep)
     results = [ColumnResult(column=t.name, column_uuid=t.column_uuid.hex(),
                             legacy=None if s is None else s.name)
                for t, s in p.targets]
-    reservoir: list[cursor.Row] = []
+    tables = _check_shape(p, connection, results)
+    bucket = TokenBucket(limits.rows_per_second, limits.batch_size,
+                         clock, sleep)
+    reservoir: list[Any] = []
     scanned = 0
     after = None
     while True:
@@ -230,86 +272,138 @@ def run(p: VerifyPlan, n: int = DEFAULT_N, limits: Limits | None = None, *,
             connection, p.model, p.pk, p.targets, after=after,
             limit=limits.batch_size, lock=False, tenant=p.tenant)
         for row in rows:
-            for (target, _), result, stored in zip(
-                    p.targets, results, row.stored, strict=True):
-                _tally(result, target, stored)
+            for i, ((target, source), result) in enumerate(
+                    zip(p.targets, results, strict=True)):
+                _tally(result, row, i, target, source, client.is_ciphertext)
             scanned += 1
+            # Algorithm R: the k-th row replaces a uniformly chosen slot
+            # with probability n/k. Only the key is kept: the sample reads
+            # the row again (§8).
             if len(reservoir) < n:
-                reservoir.append(row)
+                reservoir.append(row.key)
             else:
                 j = rng.randrange(scanned)
                 if j < n:
-                    reservoir[j] = row
+                    reservoir[j] = row.key
         if len(rows) < limits.batch_size:
             break
         after = rows[-1].key
 
-    legacy = _legacy_values(p, reservoir, limits.batch_size)
     gone = 0
-    for row in reservoir:
-        bucket.take(1)
-        record = legacy.get(row.key) if legacy is not None else None
-        if legacy is not None and record is None:
-            gone += 1
-        for i, ((target, source), result) in enumerate(
-                zip(p.targets, results, strict=True)):
-            _sample(p, row, i, target, source, result, record)
-    return VerifyResult(n=n, method=METHOD, rows_scanned=scanned,
-                        rows_sampled=len(reservoir), rows_gone=gone,
-                        columns=results)
+    names = [s.name for _, s in p.targets if s is not None]
+    for at in range(0, len(reservoir), limits.batch_size):
+        keys = reservoir[at:at + limits.batch_size]
+        bucket.take(len(keys))
+        # The stored target values and tenant again, then the legacy
+        # values: the value decrypted and the value it is compared with are
+        # read together, not hours apart (§8).
+        fresh = {row.key: row for row in _reselect(p, connection, keys)}
+        legacy = _legacy_values(p, keys, names)
+        for key in keys:
+            again = fresh.get(key)
+            record = None if legacy is None else legacy.get(key)
+            if again is None or (legacy is not None and record is None):
+                gone += 1
+                continue
+            for i, ((target, source), result) in enumerate(
+                    zip(p.targets, results, strict=True)):
+                _sample(p, connection, again, i, target, source, result,
+                        None if record is None or source is None
+                        else record[names.index(source.name)],
+                        client.is_ciphertext)
+    return VerifyResult(table=p.model.__name__, n=n, method=METHOD,
+                        rows_scanned=scanned, rows_sampled=len(reservoir),
+                        rows_gone=gone, columns=results,
+                        state_tables=tables)
 
 
-def _tally(result: ColumnResult, target: Any, stored: Any) -> None:
-    """The census of one stored value (§8), from its bytes alone."""
-    if stored is None:
-        result.null += 1
+def _check_shape(p: VerifyPlan, connection: Any,
+                 results: list[ColumnResult]) -> bool:
+    """§8's shape check. Returns False when none of the state tables
+    exists, which is said and not refused (§14.6's precedent); refuses as
+    §3 does when only some exist. Reads only."""
+    if state.has_no_tables(connection):
+        return False
+    state.require_tables(connection)
+    table_uuid = p.model.fieldseal.table_uuid_bytes.hex()
+    with connection.cursor() as cur:
+        cur.execute(
+            f"SELECT config FROM {state.RUNS} WHERE table_uuid = %s "
+            "AND job = 'encrypt' ORDER BY started_at DESC, run_id DESC",
+            [table_uuid])
+        latest = cur.fetchone()
+    if latest is None:
+        return True
+    recorded = {entry["column_uuid"]: entry.get("source")
+                for entry in json.loads(latest[0])["columns"]}
+    # `config` names a column by its database name (§4); the report names
+    # the model field where one still has it.
+    fields = {f.column: f.name for f in p.model._meta.concrete_fields}
+    for result in results:
+        source = recorded.get(result.column_uuid)
+        if result.legacy is None and source is not None:
+            result.recorded_source = fields.get(str(source), str(source))
+    return True
+
+
+def _tally(result: ColumnResult, row: cursor.Row, i: int, target: Any,
+           source: Any, is_ciphertext: Callable[[bytes], bool]) -> None:
+    """The census of one stored value (§8): its §6.2 class, by the
+    classifier a run uses, and a `current` value's key."""
+    kind = classify(row, i, target, source is not None, is_ciphertext)
+    setattr(result, kind, getattr(result, kind) + 1)
+    if kind != "current":
         return
-    blob = cursor.stored_bytes(stored, target.storage)
+    blob = cursor.stored_bytes(row.stored[i], target.storage)
     header = None if blob is None else read_header(blob)
-    if header is None:
-        # Not an envelope: plaintext, damage, or a newer format version
-        # (spec §3.4), which is under no `(suite_id, key_id)`.
-        result.not_envelopes += 1
+    if header is None:  # pragma: no cover - is_ciphertext said it is one
         return
-    result.envelopes += 1
     key = (f"{header.suite_id:04x}", bytes(header.key_id).hex())
     result.by_key[key] = result.by_key.get(key, 0) + 1
 
 
-def _legacy_values(p: VerifyPlan, rows: list[cursor.Row],
-                   chunk: int) -> dict[Any, tuple[Any, ...]] | None:
-    """The sampled rows' legacy columns, by the ORM's ordinary read, or None
-    when no covered column names one. Not the default manager, which may
-    hide rows (a soft-delete manager) that the pass's raw select saw."""
-    names = [s.name for _, s in p.targets if s is not None]
+def _reselect(p: VerifyPlan, connection: Any,
+              keys: list[Any]) -> list[cursor.Row]:
+    """The stored target values and tenant of the rows `keys`, by key."""
+    if not keys:
+        return []
+    q = connection.ops.quote_name
+    marks = ", ".join(["%s"] * len(keys))
+    where = (f"{q(p.pk.column)} IN ({marks})",
+             [p.pk.get_db_prep_value(k, connection) for k in keys])
+    return cursor.select_batch(
+        connection, p.model, p.pk, p.targets, after=None, limit=len(keys),
+        lock=False, tenant=p.tenant, where=where)
+
+
+def _legacy_values(p: VerifyPlan, keys: list[Any], names: list[str],
+                   ) -> dict[Any, tuple[Any, ...]] | None:
+    """The rows' legacy columns, by the ORM's ordinary read (§6.3 step 1),
+    or None when no covered column names one. Not the default manager,
+    which may hide rows (a soft-delete manager) that the raw select saw."""
     if not names:
         return None
     queryset = FieldsealQuerySet(model=p.model, using=p.alias)
-    keys = [row.key for row in rows]
-    found: dict[Any, tuple[Any, ...]] = {}
-    for at in range(0, len(keys), chunk):
-        for record in queryset.filter(pk__in=keys[at:at + chunk]).values_list(
-                "pk", *names):
-            found[record[0]] = record[1:]
-    return found
+    return {record[0]: record[1:] for record in
+            queryset.filter(pk__in=keys).values_list("pk", *names)}
 
 
-def _sample(p: VerifyPlan, row: cursor.Row, i: int, target: Any,
-            source: Any, result: ColumnResult,
-            record: tuple[Any, ...] | None) -> None:
-    """One sampled value: decrypt it if it is an envelope, and compare it
-    with its legacy value where there is one."""
+def _sample(p: VerifyPlan, connection: Any, row: cursor.Row, i: int,
+            target: Any, source: Any, result: ColumnResult, legacy: Any,
+            is_ciphertext: Callable[[bytes], bool]) -> None:
+    """One sampled value: decrypt it if it is `current`, and compare it
+    with its legacy value where the operator named one."""
     result.sampled += 1
     stored = row.stored[i]
     if stored is None:
         result.sampled_null += 1
         return
     blob = cursor.stored_bytes(stored, target.storage)
-    if blob is None or read_header(blob) is None:
-        # The census counts it; there is nothing here to decrypt.
-        result.sampled_not_envelopes += 1
+    if blob is None or not is_ciphertext(blob):
+        # The census counts it: a `pending` two-column row is not a
+        # mismatch, and there is nothing here to decrypt (§8).
+        result.sampled_not_current += 1
         return
-    connection = connections[p.alias]
     try:
         if target._is_tenant_bound():
             tenant = cursor.tenant_bytes(p.tenant_kind or "", row.tenant)
@@ -326,11 +420,27 @@ def _sample(p: VerifyPlan, row: cursor.Row, i: int, target: Any,
         _fail(result, _error_code(e))
         return
     result.decrypted += 1
-    if source is None or record is None:
+    if source is None:
         return
-    names = [s.name for _, s in p.targets if s is not None]
+    if legacy is None:
+        # The legacy column is NULL and the target holds a value: they
+        # disagree, and there is nothing to convert.
+        result.compared += 1
+        result.mismatched += 1
+        return
+    try:
+        # What `Encrypted.get_db_prep_value` encrypts: the legacy value as
+        # the adapter's write path converts it (§6.3 step 2). A refusal is
+        # a failure with its code, never a mismatch, and carries no value.
+        sealed = codec.to_bytes(target.inner, legacy)
+        plain = codec.to_bytes(target.inner, value)
+    except DatabaseError:
+        raise
+    except Exception as e:  # noqa: BLE001 - a value failure, by its code
+        _fail(result, _error_code(e))
+        return
     result.compared += 1
-    if value != record[names.index(source.name)]:
+    if plain != sealed:
         result.mismatched += 1
 
 

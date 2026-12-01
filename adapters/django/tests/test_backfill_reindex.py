@@ -1053,6 +1053,17 @@ def test_bf45_a_clean_check_exits_zero():
     assert (target["sampled"], target["matched"]) == (3, 3)
 
 
+def test_bf45_a_sample_of_zero_is_refused_by_the_command():
+    """`--sample 0` reaches the check's refusal (§13.5); it is not
+    replaced by the default."""
+    seed(rows=values(4), fill_b=True)
+    out, _, error = reindex_command("--target", "email=exact2", "--check",
+                                    "--sample", "0")
+    assert error is not None
+    assert "at least 1" in str(error)
+    assert "targets" not in out
+
+
 def test_bf45_a_check_with_nothing_to_sample_says_it_proves_nothing():
     seed(rows=values(4))
     out, _, error = reindex_command("--target", "email=exact2", "--check")

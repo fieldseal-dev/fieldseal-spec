@@ -188,7 +188,15 @@ class Command(BaseCommand):  # type: ignore[misc]
         verify.add_argument(
             "--sample", type=int, metavar="N",
             help="How many rows to sample (default 1000, or every row if "
-                 "there are fewer).")
+                 "there are fewer); at least 1.")
+        verify.add_argument(
+            "--gate", choices=["strict"],
+            help="strict: exit non-zero unless every requirement of the "
+                 "strict switch that verify can see holds in every covered "
+                 "column: no pending or anomalous value, a clean sample, and "
+                 "a shape that is not undeterminable (PROCEDURE §8). Without "
+                 "it, only a failure or mismatch in the sample sets the "
+                 "exit status.")
         _add_limits(verify, run=False)
 
         resume = sub.add_parser(
@@ -301,8 +309,9 @@ class Command(BaseCommand):  # type: ignore[misc]
         plan = encrypt.reindex_plan(model, targets, options["tenant"],
                                     check=options["check"])
         if options["check"]:
-            result = sample.run(
-                plan, options["sample"] or sample.DEFAULT_N, limits)
+            n = (sample.DEFAULT_N if options["sample"] is None
+                 else options["sample"])
+            result = sample.run(plan, n, limits)
             for line in report.sample_lines(result):
                 self.stdout.write(line)
             mismatched = sum(t.mismatched for t in result.targets)
@@ -362,15 +371,30 @@ class Command(BaseCommand):  # type: ignore[misc]
                    else [c for c in options["columns"].split(",") if c])
         plan = verify.plan(model, columns, _sources(options["source"]),
                            options["tenant"])
-        result = verify.run(plan, options["sample"] or verify.DEFAULT_N,
-                            _limits(options))
+        # An explicit 0 reaches `verify.run`'s refusal: §8 refuses an N
+        # below 1 rather than replacing it with the default.
+        n = (verify.DEFAULT_N if options["sample"] is None
+             else options["sample"])
+        result = verify.run(plan, n, _limits(options))
         for line in report.verify_lines(result):
             self.stdout.write(line)
+        if options["gate"] == "strict":
+            # §8's strict-gate mode: non-zero unless every requirement of
+            # the strict-switch row verify can see holds. The plaintext-read
+            # count, the third input, is not among them, and the report
+            # says so. There is no gate for retiring a key or a suite: that
+            # needs every table the key covers, which one run cannot see.
+            if not result.strict_gate:
+                raise CommandError(
+                    "verify --gate strict: the strict switch's requirements "
+                    "that verify can see do not hold (PROCEDURE §8).")
+            return
         if not result.sample_clean:
-            # A non-zero exit, so a script gating a switch or a key
-            # destruction on this report stops. The census alone never
-            # sets it: which of its counts matter depends on the decision
-            # (PROCEDURE §8's table), and the report prints them all.
+            # The default exit (§8): non-zero when the sample has a failure
+            # or a mismatch. The census never sets it: which of its counts
+            # matter depends on the decision (§8's table), and the report
+            # prints them all. A script gating the strict switch uses
+            # --gate strict.
             mismatched = sum(c.mismatched for c in result.columns)
             failed = sum(sum(c.failed.values()) for c in result.columns)
             raise CommandError(

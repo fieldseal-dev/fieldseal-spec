@@ -1373,17 +1373,8 @@ class Runner:
 
     def _classify(self, row: cursor.Row, i: int, target: Any,
                   source: Any) -> str:
-        stored = row.stored[i]
-        if stored is not None:
-            blob = cursor.stored_bytes(stored, target.storage)
-            if blob is not None and self._client.is_ciphertext(blob):
-                return "current"
-            # Two columns: the target holds something this tool did not put
-            # there. In place: the legacy value.
-            return "pending" if source is None else "anomalous"
-        if source is None or row.source_null[i]:
-            return "null"
-        return "pending"
+        return classify(row, i, target, source is not None,
+                        self._client.is_ciphertext)
 
     def _legacy_values(
         self, pending: list[tuple[cursor.Row, int]],
@@ -1718,6 +1709,30 @@ class KeyIdMismatch(BackfillError):
             "carry, and no run could ever find a value current: abandon the "
             "run, or resume it once the provider's key id depends on the "
             "context alone.")
+
+
+def classify(row: cursor.Row, i: int, target: Any, two_column: bool,
+             is_ciphertext: Callable[[bytes], bool]) -> str:
+    """PROCEDURE §6.2's class of `row`'s value for its `i`th target, from
+    the stored bytes alone: `current`, `null`, `pending` or `anomalous`.
+
+    The one classifier: a run's batch and `verify`'s census both call it,
+    because §8 requires them to classify a row identically (the census half
+    of the strict-switch row says that `encrypt` has nothing left to do).
+    `two_column` is the shape the column is read in: a legacy source column
+    is named, and `row.source_null[i]` says whether it is NULL.
+    """
+    stored = row.stored[i]
+    if stored is not None:
+        blob = cursor.stored_bytes(stored, target.storage)
+        if blob is not None and is_ciphertext(blob):
+            return "current"
+        # Two columns: the target holds something this tool did not put
+        # there. In place: the legacy value.
+        return "anomalous" if two_column else "pending"
+    if not two_column or row.source_null[i]:
+        return "null"
+    return "pending"
 
 
 def _error_code(e: Exception) -> str:
