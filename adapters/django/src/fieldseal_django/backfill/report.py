@@ -79,6 +79,14 @@ NO_ROW_IN_SCOPE = (
     "meant, as the tenant column renders it (for text, UTF-8 in the "
     "normalization the rows hold; PROCEDURE §5.5, §14.5).")
 
+NO_STATE_TABLE = (
+    "No backfill state table was found on this connection, so the tenant "
+    "column was compared with no earlier run (PROCEDURE §14.6). That is "
+    "right where no backfill ever ran in this database. If one did, its "
+    "state tables are not visible here (another database, or a schema off "
+    "the search path): make them visible and check again before the shred "
+    "relies on this report.")
+
 NOT_CLEARED = ("The scope is NOT cleared: this run recorded failures, and a "
                "row it failed still holds its index values.")
 
@@ -266,7 +274,10 @@ def check_lines(result: Any) -> list[str]:
                            "scope": result.scope,
                            "rows_scanned": result.rows_scanned,
                            "rows_in_scope": result.rows_in_scope,
-                           "at_gate": result.at_gate, "columns": []}
+                           "at_gate": result.at_gate,
+                           "earlier_runs_compared":
+                               result.earlier_runs_compared,
+                           "columns": []}
     for c in result.columns:
         lines.append(
             f"  column {c.column}: {c.values} value(s) in the scope; null "
@@ -280,6 +291,8 @@ def check_lines(result: Any) -> list[str]:
             "column": c.column, "values": c.values, "null": c.null,
             "envelopes": c.envelopes, "not_envelopes": c.not_envelopes,
             "index_values": c.index_values, "at_gate": c.at_gate})
+    if not result.earlier_runs_compared:
+        lines.append(NO_STATE_TABLE)
     if result.rows_in_scope == 0:
         lines.append(NO_ROW_IN_SCOPE)
     if result.at_gate:

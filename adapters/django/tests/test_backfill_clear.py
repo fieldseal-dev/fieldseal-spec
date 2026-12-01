@@ -31,6 +31,7 @@ from fieldseal_django.backfill.report import (
     CLEAR_END,
     CLEAR_START,
     NO_ROW_IN_SCOPE,
+    NO_STATE_TABLE,
 )
 from tests.models import (
     ReindexDoc,
@@ -779,7 +780,83 @@ def test_bf55_a_column_an_earlier_run_never_wrote_binds_nothing():
         cur.execute(f"UPDATE {state.RUNS} SET values_written = 0 "
                     "WHERE run_id = %s", [earlier])
 
-    assert check(tenant="region", scope="7").rows_in_scope == 19
+    result = check(tenant="region", scope="7")
+    assert result.rows_in_scope == 19 and result.earlier_runs_compared
+
+
+def _drop_state_tables(*names):
+    with connection.cursor() as cur:
+        for name in names or (state.RUNS, state.FAILURES, state.COLUMNS):
+            cur.execute(f"DROP TABLE {name}")
+
+
+def test_bf55_the_check_on_a_database_that_never_ran_a_backfill():
+    """No state table: no run was recorded, so there is no tenant column to
+    compare, and the check counts the scope rather than raising a database
+    error. It creates no table."""
+    two_tenants()
+    _drop_state_tables()
+    before = table(ReindexTenant)
+
+    result = check(tenant="tenant", scope="2")
+    out, _, error = clear_command("--tenant", "tenant", "--scope", "2",
+                                  "--check")
+
+    assert result.rows_in_scope == 5 and not result.at_gate
+    assert report_of(out)["rows_in_scope"] == 5
+    # The skipped comparison is said, in the text and in the JSON.
+    assert not result.earlier_runs_compared
+    assert NO_STATE_TABLE in out
+    assert report_of(out)["earlier_runs_compared"] is False
+    # The gate does not hold: the command's refusal, not a database error.
+    assert error is not None and "not at the gate" in str(error)
+    assert table(ReindexTenant) == before
+    assert state.has_no_tables(connection)
+
+
+def test_bf55_a_check_with_the_state_tables_says_it_compared():
+    two_tenants()
+
+    out, _, _ = clear_command("--tenant", "tenant", "--scope", "2",
+                              "--check")
+
+    assert NO_STATE_TABLE not in out
+    assert report_of(out)["earlier_runs_compared"] is True
+
+
+@pytest.mark.skipif(connection.vendor != "postgresql",
+                    reason="PostgreSQL only")
+def test_bf55_state_tables_off_the_search_path_are_said_not_found():
+    """Tables the check cannot see read as no run recorded, and the
+    comparison that would have refused is skipped: the report says so, so a
+    script gating a shred on it can tell (§14.6)."""
+    two_tenants()
+    _earlier_encrypt_run()
+    with pytest.raises(BackfillError, match="tenant column other than"):
+        check(tenant="region", scope="7")
+    with connection.cursor() as cur:
+        cur.execute("CREATE SCHEMA fieldseal_hidden")
+        for name in (state.RUNS, state.FAILURES, state.COLUMNS):
+            cur.execute(f"ALTER TABLE {name} SET SCHEMA fieldseal_hidden")
+    try:
+        out, _, _ = clear_command("--tenant", "region", "--scope", "7",
+                                  "--check")
+        assert NO_STATE_TABLE in out
+        assert report_of(out)["earlier_runs_compared"] is False
+    finally:
+        with connection.cursor() as cur:
+            cur.execute("DROP SCHEMA fieldseal_hidden CASCADE")
+
+
+def test_bf55_the_check_with_some_state_tables_missing_names_init():
+    two_tenants()
+    _drop_state_tables(state.COLUMNS)
+
+    with pytest.raises(BackfillError, match="fieldseal_backfill init"):
+        check(tenant="tenant", scope="2")
+    _, _, error = clear_command("--tenant", "tenant", "--scope", "2",
+                                "--check")
+    assert error is not None and "fieldseal_backfill init" in str(error)
 
 
 # -- BF-56: a scope no row is in --

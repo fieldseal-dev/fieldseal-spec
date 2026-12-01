@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from django.db import connections
 
 from ..apps import get_client
-from . import BackfillError, cursor
+from . import BackfillError, cursor, state
 from .encrypt import Limits, Plan, check_clear_tenant
 from .ratelimit import TokenBucket
 
@@ -58,6 +58,9 @@ class CheckResult:
     scope: str | None = None
     #: The table's rows in the scope.
     rows_in_scope: int = 0
+    #: False when no state table was found, so the tenant column was
+    #: compared with no earlier run (§14.6). The report says so.
+    earlier_runs_compared: bool = True
 
     @property
     def at_gate(self) -> bool:
@@ -70,11 +73,17 @@ def check(p: Plan, limits: Limits | None = None, *,
     """§14.5 over `p`, a `clear` plan built with `check=True`."""
     if p.job != "clear":
         raise BackfillError("the clear check is a check of a clear scope.")
-    # The scope is read through the tenant column: one that differs from
-    # the earlier runs' names other rows (§14.6).
-    check_clear_tenant(p)
-    limits = limits or Limits()
     connection = connections[p.alias]
+    # The scope is read through the tenant column: one that differs from
+    # the earlier runs' names other rows (§14.6). A database with no state
+    # table recorded no run, so there is nothing to compare, and the check
+    # stays usable where no backfill ever ran. One with some of the tables
+    # gets `init`'s message rather than a database error.
+    compared = not state.has_no_tables(connection)
+    if compared:
+        state.require_tables(connection)
+        check_clear_tenant(p)
+    limits = limits or Limits()
     client = get_client()
     bucket = TokenBucket(limits.rows_per_second, limits.batch_size,
                          clock, sleep)
@@ -126,4 +135,5 @@ def check(p: Plan, limits: Limits | None = None, *,
         after = rows[-1].key
     return CheckResult(all_rows=p.scope is None, rows_scanned=scanned,
                        columns=results, scope=p.config["scope"],
-                       rows_in_scope=in_scope)
+                       rows_in_scope=in_scope,
+                       earlier_runs_compared=compared)
