@@ -1,8 +1,8 @@
 # The backfill procedure
 
-**Procedure version:** 4 · **Date:** 2026-11-29 (version 4, [#315](https://github.com/fieldseal-dev/fieldseal-spec/issues/315): the `reindex` job, §13; version 3, 2026-11-19, [#291](https://github.com/fieldseal-dev/fieldseal-spec/issues/291): per-column counts, §3, §4; version 2, 2026-11-18, [#244](https://github.com/fieldseal-dev/fieldseal-spec/issues/244): the row's tenant, §5.5; §12 says what changed from each version, and version 1 was dated 2026-09-30 and corrected in place on 2026-11-17 by [#281](https://github.com/fieldseal-dev/fieldseal-spec/issues/281)) · **Status:** Draft 1, revised after review round 1 of [#239](https://github.com/fieldseal-dev/fieldseal-spec/pull/239). One frontend implements part of it: the Django adapter's `fieldseal_backfill` implements version 4's `encrypt` and `reindex` jobs and §13.5's sample check ([#328](https://github.com/fieldseal-dev/fieldseal-spec/issues/328)), and neither `rotate` nor `verify`; the scenarios it passes are listed in that adapter's `REFERENCE.md`. It is versioned, not frozen: nothing in this project is frozen before Gate 0b (`docs/01-prd.md` §8).
+**Procedure version:** 5 · **Date:** 2026-11-30 (version 5, [#333](https://github.com/fieldseal-dev/fieldseal-spec/issues/333): the `clear` job, §14; version 4, 2026-11-29, [#315](https://github.com/fieldseal-dev/fieldseal-spec/issues/315): the `reindex` job, §13; version 3, 2026-11-19, [#291](https://github.com/fieldseal-dev/fieldseal-spec/issues/291): per-column counts, §3, §4; version 2, 2026-11-18, [#244](https://github.com/fieldseal-dev/fieldseal-spec/issues/244): the row's tenant, §5.5; §12 says what changed from each version, and version 1 was dated 2026-09-30 and corrected in place on 2026-11-17 by [#281](https://github.com/fieldseal-dev/fieldseal-spec/issues/281)) · **Status:** Draft 1, revised after review round 1 of [#239](https://github.com/fieldseal-dev/fieldseal-spec/pull/239). One frontend implements part of it: the Django adapter's `fieldseal_backfill` implements version 5's `encrypt`, `reindex` and `clear` jobs, §13.5's sample check and §14.5's check ([#328](https://github.com/fieldseal-dev/fieldseal-spec/issues/328), [#333](https://github.com/fieldseal-dev/fieldseal-spec/issues/333)), and neither `rotate` nor `verify`; the scenarios it passes are listed in that adapter's `REFERENCE.md`. It is versioned, not frozen: nothing in this project is frozen before Gate 0b (`docs/01-prd.md` §8).
 
-This is the one procedure every backfill frontend implements: the state tables, the cursor, the batch, the three jobs, `verify`, what the tool must print, and the scenarios a frontend's tests must pass. The design it makes concrete is [`docs/15-tooling.md`](../../docs/15-tooling.md) §1. A frontend is a thin program in one language over one adapter (`docs/26` §5 item 4). A frontend that needs this document changed files an issue and waits; it does not diverge locally (`docs/26` §6).
+This is the one procedure every backfill frontend implements: the state tables, the cursor, the batch, the four jobs, `verify`, what the tool must print, and the scenarios a frontend's tests must pass. The design it makes concrete is [`docs/15-tooling.md`](../../docs/15-tooling.md) §1. A frontend is a thin program in one language over one adapter (`docs/26` §5 item 4). A frontend that needs this document changed files an issue and waits; it does not diverge locally (`docs/26` §6).
 
 The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119. Statements marked **[flag]** are not verified or not decided, and say which.
 
@@ -10,24 +10,25 @@ The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119. Statements mar
 
 ## 1. What the tool does, and what it does not
 
-Three jobs, one mechanism:
+Four jobs, one mechanism:
 
 | Job | Spec | What it moves |
 |---|---|---|
 | `encrypt` | `docs/04` §11 step 3 | Values that are still plaintext become envelopes, and their blind indexes are written |
 | `rotate` | spec §5.8, *full background re-encryption* | Envelopes under a stale key version or a stale suite become envelopes under the current ones |
 | `reindex` | spec §7.8, *a new index column and a full backfill* | Envelopes that lack a value in a new blind index, one the application writes and does not yet query, get it (§13) |
+| `clear` | spec §5.2, PRD SP-18, *crypto-shredding a scope* | The blind-index values of one scope's rows, in every index the adapter declares, become NULL (§14) |
 
-And one check, `verify` (§8), which reads and never writes.
+And `verify` (§8), which reads and never writes, beside two checks of their own jobs, which do not write either: §13.5's sample check and §14.5's check.
 
 **Not in this version:**
 
-- **Rotating the root of the index keys.** `reindex` builds a new index under a new declaration and its own `index_id` (§13), whose key differs from the old index's because the key-derivation context holds the `index_id` (spec §7.2). Rotating the index key the provider holds, from which every index of a scope is derived (spec §5.2, §5.8), changed the old index's key and the new one's at once until spec §5.6 gave the index key versions that a declaration names ([#332](https://github.com/fieldseal-dev/fieldseal-spec/issues/332), 2026-11-30). Rotating it is now a `reindex` whose target declaration names the new index-key version (spec §7.8). **[flag: §4's `config` does not record a declaration's index-key version yet, so a resumed run would not notice one that changed; recording it changes how `config` is built, which is a new `procedure_version` (§12) and an issue of its own. No adapter lets a declaration name a version other than 1 yet.]**
+- **Rotating the root of the index keys.** `reindex` builds a new index under a new declaration and its own `index_id` (§13), whose key differs from the old index's because the key-derivation context holds the `index_id` (spec §7.2). Rotating the index key the provider holds, from which every index of a scope is derived (spec §5.2, §5.8), changed the old index's key and the new one's at once until spec §5.6 gave the index key versions that a declaration names ([#332](https://github.com/fieldseal-dev/fieldseal-spec/issues/332), 2026-11-30). Rotating it is now a `reindex` whose target declaration names the new index-key version (spec §7.8). §4's `config` records each index's `index_key_version` since version 5, so a resume, or a new run after one that wrote the column, refuses a version that changed under the same `index_id`. **[flag: no adapter lets a declaration name a version other than 1 yet.]**
 - **Re-rendering a column whose declared type changed** (spec §3.6).
 - **Moving data between databases.**
 - **Any DDL on the application's tables.** Adding the ciphertext and index columns (`docs/04` §11 step 1) and dropping the legacy column (step 5) are the deployment's migrations.
 - **Parallel batches.** One batch is in flight at a time (`docs/15` §1.1).
-- **Shredding a scope.** Crypto-shredding a tenant destroys both its keys (spec §5.2), and PRD SP-18 requires an inventory of every derived artifact, blind-index columns first, with a shred procedure for each. This version has no job that clears an index column, so it cannot gate index-key destruction; §8 says what it can gate.
+- **Shredding a scope from end to end.** Crypto-shredding a tenant destroys both its keys (spec §5.2), and PRD SP-18 requires an inventory of every derived artifact, blind-index columns first, with a shred procedure for each. `clear` (§14) is that procedure for the index columns the adapter declares, and §14.5's check gates the part of the shred that is in the table (§8). Destroying the keys, an index column whose declaration was removed, and every artifact outside the table (caches, queues, replicas, exports, backups) are the deployment's.
 
 **Limits the tool does not remove**, and which §9 requires it to print where they apply:
 
@@ -42,7 +43,7 @@ The tool cannot check most of these. They are stated because each one, if false,
 
 1. **Every writer of the table already writes the target form.** For `encrypt`: every application process writes ciphertext (`docs/04` §11 step 2 is deployed everywhere). For `rotate`: every application process writes under the current key version and write suite. For `reindex`: every application process derives the target index on every write of its column, which is the deployed declaration of §13.1. The cursor visits each row once; a row written behind it by an old writer is never revisited. For `encrypt` and `rotate`, `verify`'s census (§8) is what detects a violation; for `reindex`, §13.4 items 3 and 4 do, within the limits §13.2's flag states.
 2. **The frontend holds the adapter's encrypting client.** For Prisma that is the extended client; the base client bypasses encryption silently (`docs/13` §6).
-3. **The key material the run needs is reachable.** For `rotate`, a suite being retired stays on the decrypt allow-list until the sweep and its census are done (`docs/09` §3.5). For `reindex`, the data key that decrypts each value and the index key of the target, for every row's context.
+3. **The key material the run needs is reachable.** For `rotate`, a suite being retired stays on the decrypt allow-list until the sweep and its census are done (`docs/09` §3.5). For `reindex`, the data key that decrypts each value and the index key of the target, for every row's context. For `clear`, none: it reads no envelope and derives nothing (§14.3), so it runs before or after the keys are destroyed.
 4. **The read mode fits the job** (spec §10.3). The frontend reads it from the client (`docs/09` §2, configuration reflection) and MUST refuse to start otherwise:
 
 | Job | Required read mode | Why |
@@ -51,10 +52,13 @@ The tool cannot check most of these. They are stated because each one, if false,
 | `encrypt`, two columns (§6.1) | `strict` or `permissive` | Must be able to write |
 | `rotate` | `strict` or `permissive` | `rotate` raises `MODE_VIOLATION` in `readonly` |
 | `reindex` | `strict` or `permissive` | Must decrypt and write. A value that is not an envelope is left as it is in either (§13.2) |
+| `clear` | `strict` or `permissive` | It writes, and `readonly` is the mode that cannot. It reads stored bytes only, so either works |
 | `verify` | `readonly` | The check cannot write, by construction (`docs/15` §3) |
 | §13.5's sample check | any | It writes nothing, and decrypts and derives in every mode |
+| §14.5's check | any | It writes nothing, and reads stored bytes only |
 
 5. **Every write of a tenant-bound column binds, for each row, the §5.5 rendering of that row's tenant column.** The tool takes a row's tenant from a column of the row (§5.5), and the application takes it from wherever it binds it (a request, a session, a callback). Where the two disagree for a row, the tool writes that row under a tenant the application does not read it under, and the read fails at decryption, with no error at the write. The tool cannot check this.
+6. **For `clear`: the application no longer reads or writes the scope.** Clearing a scope's index values makes every equality lookup in the scope miss its rows, with nothing raised (spec §10.2), which is the point only when the scope is being shredded. And while the scope's keys exist, an application write derives the index values again behind the cursor (§14.4). The tool cannot check either; §9 item 8 says so before a new run.
 
 ## 3. State tables
 
@@ -63,8 +67,8 @@ Three tables, in the **target** database, so that a batch's data writes and its 
 ```sql
 CREATE TABLE fieldseal_backfill_runs (
     run_id             VARCHAR(36)   NOT NULL PRIMARY KEY,  -- UUID, lowercase, hyphenated
-    procedure_version  INTEGER       NOT NULL,              -- 4
-    job                VARCHAR(16)   NOT NULL,              -- 'encrypt' | 'rotate' | 'reindex'
+    procedure_version  INTEGER       NOT NULL,              -- 5
+    job                VARCHAR(16)   NOT NULL,              -- 'encrypt' | 'rotate' | 'reindex' | 'clear'
     table_uuid         CHAR(32)      NOT NULL,              -- the table's identity, lowercase hex; also in config
     running_table_uuid CHAR(32),                            -- = table_uuid while status = 'running', else NULL
     table_name         VARCHAR(255)  NOT NULL,              -- informational
@@ -132,10 +136,11 @@ The inputs are what decides the bytes a run stores, and nothing operational. Bat
 
 | Member | Value |
 |---|---|
-| `procedure_version` | `4` |
-| `job` | `"encrypt"`, `"rotate"` or `"reindex"` |
+| `procedure_version` | `5` |
+| `job` | `"encrypt"`, `"rotate"`, `"reindex"` or `"clear"` |
 | `table_uuid` | The table's UUID, 32 lowercase hex digits |
-| `write_suite` | The client's write suite as an integer, read from the client (`docs/09` §2). It decides the envelopes a run writes and no index: each index records its own declared suite (below; spec §7.2). `null` for `reindex`, which writes no envelope |
+| `write_suite` | The client's write suite as an integer, read from the client (`docs/09` §2). It decides the envelopes a run writes and no index: each index records its own declared suite (below; spec §7.2). `null` for `reindex` and `clear`, which write no envelope |
+| `scope` | For `clear`: the SHA-256 of the scope's `tenant_id` bytes (§5.5), 64 lowercase hex digits, for a run over one tenant's rows, or `null` for a run over every row (§14.2). `null` for every other job |
 | `cursor` | Array, one object per cursor column in key order: `{"name": <the column's SQL name>, "type": <"int", "uuid" or "text">}` (§5.1). A primary key has no `column_uuid`, so its name is the identity recorded; a renamed or replaced key column refuses the resume, and a key replaced by another of the same name and type is not detected |
 | `columns` | Array, one object per encrypted column in the run, sorted by `column_uuid` |
 
@@ -146,8 +151,8 @@ Each `columns` element:
 | `column_uuid` | 32 lowercase hex digits |
 | `logical_type` | The spec §3.6 type name the adapter maps the column to |
 | `storage` | `"binary"` or `"base64"` (spec §3.3) |
-| `source` | `null` for an in-place column; the legacy column's name for the two-column shape (§6.1). Always `null` for `rotate` and `reindex` |
-| `indexes` | For `encrypt`: one object per blind index declared on the column, sorted by `index_id`, whether or not it serves lookups. For `rotate`: `[]`, because rotation does not touch indexes (spec §5.8). For `reindex`: exactly one object, the run's target index on the column (§13.1) |
+| `source` | `null` for an in-place column; the legacy column's name for the two-column shape (§6.1). Always `null` for `rotate`, `reindex` and `clear` |
+| `indexes` | For `encrypt` and `clear`: one object per blind index declared on the column, sorted by `index_id`, whether or not it serves lookups (for `clear`, §14.1). For `rotate`: `[]`, because rotation does not touch indexes (spec §5.8). For `reindex`: exactly one object, the run's target index on the column (§13.1) |
 | `tenant` | `null` for a column the adapter binds without a tenant. For a tenant-bound column, where each row's tenant comes from (§5.5): `{"column": <the tenant column's SQL name>, "type": <"text", "binary", "int" or "uuid">}`. Every job |
 
 `tenant` is recorded because it decides the key and the AAD of every envelope the run writes in the column (spec §6), and for an indexed column the index key too (spec §5.2). A run resumed under another tenant column, or another type for it, would write the rest of the table under other tenants' contexts and pass a comparison that did not include it ([#244](https://github.com/fieldseal-dev/fieldseal-spec/issues/244)). It is per column rather than per table so that a column declared tenant-bound since the run started, or no longer, is a changed member too: that also changes the context of every value written.
@@ -164,8 +169,11 @@ Each `indexes` element, taken from the client's **validated** registry (`docs/09
 | `on_unindexable` | `"refuse"` or `"bucket"` |
 | `storage` | `"binary"` or `"hex"` (spec §7.11) |
 | `suite_id` | The index's declared suite as an integer (spec §7.2), as the validated registry reports it |
+| `index_key_version` | The version of the scope's tenant index key the index derives under, as an integer (spec §5.6, §7.2), as the validated registry reports it: `1` where the declaration names none |
 
 `suite_id` is recorded per index because, since [#213](https://github.com/fieldseal-dev/fieldseal-spec/issues/213), it no longer follows `write_suite`: an index is derived under the suite its declaration names, which keys every index value the run writes. Changing it makes a new index (spec §7.8), as a changed `truncate_bits` does, and a resume across the change would leave index values under two keys in one column with nothing raised. Before #213, `write_suite` covered it.
+
+`index_key_version` is recorded per index, since version 5, for the same reason: it selects the key every index value the run writes is derived under (spec §5.6, [#332](https://github.com/fieldseal-dev/fieldseal-spec/issues/332)), and it is immutable once the index holds values (spec §7.8). Rotating the tenant index key is a `reindex` under a new `index_id` that names the new version (§13), not a changed version under the same `index_id`, which a resume, and §4's comparison with earlier runs, refuse as they refuse a changed `suite_id`. An index element of a run recorded before version 5 has no `index_key_version`: §4's comparison reads it as `1`, the only version a declaration could derive under before #332.
 
 The projected population and the override records are left out: they decide whether a declaration is accepted, not what is stored.
 
@@ -174,34 +182,44 @@ The projected population and the override records are left out: they decide whet
 **Worked example.** A frontend's tests MUST reproduce this hash from these inputs:
 
 ```json
-{"columns":[{"column_uuid":"018f3c2e7a1b7c3d8e4f5a6b7c8d9e0f","indexes":[{"argon2":{"memory_kib":19456,"time_cost":2},"idf":"argon2id","index_id":"exact","normalize":"nfc-casefold-v1","on_unindexable":"refuse","storage":"binary","suite_id":65282,"truncate_bits":24}],"logical_type":"string","source":null,"storage":"binary","tenant":{"column":"tenant_id","type":"int"}},{"column_uuid":"018f3c2e7a1b7c3d8e4f5a6b7c8d9e10","indexes":[],"logical_type":"date","source":"birth_date_legacy","storage":"base64","tenant":null}],"cursor":[{"name":"id","type":"int"}],"job":"encrypt","procedure_version":4,"table_uuid":"018f3c2e7a1b7c3d8e4f5a6b7c8d9e00","write_suite":65281}
+{"columns":[{"column_uuid":"018f3c2e7a1b7c3d8e4f5a6b7c8d9e0f","indexes":[{"argon2":{"memory_kib":19456,"time_cost":2},"idf":"argon2id","index_id":"exact","index_key_version":1,"normalize":"nfc-casefold-v1","on_unindexable":"refuse","storage":"binary","suite_id":65282,"truncate_bits":24}],"logical_type":"string","source":null,"storage":"binary","tenant":{"column":"tenant_id","type":"int"}},{"column_uuid":"018f3c2e7a1b7c3d8e4f5a6b7c8d9e10","indexes":[],"logical_type":"date","source":"birth_date_legacy","storage":"base64","tenant":null}],"cursor":[{"name":"id","type":"int"}],"job":"encrypt","procedure_version":5,"scope":null,"table_uuid":"018f3c2e7a1b7c3d8e4f5a6b7c8d9e00","write_suite":65281}
 ```
 
 ```
-7c44c153a6041f1d793bc859e3ac4f59990e9cfba0f17eb427a23c9f57847b9b
+8c4b8b1de44c78f683b4dde0889c7527d5e44ed9b4e6196c061348f097e72ae1
 ```
 
-The numbers and names in the example are arbitrary inputs to the serialization. They are not recommended parameters. The index's `suite_id` (`0xFF02`) differs from `write_suite` (`0xFF01`) on purpose, so a frontend that records the write suite in its place does not reproduce the hash. The second column is there for its `"tenant":null` and its empty `indexes`: a frontend that leaves out a null member, or an empty array, does not reproduce the hash either.
+The numbers and names in the example are arbitrary inputs to the serialization. They are not recommended parameters. The index's `suite_id` (`0xFF02`) differs from `write_suite` (`0xFF01`) on purpose, so a frontend that records the write suite in its place does not reproduce the hash. The second column is there for its `"tenant":null` and its empty `indexes`, and the document for its `"scope":null`: a frontend that leaves out a null member, or an empty array, does not reproduce the hash either.
 
-**A second worked example, for `reindex`.** A frontend that implements `reindex` MUST also reproduce this hash from these inputs. Its `write_suite` is `null` (above), and so is its index's `argon2`, which a frontend that leaves out a null member does not reproduce:
+**A second worked example, for `reindex`.** A frontend that implements `reindex` MUST also reproduce this hash from these inputs. Its `write_suite` is `null` (above), and so is its index's `argon2`, which a frontend that leaves out a null member does not reproduce. Its index derives under index-key version `2`, as a `reindex` that rotates the tenant index key does, so a frontend that records `1` whatever the declaration names does not reproduce it either:
 
 ```json
-{"columns":[{"column_uuid":"018f3c2e7a1b7c3d8e4f5a6b7c8d9e0f","indexes":[{"argon2":null,"idf":"hmac-sha512","index_id":"exact2","normalize":"nfc-casefold-v1","on_unindexable":"bucket","storage":"binary","suite_id":65282,"truncate_bits":16}],"logical_type":"string","source":null,"storage":"binary","tenant":{"column":"tenant_id","type":"int"}}],"cursor":[{"name":"id","type":"int"}],"job":"reindex","procedure_version":4,"table_uuid":"018f3c2e7a1b7c3d8e4f5a6b7c8d9e00","write_suite":null}
+{"columns":[{"column_uuid":"018f3c2e7a1b7c3d8e4f5a6b7c8d9e0f","indexes":[{"argon2":null,"idf":"hmac-sha512","index_id":"exact2","index_key_version":2,"normalize":"nfc-casefold-v1","on_unindexable":"bucket","storage":"binary","suite_id":65282,"truncate_bits":16}],"logical_type":"string","source":null,"storage":"binary","tenant":{"column":"tenant_id","type":"int"}}],"cursor":[{"name":"id","type":"int"}],"job":"reindex","procedure_version":5,"scope":null,"table_uuid":"018f3c2e7a1b7c3d8e4f5a6b7c8d9e00","write_suite":null}
 ```
 
 ```
-38562c18a256afa370b0ddc77adac00e74b15bedb256a0050fab17767cb76786
+0280141f8d4aebdd05af7a4376da081d6c47b51a504b900a6a999bc05f1c90ec
 ```
 
-Version 3's example, whose hash was `2e58854b…e6408`, is the first example with `procedure_version` 3; `config` gained no member in version 4, only that value and the values `job` and `write_suite` may take. Version 2's example, whose hash was `7f5e7f26…cb92b`, is the same document with `procedure_version` 2; `config` gained no member in version 3, only that value changed. Version 1's example, `960b6022…aa419`, is the same first column with no `tenant` member and `procedure_version` 1. A version-4 frontend does not need to reproduce any of the three.
+**A third worked example, for `clear`.** A frontend that implements `clear` MUST also reproduce this hash from these inputs. Its `indexes` hold both indexes declared on the column, the serving one and a building one (§14.1), and its `scope` is the digest of the tenant `4182` of an `int` tenant column, whose `tenant_id` is the four ASCII bytes `4182` (§5.5):
+
+```json
+{"columns":[{"column_uuid":"018f3c2e7a1b7c3d8e4f5a6b7c8d9e0f","indexes":[{"argon2":{"memory_kib":19456,"time_cost":2},"idf":"argon2id","index_id":"exact","index_key_version":1,"normalize":"nfc-casefold-v1","on_unindexable":"refuse","storage":"binary","suite_id":65282,"truncate_bits":24},{"argon2":null,"idf":"hmac-sha512","index_id":"exact2","index_key_version":1,"normalize":"nfc-casefold-v1","on_unindexable":"bucket","storage":"binary","suite_id":65282,"truncate_bits":16}],"logical_type":"string","source":null,"storage":"binary","tenant":{"column":"tenant_id","type":"int"}}],"cursor":[{"name":"id","type":"int"}],"job":"clear","procedure_version":5,"scope":"ecdf40652aebdf50b736bd5f8e8c4c7b905583c9fae09404af66bf87da0237c4","table_uuid":"018f3c2e7a1b7c3d8e4f5a6b7c8d9e00","write_suite":null}
+```
+
+```
+e1db657cc66b6f8547dea57c808e66c1bf6323a4eb918c28bf2d015d2be317ad
+```
+
+Version 4's two examples, whose hashes were `7c44c153…47b9b` and `38562c18…76786`, are the first two without the `scope` member, without `index_key_version` in their index elements, and with `procedure_version` 4; `config` gained both in version 5. Version 3's example, whose hash was `2e58854b…e6408`, is version 4's first example with `procedure_version` 3; `config` gained no member in version 4, only that value and the values `job` and `write_suite` may take. Version 2's example, whose hash was `7f5e7f26…cb92b`, is the same document with `procedure_version` 2; `config` gained no member in version 3, only that value changed. Version 1's example, `960b6022…aa419`, is the same first column with no `tenant` member and `procedure_version` 1. A version-5 frontend does not need to reproduce any of these.
 
 **On resume**, the frontend rebuilds `config` from the live client and declarations, and compares it to the stored one. If they differ it MUST refuse, and name each member that differs. What is present in only one of the two is named as such: a member the stored `config` was recorded without (§12) as not recorded, so it does not read as a changed value, and a column or index as added or removed. It prints names and parameters only; there is nothing secret in `config`.
 
-**On a new `encrypt` or `reindex` run**, the comparison also runs against earlier runs, because abandoning a refused run and starting a new one would otherwise walk around it. A value an earlier `encrypt` run converted is `current` to every later one and is never rewritten (§6.2), and an index value an earlier `reindex` run wrote is `current` to every later one (§13.2). So a new run under a changed index declaration would leave index values derived under two declarations in one index column, and lookups would miss one half with nothing raised. The frontend MUST insert its run row first, and compare in the same transaction as that insert. The insert is where §3's unique constraint refuses a start when any run on the same `table_uuid` is `running`: the frontend then names the run that holds the table and compares nothing. Once the row is in, no other run can start on the table until the transaction ends. The frontend then compares its `config` with that of every earlier `encrypt` or `reindex` run on the same `table_uuid` whose run-level `values_written` is above zero, which are all `complete` or `abandoned`; its own run row has written nothing and is not among them. On a refusal it rolls the transaction back, so neither the run row nor its column rows remain. **The order is the point.** A per-column comparison skips a column its earlier run has written nothing in, so the runs it reads must be unable to write any more: a `complete` or `abandoned` run never becomes `running` again, so its counts are frozen when they are read. And no run may start and complete unseen. With the comparison before the insert, as this section had it until 2026-11-25, a run that started and completed between the two existed at neither read and no longer held the table at the insert, so the new run would write the rest of a column under another tenant column or index declaration ([#308](https://github.com/fieldseal-dev/fieldseal-spec/issues/308), BF-32). **Each statement of the comparison MUST see every run committed before that statement began.** Under a snapshot taken when the transaction began, a run that completed while the insert waited on the unique constraint would be read as it was, `running` and with counts that are not its last. On PostgreSQL the transaction is therefore READ COMMITTED whatever the connection's default; on SQLite it holds the write lock from its start (`BEGIN IMMEDIATE`, as §5.2 step 2), so nothing else commits during it. The comparison reads the state tables only, so it holds the table, and on SQLite the database, for as long as reading them takes. What the comparison uses depends on the earlier run's `procedure_version`:
+**On a new `encrypt` or `reindex` run**, the comparison also runs against earlier runs, because abandoning a refused run and starting a new one would otherwise walk around it. A value an earlier `encrypt` run converted is `current` to every later one and is never rewritten (§6.2), and an index value an earlier `reindex` run wrote is `current` to every later one (§13.2). So a new run under a changed index declaration would leave index values derived under two declarations in one index column, and lookups would miss one half with nothing raised. The frontend MUST insert its run row first, and compare in the same transaction as that insert. The insert is where §3's unique constraint refuses a start when any run on the same `table_uuid` is `running`: the frontend then names the run that holds the table and compares nothing. Once the row is in, no other run can start on the table until the transaction ends. The frontend then compares its `config` with that of every earlier `encrypt` or `reindex` run on the same `table_uuid` whose run-level `values_written` is above zero, which are all `complete` or `abandoned`; its own run row has written nothing and is not among them. A `clear` run is not compared with, and its index declarations are not compared: it writes NULL, under no declaration and no tenant binding, so it fixes nothing for a later run. A new `clear` run compares its tenant column alone, since its scope is read through that column (§14.6). On a refusal it rolls the transaction back, so neither the run row nor its column rows remain. **The order is the point.** A per-column comparison skips a column its earlier run has written nothing in, so the runs it reads must be unable to write any more: a `complete` or `abandoned` run never becomes `running` again, so its counts are frozen when they are read. And no run may start and complete unseen. With the comparison before the insert, as this section had it until 2026-11-25, a run that started and completed between the two existed at neither read and no longer held the table at the insert, so the new run would write the rest of a column under another tenant column or index declaration ([#308](https://github.com/fieldseal-dev/fieldseal-spec/issues/308), BF-32). **Each statement of the comparison MUST see every run committed before that statement began.** Under a snapshot taken when the transaction began, a run that completed while the insert waited on the unique constraint would be read as it was, `running` and with counts that are not its last. On PostgreSQL the transaction is therefore READ COMMITTED whatever the connection's default; on SQLite it holds the write lock from its start (`BEGIN IMMEDIATE`, as §5.2 step 2), so nothing else commits during it. The comparison reads the state tables only, so it holds the table, and on SQLite the database, for as long as reading them takes. What the comparison uses depends on the earlier run's `procedure_version`:
 
 | Earlier run | Compared |
 |---|---|
-| 3 or 4 | `indexes` and `tenant`, for each column both contain **in which that run's per-column `values_written` (§3) is above zero**. A column the run covered and never wrote fixes nothing. If its per-column `values_written` do not sum to its run-level count, the state is damaged (a re-created columns table, a partial restore, a bug) and which columns it wrote cannot be told: it is compared per run, as a version-2 run is, with a warning that names the run and the mismatch and says it was compared per run. It is not refused, which would be the dead end version 3 removes |
+| 3, 4 or 5 | `indexes` and `tenant`, for each column both contain **in which that run's per-column `values_written` (§3) is above zero**. A column the run covered and never wrote fixes nothing. If its per-column `values_written` do not sum to its run-level count, the state is damaged (a re-created columns table, a partial restore, a bug) and which columns it wrote cannot be told: it is compared per run, as a version-2 run is, with a warning that names the run and the mismatch and says it was compared per run. It is not refused, which would be the dead end version 3 removes |
 | 2 | `indexes` and `tenant`, for every column both contain, per run. A version-2 run recorded no per-column count (§12) |
 | 1 | `indexes` only, with the warning §12 describes |
 | any other | The new run is refused: the run cannot be compared |
@@ -235,8 +253,8 @@ One batch is one transaction. In order:
 1. **Wait** for the rate limiter to grant one batch of `n` rows (§5.3).
 2. **Begin** a transaction. On SQLite it MUST take the write lock at the start (`BEGIN IMMEDIATE`).
 3. **Claim the batch:** `UPDATE fieldseal_backfill_runs SET batch_seq = batch_seq + 1 WHERE run_id = ? AND batch_seq = ? AND status = 'running'`, with the `batch_seq` this process last read or wrote: the post-increment value after a batch it committed, the stored value after one it rolled back (§5.4). If it changes no row, another process owns the run or the run has ended: roll back and exit with an error. This statement also locks the run row until commit, so two processes cannot interleave.
-4. **Select** up to `n` rows with key greater than `cursor_value`, in key order, **locked against concurrent writers until commit** (`SELECT … FOR UPDATE` where the database has it; on SQLite, step 2's lock). The select reads the stored bytes of each target column, not the adapter's decoded value, for `reindex` those of each target index column too (§13.2), and the stored value of each tenant column (§5.5). It MUST NOT skip locked rows. The locks are held through steps 5 to 8, derivations included, so the hold is `n` times the per-value cost: at the defaults, 2–20 seconds over an Argon2id-indexed column, and on SQLite that is the whole database (§1). `batch_size` is the bound.
-5. **Classify** each value from its stored bytes (§6.2, §7.1 or §13.2). A value its classification makes a failure (a row with no tenant, §5.5; `STALE_INDEX`, §13.2) is recorded as step 6's failures are.
+4. **Select** up to `n` rows with key greater than `cursor_value`, in key order, **locked against concurrent writers until commit** (`SELECT … FOR UPDATE` where the database has it; on SQLite, step 2's lock). The select reads the stored bytes of each target column, not the adapter's decoded value, for `reindex` those of each target index column too (§13.2), for `clear` those of every declared index column of each target (§14.3), and the stored value of each tenant column (§5.5). A `clear` run MAY add a condition on the tenant column to this select (§14.2). It MUST NOT skip locked rows. The locks are held through steps 5 to 8, derivations included, so the hold is `n` times the per-value cost: at the defaults, 2–20 seconds over an Argon2id-indexed column, and on SQLite that is the whole database (§1). `batch_size` is the bound.
+5. **Classify** each value from its stored bytes (§6.2, §7.1, §13.2 or §14.3). A value its classification makes a failure (a row with no tenant, §5.5; `STALE_INDEX`, §13.2) is recorded as step 6's failures are.
 6. **Act** on each `pending` value as the job says. An error raised by the core or the adapter for one value is a value failure (§7.4), and the batch continues. An error from the database aborts the batch (§5.4).
 7. **Record:** insert the batch's failure rows; update the run row's counts, `cursor_value` (the key of the last row selected) and `updated_at`; add the batch's counts, per column, to that run's `fieldseal_backfill_columns` rows (§3). If the select returned fewer than `n` rows, also set `status = 'complete'` and `completed_at`.
 8. **Commit.**
@@ -288,7 +306,7 @@ The first two rows are what every shipped adapter does with a tenant it is given
 
 A row whose tenant column is NULL has no tenant, and its context cannot be established. Nor does a row whose stored value is not of the column's `type`, which SQLite allows after a column's type changes, because it keeps each value's storage class (`docs/12` §2, [#251](https://github.com/fieldseal-dev/fieldseal-spec/issues/251)): an INTEGER in a `binary` column is not rendered as bytes, and it is treated as NULL here. In `encrypt`, each of its tenant-bound `pending` values is a failure with `CONTEXT_UNAVAILABLE` (§7.4) and is left as it was; classification there reads stored bytes only (§6.2), so its `current` and `null` values are counted as usual. In `rotate`, telling `current` from `pending` needs the write key id for the row's context (§7.1, §7.2), so each of its tenant-bound envelopes is that failure instead, and its NULL and non-envelope values are classified as usual. In `reindex`, as in `encrypt`, each of its tenant-bound `pending` values is that failure, and its other values are classified as usual. An empty text or binary value has no tenant either, and is treated as NULL. Spec §6.2 does tell a present, empty `tenant_id` apart from an absent one, but a column that holds `''` most often means "no tenant", and a provider may map both to one key scope (the Python core's `StaticKeyProvider` does, `_scope_of` in `core/python/src/fieldseal/keyprovider.py`). Writing a value under `b""` would then store it under a tenant the application does not bind, with the plaintext gone, so the tool fails closed. An application that does bind the empty tenant cannot backfill those rows under this version.
 
-**Not in this version:** a tenant that is not in the row, such as a database or a schema per tenant, or a tenant reached through a join. A tenant-bound column in such a deployment cannot be backfilled under this version, and a frontend MUST NOT stand in a constant for it. **[flag: not decided whether a later version records a per-run tenant in `config`. That would put a tenant identifier in `config`, which holds names and parameters only (§4).]**
+**Not in this version:** a tenant that is not in the row, such as a database or a schema per tenant, or a tenant reached through a join. A tenant-bound column in such a deployment cannot be backfilled under this version, and a frontend MUST NOT stand in a constant for it. **[flag: decided for `clear`, open for the other jobs.** A `clear` run names one tenant, and records it in `config` as a digest, `scope` (§4, §14.2), not as the tenant itself, because `config` holds names and parameters only. That is the one argument for the digest: it protects nothing, since the tenant column sits in plaintext in the same table and a digest of a short identifier is guessed by trying them. Whether a later version records a per-run tenant for the other jobs, for a tenant that is not in the row, is still open.]**
 
 ## 6. The `encrypt` job
 
@@ -409,7 +427,7 @@ The census goes further than `docs/15` §1.1, which asked for a sample only. A s
 | Switch to `strict` (`docs/04` §11 step 4) | Census: zero non-envelopes in every column. Sample: zero failures and zero mismatches. And the adapter's plaintext-read count at zero over a window the operator chooses |
 | Drop the legacy column (step 5) | The above, with `strict` deployed |
 | Retire an old DEK version after a `rotate` run (spec §5.8, §8.2) | Census: zero envelopes under that `key_id`, in **every** table and column that key's scope covers, not only the table just swept. This retires one data-key version and nothing else: index keys are siblings of the DEK (spec §5.2), a rotation leaves every index valid, and this row does not speak to them |
-| Crypto-shred a scope, a tenant (spec §5.2, PRD SP-18) | **This procedure cannot gate it.** Shredding destroys the tenant's DEK *and* its index keys, and SP-18 requires an inventory of every derived artifact with a shred procedure for each. `verify` gives one line of that inventory: the census for the DEK, as in the row above. It does not read index columns, and this version has no job that clears one (§1), so after the DEK is gone every index value in the scope still stands and still confirms that a plaintext is present to anyone holding the index key. Caches, queues, replicas, exports and backups are not visible to it either. An operator shreds on an inventory this tool does not produce |
+| Crypto-shred a scope, a tenant (spec §5.2, PRD SP-18) | The scope's keys destroyed, its data key and its index key, every version of each (spec §5.2(c)); §14.5's check at its gate in **every** table and column the scope covers, started after the keys were destroyed and after the last `clear` run on that table (§14.4); and the operator's own inventory for what neither sees: an index column whose declaration was removed, caches, queues, replicas, exports and backups. It does not need this section's census: the census shows that nothing is left under one key version, which is what retiring one version needs while the others live (the row above), and a shred destroys every version. After the keys are gone the scope's envelopes still stand; §14.4 says what that costs and what removes them |
 | Remove a retired suite from the allow-list (spec §5.9) | Census: zero envelopes under that `suite_id`, in every table and column |
 
 Destroying a key also makes every backup that holds envelopes under it undecryptable for those values. That is the purpose when the goal is erasure, and a loss when it is not. `verify` cannot see backups.
@@ -447,7 +465,7 @@ A frontend for an adapter that offers lazy on-read re-encryption MUST also resta
 
 **3. At start:** the run id, the job, new or resumed, the `config` document, the limits in force, and whether lag throttling is active.
 
-**4. The final report**, human-readable and as JSON: every count in the run row, the failure count by error code, measured rows per second and wall-clock time for this process and for the run, and the run's status. When `values_failed` or `values_anomalous` is not zero, the first line says the table is **not** fully converted; for `reindex`, instead, when `values_failed` is not zero, that the index is **not** complete, and its anomalies, values `encrypt` has not converted, are reported as counts only. The measured rate is the input PRD DO-5's cost model asks for (`docs/15` §1.3); it is a measurement of one run on one machine.
+**4. The final report**, human-readable and as JSON: every count in the run row, the failure count by error code, measured rows per second and wall-clock time for this process and for the run, and the run's status. When `values_failed` or `values_anomalous` is not zero, the first line says the table is **not** fully converted; for `reindex`, instead, when `values_failed` is not zero, that the index is **not** complete, and its anomalies, values `encrypt` has not converted, are reported as counts only; for `clear`, when `values_failed` is not zero, that the scope is **not** cleared. The measured rate is the input PRD DO-5's cost model asks for (`docs/15` §1.3); it is a measurement of one run on one machine.
 
 **5. Never:** a plaintext value, an envelope, an index value, or key material, in any output, log line or error.
 
@@ -475,6 +493,35 @@ records no failure. A sample check should find no mismatch first. Until the
 switch the old index serves every lookup; remove it only after the switch.
 ```
 
+**8. Before a new `clear` run**, this text, verbatim, and a refusal to proceed without `--acknowledge-lookups-end`:
+
+```
+This run clears the blind-index values of one scope's rows. Every equality
+lookup in the scope stops finding its rows, with nothing raised. No tool here
+fills a serving index again: undoing a mistaken clear needs the application to
+write the rows again, while the scope's keys still exist. Start it only when
+the application no longer reads or writes this scope. It clears the index
+columns this adapter declares and nothing else: an index column whose
+declaration was removed, and every backup, snapshot, replica and export, keep
+the values they hold now. Re-run with --acknowledge-lookups-end to proceed.
+```
+
+The flag is required on the run that starts, not on a resume. Unlike text 1, it is due on an empty table too: what it warns of is the lookups, not the rows.
+
+**9. At the end of every `clear` run**, verbatim:
+
+```
+This run is one line of a shred's inventory, not proof that the scope is
+shredded. The shred is complete only when the scope's data key and index key
+are destroyed, in every version, and a clear check started after that and
+after this run's last batch finds no index value and no value that is not an
+envelope, in every column the scope covers. Index columns no longer declared,
+caches, queues, replicas, exports and backups are outside that check. The
+envelopes stay: once the keys are destroyed, delete the scope's rows or set
+their values to NULL before reindex, rotate or verify is run on this table
+again.
+```
+
 ## 10. Shared scenarios
 
 `docs/26` §6 requires every frontend to run one shared set of scenarios against a live database, and P2-M5 names resumability, idempotence and rate limit. A frontend's test suite MUST contain a test for each id below and cite the id in the test's name, so a coverage report can score them as the adapters' matrices are scored. "Bytes unchanged" means the stored bytes of the column compare equal before and after.
@@ -498,8 +545,8 @@ switch the old index serves every lookup; remove it only after the switch.
 | BF-15 | `verify` with one planted plaintext; with one planted mismatch in the two-column shape | The census counts the plaintext; the sample, taken over every row, reports the mismatch |
 | BF-15k ⏸ | `verify` over envelopes under two key versions and two suites, and a reserved-version (`fmt_ver 0x02`) value | The census by `(suite_id, key_id)` reports each count; the reserved-version value counts as a non-envelope and under no `(suite_id, key_id)` |
 | BF-16 | Any scenario in this table that produced output | No plaintext value, envelope or index value appears in any output or in any state table |
-| BF-17 | The §4 worked examples | The frontend's serializer and hash reproduce the first (`7c44c153…47b9b`), and, in a frontend that implements `reindex`, the second (`38562c18…76786`) |
-| BF-18 | A run row with a `procedure_version` other than the frontend's: 3 and 5, for a version-4 frontend | Resuming either is refused |
+| BF-17 | The §4 worked examples | The frontend's serializer and hash reproduce the first (`8c4b8b1d…2ae1`), in a frontend that implements `reindex`, the second (`0280141f…90ec`), and in one that implements `clear`, the third (`e1db657c…17ad`) |
+| BF-18 | A run row with a `procedure_version` other than the frontend's: 4 and 6, for a version-5 frontend | Resuming either is refused |
 | BF-19 | Two processes start a new run on one table at once | Exactly one run row exists; the other start is refused by the unique constraint and names the run that holds the table |
 | BF-20 | A run stopped by `max_failures` mid-way through a batch's worth of failing rows, then resumed with the same setting | The stop leaves the run `running`, with the failing batch committed: its failure rows are recorded and `cursor_value` is past every row that failed. The resume starts beyond them, and completes when the failures do not continue |
 | BF-21 | `encrypt`, killed, then resumed with one index's declared `suite_id` changed and `write_suite` unchanged | Refused, naming that index's `suite_id`; nothing written |
@@ -527,6 +574,18 @@ switch the old index serves every lookup; remove it only after the switch.
 | BF-43 | A `reindex` run after an `encrypt` run that wrote B's `index_id` under other members; an `encrypt` run after a `reindex` run that wrote B under other members; a `reindex` run naming a tenant column other than the one an `encrypt` run that wrote the column used | Each refused, naming the earlier run and the member; no run row or column rows remain |
 | BF-44 | A multi-batch `reindex` run over two columns, with written, current, null and failed values, killed between batches and resumed; a batch killed before its commit | As BF-30, for this job: the column rows' sums equal the run row's for each count, inside every batch's transaction and after every commit, and a killed batch moves none of them |
 | BF-45 | §13.5's sample check over a column where every row is sampled and one row's B was planted with another value's index | One mismatch reported, the rest matched; nothing written, and no run row created; no value, envelope or index value in the report |
+| BF-46 | `clear` of one tenant, over a tenant-bound column with a serving index A and a building index B, on rows of two tenants, a NULL value of the scope, and rows whose tenant column is NULL or empty | Without `--acknowledge-lookups-end`, §9 item 8 verbatim and a refusal, no run row; with it, the run completes and prints §9 item 9 verbatim. Every row of the scope has A and B NULL; the other tenant's rows, the NULL- and empty-tenant rows and every envelope have bytes unchanged; `values_written` counts the scope's values that had an index value, `values_null` its NULL value; after it, an equality lookup under the scope's tenant finds none of its rows, and under the other tenant finds each of its rows |
+| BF-47 | `clear` with `--all-rows` over a table whose covered column is not tenant-bound | Every row has every declared index NULL; every envelope has bytes unchanged |
+| BF-48 | `clear` of one tenant, killed between batches and resumed naming that tenant; a resume naming another tenant; a resume naming none; a resume of an all-rows run naming one | The run continues from the stored cursor and ends as BF-46's; the other tenant is refused, naming `scope`, and the last two are refused; nothing is written by a refused resume |
+| BF-49 | Starts of `clear`: columns that mix tenant-bound and not; a tenant-bound column with `--all-rows` or with no tenant; a column that is not tenant-bound with a tenant, or without `--all-rows`; tenant-bound columns with two tenant columns, where the frontend can express it; a `readonly` client | Each refused, naming the columns or the option; no run row created and nothing written |
+| BF-50 | A `clear` run whose prefilter (§14.2) also matches rows of another tenant, as a case-insensitive comparison of a text tenant column would | The other tenant's rows are selected and skipped: their index values have bytes unchanged, and no count includes them |
+| BF-51 | A `clear` run whose prefilter misses some of the scope's rows; then §14.5's check | The run completes and leaves those rows' index values; the check counts them and reports the scope not at its gate |
+| BF-52 | §14.5's check: after BF-46's run; after a value of the scope is set to plaintext with its index values NULL; after an application write to a row of the scope derives its index values again | At its gate, then not (one value that is not an envelope), then not (one index value in each declared index); nothing written and no run row created; no value, envelope, index value or tenant in the report |
+| BF-53 | A new `encrypt` or `reindex` run after a `clear` run that wrote values, under index declarations or a tenant column that differ from that run's; a new `clear` run after `encrypt` or `reindex` runs under other index declarations | None is refused for the other; a `clear` run's index declarations are not compared (§4, §14.6) |
+| BF-54 | A multi-batch `clear` run over two columns, with written, current and null values, killed between batches and resumed; a batch killed before its commit | As BF-30, for this job |
+| BF-55 | A new `clear` run, and the check, naming a tenant column other than the one an earlier `encrypt` run recorded for a column it wrote, where every row's value in the named column equals the scope; the same after a version-1 `encrypt` run | Refused with the column named, nothing written, no run row; after the version-1 run, not refused (§14.6) |
+| BF-56 | The check with a scope no row is in: a tenant that is not in the table, and a text tenant given in another Unicode normalization than its rows hold | The report names the scope's digest, says on a line of its own that no row is in the scope, and is at the gate with exit status zero; not a refusal (§14.5) |
+| BF-57 | A new run after a run that wrote the column with one index's `index_key_version` recorded as another than the live one; the same after a version-5 run whose index element has no `index_key_version`, and after a version-4 one; a resume across a changed `index_key_version` | Refused, naming that index's `index_key_version`, nothing written; after the version-4 run, read as `1` and not refused (§4, §12) |
 
 A frontend reports each scenario in one of three states. **Passed.** **Not applicable**, with the reason, for a scenario its adapter cannot express (an adapter with one shape only, for BF-08's other half). **Blocked**, for a scenario that cannot be built yet for a reason outside the adapter: the rows marked ⏸ (BF-11, BF-12, BF-13 and BF-15k) need the core's header accessor (`docs/09` §4; D-1 in §11, decided by [#241](https://github.com/fieldseal-dev/fieldseal-spec/issues/241)) and are blocked in a frontend until that frontend's core ships it. A blocked scenario is not a pass and not a gap in the frontend; a coverage report scores it separately so that `docs/26` §6's drift check can tell the two apart.
 
@@ -540,11 +599,22 @@ Recorded here so that a frontend is not built on an assumption.
 - **D-4. The rate defaults** (§5.3) are unmeasured, and `batch_size` also bounds lock hold (§5.2 step 4).
 - **D-5. The write key id by probe: decided ([#241](https://github.com/fieldseal-dev/fieldseal-spec/issues/241)).** No core gets a `write_key_id(ctx)`; §7.2's probe stays. Reasons: such an accessor would ask the provider on a caller's behalf, which `docs/09` §2's reflection clause withholds; the probe is the write path itself and cannot drift from `encrypt`; and it costs one empty encrypt per distinct context per batch. §7.3 step 2's process stop for a row-dependent key id stays. **Revisit condition:** a provider whose key id lawfully depends on something the probe cannot carry.
 - **D-6. `reindex` writes the index value directly** (§13.3), not through the adapter's write path for the column. **Decided (maintainer, 2026-11-29, [#315](https://github.com/fieldseal-dev/fieldseal-spec/issues/315)).** The write path would re-encrypt the value, rewriting every envelope with a fresh nonce, and derive every other index of the column again, at 10–100 ms each under Argon2id, for nothing. §13.3 step 2 requires the adapter's own derivation, the one its write path uses, and BF-33 checks the result through a lookup.
+- **D-7. `clear` writes NULL to the index columns directly** (§14.3), and never an envelope. **Decided (maintainer, 2026-11-30, [#333](https://github.com/fieldseal-dev/fieldseal-spec/issues/333)).** A mistaken clear is undone while the keys exist by the application writing the rows again; a mistaken envelope set to NULL is not undone at all. What the envelopes left behind cost after the keys are destroyed is §14.4's.
 - **The Java core's metrics hook** (§8's flag) is owed by `docs/27` §4, not by this document.
 
 ## 12. Changing this document
 
 `procedure_version` increases when a change alters what is stored in any state table, what a run writes, or how `config` is built. A clarification that changes none of those does not. Every change is an issue first, and updates the shared scenarios with it.
+
+**Version 5 ([#333](https://github.com/fieldseal-dev/fieldseal-spec/issues/333), 2026-11-30).** A fourth job, `clear` (§14), sets the blind-index values of one scope's rows to NULL, in every index the adapter declares, for a crypto-shred (spec §5.2, PRD SP-18), with a check that counts what the scope's rows still hold (§14.5). §8's row for a shred no longer says the procedure cannot gate one: it names the check, and no longer needs the census by key. `config` changed: it gained `scope`, the digest of a `clear` run's tenant and `null` for every other run, and each index element gained `index_key_version` (spec §5.6, [#332](https://github.com/fieldseal-dev/fieldseal-spec/issues/332)), `job` may be `"clear"`, and its `write_suite` is `null` and its `indexes` hold every declared index (§4), with a third worked example; the first two examples changed with it. That decides §5.5's flag for `clear`. A `clear` run is left out of the comparison with earlier runs (§4), except that a new one compares its tenant column with theirs and refuses one that differs (§14.6). No state table changed. What it means for runs recorded under version 4:
+
+- **Resuming one is refused** (§3, BF-18). The operator abandons it and starts a new run, which skips every value the old run converted (§6.2) and every index value it wrote (§13.2).
+- **In a new run's comparison with earlier runs** (§4), a version-4 run is compared as a version-5 run is. Its `config` has no `scope`, and the comparison does not read it. Its index elements have no `index_key_version`, and the comparison reads each as `1`: no declaration could name another before #332.
+- **A version-4 `reindex` run lifts §4's refusal of an added serving index** as a version-5 one does: the job and its counts mean the same in both versions.
+- **The upgrade** needs nothing: the state tables are those of version 4.
+- **One version per database.** A version-4 frontend cannot compare a version-5 run, and refuses a new run on a table where one converted values (§4). Once a version-5 frontend has run against a database, every frontend that runs against it should be version 5.
+
+Version 5 also added §2 item 6, §9 items 8 and 9, D-7 (§11), and the scenarios BF-46 to BF-57, and changed BF-17 and BF-18.
 
 **Version 4 ([#315](https://github.com/fieldseal-dev/fieldseal-spec/issues/315), 2026-11-29).** A third job, `reindex` (§13), fills a new blind index, one the application writes on every write and does not yet query, for the rows that already hold envelopes: spec §7.8's new index column and full backfill. `config` changed: `job` may be `"reindex"`, `write_suite` is `null` for it, and its `indexes` hold the one target index (§4), with a second worked example. The comparison with earlier runs (§4) now covers earlier `reindex` runs, and compares `indexes` per index: an index added or removed since an earlier run is no longer a difference, and a new `encrypt` run prints a note for an added one. Until version 4 an added index was refused, which left a table an `encrypt` run had converted no way to gain an index. No state table changed. What it means for runs recorded under version 3:
 
@@ -575,7 +645,7 @@ Version 4 also added the failure code `STALE_INDEX` (§7.4), §13.5's sample che
 - **A run over a table with an indexed column** has index elements without `suite_id`. Resuming it is refused, naming that member as absent from the stored `config` (§4). If it wrote values, a new `encrypt` run on the table is refused the same way. The tool cannot tell which suite those values' indexes were derived under, and this version has no subcommand that settles it.
 - **A run with no indexed column** records no index element, so its `config` is the same under both constructions and it resumes. That is correct: nothing it writes depends on the member.
 
-Once a release carries a frontend, this rule applies with no exception. Versions 3 and 4 took none: each changed what the state tables store or how `config` is built, and the version increased with it.
+Once a release carries a frontend, this rule applies with no exception. Versions 3, 4 and 5 took none: each changed what the state tables store or how `config` is built, and the version increased with it.
 
 ## 13. The `reindex` job
 
@@ -632,7 +702,7 @@ The tool does not switch. The operator moves the column's lookups to the target 
 3. A new such run, started after the first completed, completed with that column's `values_written` and `values_failed` both at zero. It finds a row inserted or written behind the first run's cursor without the target index, and a failure it records, such as a row that no longer decrypts, is one more row the switch would lose. It does not find a stale value (§13.2's flag).
 4. §13.5's sample over the column reports no mismatch and no failure. This one is a SHOULD: it is a sample, and it costs `N` derivations.
 
-§9 item 7 says so at the end of every run. A `STALE_INDEX` failure fails on every run too, and blocks items 1 and 3 although it misses no lookup (re-verification drops a row whose value is NULL, spec §7.5): it is evidence of a writer that does not derive the target. Once that writer is found, the operator sets those index values to NULL outside the tool, by the deployment's own means (this version has no job that clears an index column, §1), and runs again. A value the target refuses (`on_unindexable` `refuse`, a failure with `INVALID_ARGUMENT`) fails on every run, so item 1 cannot hold while it is there: the operator changes the value, or declares the new index with `bucket` instead (`docs/09` §7.2), under another `index_id`. A target whose `normalize` differs from the serving index's changes the column's equality at the switch (spec §7.5), which is the application's decision to make, not the tool's.
+§9 item 7 says so at the end of every run. A `STALE_INDEX` failure fails on every run too, and blocks items 1 and 3 although it misses no lookup (re-verification drops a row whose value is NULL, spec §7.5): it is evidence of a writer that does not derive the target. Once that writer is found, the operator sets those index values to NULL outside the tool, by the deployment's own means (`clear`, §14, clears every declared index of a scope's rows, and is not for this), and runs again. A value the target refuses (`on_unindexable` `refuse`, a failure with `INVALID_ARGUMENT`) fails on every run, so item 1 cannot hold while it is there: the operator changes the value, or declares the new index with `bucket` instead (`docs/09` §7.2), under another `index_id`. A target whose `normalize` differs from the serving index's changes the column's equality at the switch (spec §7.5), which is the application's decision to make, not the tool's.
 
 Until the switch, both indexes are derived on every write and the old one serves every lookup. After it, the old index is no longer queried: its declaration and its column are removed by the deployment's own changes (§1, *Any DDL*).
 
@@ -643,3 +713,79 @@ Reads only, under any read mode, and writes nothing, not even a run row. It is r
 `N` rows (default 1000, or every row if there are fewer), chosen uniformly at random among the table's rows whose `T` is an envelope and whose target index value `I` is not NULL; the frontend states its method and `N` in the report. For a tenant-bound column, the operator names the tenant column, as for `verify` (§8): nothing records the one the runs used, and a wrong one shows as failures. For each row, the frontend obtains the value as §13.3 step 1 does, derives the target index's value as step 2 does, and compares it with `I`. The report gives counts of matched, mismatched, and failed by error code, for each target. It never prints a value, an envelope or an index value (§9 item 5).
 
 A mismatch is a value §13.2's invariant did not hold for. It does not say how many more there are: the operator finds the cause (a writer that does not derive the index, most often) before the switch, then clears the target index column outside the tool, by the deployment's own means (§1), and runs `reindex` again, or declares the new index again under another `index_id`.
+
+## 14. The `clear` job
+
+Spec §5.2(c): crypto-shredding a scope destroys its data key and its index key. Two things survive that in the live table. Envelopes are randomized, but index values are deterministic per declaration and value, so with every key gone the scope's index columns still show which of its rows share a value, and how often each value occurs. And anyone who holds a surviving copy of the index key, in a key backup or an old export, confirms a guessed plaintext against an index value directly. PRD SP-18 therefore puts blind-index columns first in a shred's inventory. This job removes the scope's index values from the live table; it does nothing for backups, replicas or exports, and §9 items 8 and 9 say so. It is numbered after §13 for the reason §13 is.
+
+### 14.1 What it clears
+
+For each row of the scope (§14.2), and each column in the run, every blind index **declared** on the column, serving or not: the indexes §4 records for the run. The run writes those index columns only, and only NULL. Envelopes, every other column, and the rows outside the scope MUST NOT change.
+
+**Declared indexes only.** A frontend reads the indexes from the adapter's declarations, so an index whose declaration was removed and whose column still exists, such as the old index after a §13.4 switch whose column the deployment has not dropped yet, is not cleared and not counted. Its values are under the same index key, and they are the operator's: §9 items 8 and 9 and §14.5's report say so. A frontend MUST refuse, at start, a covered column on which a declared index has no index column, or more than one.
+
+### 14.2 The scope
+
+**One run, one kind of scope:**
+
+- **One tenant's rows.** Every column in the run is tenant-bound, and all of them name the same tenant column with the same `type` (§4's `tenant`). The operator names the tenant at start, as the value the tenant column stores: text as written, an `int` in §5.1's rendering, a `uuid` in either form §5.5 takes, and a `binary` tenant in hex. A value whose §5.5 rendering is empty is refused: a row whose tenant is empty has no tenant (§5.5), so no scope is that tenant.
+- **Every row.** No column in the run is tenant-bound, so the whole column is one key scope (spec §5.2). The start needs an explicit statement of it (`--all-rows`), and names no tenant.
+
+A frontend MUST refuse anything else at start, naming the columns: a run whose columns mix tenant-bound and not, or whose tenant-bound columns name different tenant columns or types. The operator runs one `clear` per tenant column. A tenant that is not in the row is outside this version, as in §5.5.
+
+**`config` records the scope as a digest** (§4's `scope`): the SHA-256 of the tenant's `tenant_id` bytes, or `null` for every row. On resume the operator names the tenant again, and the frontend MUST refuse unless its digest is the stored one; §4's comparison names `scope`. A resume of a run over every row names no tenant. Why a digest and not the tenant is §5.5's flag.
+
+**Membership is decided in the frontend, byte for byte.** A row is in the scope when its tenant column, rendered as §5.5 says, equals the tenant's `tenant_id` bytes. A row whose tenant column is NULL, empty or not of its `type` is in no scope (§5.5).
+
+**The run MAY prefilter.** It may add to §5.2 step 4's select a condition on the tenant column that the scope's rows meet, so that it does not read and lock the whole table; a frontend that does MUST say so at start, and how (§9 item 3). The condition is the database's comparison, under its collation and type rules, so it can match rows of another tenant (a case-insensitive or nondeterministic collation) or miss rows of the scope (a UUID stored as 32 hex digits, under a condition on the 36-character form). So the frontend MUST compare each row the select returns, byte for byte, and skip one outside the scope, and a row the condition missed is the check's to find (§14.5). With a prefilter, the cursor advances over the rows the select returns, `rows_scanned` counts them, and the value counts are over the scope's values only: §3's identity holds over the values the run classified.
+
+### 14.3 Classification
+
+For each column in the run, from the row's declared index columns' stored values:
+
+| State | Class | Action |
+|---|---|---|
+| Every declared index value is NULL, and `T` is NULL | `null` | None |
+| Every declared index value is NULL, and `T` is not NULL | `current` | None |
+| Any declared index value is not NULL | `pending` | In the batch's transaction, set each of that row's declared index columns that is not NULL to NULL, by a statement that writes those columns alone; never through the column's write path, which would write the envelope again. Counted as `written` |
+
+`T` is read only to tell `null` from `current`; it is not decoded, and the job reads no envelope and uses no key. So there is no `anomalous` and no value failure of the job's own: a value fails only where the write itself does not happen, as `INTERNAL` (§7.4). A column with no declared index has every value `null` or `current`.
+
+### 14.4 Order, and what the envelopes cost
+
+`clear` needs no key, so it MAY run before the scope's keys are destroyed or after.
+
+- **After** is the order that needs no further run. Nothing can derive the scope's index values again without the index key.
+- **Before**, while the keys exist, an application write derives the index values of the row it writes again (§2 item 6), and so does a `reindex` run of an index that does not serve lookups yet, for a row it finds `pending` (§13.2). An `encrypt` run does not: a value it converted is `current` to it (§6.2). So a `clear` before the destruction is only as good as the check run after the last such write.
+
+Either way, **the shred is complete** when the scope's keys are destroyed and §14.5's check, started after the destruction and after the last `clear` run, reports its gate in every table and column the scope covers. That is §8's row, with the operator's inventory for what the check does not see.
+
+**The envelopes stay.** A mistaken clear is undone, while the keys exist, by the application writing the rows again; a mistaken envelope set to NULL is not undone at all (D-7). Once the keys are destroyed, though, the scope's rows hold envelopes no key opens, and on a table shared with other scopes:
+
+- `reindex` finds each of them `pending` and fails it on every run, so §13.4 item 1 can never hold for that column again;
+- `verify`'s sample fails on them, which blocks §8's first row;
+- `rotate` fails each of them on every run.
+
+So once the keys are destroyed, the deployment deletes the scope's rows, or sets their values to NULL, by its own means (§1: no job here writes an envelope), before `reindex`, `rotate` or `verify` is run on that table again. §14.5's envelope count is the measure of it.
+
+### 14.5 The check
+
+Reads only, under any read mode, and writes nothing, not even a run row. It is rate-limited as a run is (§5.3), and since it takes no lock the operator may run it with a higher `rows_per_second`.
+
+It takes the scope as a run does (§14.2), and **MUST NOT prefilter**: it reads every row of the table in cursor order and decides membership byte for byte, so that it finds the rows a run's condition missed. For the scope's rows, per column in it, it reports:
+
+- for each declared index, the number of rows whose index value is not NULL;
+- the number of envelopes, and of values that are not envelopes (stored, not NULL, and not `is_ciphertext`, as §8's census classifies them);
+- the number of NULL values.
+
+**The gate:** zero index values in every declared index, and zero values that are not envelopes, in every column.
+
+The report **MUST** name the scope by the digest a run's `config.scope` holds (§4), the SHA-256 of the tenant's rendering, and never by the tenant, so that the operator can tie it to the tenant meant. When no row of the table is in the scope, it **MUST** say so on a line of its own, apart from the gate's line: zero rows is the gate once the scope's rows are deleted, and is also what a mistyped tenant gives, or a text tenant in another Unicode normalization than its rows hold, since membership is byte for byte. It is not a refusal. A run's final report says the same when it found no value of the scope. A value of the scope that is not an envelope is plaintext or damage, and a destroyed key does not erase it; `verify`'s census counts those over the whole table, not per scope. The report says that it counts the declared index columns only (§14.1). It never prints a value, an envelope, an index value or the tenant (§9 item 5). A frontend SHOULD end with a non-zero exit status when the gate does not hold, so that a script that gates the destruction on it stops.
+
+The check is not a snapshot, as `verify` is not (§8): a write to the scope during the pass can add an index value it does not count. Under §2 item 6 there is none.
+
+### 14.6 Earlier runs
+
+A `clear` run writes NULL, which is under no declaration and binds no tenant, so it fixes no `indexes` and no `tenant` for a later run: an earlier `clear` run is not compared with a new `encrypt` or `reindex` run, and a new `clear` run's `indexes` are not compared with earlier runs'.
+
+**Its tenant column is.** The scope is read through the tenant column, so a wrong one names other rows: a run that named a region column, with a scope equal to every row's region, would clear every tenant's index values and leave none of the tenant's own. So a new `clear` run, and the check (§14.5), MUST compare the `tenant` member of each column it covers with the one each earlier `encrypt` or `reindex` run recorded for that column, where that run wrote values in it, as §4 reads which columns a run wrote; and MUST refuse a difference, naming the column, before writing anything. A version-1 run recorded no `tenant` and is skipped. The refusal is not lifted by a flag: a tenant column that differs from the earlier runs' is refused to `encrypt` and `reindex` too (BF-43), so the table has one tenant column or none that a run can name. Its own resume compares its `config` as every run's does, `scope` included.

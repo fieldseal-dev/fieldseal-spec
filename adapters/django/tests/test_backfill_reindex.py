@@ -597,13 +597,13 @@ def test_bf39_a_malformed_target_is_refused():
 # -- BF-40, BF-43: the comparison with earlier runs --------------------------------
 
 def plant_run(model, document, written, *, job="encrypt", status="complete",
-              failed=0):
+              failed=0, version=4):
     """A terminal run's state, planted: `written` values per column hex."""
     text = encrypt.config.serialize(document)
     at = state.now()
     run = state.Run(
         run_id=str(uuid.uuid4()),
-        procedure_version=4, job=job,
+        procedure_version=version, job=job,
         table_uuid=document["table_uuid"], running_table_uuid=None,
         table_name=model._meta.db_table,
         config_hash=encrypt.config.digest(text), config=text, status=status,
@@ -648,6 +648,81 @@ def encrypt_go(**kwargs):
     warnings: list[str] = []
     run = encrypt.new_run(p, warnings.append)
     return drive(p, run, **kwargs), warnings
+
+
+# -- BF-57: the index-key version -------------------------------------------
+
+def _with_key_version(document, version):
+    """`document` with every index element's `index_key_version` set to
+    `version`, or left out where `version` is None."""
+    for column in document["columns"]:
+        for index in column["indexes"]:
+            index.pop("index_key_version", None)
+            if version is not None:
+                index["index_key_version"] = version
+    return document
+
+
+@pytest.mark.usefixtures("permissive")
+def test_bf57_a_run_under_another_index_key_version_refuses_a_new_run():
+    """§4: the version selects the key every index value is derived under,
+    so one that changed under the same `index_id` is a difference."""
+    earlier = plant_run(ReindexDoc, _with_key_version(encrypt_config(), 2),
+                        {column_hex("email"): 5}, version=5)
+    legacy_rows(2)
+    before = (table(), runs())
+
+    with pytest.raises(BackfillError) as refused:
+        encrypt_go()
+
+    message = str(refused.value)
+    assert earlier in message
+    assert (f"columns[{column_hex('email')}].indexes[exact]"
+            ".index_key_version") in message
+    assert (table(), runs()) == before
+
+
+@pytest.mark.usefixtures("permissive")
+def test_bf57_a_version_4_run_recorded_no_index_key_version_and_reads_as_1():
+    plant_run(ReindexDoc, _with_key_version(encrypt_config(), None),
+              {column_hex("email"): 5})
+    legacy_rows(2)
+
+    outcome, _ = encrypt_go()
+
+    assert outcome.run.values_written == 2
+
+
+@pytest.mark.usefixtures("permissive")
+def test_bf57_a_version_5_run_without_the_member_is_a_difference():
+    plant_run(ReindexDoc, _with_key_version(encrypt_config(), None),
+              {column_hex("email"): 5}, version=5)
+    legacy_rows(2)
+
+    with pytest.raises(BackfillError, match=r"index_key_version"):
+        encrypt_go()
+
+
+def test_bf57_a_resume_under_another_index_key_version_is_refused():
+    seed(rows=values(12))
+    p, run = begin(ReindexDoc, EMAIL, None)
+    with pytest.raises(Kill):
+        drive(p, run, hooks=encrypt.Hooks(
+            between_batches=lambda s: (_ for _ in ()).throw(Kill)))
+    document = _with_key_version(json.loads(run.config), 2)
+    text = encrypt.config.serialize(document)
+    with connection.cursor() as cur:
+        cur.execute(f"UPDATE {state.RUNS} SET config = %s, config_hash = %s "
+                    "WHERE run_id = %s",
+                    [text, encrypt.config.digest(text), run.run_id])
+    before = (table(), state_dump())
+
+    with pytest.raises(BackfillError) as refused:
+        resume(run.run_id)
+
+    assert (f"columns[{column_hex('email')}].indexes[exact2]"
+            ".index_key_version") in str(refused.value)
+    assert (table(), state_dump()) == before
 
 
 @pytest.mark.usefixtures("permissive")
@@ -701,6 +776,27 @@ def test_bf40_an_added_serving_index_filled_by_a_reindex_run_starts():
     filled = go()
     assert filled.run.status == "complete"
     assert filled.run.values_failed == 0
+    legacy_rows(2)
+
+    with switched():
+        outcome, _ = encrypt_go()
+
+    assert outcome.run.values_written == 2
+
+
+@pytest.mark.usefixtures("permissive")
+def test_bf40_a_version_4_reindex_run_lifts_the_refusal_too():
+    """A reindex run recorded under version 4, when the job appeared, fills
+    the index as a version-5 one does (§12): a table switched to the index
+    under version 4 is not refused by a version-5 `encrypt`."""
+    plant_run(ReindexDoc, encrypt_config(without={"exact2"}),
+              {column_hex("email"): 5})
+    seed(rows=values(4))
+    filled = go()
+    assert filled.run.status == "complete"
+    with connection.cursor() as c:
+        c.execute(f"UPDATE {state.RUNS} SET procedure_version = 4 "
+                  "WHERE run_id = %s", [filled.run.run_id])
     legacy_rows(2)
 
     with switched():

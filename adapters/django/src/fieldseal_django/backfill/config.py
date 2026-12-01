@@ -26,6 +26,7 @@ def build(
     targets: list[tuple[Any, str | None, dict[str, str] | None]],
     indexes: Any,
     reindex: dict[str, str] | None = None,
+    scope: str | None = None,
 ) -> dict[str, Any]:
     """The `config` object for a run.
 
@@ -39,11 +40,15 @@ def build(
     index declared on the column, serving and building, since the job's
     write derives each of them (#327, #334 review item 7); for `reindex`,
     exactly the run's target, given in `reindex` by `column_uuid` hex
-    (§13.1). `write_suite` is None for `reindex`, which writes no envelope.
+    (§13.1); for `clear`, every index declared on the column, serving and
+    building, since the job clears each of them (§14.1). `write_suite` is
+    None for `reindex` and `clear`, which write no envelope. `scope` is the
+    SHA-256 hex of a `clear` run's tenant, or None: every other job, and a
+    `clear` run over all rows (§4, §14.2).
     """
     columns = []
     for field, source, tenant in targets:
-        if job == "encrypt":
+        if job in ("encrypt", "clear"):
             ids = [d.index_id for d in field.indexes]
         elif job == "reindex":
             if reindex is None or field.column_uuid.hex() not in reindex:
@@ -68,6 +73,7 @@ def build(
         "job": job,
         "table_uuid": table_uuid.hex(),
         "write_suite": write_suite,
+        "scope": scope,
         "cursor": [{"name": name, "type": kind} for name, kind in cursor],
         "columns": sorted(columns, key=lambda c: str(c["column_uuid"])),
     }
@@ -94,6 +100,10 @@ def _index_entry(validated: Any) -> dict[str, Any]:
         # independent of `write_suite`, so it is recorded here rather than
         # covered by it.
         "suite_id": validated.suite_id,
+        # The tenant index key's version the index derives under (spec
+        # §5.6, §7.2; #332), since procedure version 5: it selects the key
+        # every index value is derived under, as `suite_id` does.
+        "index_key_version": validated.index_key_version,
     }
 
 
