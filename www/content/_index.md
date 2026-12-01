@@ -2,7 +2,7 @@
 title: "Fieldseal"
 ---
 
-## Latest release: v0.2.0 (experimental)
+## Latest release: v0.2.1 (experimental)
 
 > **Not independently reviewed, not for production data.** The format may change
 > before 1.0, and data written now may have to be re-encrypted if review changes
@@ -14,13 +14,15 @@ and feedback:
 - Python: `pip install "fieldseal[argon2]"` · Django: `pip install fieldseal-django`
 - TypeScript/Node: `npm install @fieldseal/core` · Prisma: `npm install @fieldseal/prisma`
 
-**0.2.0 has breaking changes in all four packages.** The envelope format and
-the cipher suites are the same as in 0.1.3, and no test vector's expected output
-changed. What changed is around them: every blind-index declaration must name
-its suite, the tenant index key has versions of its own, and each adapter needs
-the 0.2 core. Read *Upgrading from 0.1.3* in the release notes before you
-install 0.2.0 over data written with 0.1.3. The `argon2` extra on the Python
-core is what Argon2id blind indexes need; leave it out only if you use none.
+**0.2.1 adds the Django backfill `rotate` job** and a header accessor to both
+cores. Upgrade the Django adapter together with its core: `fieldseal-django`
+0.2.1 needs `fieldseal` 0.2.1. The envelope format, the cipher suites and the
+test vectors are the same as in 0.2.0. If you are coming from 0.1.3, read
+*Upgrading from 0.1.3* in the
+[0.2.0 release notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.2.0)
+first: 0.2.0 has breaking changes in all four packages. The `argon2` extra on
+the Python core is what Argon2id blind indexes need; leave it out only if you
+use none.
 
 Both cores pass the same 166 test vectors. Each decrypts what the other
 encrypts: CI checks this on every run, and the release process checked it again
@@ -28,7 +30,7 @@ on the published packages. That shows the implementations agree with each other
 and with the specification. It does not show that the design is sound. That
 needs independent cryptographic review, which is the gate on 1.0.
 
-[Release notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.2.0) ·
+[Release notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.2.1) ·
 [How to review the design](/docs/reviewer-brief/)
 
 ## The problem
