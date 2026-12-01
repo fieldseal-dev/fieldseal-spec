@@ -33,6 +33,13 @@ recoverable from this table. Confirm that each column was converted by a route
 its adapter's documentation says keeps the value, then re-run with
 --acknowledge-in-place-conversion to proceed."""
 
+#: PROCEDURE §9 text 2, verbatim.
+ROTATE_END = """\
+This run is not proof that the old key is unused. Run verify: an old key version
+may be destroyed only when the census shows no envelope under it in any table
+and column it covers. Backups that hold envelopes under a destroyed key become
+undecryptable."""
+
 #: PROCEDURE §9 text 7, verbatim.
 REINDEX_END = """\
 This run is not proof that every row has the new index. Switch lookups to it
@@ -66,6 +73,11 @@ again."""
 
 NOT_CONVERTED = ("The table is NOT fully converted: this run left values it "
                  "did not encrypt.")
+
+#: §9 item 4 for `rotate`: a failed value is still under its old key, and
+#: an anomalous one is not an envelope at all.
+NOT_ROTATED = ("The table is NOT fully converted: this run left values that "
+               "are not envelopes under the write key.")
 
 NOT_INDEXED = ("The index is NOT complete: this run recorded failures, and "
                "a row it failed has no value in the target index.")
@@ -167,6 +179,7 @@ def final_lines(outcome: Outcome) -> list[str]:
     lines = []
     reindex = doc["job"] == "reindex"
     clear = doc["job"] == "clear"
+    rotate = doc["job"] == "rotate"
     if reindex:
         if doc["values_failed"]:
             lines.append(NOT_INDEXED)
@@ -174,7 +187,7 @@ def final_lines(outcome: Outcome) -> list[str]:
         if doc["values_failed"]:
             lines.append(NOT_CLEARED)
     elif doc["values_failed"] or doc["values_anomalous"]:
-        lines.append(NOT_CONVERTED)
+        lines.append(NOT_ROTATED if rotate else NOT_CONVERTED)
     if outcome.stopped_by_max_failures:
         lines.append(
             "Stopped: --max-failures was reached. The run is still `running` "
@@ -205,6 +218,7 @@ def final_lines(outcome: Outcome) -> list[str]:
             "`complete` means the cursor reached the end of the table, not "
             + ("that every row has the index." if reindex
                else "that the scope holds no index value." if clear
+               else "that every value is under the write key." if rotate
                else "that every value was converted."))
     if clear and doc["status"] == "complete" and not (
             doc["values_written"] + doc["values_current"]
@@ -222,6 +236,9 @@ def final_lines(outcome: Outcome) -> list[str]:
     if clear:
         # §9 item 9, at the end of every `clear` run, in the same place.
         lines.append(CLEAR_END)
+    if rotate:
+        # §9 item 2, at the end of every `rotate` run, in the same place.
+        lines.append(ROTATE_END)
     lines.append(json.dumps(doc, sort_keys=True))
     return lines
 

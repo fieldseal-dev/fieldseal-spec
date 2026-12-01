@@ -6,13 +6,13 @@ state tables through a raw cursor, the batch as one `atomic()` block, the
 legacy value read through `Encrypted.from_db_value` or the ORM, every
 `encrypt` write through `FieldsealQuerySet.bulk_update`, every `reindex`
 write an `UPDATE` of the target index column alone (PROCEDURE §13.3, D-6),
-and every `clear` write an `UPDATE` that sets a scope's index columns to
-NULL (PROCEDURE §14).
+every `rotate` write an `UPDATE` of the envelope column alone with the
+core's `rotate` output (PROCEDURE §7.3, D-2), and every `clear` write an
+`UPDATE` that sets a scope's index columns to NULL (PROCEDURE §14).
 
-Built so far: the `encrypt` job, the `reindex` job (§13) and its sample
-check (§13.5), and the `clear` job and its check (§14). `rotate` and the
-census by key wait on a header accessor no core exports yet (PROCEDURE §11,
-D-1); `verify` is not built.
+Built so far: the `encrypt` job, the `rotate` job (§7), the `reindex` job
+(§13) and its sample check (§13.5), and the `clear` job and its check
+(§14). `verify`, with its census by key (§8), is not built.
 """
 
 from __future__ import annotations

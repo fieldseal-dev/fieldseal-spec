@@ -76,7 +76,7 @@ tools/
   leakage-estimator/      measures actual vs. assumed column distribution skew (placeholder)
   backfill/               resumable migration tooling: PROCEDURE.md, the shared procedure
                           every frontend implements (version 5); the Django frontend is in
-                          adapters/django (`encrypt`, `reindex` and `clear` jobs)
+                          adapters/django (`encrypt`, `rotate`, `reindex` and `clear` jobs)
 bench/                    published benchmarks and migration cost model
 docs/
   00-research-memo.md     prior art and gap analysis
