@@ -12,6 +12,7 @@ on:
       - "tools/release/**"
       - "tools/conformance/**"
       - "examples/**"
+      - "bench/backfill-rate/**"
       - ".github/workflows/conformance.yml"
   pull_request:
     paths:
@@ -23,6 +24,7 @@ on:
       - "tools/release/**"
       - "tools/conformance/**"
       - "examples/**"
+      - "bench/backfill-rate/**"
       - ".github/workflows/conformance.yml"
   workflow_dispatch:
   schedule:
@@ -350,6 +352,22 @@ jobs:
           PGPASSWORD: postgres
           PGDATABASE: fieldseal_test
         run: python -m pytest tests -q
+
+      # A smoke run of the backfill-rate bench (bench/backfill-rate/, #247),
+      # not a benchmark: a few rows, nothing compared against a number. It
+      # drives `fieldseal_backfill encrypt` and parses its report, so it
+      # breaks when the command's flags or report change, and it exits 1 when
+      # a run did not do the work. docs/14 §7 keeps the measurement itself
+      # off CI.
+      - name: Backfill-rate bench, smoke run
+        working-directory: bench/backfill-rate
+        env:
+          PGHOST: localhost
+          PGUSER: postgres
+          PGPASSWORD: postgres
+        run: >-
+          python run.py --dbs ${{ matrix.db }} --argon-rows 20 --hmac-rows 40
+          --batch-sizes 10 --repeat 1 --primitive-samples 1
 
       # AD-1 (spec §11.3): zero cryptography in an adapter. Asserted rather
       # than asked for in review, because it is the kind of rule that decays

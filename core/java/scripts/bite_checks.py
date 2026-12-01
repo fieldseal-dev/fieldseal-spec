@@ -839,6 +839,29 @@ MUTATIONS = [
     ("332 envelope: a duplicated index-key version accepted", M / "EnvelopeProvider.java",
      "if (!numbers.add(w.version())) {", "if (!numbers.add(w.version()) && false) {",
      [CORE + "*EnvelopeProviderTest"], "red"),
+
+    # ---- #241: the header accessor (docs/09 §4) ----------------------------------------------
+    ("241 accessor: readHeader(null) throws", M / "Fieldseal.java",
+     "        if (value == null) {\n            return Optional.empty();\n        }\n"
+     "        Operand op = Operand.of(value);",
+     "        Operand op = Operand.of(value);",
+     [CORE + "*ReadHeaderTest"], "red"),
+    ("241 accessor: reserved-version input read as a header", M / "Fieldseal.java",
+     "        return EnvelopeCodec.recognize(op) instanceof Recognition.Envelope e\n",
+     "        if (value.length >= 111 && value[0] == 2) {\n"
+     "            return Optional.of(new HeaderFields(((value[1] & 0xFF) << 8) | (value[2] & 0xFF),"
+     " EnvelopeCodec.keyIdOf(op)));\n        }\n"
+     "        return EnvelopeCodec.recognize(op) instanceof Recognition.Envelope e\n",
+     [CORE + "*ReadHeaderTest", VEC + "*ReadHeaderVectorsTest"], "red"),
+    ("241 header: keyId() hands out the record's own array", M / "HeaderFields.java",
+     "        return keyId.clone();", "        return keyId;",
+     [CORE + "*ReadHeaderTest"], "red"),
+    ("241 header: the constructor keeps the caller's array", M / "HeaderFields.java",
+     "        keyId = keyId.clone();\n", "",
+     [CORE + "*ReadHeaderTest"], "red"),
+    ("241 header: equality by the array's identity", M / "HeaderFields.java",
+     "                && Arrays.equals(keyId, h.keyId);", "                && keyId == h.keyId;",
+     [CORE + "*ReadHeaderTest"], "red"),
 ]
 
 RED, GREEN, BROKEN = 1, 0, 2
