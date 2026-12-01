@@ -23,11 +23,14 @@ import java.util.Objects;
  * @param suiteId the declared suite (spec §7.2, #213), registered: the {@code suite_id} of this
  *     index's key-derivation context, never the client's write suite. It is part of equality,
  *     so two declarations that differ only in suite are different indexes (spec §7.8)
+ * @param indexKeyVersion the tenant index-key version the index derives under (spec §5.6, §7.2,
+ *     #332), resolved: 1 where the declaration named none. Part of equality, so two declarations
+ *     that differ only in it are different indexes (spec §7.8)
  * @param argon2 the cost for {@link Idf#ARGON2ID}; null for {@link Idf#HMAC_SHA512}, which has
  *     none
  */
-public record ValidatedIndex(byte[] tableUuid, byte[] columnUuid, int suiteId, String indexId,
-        Idf idf,
+public record ValidatedIndex(byte[] tableUuid, byte[] columnUuid, int suiteId,
+        int indexKeyVersion, String indexId, Idf idf,
         Argon2Params argon2, Normalizer normalize, int truncateBits, long projectedPopulation,
         boolean skewed, ReviewedOverride cardinalityOverride, OnUnindexable onUnindexable,
         ReviewedOverride unindexableOverride) {
@@ -61,6 +64,7 @@ public record ValidatedIndex(byte[] tableUuid, byte[] columnUuid, int suiteId, S
     public boolean equals(Object o) {
         return o instanceof ValidatedIndex v && Arrays.equals(tableUuid, v.tableUuid)
                 && Arrays.equals(columnUuid, v.columnUuid) && suiteId == v.suiteId
+                && indexKeyVersion == v.indexKeyVersion
                 && indexId.equals(v.indexId)
                 && idf == v.idf && Objects.equals(argon2, v.argon2) && normalize == v.normalize
                 && truncateBits == v.truncateBits && projectedPopulation == v.projectedPopulation
@@ -73,7 +77,7 @@ public record ValidatedIndex(byte[] tableUuid, byte[] columnUuid, int suiteId, S
     @Override
     public int hashCode() {
         return Objects.hash(Arrays.hashCode(tableUuid), Arrays.hashCode(columnUuid), suiteId,
-                indexId,
+                indexKeyVersion, indexId,
                 idf, argon2, normalize, truncateBits, projectedPopulation, skewed, cardinalityOverride,
                 onUnindexable, unindexableOverride);
     }
@@ -83,6 +87,7 @@ public record ValidatedIndex(byte[] tableUuid, byte[] columnUuid, int suiteId, S
         HexFormat h = HexFormat.of();
         return "ValidatedIndex[table=" + h.formatHex(tableUuid) + ", column="
                 + h.formatHex(columnUuid) + ", suiteId=" + String.format("0x%04X", suiteId)
+                + ", indexKeyVersion=" + indexKeyVersion
                 + ", indexId=" + indexId + ", idf=" + idf.id()
                 + ", argon2=" + argon2 + ", normalize=" + normalize.id() + ", truncateBits="
                 + truncateBits + ", projectedPopulation=" + projectedPopulation + ", skewed=" + skewed

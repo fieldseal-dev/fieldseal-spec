@@ -70,8 +70,9 @@ class ClientVectorsTest {
     }
 
     /**
-     * Answers with the vector's key only when asked for the vector's key_id, and an index purpose
-     * with its tenant index key (spec §8: never the DEK).
+     * Answers with the vector's key only when asked for the vector's key_id, and an index purpose,
+     * through {@code indexKey}, with its tenant index key as version 1 (spec §5.6, §8: never the
+     * DEK). The core never asks {@code encryptionKey} for an index purpose (#332).
      */
     private record VectorKeys(byte[] dek, byte[] keyId, byte[] indexKey) implements KeyProvider {
         VectorKeys(byte[] dek, byte[] keyId) {
@@ -81,10 +82,7 @@ class ClientVectorsTest {
         @Override
         public KeyMaterial encryptionKey(KeyRequest request) {
             if (request.isIndex()) {
-                if (indexKey == null) {
-                    throw new IllegalStateException("this vector carries no tenant_index_key");
-                }
-                return new KeyMaterial(indexKey.clone(), keyId.clone());
+                throw new IllegalStateException("encryptionKey asked for an index purpose");
             }
             return new KeyMaterial(dek.clone(), keyId.clone());
         }
@@ -92,6 +90,17 @@ class ClientVectorsTest {
         @Override
         public List<byte[]> decryptionKeys(EnvelopeHeader header) {
             return Arrays.equals(header.keyId(), keyId) ? List.of(dek.clone()) : List.of();
+        }
+
+        @Override
+        public byte[] indexKey(KeyRequest request, int version) {
+            if (indexKey == null) {
+                throw new IllegalStateException("this vector carries no tenant_index_key");
+            }
+            if (version != 1) {
+                throw new IllegalStateException("the vector's tenant_index_key is version 1");
+            }
+            return indexKey.clone();
         }
     }
 

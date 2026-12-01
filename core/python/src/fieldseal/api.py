@@ -35,7 +35,6 @@ from .blindindex import (
     UNINDEXABLE_PREIMAGE,
     IndexDeclaration,
     ValidatedIndex,
-    describe_operand,
     idf,
     index_registry_key,
     require_index_operand,
@@ -71,7 +70,13 @@ from .errors import (
 )
 from .kdf import commitment, index_key, record_key
 from .keyprovider import KeyProvider, StaticKeyProvider
-from .registry import SUITES, Suite, is_byte_string, is_provisional
+from .registry import (
+    SUITES,
+    Suite,
+    describe_operand,
+    is_byte_string,
+    is_provisional,
+)
 
 # Spec §4.8 constrains the arming mechanism's shape but does not name it
 # (docs/18 D-14). The name uses §4.8's own verb -- the section speaks of
@@ -160,6 +165,18 @@ def _require_bytes(operand: object,
         raise InvalidArgument(
             f"{op} takes bytes, not {describe_operand(operand)}")
     return operand
+
+
+def _require_context(ctx: object, op: str) -> FieldContext:
+    """Every operation that takes a context takes a `FieldContext`, and
+    anything else, `None` included, is refused as INVALID_ARGUMENT rather
+    than failing as a raw AttributeError at its first member read (#338).
+    `FieldContext.__post_init__` has checked the members' types, so a
+    context that passes here is safe to encode."""
+    if not isinstance(ctx, FieldContext):
+        raise InvalidArgument(
+            f"{op} takes a FieldContext, not {type(ctx).__name__}")
+    return ctx
 
 
 TEST_MODE_ENV = "FIELDSEAL_TEST_MODE"
@@ -255,6 +272,16 @@ class Fieldseal:
                 raise ConfigurationError(
                     f"duplicate index declaration {v.key}")
             self._indexes[v.key] = v
+        # Spec §8 (#332): an index derivation obtains its key only through
+        # `index_key(ctx, version)`. A provider written to the earlier
+        # interface is refused here, not at the first lookup.
+        if self._indexes and not callable(
+                getattr(key_provider, "index_key", None)):
+            raise ConfigurationError(
+                "key_provider has no index_key(ctx, version), and this client "
+                "declares blind indexes: the tenant index key is obtained "
+                "only through it, never through encryption_key (spec §8, "
+                "#332)")
         # Spec §4.8: arming is an affirmative out-of-band act. It is a separate
         # constructor argument or an environment variable, deliberately not a
         # member of the configuration carrying allowed_suites/write_suite, so
@@ -363,6 +390,7 @@ class Fieldseal:
         if max_len is not None and len(plaintext) > max_len:
             raise LengthExceeded(f"plaintext exceeds the §3.5 bound "
                                  f"({len(plaintext)} > {max_len})")
+        _require_context(ctx, op)
         if ctx.purpose != "encrypt":
             raise InvalidArgument(
                 f"encrypt requires purpose 'encrypt', got {ctx.purpose!r}; "
@@ -458,7 +486,12 @@ class Fieldseal:
         # 4. The suite comes from the PARSED HEADER, not from the write suite:
         #    a client whose write suite differs must still read older
         #    envelopes during mixed-suite reads and rotation.
-        bound = ctx.with_suite(header.suite_id)
+        #    The first read of the context, so the one place to refuse one
+        #    that is not a FieldContext, `None` included (#338): every step
+        #    above answers without it, and no key is acquired below without
+        #    it. Where decrypt checks the context is G5's (Gate 0b); this is
+        #    the position the Java core declares for a null context.
+        bound = _require_context(ctx, "decrypt").with_suite(header.suite_id)
         # 5. All currently-valid versions, preference-ordered (spec §8).
         candidates = list(self._provider.decryption_keys(header))
         if not candidates:
@@ -486,7 +519,7 @@ class Fieldseal:
             "key commitment check failed for every candidate key: wrong key, "
             "wrong context, or a partitioning-oracle attempt")
 
-    def _declaration(self, ctx: FieldContext) -> ValidatedIndex:
+    def _declaration(self, ctx: FieldContext, op: str) -> ValidatedIndex:
         """Resolve the index this context names (docs/09 §7, spec §7.8).
 
         The index-id travels in `ctx.purpose`, not in a keyword argument:
@@ -495,7 +528,7 @@ class Fieldseal:
         reads. Taking it from anywhere else would let a caller derive under
         one index-id while the declaration checked belonged to another.
         """
-        index_id = ctx.index_id
+        index_id = _require_context(ctx, op).index_id
         if index_id is None:
             raise InvalidArgument(
                 "blind_index requires ctx.purpose = 'index:<index-id>' "
@@ -527,7 +560,7 @@ class Fieldseal:
         # An index computed for a WHERE clause is not a write, so readonly
         # permits it (spec §10.3, per G6) and the provisional gate does not
         # apply either -- no ciphertext is produced.
-        decl = self._declaration(ctx)
+        decl = self._declaration(ctx, "blind_index")
         # Outside the `try`: a value that is neither text nor bytes is a
         # caller's error, not a value the pin cannot define, and `bucket`
         # would otherwise file it with those rows (#254).
@@ -558,18 +591,19 @@ class Fieldseal:
         """
         # The reserved preimage is not valid UTF-8 by construction, so it
         # bypasses normalization rather than being passed through it.
-        return self._derive_index(self._declaration(ctx),
+        return self._derive_index(self._declaration(ctx, "unindexable_marker"),
                                   UNINDEXABLE_PREIMAGE, ctx)
 
     def _derive_index(self, decl: ValidatedIndex, normalized: bytes,
                       ctx: FieldContext) -> bytes:
         # Spec §7.2: the index context is the field's with purpose retargeted
-        # and row_id dropped; spec §8: a provider handed that purpose returns
-        # the tenant INDEX key, never the DEK.
+        # and row_id dropped; spec §8 (#332): `index_key` returns the tenant
+        # INDEX key in the version the declaration names, never the DEK.
         # Spec §7.2 (#213): the context's suite is the index's DECLARED suite.
         # The write suite is not read anywhere on this path.
         bound = ctx.for_index(decl.index_id).with_suite(decl.suite_id)
-        tenant_index_key, _ = self._provider.encryption_key(bound)
+        tenant_index_key = self._provider.index_key(bound,
+                                                    decl.index_key_version)
         ik = index_key(tenant_index_key, bound, decl.index_id)
         # Every IDF parameter comes from the declaration, the Argon2id cost
         # included (spec §7.3 states t and m as minima a deployment may raise).

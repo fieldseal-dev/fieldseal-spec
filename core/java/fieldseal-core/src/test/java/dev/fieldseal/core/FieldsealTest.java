@@ -194,14 +194,14 @@ class FieldsealTest {
                 Fixtures.COLUMN, new byte[] {1}, null, "encrypt"));
         var dekB = p.encryptionKey(new dev.fieldseal.core.keyprovider.KeyRequest(Fixtures.TABLE,
                 Fixtures.COLUMN, new byte[] {2}, null, "encrypt"));
-        var idxA = p.encryptionKey(new dev.fieldseal.core.keyprovider.KeyRequest(Fixtures.TABLE,
-                Fixtures.COLUMN, new byte[] {1}, null, "index:exact"));
+        var idxA = p.indexKey(new dev.fieldseal.core.keyprovider.KeyRequest(Fixtures.TABLE,
+                Fixtures.COLUMN, new byte[] {1}, null, "index:exact"), 1);
         var none = p.encryptionKey(new dev.fieldseal.core.keyprovider.KeyRequest(Fixtures.TABLE,
                 Fixtures.COLUMN, null, null, "encrypt"));
         var empty = p.encryptionKey(new dev.fieldseal.core.keyprovider.KeyRequest(Fixtures.TABLE,
                 Fixtures.COLUMN, new byte[0], null, "encrypt"));
         assertFalse(java.util.Arrays.equals(dekA.key(), dekB.key()));
-        assertFalse(java.util.Arrays.equals(dekA.key(), idxA.key()), "index key is not the DEK");
+        assertFalse(java.util.Arrays.equals(dekA.key(), idxA), "index key is not the DEK");
         assertFalse(java.util.Arrays.equals(none.key(), empty.key()), "absent is not empty");
         Fieldseal fs = builder(p).build();
         byte[] env = fs.encrypt(PT, ctx());

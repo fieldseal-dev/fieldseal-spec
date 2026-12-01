@@ -12,13 +12,20 @@ final class IndexSpec {
     final ColumnSpec source;
     final String indexId;
     final IndexDeclaration declaration;
+    /**
+     * Derived on every write and never queried, while a rebuild fills it (spec §7.8, docs/29
+     * §2.3). Otherwise it serves its source's lookups.
+     */
+    final boolean building;
 
-    IndexSpec(String attribute, String label, ColumnSpec source, IndexDeclaration declaration) {
+    IndexSpec(String attribute, String label, ColumnSpec source, IndexDeclaration declaration,
+            boolean building) {
         this.attribute = attribute;
         this.label = label;
         this.source = source;
         this.indexId = declaration.indexId();
         this.declaration = declaration;
+        this.building = building;
     }
 
     FieldContext context(SharedSessionContractImplementor session) {

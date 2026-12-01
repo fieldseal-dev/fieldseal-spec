@@ -100,6 +100,9 @@ describe("rejection parity (spec §11.1: the same §9 error for the same conditi
     encryptionKey(_ctx: ResolvedContext): EncryptionKey {
       throw new Error("the KMS is having a day");
     }
+    indexKey(_ctx: ResolvedContext, _version: number): Uint8Array {
+      throw new Error("the KMS is having a day");
+    }
     decryptionKeys(_header: EnvelopeHeader): Uint8Array[] {
       return [];
     }
@@ -263,16 +266,14 @@ describe("what crosses the await (docs/09 §8.1; the pinned key-material-ownersh
     const b = makeClient({ keyProvider: p, indexes: COLUMNS });
     const first = await b.blindIndexAsync("alice@example.com", at("argon"));
 
-    // `encryptionKey` returns *two* buffers by reference and the index path
-    // reads both: the key, and the key id. Only the first was asserted here
-    // until #111's review — `keyId` is read rather than erased today, so this
-    // is the ownership contract being stated in full rather than a fix.
-    expect(p.indexKey).toEqual(INDEX_KEY);
+    // The index path borrows exactly one buffer since #332: what `indexKey`
+    // returns. `encryptionKey` and its key id are not on the path at all; the
+    // key id is asserted anyway so the ownership contract is stated in full.
+    expect(p.tenantIndexKey).toEqual(INDEX_KEY);
     expect(p.keyId).toEqual(KEY_ID);
-    // The DEK is untouched because the index path never asks for it (spec §8
-    // purpose routing), which this provider is shaped to detect: it hands out
-    // the DEK for `encrypt` and would derive a different index if the core
-    // ever requested that purpose here.
+    // The DEK is untouched because the index path never asks for it (spec §8,
+    // #332): this provider refuses an index purpose on `encryptionKey`, so a
+    // core that asked would fail here rather than derive from the DEK.
     expect(p.dek).toEqual(DEK);
 
     expect((await b.blindIndexAsync("alice@example.com", at("argon"))).equals(first)).toBe(true);

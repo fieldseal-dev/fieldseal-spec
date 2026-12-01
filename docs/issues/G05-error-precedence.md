@@ -33,13 +33,13 @@ The proposed machine above has no context step, and the three shipped cores put 
 |---|---|---|---|
 | TypeScript | **First**, before the operand check and recognition, in every read mode. A bad context with non-envelope bytes is refused, not passed through in `permissive`. | `INVALID_ARGUMENT` | `core/typescript/tests/boundary-order.test.ts` |
 | Java | **After `SUITE_NOT_ALLOWED`**, before key acquisition. Recognition, the decrypt-side `LENGTH_EXCEEDED` and the allow-list answer first. A malformed context cannot be built. | `INVALID_ARGUMENT` (also at construction) | `DecryptContextStepTest`, `ApiBoundaryOrderTest.decrypt` |
-| Python | **No context step.** A context with a wrong-length UUID or a purpose outside spec §6.1's grammar cannot be built. A mistyped one can (a `str` UUID, a non-bytes `tenant_id` or `row_id`). It, and an index-purpose context, reach record-key derivation, after one `decryption_keys` call and before any commitment is compared. | `CONFIGURATION_ERROR` (construction; index purpose at derivation); a raw `TypeError` for a mistyped context at derivation ([#338](https://github.com/fieldseal-dev/fieldseal-spec/issues/338)) | `core/python/tests/test_parity.py`, the six #279 tests |
+| Python | **After `SUITE_NOT_ALLOWED`** for a context that is not a `FieldContext` (`None` included), before key acquisition, as Java; added by [#338](https://github.com/fieldseal-dev/fieldseal-spec/issues/338) on 2026-11-30, the project owner's call not to wait for this gap. A context with a mistyped member, a wrong-length UUID or a purpose outside spec §6.1's grammar cannot be built. An index-purpose context passes that step and reaches record-key derivation, after one `decryption_keys` call and before any commitment is compared. | `INVALID_ARGUMENT` (not a `FieldContext`); `CONFIGURATION_ERROR` (construction; index purpose at derivation) | `core/python/tests/test_parity.py`, the eight #279 and #338 tests |
 
 What this shows a reviewer:
 
 - **Two cores answer an argument code and one a configuration code.** `INVALID_ARGUMENT` and `CONFIGURATION_ERROR` are both implementation-local (docs/09 §9), so neither breaks a vector, but the same call gets different codes.
 - **#279's guess was wrong for Python.** It expected an index-purpose context to fail at the commitment (`COMMITMENT_INVALID`). It fails earlier, at the KDF, with a configuration code. So no core lets a wrong-purpose context reach the commitment step, and the dual-binding collapse described under the gap is not reached this way.
-- **Only Python consults the key provider before refusing.** That matters if a provider call is observable (a KMS request, a cache use counted against a budget).
+- **Only Python consults the key provider before refusing, and only for an index-purpose context.** That matters if a provider call is observable (a KMS request, a cache use counted against a budget).
 - **TypeScript is the only core where a bad context changes the `permissive` outcome for non-envelope bytes.** It raises where the others return the value as-is.
 
 ## Justification

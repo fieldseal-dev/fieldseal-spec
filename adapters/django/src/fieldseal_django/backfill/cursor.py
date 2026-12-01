@@ -121,6 +121,57 @@ def tenant_bytes(kind: str, value: Any) -> bytes | None:
     return None
 
 
+def scope_value(kind: str, text: str | None, hex_text: str | None) -> Any:
+    """A `clear` run's tenant, as the operator gave it, parsed for the
+    tenant column's §5.5 type (PROCEDURE §14.2). Returns the value
+    `tenant_bytes` renders, or refuses.
+
+    `binary` takes hex (`--scope-hex`), every other type text (`--scope`).
+    An `int` must be in §5.1's rendering, and a `uuid` in one of the two
+    forms §5.5 takes, so that what the operator typed is the tenant the
+    rows' tenant column renders to, and not a near one.
+    """
+    if kind == "binary":
+        if hex_text is None or text is not None:
+            raise BackfillError(
+                "the tenant column is binary: give the tenant as hex with "
+                "--scope-hex, not --scope (PROCEDURE §5.5, §14.2).")
+        try:
+            value: Any = bytes.fromhex(hex_text)
+        except ValueError:
+            raise BackfillError(
+                "--scope-hex is not hexadecimal.") from None
+    else:
+        if text is None or hex_text is not None:
+            raise BackfillError(
+                f"the tenant column is {kind}: give the tenant with --scope, "
+                "not --scope-hex (PROCEDURE §5.5, §14.2).")
+        value = text
+        if kind == "int":
+            try:
+                value = int(text)
+            except ValueError:
+                value = None
+            if value is None or str(value) != text:
+                raise BackfillError(
+                    "--scope: the tenant column is int, and the tenant must "
+                    "be written in decimal, with a leading - for a negative "
+                    "value and no leading zeros or spaces (PROCEDURE §5.1, "
+                    "§5.5).")
+        elif kind == "uuid":
+            if not _UUID_TEXT.fullmatch(text):
+                raise BackfillError(
+                    "--scope: the tenant column is uuid, and the tenant must "
+                    "be 32 hex digits or the hyphenated form (PROCEDURE "
+                    "§5.5).")
+            value = uuid.UUID(text)
+    if tenant_bytes(kind, value) is None:
+        raise BackfillError(
+            "the tenant is empty. A row whose tenant column is empty has no "
+            "tenant (PROCEDURE §5.5), so no scope is that tenant.")
+    return value
+
+
 def encode(kind: str, value: Any) -> str:
     """One key value in §5.1's encoding."""
     if kind == "int":
@@ -175,6 +226,7 @@ def select_batch(
     lock: bool,
     tenant: Any = None,
     index_columns: list[Any] | None = None,
+    where: tuple[str, list[Any]] | None = None,
 ) -> list[Row]:
     """Up to `limit` rows with key greater than `after`, in key order.
 
@@ -192,7 +244,13 @@ def select_batch(
     through the ORM (PROCEDURE §6.3 rule 1).
 
     `index_columns`, for `reindex`, is each target's index column, read in
-    the same locked statement (PROCEDURE §5.2 step 4, §13.2).
+    the same locked statement (PROCEDURE §5.2 step 4, §13.2); for `clear`,
+    every declared index column of every target, flattened (§14.3).
+
+    `where` is a `clear` run's prefilter (PROCEDURE §14.2): a condition on
+    the tenant column and its parameters, ANDed to the key condition. It
+    only narrows what the database returns; membership is decided by the
+    caller, byte for byte.
     """
     q = connection.ops.quote_name
     select = [q(pk.column)]
@@ -207,9 +265,15 @@ def select_batch(
         select.append(q(index_field.column))
     sql = f"SELECT {', '.join(select)} FROM {q(model._meta.db_table)}"
     params: list[Any] = []
+    conditions = []
     if after is not None:
-        sql += f" WHERE {q(pk.column)} > %s"
+        conditions.append(f"{q(pk.column)} > %s")
         params.append(pk.get_db_prep_value(after, connection))
+    if where is not None:
+        conditions.append(f"({where[0]})")
+        params.extend(where[1])
+    if conditions:
+        sql += " WHERE " + " AND ".join(conditions)
     sql += f" ORDER BY {q(pk.column)} LIMIT {int(limit)}"
     if lock and connection.features.has_select_for_update:
         sql += " " + connection.ops.for_update_sql()

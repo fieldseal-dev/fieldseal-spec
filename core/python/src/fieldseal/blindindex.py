@@ -12,7 +12,8 @@ from dataclasses import dataclass
 from . import unicode
 from .errors import ConfigurationError, InvalidArgument
 from .kdf import hkdf_sha512
-from .registry import SUITES, is_byte_string
+from .keyprovider import MAX_INDEX_KEY_VERSION
+from .registry import SUITES, describe_operand, is_byte_string
 
 # Spec §7.3's Argon2id invocation. `version`, `p`, `output_len` and the salt
 # derivation MUST NOT vary; `t` and `m` are stated there as *minima* a
@@ -60,20 +61,6 @@ def truncate(raw: bytes, b_bits: int) -> bytes:
 
 
 # -- normalizers (docs/09 §7: a closed, versioned set; portability surface) ---
-
-def describe_operand(operand: object) -> str:
-    """The refused operand, for an INVALID_ARGUMENT message. A released view
-    is named as such: its fix (do not release what you pass) is not the fix
-    for a view of the wrong shape."""
-    if isinstance(operand, memoryview):
-        try:
-            _ = operand.format
-        except ValueError:
-            return "a released memoryview"
-        return ("a memoryview that is not a one-dimensional, contiguous view "
-                "of format 'B'")
-    return type(operand).__name__
-
 
 def require_index_operand(value: object, op: str) -> None:
     """An index operand is text or bytes (`is_byte_string`), and
@@ -275,6 +262,15 @@ class IndexDeclaration:
     on_unindexable: str = "refuse"
     #: Required when `on_unindexable` is `bucket`; same shape §7.6 requires.
     unindexable_override: CardinalityOverride | None = None
+    #: The version of the scope's tenant index key this index derives under
+    #: (spec §5.6, §7.2; #332), an integer from 1 to 2^31 - 1, obtained
+    #: through the provider's `index_key(ctx, version)`. The default is a
+    #: fixed number, not a pointer to an active version: a declaration that
+    #: names none derives exactly what it derived before versions existed. It
+    #: selects the key and is not part of `canonical_context`. Immutable once
+    #: the index holds values (spec §7.8): rotating the tenant index key is a
+    #: rebuild under a new `index_id` that names the new version.
+    index_key_version: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,6 +289,10 @@ class ValidatedIndex:
     projected_population: int
     overridden: bool
     on_unindexable: str
+    #: The tenant index key's version (spec §5.6, §7.2); 1 where the
+    #: declaration named none. Defaulted so that a ValidatedIndex built by
+    #: hand before #332 keeps meaning what it meant.
+    index_key_version: int = 1
 
 
 CARDINALITY_GATE = 1 << 10
@@ -350,6 +350,14 @@ def validate_index_declaration(d: IndexDeclaration) -> ValidatedIndex:
         raise ConfigurationError(
             f"index declaration {index_id}: suite {suite_id:#06x} is not "
             "registered (spec §4.2, §7.2)")
+    # Spec §5.6, §7.2 (#332): the tenant index key's version, refused here
+    # rather than at the first derivation. `bool` is refused as for suite_id.
+    ikv = d.index_key_version
+    if not _int(ikv) or not 1 <= ikv <= MAX_INDEX_KEY_VERSION:
+        raise ConfigurationError(
+            f"index declaration {index_id}: index_key_version must be an "
+            f"integer from 1 to {MAX_INDEX_KEY_VERSION}, not {ikv!r} "
+            "(spec §5.6, §7.2)")
     # An index derivation uses the suite's KDF and no AEAD (spec §7.2). Every
     # registered suite's KDF is HKDF-SHA-512 (spec §4.2), which this core
     # performs, so there is nothing further to refuse today; a registered
@@ -458,6 +466,7 @@ def validate_index_declaration(d: IndexDeclaration) -> ValidatedIndex:
         projected_population=p,
         overridden=overridden,
         on_unindexable=d.on_unindexable,
+        index_key_version=ikv,
     )
 
 

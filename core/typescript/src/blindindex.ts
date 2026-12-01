@@ -246,6 +246,16 @@ export interface IndexDeclaration {
    * `as` casts exist.
    */
   readonly suiteId: number;
+  /**
+   * The version of the scope's tenant index key this index derives under
+   * (spec §5.6, §7.2, #332). An integer in 1..2^31-1; absent means 1, a fixed
+   * number and not a pointer to any "active" version, so a declaration
+   * written before #332 derives exactly what it derived before. It selects
+   * the key handed to `KeyProvider.indexKey` and is not part of
+   * `canonical_context`. Immutable under spec §7.8: rotating the tenant
+   * index key is a rebuild under a new `indexId` naming the new version.
+   */
+  readonly indexKeyVersion?: number;
   readonly idf: IdfId;
   readonly argon2?: Argon2Params;
   readonly normalize: NormalizerId;
@@ -292,6 +302,8 @@ export interface ValidatedIndex {
   readonly indexId: string;
   /** The declared suite (spec §7.2, #213), validated: registered, KDF performable. */
   readonly suiteId: number;
+  /** The declared tenant index-key version (spec §5.6, §7.2, #332); 1 where none was declared. */
+  readonly indexKeyVersion: number;
   readonly idf: IdfId;
   readonly argon2: Argon2Params | undefined;
   readonly normalize: NormalizerId;
@@ -302,6 +314,17 @@ export interface ValidatedIndex {
 }
 
 export const CARDINALITY_GATE = 1 << 10;
+
+/**
+ * The largest `indexKeyVersion` (spec §5.6, #332): 2^31 − 1, so that every
+ * shipped language holds the number in a signed 32-bit integer.
+ */
+export const MAX_INDEX_KEY_VERSION = 2 ** 31 - 1;
+
+/** An integer in 1..2^31-1 (spec §5.6). Not a `number`, `NaN`, a fraction or out of range: false. */
+export function isIndexKeyVersion(v: unknown): v is number {
+  return typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= MAX_INDEX_KEY_VERSION;
+}
 
 export function indexRegistryKey(tableUuid: Uint8Array, columnUuid: Uint8Array, indexId: string): string {
   return `${Buffer.from(tableUuid).toString("hex")}/${Buffer.from(columnUuid).toString("hex")}/${indexId}`;
@@ -347,6 +370,16 @@ export function validateIndexDeclaration(d: IndexDeclaration): ValidatedIndex {
   if (!canPerformKdf(suite)) {
     throw new ConfigurationError(
       `index declaration ${indexId}: this core cannot perform the KDF of suite ${suiteHex(declared)} (${suite.kdf}); it refuses the declaration and derives under no other suite (spec §7.2)`,
+    );
+  }
+  // Spec §7.2 (#332): refused when the index is declared. Absent means
+  // version 1 -- `undefined` only; `null`, a string, a fraction or `NaN` is a
+  // value that is not an integer, and is refused rather than read as absent.
+  const declaredVersion: unknown = d.indexKeyVersion;
+  const indexKeyVersion = declaredVersion === undefined ? 1 : declaredVersion;
+  if (!isIndexKeyVersion(indexKeyVersion)) {
+    throw new ConfigurationError(
+      `index declaration ${indexId}: indexKeyVersion ${typeof indexKeyVersion === "string" ? JSON.stringify(indexKeyVersion) : String(indexKeyVersion)} is not an integer in 1..${MAX_INDEX_KEY_VERSION} (spec §5.6, §7.2, #332)`,
     );
   }
   if (d.idf !== "hmac-sha512" && d.idf !== "argon2id") {
@@ -432,6 +465,7 @@ export function validateIndexDeclaration(d: IndexDeclaration): ValidatedIndex {
     key: indexRegistryKey(d.tableUuid, d.columnUuid, indexId),
     indexId,
     suiteId: declared,
+    indexKeyVersion,
     idf: d.idf,
     argon2: argon2 === undefined ? undefined : Object.freeze({ ...argon2 }),
     normalize: d.normalize,

@@ -41,15 +41,16 @@ def _decl(**kw) -> IndexDeclaration:
 
 
 class SpyProvider(StaticKeyProvider):
-    """Records every context the client hands the provider."""
+    """Records every context the client hands the provider for an index
+    derivation (spec §8: `index_key`, #332)."""
 
     def __init__(self) -> None:
         super().__init__(KEY_ID, DEK, INDEX_KEY)
         self.seen: list[FieldContext] = []
 
-    def encryption_key(self, ctx):
+    def index_key(self, ctx, version):
         self.seen.append(ctx)
-        return super().encryption_key(ctx)
+        return super().index_key(ctx, version)
 
 
 def _client(*decls: IndexDeclaration, provider=None) -> Fieldseal:

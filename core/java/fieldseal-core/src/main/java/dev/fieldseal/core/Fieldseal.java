@@ -71,7 +71,8 @@ import java.util.function.Function;
  * <p><b>Order on {@code blindIndex}</b>: the value (null: {@code INVALID_ARGUMENT}), then the
  * context (null, or naming no index: {@code INVALID_ARGUMENT}), then the declaration (none for the
  * context's column and index: a {@link ConfigurationError}, never a default IDF; docs/09 §3.3 step
- * 2), then key acquisition ({@code KEY_UNAVAILABLE}), then normalization (a refused value is {@code
+ * 2), then key acquisition through {@link KeyProvider#indexKey}, in the declaration's index-key
+ * version ({@code KEY_UNAVAILABLE}; spec §5.6, §8), then normalization (a refused value is {@code
  * INVALID_ARGUMENT}, or the reserved marker under {@code bucket}). Neither the read mode nor the
  * spec §4.8 arming gates it: an index computed for a query is not a write (spec §10.3).
  */
@@ -225,10 +226,12 @@ public final class Fieldseal {
                     + "' on table " + HEX.formatHex(c.tableUuid()) + ", column "
                     + HEX.formatHex(c.columnUuid()) + " (docs/09 §3.3 step 2)");
         }
-        KeyMaterial km = encryptionKey(indexRequest(c, v));
+        // spec §5.6, §7.2, §8 (#332): the tenant index key in the version the declaration names,
+        // through indexKey, never encryptionKey and never a version active for DEK writes.
+        byte[] tenantIndexKey = indexKey(indexRequest(c, v), v.indexKeyVersion());
         // spec §7.2 (#213): the context's suite_id is the index's declared suite, never the write
         // suite or an envelope's. Nothing on this path reads writeSuite.
-        byte[] indexKey = KeyDerivation.indexKey(km.key(), CanonicalContext.encodeForIndexKey(
+        byte[] indexKey = KeyDerivation.indexKey(tenantIndexKey, CanonicalContext.encodeForIndexKey(
                 fields(c, v.suiteId(), v.purpose())));
         byte[] normalized = null;
         try {
@@ -462,6 +465,28 @@ public final class Fieldseal {
                     + " bytes for " + r + " (spec §3.1)");
         }
         return km;
+    }
+
+    /**
+     * The tenant index key in {@code version} (spec §8, #332), under the same boundary rules as
+     * {@link #encryptionKey(KeyRequest)}: every failure is {@code KEY_UNAVAILABLE}, and the array
+     * returned is the provider's, read and never written, erased or kept (docs/09 §8.1).
+     */
+    private byte[] indexKey(KeyRequest r, int version) {
+        byte[] key;
+        try {
+            key = provider.indexKey(r, version);
+        } catch (KeyUnavailableError e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw new KeyUnavailableError("the key provider failed for " + r + ", index key"
+                    + " version " + version + ": " + e.getClass().getName(), e);
+        }
+        if (key == null || key.length == 0) {
+            throw new KeyUnavailableError("the key provider returned no index key for " + r
+                    + ", version " + version);
+        }
+        return key;
     }
 
     /**

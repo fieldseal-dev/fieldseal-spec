@@ -1,8 +1,9 @@
 """`manage.py fieldseal_backfill` -- the backfill frontend (`docs/12` §7).
 
-The procedure is `tools/backfill/PROCEDURE.md`, version 4, and this command
+The procedure is `tools/backfill/PROCEDURE.md`, version 5, and this command
 implements it unchanged. Built so far: `init`, `encrypt`, `reindex` (with its
-sample check, `reindex --check`), `resume` and `abandon`. `rotate` waits on a
+sample check, `reindex --check`), `clear` (with its check, `clear --check`),
+`resume` and `abandon`. `rotate` waits on a
 header accessor no core exports yet (PROCEDURE §11, D-1), and `verify` is
 not built.
 
@@ -11,6 +12,13 @@ are already envelopes (PROCEDURE §13): it writes that index column alone, and
 never the envelope. It does not switch lookups to the new index; that is a
 deployment, once the conditions PROCEDURE §13.4 lists hold, which the run
 prints at its end.
+
+`clear` sets a scope's blind-index values to NULL, for a crypto-shred
+(PROCEDURE §14, PRD SP-18): one tenant's rows, named with `--tenant FIELD`
+and `--scope VALUE` (`--scope-hex` for a binary tenant column), or every row
+of a table with no tenant-bound column, with `--all-rows`. It never touches
+an envelope. `clear --check` counts what the scope's rows still hold; the
+shred is complete only on the conditions the run prints at its end.
 
 **What it does not do for you.** Encrypting a table that already held
 plaintext does nothing about the copies that already exist, which is why a
@@ -102,10 +110,39 @@ class Command(BaseCommand):  # type: ignore[misc]
                  "(default 1000, or every row if there are fewer).")
         _add_limits(reindex)
 
+        clear = sub.add_parser(
+            "clear",
+            help="Start a new clear run: set a scope's blind-index values "
+                 "to NULL, for a crypto-shred (PROCEDURE §14).")
+        clear.add_argument("model", metavar="APP_LABEL.MODEL")
+        clear.add_argument(
+            "--columns", metavar="FIELD[,FIELD...]",
+            help="The Encrypted fields to cover. Default: all of them.")
+        clear.add_argument(
+            "--tenant", metavar="FIELD",
+            help="The model field that holds each row's tenant, for "
+                 "tenant-bound columns (PROCEDURE §5.5).")
+        _add_scope(clear)
+        clear.add_argument(
+            "--all-rows", action="store_true",
+            help="Clear every row: for columns that are not tenant-bound, "
+                 "whose one key scope is the whole column (PROCEDURE "
+                 "§14.2).")
+        clear.add_argument(
+            "--acknowledge-lookups-end", action="store_true",
+            help="Required to start a run (PROCEDURE §9 item 8).")
+        clear.add_argument(
+            "--check", action="store_true",
+            help="Run the check instead (PROCEDURE §14.5): count what the "
+                 "scope's rows still hold. Writes nothing, not even a run "
+                 "row; exits non-zero unless the scope is at the gate.")
+        _add_limits(clear)
+
         resume = sub.add_parser(
             "resume", help="Continue a run from its stored cursor.")
         resume.add_argument("run_id")
         resume.add_argument("--database", default="default")
+        _add_scope(resume, for_resume=True)
         _add_limits(resume)
 
         abandon = sub.add_parser(
@@ -220,6 +257,40 @@ class Command(BaseCommand):  # type: ignore[misc]
         run = encrypt.new_run(plan, warn=self.stdout.write)
         self._run(encrypt.Runner(plan, run, limits), run, limits)
 
+    def _clear(self, options: dict[str, Any]) -> None:
+        from django.db import connections
+
+        from ...backfill import BackfillError, clear, encrypt, report, state
+
+        model = _model(options["model"])
+        columns = (None if options["columns"] is None
+                   else [c for c in options["columns"].split(",") if c])
+        limits = _limits(options)
+        plan = encrypt.clear_plan(
+            model, columns, options["tenant"], scope=options["scope"],
+            scope_hex=options["scope_hex"], all_rows=options["all_rows"],
+            check=options["check"])
+        if options["check"]:
+            result = clear.check(plan, limits)
+            for line in report.check_lines(result):
+                self.stdout.write(line)
+            if not result.at_gate:
+                # A non-zero exit, so a script gating the shred on this
+                # check stops (PROCEDURE §14.5).
+                raise CommandError(
+                    "the clear check found the scope not at the gate.")
+            return
+        if not options["acknowledge_lookups_end"]:
+            self.stdout.write(report.CLEAR_START)
+            raise BackfillError(
+                "refused: --acknowledge-lookups-end was not given. Nothing "
+                "was written.")
+        connection = connections[plan.alias]
+        encrypt.check_connection(connection)
+        state.require_tables(connection)
+        run = encrypt.new_run(plan, warn=self.stdout.write)
+        self._run(encrypt.Runner(plan, run, limits), run, limits)
+
     def _resume(self, options: dict[str, Any]) -> None:
         from django.apps import apps as django_apps
         from django.db import connections
@@ -239,7 +310,9 @@ class Command(BaseCommand):  # type: ignore[misc]
             raise BackfillError(
                 f"run {run.run_id} is `{run.status}`, not `running`. Start "
                 "a new run instead.")
-        plan = encrypt.plan_for(run, list(django_apps.get_models()))
+        plan = encrypt.plan_for(run, list(django_apps.get_models()),
+                                scope=options["scope"],
+                                scope_hex=options["scope_hex"])
         if plan.alias != options["database"]:
             raise BackfillError(
                 f"run {run.run_id} is recorded in {options['database']!r}, "
@@ -269,7 +342,8 @@ class Command(BaseCommand):  # type: ignore[misc]
     def _run(self, runner: Any, run: Any, limits: Any) -> None:
         from ...backfill import report
 
-        for line in report.start_lines(run, runner.resumed, limits):
+        for line in report.start_lines(run, runner.resumed, limits,
+                                       runner.plan.prefilter_line):
             self.stdout.write(line)
         outcome = runner.run()
         for line in report.final_lines(outcome):
@@ -291,6 +365,19 @@ def _model(label: str) -> Any:
         raise BackfillError(
             f"{label!r} is not an installed model; name it as "
             "app_label.Model.") from None
+
+
+def _add_scope(parser: Any, for_resume: bool = False) -> None:
+    what = ("Again, the tenant of the clear run being resumed; it must be "
+            "the run's own (PROCEDURE §14.2)." if for_resume else
+            "The tenant whose rows are cleared, as the tenant column's "
+            "value: text as written, an integer in decimal, a UUID in "
+            "either form (PROCEDURE §5.5).")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--scope", metavar="VALUE", help=what)
+    group.add_argument(
+        "--scope-hex", metavar="HEX",
+        help="The same, for a binary tenant column, as hexadecimal.")
 
 
 def _add_limits(parser: Any) -> None:

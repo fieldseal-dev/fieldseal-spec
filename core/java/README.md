@@ -66,6 +66,7 @@ A blind index lets you find rows by an encrypted value's equality without decryp
 ```java
 IndexDeclaration emailIndex = IndexDeclaration.builder(tableUuid, columnUuid)
     .suiteId(0xFF01)                              // required, no default: the index's own suite (spec §7.2)
+    .indexKeyVersion(1)                           // optional, default 1: the tenant index-key version (spec §5.6)
     .indexId("email-eq")                          // [a-z0-9-]{1,32}; default "exact"
     .idf(IndexDeclaration.Idf.ARGON2ID)           // an enumerable domain: Argon2id (spec §7.3)
     .normalize(IndexDeclaration.Normalizer.NFC_CASEFOLD_V1)
@@ -79,6 +80,8 @@ byte[] index = fs.blindIndex("Ada@Example.com", ctx.forIndex("email-eq"));   // 
 To look a value up, compute its index, query the index column, then decrypt the candidates and compare them under the index's normalizer (`IndexDeclaration.Normalizer.normalize`), not byte for byte. The index is a filter, never an answer: truncation makes collisions deliberate. For the same reason, pagination built directly on an indexed column is wrong: fetch more candidates than the page needs, decrypt, filter, then paginate. See spec [§7](../../docs/02-spec-v0.1.md) for what an index does and does not hide.
 
 **An index names its own suite.** `suiteId` is required and has no default: it is not taken from the client's write suite or allow-list, so a change of write suite does not change a stored index value. A declaration with no suite, or one that is not registered (`0xFF01` and `0xFF02` are; `0x0001` and `0x0002` are not), is refused with a `ConfigurationError` when the client is built; the builder itself checks nothing, so omitting `suiteId(...)` is caught there and not by the compiler. The declared suite need not be the write suite or on the allow-list, and only its KDF is used, so `0xFF02` can be declared although this core cannot seal under it. The suite is part of the index (spec §7.8): moving an index to another suite is a new index column and a backfill. `fs.indexes()` reports it as `ValidatedIndex.suiteId()`, and it takes part in `ValidatedIndex` equality.
+
+**An index names its tenant index-key version** (spec §5.6, §7.2; [#332](https://github.com/fieldseal-dev/fieldseal-spec/issues/332)). `indexKeyVersion` is optional and defaults to 1, a fixed number rather than "the current key": there is no active index-key version. A version below 1 is refused with a `ConfigurationError` when the client is built. The version selects which tenant index key the provider returns and is not part of the derived context, so a declaration naming 1, or none, derives what it derived before #332. It is part of the index (spec §7.8) and of `ValidatedIndex` equality. Rotating the tenant index key is therefore a rebuild: the scope gains a new version, a new index under its own `indexId` names it and is backfilled, and the old index keeps serving under the old version until lookups move. Never change the version of a declaration in place.
 
 The client checks each declaration when it is built, and refuses one that breaks the rules: a truncation length outside the band for its population, fewer than 2¹⁰ distinct values, or a column declared `skewed`, without a recorded, reviewed override, or an Argon2id cost below the minimum. `Fieldseal.validateIndexDeclaration` runs the same checks on its own, and `fs.indexes()` reports what the client was built with, defaults filled in.
 
@@ -106,13 +109,15 @@ A context (`FieldContext`) names where a value lives: a table UUID, a column UUI
 
 A `KeyProvider` supplies keys, and `KeyProviders` has the three the specification requires:
 
-- `staticKeys(dek, indexKey, keyId)`: for tests and development only. A client built with it warns unless `FIELDSEAL_TEST_MODE=1`.
-- `derived(rootSecret)`: per-tenant keys derived from one root secret, with no I/O.
-- `envelope(wrapper, store)`: the production path. Your `Wrapper` unwraps keys from your KMS, and only inside `warm()`; encryption and decryption read an in-memory cache and never wait on the KMS.
+- `staticKeys(dek, indexKey, keyId)`: for tests and development only. A client built with it warns unless `FIELDSEAL_TEST_MODE=1`. `indexKey` is index-key version 1; `staticKeys(dek, Map.of(1, k1, 2, k2), keyId)` gives several versions, each different from the DEK and from each other.
+- `derived(rootSecret)`: per-tenant keys derived from one root secret, with no I/O. Every index-key version exists; version 1 is the key it derived before #332.
+- `envelope(wrapper, store)`: the production path. Your `Wrapper` unwraps keys from your KMS, and only inside `warm()`; encryption and decryption read an in-memory cache and never wait on the KMS. Your `WrappedKeyStore` lists each tenant's wrapped DEK versions (`keys`, active first) and, separately, its wrapped index-key versions (`indexKeys`, a list of `WrappedIndexKey(version, blob)`). The two are independent: making a new DEK version active changes no blind index.
+
+**Migrating a key store from 0.1.3.** In 0.1.3 the envelope provider asked `keys` for an index purpose too, and served the first index key listed. `indexKeys` has no default, so a store written to that shape does not compile until it implements it. Return the tenant's index key from `indexKeys` as version 1, and make version 1 **the index key your store listed first for an index purpose**: every stored index value was derived under it. Registering another one makes every lookup return nothing, and nothing is raised. If your store ever listed different index keys first over time, the stored index values are already mixed, and the column needs a reindex (spec §7.8).
 
 The envelope provider needs a `CachePolicy`: a maximum age, a maximum number of encryptions per key, and a capacity. None of them has a default. **They are security parameters, not performance tuning:** every cached key is plaintext key material in your process's memory for as long as it stays there. Use the smallest values your cost and latency allow. When a key is not in the cache, encryption and decryption fail closed with `KEY_UNAVAILABLE`, so call `warm()` ahead of the traffic that needs it.
 
-You can implement `KeyProvider` yourself.
+You can implement `KeyProvider` yourself. It has three value-path methods: `encryptionKey(request)` for the DEK (purpose `"encrypt"` only; the core never asks it for an index purpose), `decryptionKeys(header)`, and `indexKey(request, version)`, which returns the tenant index key in exactly that version or throws `KeyUnavailableError`, never another version (spec §8). `indexKey` has no default, so a provider written before #332 does not compile until it adds one.
 
 ### Arming
 
