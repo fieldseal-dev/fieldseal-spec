@@ -66,7 +66,7 @@ UNBOUND_RATE = "1000000"
 
 def _pg_params(database: str) -> dict[str, str]:
     return {
-        "host": "127.0.0.1",
+        "host": os.environ.get("PGHOST", "127.0.0.1"),
         "port": os.environ.get("PGPORT", "5432"),
         "user": os.environ.get("PGUSER", "postgres"),
         "password": os.environ.get("PGPASSWORD", "postgres"),
@@ -167,12 +167,15 @@ def one(args: argparse.Namespace) -> dict[str, Any]:
     sys.path.insert(0, HERE)
     sqlite_path = _configure(args.db, args.pg_database)
     try:
+        import importlib
+
         from django.core.management import call_command
         from django.db import connection
 
-        from benchapp.models import ArgonDoc, HmacDoc
-
-        model = ArgonDoc if args.idf == "argon2id" else HmacDoc
+        # By name: `benchapp` is on the path only from this directory, so
+        # linters see it as first-party here and third-party from the root.
+        models = importlib.import_module("benchapp.models")
+        model = models.ArgonDoc if args.idf == "argon2id" else models.HmacDoc
         call_command("migrate", run_syncdb=True, verbosity=0)
         call_command("fieldseal_backfill", "init", stdout=StringIO())
 
@@ -268,6 +271,16 @@ def _primitive(samples: int) -> dict[str, Any]:
             "max_ms": round(max(times) * 1000, 2)}
 
 
+def _run(cmd: list[str]) -> str | None:
+    """A command's stripped stdout, or None if it is missing or fails."""
+    try:
+        done = subprocess.run(cmd, check=False, capture_output=True,
+                              text=True, cwd=HERE, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
 def _machine() -> dict[str, Any]:
     import importlib.metadata as md
 
@@ -279,7 +292,15 @@ def _machine() -> dict[str, Any]:
                     cpu = line.split(":", 1)[1].strip()
                     break
     except OSError:
-        pass
+        # macOS: platform.processor() says only "arm" or "i386".
+        cpu = _run(["sysctl", "-n", "machdep.cpu.brand_string"]) or cpu
+
+    ram_bytes: int | None = None
+    try:
+        ram_bytes = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (ValueError, OSError, AttributeError):
+        mem = _run(["sysctl", "-n", "hw.memsize"])
+        ram_bytes = int(mem) if mem and mem.isdigit() else None
 
     def ver(dist: str) -> str | None:
         try:
@@ -290,6 +311,10 @@ def _machine() -> dict[str, Any]:
     return {
         "platform": platform.platform(), "cpu": cpu,
         "logical_cpus": os.cpu_count(),
+        "ram_gib": round(ram_bytes / 2**30, 1) if ram_bytes else None,
+        "git_commit": _run(["git", "rev-parse", "HEAD"]),
+        "git_dirty": bool(_run(["git", "status", "--porcelain", "--", "."])),
+        "pg_host": os.environ.get("PGHOST", "127.0.0.1"),
         "python": platform.python_version(),
         "django": ver("django"), "fieldseal": ver("fieldseal"),
         "fieldseal-django": ver("fieldseal-django"),
@@ -300,6 +325,8 @@ def _machine() -> dict[str, Any]:
 
 def _child(db: str, idf: str, rows: int, batch: int, probe: bool,
            pg_database: str) -> dict[str, Any]:
+    """Run one measurement. A failure is recorded, not raised: the runs
+    already finished are worth keeping, and the matrix goes on."""
     cmd = [sys.executable, os.path.abspath(__file__), "--one", "--db", db,
            "--idf", idf, "--rows", str(rows), "--batch-size", str(batch),
            "--pg-database", pg_database]
@@ -307,9 +334,24 @@ def _child(db: str, idf: str, rows: int, batch: int, probe: bool,
         cmd.append("--probe")
     done = subprocess.run(cmd, check=False, capture_output=True, text=True,
                           cwd=HERE)
+    result: dict[str, Any] | None = None
+    lines = done.stdout.splitlines()
+    if lines:
+        try:
+            result = json.loads(lines[-1])
+        except json.JSONDecodeError:
+            result = None
+    if result is None:
+        result = {"db": db, "idf": idf, "rows": rows, "batch_size": batch,
+                  "probe": probe, "checked": False}
     if done.returncode != 0:
-        raise SystemExit(f"measurement failed: {' '.join(cmd)}\n{done.stderr}")
-    return json.loads(done.stdout.splitlines()[-1])
+        result["checked"] = False
+        # The exception's own line: a traceback's last unindented line.
+        top = [ln for ln in done.stderr.splitlines()
+               if ln.strip() and not ln[0].isspace()]
+        result["error"] = top[-1] if top else "(no stderr)"
+        result["exit_code"] = done.returncode
+    return result
 
 
 def _table(results: list[dict[str, Any]]) -> str:
@@ -317,11 +359,16 @@ def _table(results: list[dict[str, Any]]) -> str:
             "| Mean per batch (s) | Probe max wait (s) | Checked |")
     lines = [head, "|" + "---|" * 9]
     for r in results:
+        # An unchecked run's rate is not a measurement of the job, so it is
+        # not printed beside the ones that are.
+        ok = r["checked"]
+        rate = r.get("rows_per_second") if ok else "FAILED"
+        batch = r.get("mean_batch_seconds") if ok else ""
+        wait = r.get("probe_max_wait_seconds", "") if ok else ""
         lines.append(
             f"| {r['db']} | {r['idf']} | {r['rows']} | {r['batch_size']} "
-            f"| {'yes' if r['probe'] else 'no'} | {r['rows_per_second']} "
-            f"| {r['mean_batch_seconds']} "
-            f"| {r.get('probe_max_wait_seconds', '')} | {r['checked']} |")
+            f"| {'yes' if r['probe'] else 'no'} | {rate} | {batch} "
+            f"| {wait} | {ok} |")
     return "\n".join(lines)
 
 
@@ -341,6 +388,8 @@ def main() -> None:
                     help="Rows for the HMAC control, as in #247; 0 skips it.")
     ap.add_argument("--batch-sizes", default="200,50",
                     help="Batch sizes for the Argon2id runs (comma-separated).")
+    ap.add_argument("--hmac-batch-sizes", default="200",
+                    help="Batch sizes for the HMAC control (comma-separated).")
     ap.add_argument("--repeat", type=int, default=2)
     ap.add_argument("--no-probe", action="store_true",
                     help="Skip the lock-probe runs.")
@@ -350,15 +399,20 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.one:
-        print(json.dumps(one(args)))
-        return
+        result = one(args)
+        print(json.dumps(result))
+        # A run that did not do the work exits non-zero, so the parent (and
+        # a CI smoke run) cannot mistake it for a measurement.
+        sys.exit(0 if result["checked"] else 1)
 
     dbs = [d for d in args.dbs.split(",") if d]
     sizes = [int(s) for s in args.batch_sizes.split(",") if s]
+    hmac_sizes = [int(s) for s in args.hmac_batch_sizes.split(",") if s]
     plan: list[tuple[str, str, int, int, bool]] = []
     for db in dbs:
         if args.hmac_rows:
-            plan += [(db, "hmac-sha512", args.hmac_rows, 200, False)] * args.repeat
+            for size in hmac_sizes:
+                plan += [(db, "hmac-sha512", args.hmac_rows, size, False)] * args.repeat
         for size in sizes:
             plan += [(db, "argon2id", args.argon_rows, size, False)] * args.repeat
         if not args.no_probe:
@@ -368,6 +422,17 @@ def main() -> None:
     doc: dict[str, Any] = {"machine": _machine(),
                            "argon2_primitive": _primitive(args.primitive_samples),
                            "runs": []}
+
+    def save() -> None:
+        # After every run, through a temporary file, so a failure later in
+        # the matrix (or an interrupted session) keeps what finished.
+        if args.out:
+            tmp = args.out + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(doc, f, indent=2)
+                f.write("\n")
+            os.replace(tmp, args.out)
+
     print(json.dumps(doc["machine"]), file=sys.stderr)
     print(json.dumps(doc["argon2_primitive"]), file=sys.stderr)
     for i, (db, idf, rows, size, probe) in enumerate(plan, 1):
@@ -376,13 +441,15 @@ def main() -> None:
         r = _child(db, idf, rows, size, probe, args.pg_database)
         print("  " + json.dumps(r), file=sys.stderr, flush=True)
         doc["runs"].append(r)
+        save()
     doc["argon2_primitive_after"] = _primitive(args.primitive_samples)
-
-    if args.out:
-        with open(args.out, "w") as f:
-            json.dump(doc, f, indent=2)
-            f.write("\n")
+    save()
     print(_table(doc["runs"]))
+    failed = [r for r in doc["runs"] if not r["checked"]]
+    if failed:
+        print(f"{len(failed)} of {len(doc['runs'])} run(s) failed their check; "
+              "their rates are not measurements.", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

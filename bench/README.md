@@ -27,5 +27,6 @@ against two databases. It is not the start of the programme either.
   Argon2id-indexed column (`tools/backfill/PROCEDURE.md` §5.3, D-4,
   [#247](https://github.com/fieldseal-dev/fieldseal-spec/issues/247)), with
   an HMAC-indexed control. `run.py` reproduces it; `README.md` there holds
-  the numbers, the machine and the caveats. Not run in CI, for the reason
-  above.
+  the numbers, the machine and the caveats. The measurement is not run in
+  CI, for the reason above; a smoke run with a few rows is, in the Django
+  job, so the script breaks loudly when the command it drives changes.
