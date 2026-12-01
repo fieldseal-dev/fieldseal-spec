@@ -1,0 +1,177 @@
+"""How long an application write waits for a backfill run (#370).
+
+`tools/backfill/PROCEDURE.md` §1 says a batch blocks the application's
+writes to its rows for as long as it holds them, and §5.2 step 4 that
+`batch_size` bounds that hold. On SQLite the hold is the whole database, and
+#366's `bench/backfill-rate` probe found that a write waited out the whole
+run, not one batch: the runner committed and began its next `BEGIN
+IMMEDIATE` within a few statements, so a writer sleeping in SQLite's busy
+handler never found the database free. §5.2 step 9's yield is the gap that
+lets it in, and BF-58 is the probe, rebuilt as a test: an application write
+to a row the run will reach completes within about one batch's hold while an
+Argon2id `encrypt` run goes on.
+
+BF-58 runs on Postgres too, where the row lock queues the writer and
+`batch_size` alone bounds the wait; there the runner does not yield.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import pytest
+from django.db import connection
+from django.db.models import F
+
+from fieldseal_django.backfill import BackfillError, encrypt
+from fieldseal_django.backfill.report import start_lines
+from tests.models import PacedArgon
+
+from .test_backfill import (
+    FakeTime,
+    TwoColumn,
+    begin,
+    command,
+    drive,
+    emails,
+    in_thread,
+    state_tables,  # noqa: F401 - the autouse fixture
+)
+
+pytestmark = [
+    pytest.mark.django_db(transaction=True),
+    pytest.mark.filterwarnings(
+        "ignore::fieldseal.errors.FieldsealWarning"),
+]
+
+SQLITE = connection.vendor == "sqlite"
+
+#: Six batches, so a write that waits out the run waits about six holds.
+ROWS, BATCH = 60, 10
+
+
+def _seed_paced(n):
+    PacedArgon.objects.bulk_create(
+        [PacedArgon(email_legacy=v) for v in emails(n)])
+    return list(PacedArgon.objects.order_by("pk").values_list("pk", flat=True))
+
+
+# -- BF-58: a write waits about one batch ----------------------------------
+
+def test_bf58_an_application_write_waits_about_one_batch():
+    pks = _seed_paced(ROWS)
+    target = pks[len(pks) // 2]
+    p, run = begin(PacedArgon, columns=["email"],
+                   sources={"email": "email_legacy"})
+    # The rate never binds, as at the defaults over an Argon2id column: the
+    # only gap between batches is the one the runner leaves.
+    limits = encrypt.Limits(batch_size=BATCH, rows_per_second=100_000)
+
+    holds: list[float] = []
+    selected: list[float] = []
+
+    def after_select(rows):
+        selected.append(time.perf_counter())
+
+    def before_commit(seq):
+        holds.append(time.perf_counter() - selected[-1])
+
+    stop = threading.Event()
+    waits: list[float] = []
+
+    def probe():
+        # `bench/backfill-rate`'s probe: its own connection, Django's
+        # default busy timeout (5 s), a write every 20 ms to a plaintext
+        # column of one row in the middle of the table.
+        while not stop.is_set():
+            t0 = time.perf_counter()
+            PacedArgon.objects.filter(pk=target).update(
+                touched=F("touched") + 1)
+            waits.append(time.perf_counter() - t0)
+            stop.wait(0.02)
+
+    thread, box = in_thread(probe)
+    try:
+        started = time.perf_counter()
+        outcome = encrypt.Runner(
+            p, run, limits,
+            hooks=encrypt.Hooks(after_select=after_select,
+                                before_commit=before_commit)).run()
+        elapsed = time.perf_counter() - started
+    finally:
+        stop.set()
+        thread.join(60)
+
+    assert "error" not in box, box.get("error")
+    assert outcome.run.status == "complete"
+    assert outcome.run.values_written == ROWS
+    assert len(holds) == ROWS // BATCH + 1  # the last batch selects nothing
+    longest_hold = max(holds)
+    # About one batch: the longest hold, plus the busy handler's longest
+    # sleep (100 ms) and room for a shared machine. A write that waited
+    # out the run would wait about six holds.
+    assert max(waits) <= longest_hold + 0.6, (max(waits), holds, elapsed)
+    assert max(waits) < elapsed / 2
+    # It got in between batches, not only before and after the run.
+    during = PacedArgon.objects.get(pk=target).touched
+    assert during == len(waits)
+    assert len(waits) > ROWS // BATCH
+
+
+# -- the yield itself ------------------------------------------------------
+
+def test_the_runner_yields_between_batches_on_sqlite_only():
+    TwoColumn().seed(emails(25))
+    p, run = begin(TwoColumn())
+    t = FakeTime()
+
+    outcome = drive(p, run, limits=encrypt.Limits(
+        batch_size=10, rows_per_second=100_000, sqlite_yield=0.4), clock=t)
+
+    assert outcome.run.status == "complete"
+    # Three batches: a yield after each of the first two, none after the
+    # last, which ended the run.
+    assert t.sleeps.count(0.4) == (2 if SQLITE else 0)
+
+
+def test_the_rate_limit_and_the_yield_overlap():
+    TwoColumn().seed(emails(30))
+    p, run = begin(TwoColumn())
+    t = FakeTime()
+
+    drive(p, run, limits=encrypt.Limits(
+        batch_size=10, rows_per_second=10, sqlite_yield=0.25), clock=t)
+
+    # Each batch after the first waits 1 s for its tokens; on SQLite the
+    # bucket refills during the yield, so the gap stays 1 s, not 1.25 s.
+    assert sum(t.sleeps) == pytest.approx(3.0)
+
+
+def test_the_yield_has_a_floor():
+    for bad in (0, 0.05, -1, float("nan"), float("inf")):
+        with pytest.raises(BackfillError):
+            encrypt.Limits(sqlite_yield=bad)
+    assert encrypt.Limits(sqlite_yield=encrypt.MIN_SQLITE_YIELD)
+    assert encrypt.Limits().sqlite_yield == 0.25
+
+
+def test_the_start_lines_name_the_yield():
+    TwoColumn().seed(emails(3))
+    _, run = begin(TwoColumn())
+    lines = start_lines(run, False, encrypt.Limits(sqlite_yield=0.5))
+    assert any("sqlite_yield=0.5" in line for line in lines)
+
+
+def test_the_command_takes_and_checks_the_yield():
+    TwoColumn().seed(emails(3))
+    args = ["encrypt", "tests.LegacyTwoColumn", "--columns", "email",
+            "--source=email=email_legacy", "--rows-per-second", "100000",
+            "--acknowledge-preexisting-backups"]
+
+    _, _, error = command(*args, "--sqlite-yield", "0.01")
+    assert error is not None and "--sqlite-yield" in str(error)
+
+    out, _, error = command(*args, "--sqlite-yield", "0.3")
+    assert error is None
+    assert "sqlite_yield=0.3" in out

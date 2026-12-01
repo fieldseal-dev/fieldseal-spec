@@ -113,7 +113,8 @@ def start_lines(run: state.Run, resumed: bool, limits: Limits,
         f"config: {run.config}",
         f"limits: batch_size={limits.batch_size} "
         f"rows_per_second={limits.rows_per_second:g} "
-        f"max_failures={limits.max_failures}",
+        f"max_failures={limits.max_failures} "
+        f"sqlite_yield={limits.sqlite_yield:g}",
         "replication-lag throttling: not active (this frontend does not "
         "implement it; throttle with --rows-per-second)",
     ]

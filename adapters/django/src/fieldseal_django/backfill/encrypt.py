@@ -53,6 +53,12 @@ _CORE_CODES = frozenset({
 #: PROCEDURE §5.4: consecutive database errors before the process exits.
 _MAX_DB_ERRORS = 8
 
+#: PROCEDURE §5.3: the least `sqlite_yield`. SQLite's default busy handler,
+#: which a waiting writer sleeps in, sleeps at most 100 ms between retries
+#: (`sqliteDefaultBusyCallback` in SQLite's `src/main.c`), so a shorter gap
+#: can pass with no retry inside it.
+MIN_SQLITE_YIELD = 0.1
+
 
 @dataclass(frozen=True)
 class Limits:
@@ -61,10 +67,20 @@ class Limits:
     batch_size: int = 200
     rows_per_second: float = 200.0
     max_failures: int = 100
+    #: Seconds between one batch's commit and the next batch's begin, on
+    #: SQLite only (PROCEDURE §5.2 step 9, #370).
+    sqlite_yield: float = 0.25
 
     def __post_init__(self) -> None:
         if self.batch_size < 1:
             raise BackfillError("--batch-size must be at least 1")
+        if not (math.isfinite(self.sqlite_yield)
+                and self.sqlite_yield >= MIN_SQLITE_YIELD):
+            raise BackfillError(
+                f"--sqlite-yield must be at least {MIN_SQLITE_YIELD:g} "
+                "seconds: a shorter gap between batches can pass without a "
+                "waiting writer's retry, and the writer then waits out the "
+                "whole run (PROCEDURE §5.2 step 9).")
         # Infinity is refused with zero and NaN: the bucket would refill to
         # full on every call, which is the unlimited setting by another name.
         if not (self.rows_per_second > 0
@@ -1234,6 +1250,11 @@ class Runner:
                        else cursor.decode_key(p.key_type, run.cursor_value))
         self._failures = 0
         self._rows = 0
+        # §5.2 step 9. On SQLite the batch's lock is the whole database, and
+        # a writer waiting in its busy handler gets it only in a gap between
+        # batches. Other databases queue their waiters, and need none.
+        self._yield = (limits.sqlite_yield
+                       if self._connection.vendor == "sqlite" else 0.0)
 
     def run(self) -> Outcome:
         check_connection(self._connection)
@@ -1267,6 +1288,10 @@ class Runner:
                 break
             if self.hooks.between_batches is not None:
                 self.hooks.between_batches(self._batch_seq)
+            if self._yield:
+                # The bucket refills meanwhile, so the gap is the longer of
+                # this and the rate limit's wait, not their sum.
+                self._sleep(self._yield)
         seconds = self._clock() - started
         final = state.load_run(self._connection, self._run_id)
         assert final is not None

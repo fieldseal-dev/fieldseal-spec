@@ -429,6 +429,11 @@ def _add_limits(parser: Any) -> None:
         "--max-failures", type=int, default=100,
         help="Stop, leaving the run running, once this process has recorded "
              "this many value failures.")
+    parser.add_argument(
+        "--sqlite-yield", type=float, default=0.25, metavar="SECONDS",
+        help="On SQLite, the pause between one batch's commit and the next "
+             "batch's begin, in which a waiting application write takes "
+             "the database lock. At least 0.1. Ignored on other databases.")
 
 
 def _limits(options: dict[str, Any]) -> Any:
@@ -436,4 +441,5 @@ def _limits(options: dict[str, Any]) -> Any:
 
     return Limits(batch_size=options["batch_size"],
                   rows_per_second=options["rows_per_second"],
-                  max_failures=options["max_failures"])
+                  max_failures=options["max_failures"],
+                  sqlite_yield=options["sqlite_yield"])
