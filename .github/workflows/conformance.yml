@@ -340,7 +340,7 @@ jobs:
       - name: Install the core and the adapter
         run: |
           python -m pip install --disable-pip-version-check -c core/python/constraints-ci.txt -e "./core/python[argon2]"
-          python -m pip install --disable-pip-version-check -e "./adapters/django[dev]"
+          python -m pip install --disable-pip-version-check -c core/python/constraints-ci.txt -e "./adapters/django[dev]"
           python -m pip install --disable-pip-version-check psycopg[binary]
 
       - name: Run the suite
@@ -683,7 +683,7 @@ jobs:
       - name: Install the Python core and the Django adapter
         run: |
           python -m pip install --disable-pip-version-check -c core/python/constraints-ci.txt -e "./core/python[argon2]"
-          python -m pip install --disable-pip-version-check -e "./adapters/django[dev]"
+          python -m pip install --disable-pip-version-check -c core/python/constraints-ci.txt -e "./adapters/django[dev]"
           python -m pip install --disable-pip-version-check psycopg[binary]
 
       - name: Build the TypeScript core
@@ -1070,7 +1070,7 @@ jobs:
         if: matrix.impl == 'django'
         run: |
           python -m pip install --disable-pip-version-check -c core/python/constraints-ci.txt -e "./core/python[argon2]"
-          python -m pip install --disable-pip-version-check -e "./adapters/django[dev]"
+          python -m pip install --disable-pip-version-check -c core/python/constraints-ci.txt -e "./adapters/django[dev]"
       - name: Produce (django)
         if: matrix.impl == 'django'
         working-directory: adapters/django
