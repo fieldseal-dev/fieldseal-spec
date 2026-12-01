@@ -921,13 +921,22 @@ All KMS interaction happens here or in a background refresh task. Never in the v
 
 ### 11.3 Separation of concerns (normative)
 
-The core MUST NOT know about rows, columns, SQL, or ORMs beyond the opaque identifiers in `FieldContext`. Adapters MUST NOT contain cryptographic code. An adapter's only permitted calls into the core are the five functions in §11.1 plus `warm`.
+The core MUST NOT know about rows, columns, SQL, or ORMs beyond the opaque identifiers in `FieldContext`.
+
+Adapters MUST NOT contain cryptographic code. An adapter MUST NOT itself:
+
+- derive a key;
+- encrypt or decrypt;
+- compute a blind index;
+- parse envelope bytes.
+
+It calls the core for each of these. It MAY call the five functions in §11.1, `warm` (§11.2), and the non-cryptographic public surfaces `docs/09` requires every core to export. Those are, besides the header accessor of the next paragraph: the client's constructor and its configuration reflection (`docs/09` §2, G18); index-declaration validation and registry-key construction (`docs/09` §7); the normalizers, for §7.5's comparison (`docs/09` §7); and the assigned-code-point check with the Unicode version it is pinned to (`docs/09` §7.1, G22). The testing namespace's `encrypt_with_materials` (`docs/09` §12) encrypts under caller-supplied seeds and is not one of them.
+
+*Justification.* The rule keeps every cryptographic operation behind an adapter in a core, where the vector suite tests it: an adapter runs no vector families of its own, because it holds no cryptography (PRD AD-1; `docs/14` §4, *An adapter's report*). This section used to state that purpose by proxy, as a closed list of the five functions plus `warm`, and the proxy fell behind the cores. `docs/09` requires every core to export configuration reflection (G18), declaration validation and registry keys, the normalizers and the assigned-code-point check (G22) so that adapters stop rebuilding them by hand, and each shipped adapter calls some of them. None of those surfaces derives a key, encrypts, decrypts or computes an index, so calling one puts no cryptography in an adapter, whereas rebuilding one would put portability surface there, where a drift is a silent lookup miss (`docs/09` §7). The prohibitions are therefore the rule, and the permitted calls are named by what `docs/09` requires rather than by a count. Recorded as [#278](https://github.com/fieldseal-dev/fieldseal-spec/issues/278). *What it breaks:* nothing stored, no vector, no error code, no conformance level; the shipped adapters' calls already fall within it.
 
 Tooling an adapter package ships outside its value path, such as a backfill frontend (`docs/15`, `tools/backfill/PROCEDURE.md`), MAY also call the core's header accessor (`docs/09` §4, [#241](https://github.com/fieldseal-dev/fieldseal-spec/issues/241)). The accessor returns an envelope's `suite_id` and `key_id` exactly when `is_ciphertext` is true. It reads public header bytes by their layout (§3.1): it derives no key, decrypts nothing and calls no key provider, so calling it is not cryptographic code under this section. What it returns is unauthenticated until a `decrypt` of the same bytes succeeds.
 
-*Justification.* The rotation sweep §11.1 describes ("parses the header and calls `rotate` only on envelopes whose `key_id` or `suite_id` is stale") cannot be written within the sentence above, and a frontend parsing the bytes itself would be a second recognition rule beside §3.4's. The accessor is no value-path operation and adds no conformance level; no vector observes it.
-
-**[flag: the last sentence of this section's first paragraph is already narrower than the shipped adapters.** Each shipped adapter calls non-cryptographic core surfaces beyond the five functions plus `warm`: Django calls the configuration-reflection accessor `client.indexes` (`docs/09` §2, G18) and `normalize`; Hibernate calls the assigned-code-point check `Fieldseal.firstUnassigned` (`docs/09` §7.1, G22) and its declaration's normalizer; Prisma calls `normalize` and `UNICODE_VERSION`. Reconciling the sentence with them is [#278](https://github.com/fieldseal-dev/fieldseal-spec/issues/278), not made here.**]**
+*Justification.* The rotation sweep §11.1 describes ("parses the header and calls `rotate` only on envelopes whose `key_id` or `suite_id` is stale") cannot be written with the value-path operations alone, and a frontend parsing the bytes itself would be both the envelope parsing this section forbids and a second recognition rule beside §3.4's. The accessor is no value-path operation and adds no conformance level; no vector observes it.
 
 ---
 
