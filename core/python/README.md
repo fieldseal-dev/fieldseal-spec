@@ -189,8 +189,9 @@ them if another implementation will read your data.
 
 **Migrating a key directory from 0.1.3.** In 0.1.3 each `WrappedKeyVersion`
 carried a `wrapped_index_key`, and the provider served the one beside the
-*active* data-key version. That member is gone, and a `WrappedKeyVersion` built
-with it is refused. List the scope's index key in `index_keys` instead, as
+*active* data-key version. That member is gone: building a `WrappedKeyVersion`
+with it raises `TypeError`, and a `WrappedKeySet` that lists no `index_keys`
+fails every lookup with `KEY_UNAVAILABLE`. List the scope's index key in `index_keys` instead, as
 version 1, and make version 1 **the index key the active data-key version
 carried**: every stored index value was derived under it. Registering another
 one, such as the key beside data-key version 1 when version 2 is active, makes
