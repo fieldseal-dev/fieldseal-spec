@@ -18,8 +18,8 @@ classifiers = [
     "Typing :: Typed",
 ]
 requires-python = ">=3.12"
-# AD-1 (spec §11.3): zero cryptography in this package. The only calls into
-# `fieldseal` are the five sync operations plus `warm`, and the only reason
+# AD-1 (spec §11.3): zero cryptography in this package. It calls into
+# `fieldseal` only where spec §11.3 permits (`docs/12` lists each call), and the only reason
 # `cryptography` appears anywhere in this tree is transitively, through the
 # core. Adding a direct crypto dependency here is a conformance failure, not
 # a style question.

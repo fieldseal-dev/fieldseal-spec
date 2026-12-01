@@ -4,7 +4,7 @@
 
 **Conformance target (spec §10.1):** L0 ✅ · L1 ✅ · L2 (a)+(b) ✅ · L3 via documented contextvar side channel ⚠️ · L3-row only with client-generated PKs ⚠️ · L4 ❌.
 
-**Hard rule (spec §11.3 / AD-1):** zero cryptography in this package. It constructs the `Fieldseal` client (§7) and calls `encrypt`, `decrypt`, `blind_index` and `is_ciphertext` on the client, and `warm` through `warm_blocking` (`manage.py fieldseal_warm`, §7); the client's configuration reflection, `client.indexes` and `client.read_mode` (`docs/09` §2); `validate_index_declaration` and `index_registry_key` (`docs/09` §7) for the system checks (§5) and the backfill configuration; and `normalize` for spec §7.5's comparison and the unindexable-value checks of §10. Each is a call spec §11.3 permits; a new one is added here when the package starts making it.
+**Hard rule (spec §11.3 / AD-1):** zero cryptography in this package. It constructs the `Fieldseal` client (§7) and calls `encrypt`, `decrypt`, `blind_index` and `is_ciphertext` on the client, and `warm` through `warm_blocking` (`manage.py fieldseal_warm` and `WARM_ON_READY`, §7); the client's configuration reflection, `client.indexes`, `client.read_mode` and `client.write_suite` (`docs/09` §2); `validate_index_declaration` and `index_registry_key` (`docs/09` §7) for the system checks (§5) and the backfill configuration; and `normalize` for spec §7.5's comparison and the unindexable-value checks of §10. Each is a call spec §11.3 permits; a new one is added here when the package starts making it.
 
 ---
 

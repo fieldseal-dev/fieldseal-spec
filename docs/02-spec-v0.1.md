@@ -923,16 +923,25 @@ All KMS interaction happens here or in a background refresh task. Never in the v
 
 The core MUST NOT know about rows, columns, SQL, or ORMs beyond the opaque identifiers in `FieldContext`.
 
-Adapters MUST NOT contain cryptographic code. An adapter MUST NOT itself:
+Adapters MUST NOT contain cryptographic code. That includes, and is not limited to, an adapter itself doing any of the following:
 
-- derive a key;
-- encrypt or decrypt;
-- compute a blind index;
-- parse envelope bytes.
+- generating key material, a nonce or a seed;
+- deriving a key, or obtaining, unwrapping or holding key material, including by calling the key provider it was handed (passing the provider to the core is not a call);
+- encrypting or decrypting;
+- computing a blind index, or any MAC, hash or digest over a plaintext or over key material;
+- parsing envelope bytes.
 
-It calls the core for each of these. It MAY call the five functions in §11.1, `warm` (§11.2), and the non-cryptographic public surfaces `docs/09` requires every core to export. Those are, besides the header accessor of the next paragraph: the client's constructor and its configuration reflection (`docs/09` §2, G18); index-declaration validation and registry-key construction (`docs/09` §7); the normalizers, for §7.5's comparison (`docs/09` §7); and the assigned-code-point check with the Unicode version it is pinned to (`docs/09` §7.1, G22). The testing namespace's `encrypt_with_materials` (`docs/09` §12) encrypts under caller-supplied seeds and is not one of them.
+A digest over public configuration is not cryptographic code under this section: the backfill's configuration hash (`tools/backfill/PROCEDURE.md` §4) is one, and that section says the same.
 
-*Justification.* The rule keeps every cryptographic operation behind an adapter in a core, where the vector suite tests it: an adapter runs no vector families of its own, because it holds no cryptography (PRD AD-1; `docs/14` §4, *An adapter's report*). This section used to state that purpose by proxy, as a closed list of the five functions plus `warm`, and the proxy fell behind the cores. `docs/09` requires every core to export configuration reflection (G18), declaration validation and registry keys, the normalizers and the assigned-code-point check (G22) so that adapters stop rebuilding them by hand, and each shipped adapter calls some of them. None of those surfaces derives a key, encrypts, decrypts or computes an index, so calling one puts no cryptography in an adapter, whereas rebuilding one would put portability surface there, where a drift is a silent lookup miss (`docs/09` §7). The prohibitions are therefore the rule, and the permitted calls are named by what `docs/09` requires rather than by a count. Recorded as [#278](https://github.com/fieldseal-dev/fieldseal-spec/issues/278). *What it breaks:* nothing stored, no vector, no error code, no conformance level; the shipped adapters' calls already fall within it.
+An adapter MAY call only the following, together with the types and errors they take, return and raise:
+
+- the five functions in §11.1, and `warm` (§11.2) in whatever form its binding gives it, a blocking wrapper included;
+- the non-cryptographic public surfaces `docs/09` requires every core to export: the client's constructor and its configuration reflection (`docs/09` §2, G18); index-declaration validation and registry-key construction (`docs/09` §7); the normalizers and their identifiers (`docs/09` §7); and the assigned-code-point check with the Unicode version it is pinned to (`docs/09` §7.1, G22);
+- the header accessor (`docs/09` §4), as the next paragraph allows.
+
+An adapter MUST NOT call the header accessor from its value path, and MUST NOT call the core's testing namespace (`docs/09` §12), whose `encrypt_with_materials` encrypts under caller-supplied seeds.
+
+*Justification.* The rule keeps every cryptographic operation behind an adapter in a core, where the vector suite tests it: an adapter runs none of the cores' cryptographic vector families, because it holds no cryptography (PRD AD-1; `docs/14` §4, *An adapter's report*). The one family adapters do run, `codec/` (§3.6), pins renderings, not cryptography. This section used to state that purpose by proxy, as a closed list of the five functions plus `warm`, and the proxy fell behind the cores. `docs/09` requires every core to export configuration reflection (G18), declaration validation and registry keys, the normalizers and the assigned-code-point check (G22) so that adapters stop rebuilding them by hand, and each shipped adapter calls some of them. None of those surfaces derives a key, encrypts, decrypts or computes an index, so calling one puts no cryptography in an adapter, whereas rebuilding one would put portability surface there, where a drift is a silent lookup miss (`docs/09` §7). The prohibitions now state the purpose, and the list of permitted calls stays closed, naming the surfaces `docs/09` requires rather than a count: a new surface becomes a permitted call when it is added to both. Recorded as [#278](https://github.com/fieldseal-dev/fieldseal-spec/issues/278). *What it breaks:* nothing stored, no vector, no error code, no conformance level; the shipped adapters' calls already fall within it.
 
 Tooling an adapter package ships outside its value path, such as a backfill frontend (`docs/15`, `tools/backfill/PROCEDURE.md`), MAY also call the core's header accessor (`docs/09` §4, [#241](https://github.com/fieldseal-dev/fieldseal-spec/issues/241)). The accessor returns an envelope's `suite_id` and `key_id` exactly when `is_ciphertext` is true. It reads public header bytes by their layout (§3.1): it derives no key, decrypts nothing and calls no key provider, so calling it is not cryptographic code under this section. What it returns is unauthenticated until a `decrypt` of the same bytes succeeds.
 
