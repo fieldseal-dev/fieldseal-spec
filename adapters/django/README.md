@@ -474,6 +474,31 @@ for one tenant fails to decrypt under another: the binding is cryptographic,
 not a filter. Management commands, Celery tasks and shell sessions run outside
 your middleware, so they must set the tenant themselves.
 
+### Shredding a tenant
+
+Destroying a tenant's keys makes its envelopes unreadable, but its blind-index
+values stay in the table, and an equality lookup can still find its rows.
+`manage.py fieldseal_backfill clear` sets those index values to NULL. It
+never touches an envelope:
+
+```sh
+python manage.py fieldseal_backfill clear patients.Patient \
+    --tenant tenant --scope tenant-a --acknowledge-lookups-end
+python manage.py fieldseal_backfill clear patients.Patient \
+    --tenant tenant --scope tenant-a --check
+```
+
+`--tenant` names the model field that holds each row's tenant, so a tenant
+that is not in the row (a schema or a database per tenant) cannot be cleared
+this way. `--scope-hex` gives a binary tenant, and `--all-rows` is for a table
+with no tenant-bound column. `--check` writes nothing and exits non-zero while
+the tenant's rows still hold an index value or a value that is not an
+envelope. The shred is complete when the keys are destroyed and a check
+started after that reports its gate
+([`tools/backfill/PROCEDURE.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/tools/backfill/PROCEDURE.md)
+§14). The job clears the index columns this adapter declares and nothing else:
+backups, snapshots, replicas and exports keep the values they hold.
+
 ## Querying encrypted columns
 
 | Works | Refused |
@@ -531,6 +556,10 @@ The specification requires every implementation to state these.
   closing it. The cache's lifetime and use limits are security settings.
 - **Equality is the normalizer's.** A lookup matches values that are equal
   after Unicode normalization and case folding, not only identical strings.
+- **Every index derives under index-key version 1.** The core lets an index
+  declaration name the version of the tenant index key it derives under
+  (spec §5.6). `BlindIndex` has no option for it yet, so the index key
+  cannot be rotated through this adapter.
 - **No row binding.** A value is bound to its table, column and tenant, but
   not to its row, so someone with database write access can swap encrypted
   values between rows of the same column.
