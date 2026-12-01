@@ -1,11 +1,17 @@
 """`manage.py fieldseal_backfill` -- the backfill frontend (`docs/12` §7).
 
 The procedure is `tools/backfill/PROCEDURE.md`, version 5, and this command
-implements it unchanged. Built so far: `init`, `encrypt`, `reindex` (with its
-sample check, `reindex --check`), `clear` (with its check, `clear --check`),
-`resume` and `abandon`. `rotate` waits on a
-header accessor no core exports yet (PROCEDURE §11, D-1), and `verify` is
-not built.
+implements it unchanged. Built so far: `init`, `encrypt`, `rotate`,
+`reindex` (with its sample check, `reindex --check`), `clear` (with its
+check, `clear --check`), `resume` and `abandon`. `verify` is not built.
+
+`rotate` re-encrypts every envelope that is not under the client's write
+suite and the write key id of its context (PROCEDURE §7): the core's own
+`rotate`, written back to that column alone, so the plaintext never passes
+through a codec and no blind index changes. A value that is not an envelope
+is counted and left alone. A run is not proof that an old key is unused;
+the census that would be is `verify`'s, which is not built, as the run says
+at its end.
 
 `reindex` fills an index declared in `building=[...]` (#327) over values that
 are already envelopes (PROCEDURE §13): it writes that index column alone, and
@@ -44,9 +50,9 @@ from django.core.management.base import BaseCommand, CommandError
 
 
 class Command(BaseCommand):  # type: ignore[misc]
-    help = ("Encrypt a table's legacy plaintext, or fill a new blind index, "
-            "through the adapter, resumably and rate-limited "
-            "(tools/backfill/PROCEDURE.md).")
+    help = ("Encrypt a table's legacy plaintext, rotate its envelopes to the "
+            "write key, or fill a new blind index, through the adapter, "
+            "resumably and rate-limited (tools/backfill/PROCEDURE.md).")
 
     def add_arguments(self, parser: Any) -> None:
         sub = parser.add_subparsers(dest="subcommand", required=True)
@@ -84,6 +90,21 @@ class Command(BaseCommand):  # type: ignore[misc]
                  "tenant-bound columns of the run (PROCEDURE §5.5). Required "
                  "when one is tenant-bound, refused otherwise.")
         _add_limits(encrypt)
+
+        rotate = sub.add_parser(
+            "rotate",
+            help="Start a new rotate run: re-encrypt every envelope not "
+                 "under the write suite and write key (PROCEDURE §7).")
+        rotate.add_argument("model", metavar="APP_LABEL.MODEL")
+        rotate.add_argument(
+            "--columns", metavar="FIELD[,FIELD...]",
+            help="The Encrypted fields to cover. Default: all of them.")
+        rotate.add_argument(
+            "--tenant", metavar="FIELD",
+            help="The model field that holds each row's tenant, for the "
+                 "tenant-bound columns of the run (PROCEDURE §5.5). Required "
+                 "when one is tenant-bound, refused otherwise.")
+        _add_limits(rotate)
 
         reindex = sub.add_parser(
             "reindex",
@@ -211,6 +232,22 @@ class Command(BaseCommand):  # type: ignore[misc]
                     f"refused: the table holds rows and {' and '.join(missing)}"
                     f" {'was' if len(missing) == 1 else 'were'} not given. "
                     "Nothing was written.")
+        run = encrypt.new_run(plan, warn=self.stdout.write)
+        self._run(encrypt.Runner(plan, run, limits), run, limits)
+
+    def _rotate(self, options: dict[str, Any]) -> None:
+        from django.db import connections
+
+        from ...backfill import encrypt, state
+
+        model = _model(options["model"])
+        columns = (None if options["columns"] is None
+                   else [c for c in options["columns"].split(",") if c])
+        limits = _limits(options)
+        plan = encrypt.rotate_plan(model, columns, options["tenant"])
+        connection = connections[plan.alias]
+        encrypt.check_connection(connection)
+        state.require_tables(connection)
         run = encrypt.new_run(plan, warn=self.stdout.write)
         self._run(encrypt.Runner(plan, run, limits), run, limits)
 

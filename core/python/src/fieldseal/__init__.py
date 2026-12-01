@@ -57,4 +57,4 @@ __all__ = ["Fieldseal", "Metrics", "NullMetrics",
            "first_unassigned", "Unassigned", "UNICODE_VERSION",
            "errors", "SUITES",
            "is_provisional", "read_header", "HeaderFields"]
-__version__ = "0.2.0"
+__version__ = "0.2.1"
