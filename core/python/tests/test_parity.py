@@ -33,11 +33,15 @@ from fieldseal import (  # noqa: E402
     Fieldseal,
     IndexDeclaration,
     blindindex,
+    kdf,
     normalize,
     registry,
 )
 from fieldseal.blindindex import NORMALIZERS  # noqa: E402
-from fieldseal.context import canonical_context  # noqa: E402
+from fieldseal.context import (  # noqa: E402
+    canonical_context,
+    index_derivation_context,
+)
 from fieldseal.envelope import (  # noqa: E402
     MAX_PLAINTEXT,
     MIN_ENVELOPE_LEN,
@@ -1065,13 +1069,14 @@ def _sized(field: str, n: int, base: FieldContext = CTX) -> FieldContext:
 
 
 def _call(fs: Fieldseal, op: str, ctx: FieldContext, blob: bytes) -> object:
-    """Run `op` the way a caller would: an index operation gets the caller's
-    context with only `purpose` retargeted, so `row_id` is still on it."""
+    """Run `op` the way a caller would: an index operation gets
+    `ctx.for_index(...)`, which keeps `row_id` (spec §7.2's drop is the
+    derivation's), so the caller's `row_id` is still on it."""
     if op == "encrypt":
         return fs.encrypt(b"secret", ctx)
     if op in ("decrypt", "rotate"):
         return getattr(fs, op)(blob, ctx)
-    ictx = dataclasses.replace(ctx, purpose="index:email-eq")
+    ictx = ctx.for_index("email-eq")
     if op == "blind_index":
         return fs.blind_index("alice@example.com", ictx)
     return fs.unindexable_marker(ictx)
@@ -1084,6 +1089,7 @@ def test_an_over_bound_context_still_builds():
     ctx = FieldContext(table_uuid=bytes(16), column_uuid=bytes(16),
                        tenant_id=_FILL * 4097, row_id=_FILL * 70_000)
     assert len(ctx.for_index("email-eq").tenant_id or b"") == 4097
+    assert len(ctx.for_index("email-eq").row_id or b"") == 70_000
     assert len(_sized("row_id", 4097).row_id or b"") == 4097
 
 
@@ -1165,7 +1171,7 @@ def test_a_context_field_at_exactly_the_bound_is_accepted(fields):
     for f in fields:
         assert getattr(rec.seen[0], f) == _FILL * 4096
     for index_id in ("email-eq", long_id):
-        ictx = dataclasses.replace(ctx, purpose=f"index:{index_id}")
+        ictx = ctx.for_index(index_id)
         rowless = dataclasses.replace(ictx, row_id=None)
         assert (fs.blind_index("alice@example.com", ictx)
                 == fs.blind_index("alice@example.com", rowless))
@@ -1190,6 +1196,66 @@ def test_one_byte_over_differs_from_the_bound_only_by_the_refusal(field):
     assert fs.decrypt(blob, at) == b"secret"
 
 
+def test_for_index_retargets_the_purpose_and_keeps_row_id():
+    """`for_index` changes `purpose` and nothing else (owner's review of
+    #382): the §7.2 `row_id` drop is the index derivation's, so the §6.1
+    bound is checked on the `row_id` the caller passed, as the Java and
+    TypeScript cores check it."""
+    ctx = dataclasses.replace(CTX, row_id=b"row-7", suite_id=0xFF01)
+    ictx = ctx.for_index("email-eq")
+    assert ictx.purpose == "index:email-eq"
+    assert ictx == dataclasses.replace(ctx, purpose="index:email-eq")
+    assert ictx.row_id == b"row-7"
+
+
+@pytest.mark.parametrize("op", ["blind_index", "unindexable_marker"])
+@pytest.mark.parametrize("mode", ["strict", "permissive", "readonly"])
+def test_an_over_bound_row_id_through_for_index_is_refused(op, mode):
+    """G14 through the documented call: `ctx.for_index(...)` on a context
+    with a 4,097-byte `row_id` is CONTEXT_LENGTH_EXCEEDED from `blind_index`
+    and `unindexable_marker`, with no `KeyProvider` call. Before the review
+    fix `for_index` dropped `row_id`, and this returned an index."""
+    calls: list[str] = []
+
+    class _Counting(_Untouchable):
+        def index_key(self, ctx, version):
+            calls.append("index_key")
+            return super().index_key(ctx, version)
+
+    fs = _client(mode, provider=_Counting(), indexes=[_decl()])
+    ictx = _sized("row_id", 4097).for_index("email-eq")
+    assert len(ictx.row_id or b"") == 4097
+    with pytest.raises(ContextLengthExceeded, match="row_id is 4097 bytes"):
+        if op == "blind_index":
+            fs.blind_index("alice@example.com", ictx)
+        else:
+            fs.unindexable_marker(ictx)
+    assert calls == []
+
+
+def test_a_row_id_at_the_bound_through_for_index_is_dropped_from_the_index():
+    """Spec §7.2 after the review fix: a 4,096-byte `row_id` passes the §6.1
+    check on `for_index`'s context, then the derivation drops it, so the
+    index and the marker equal those of the same context with `row_id=None`,
+    and the provider is handed the row-less context. `kdf.index_key` drops it
+    too, whatever context it is handed."""
+    rec = _Recorder()
+    fs = _client(provider=rec, indexes=[_decl()])
+    with_row = _sized("row_id", 4096).for_index("email-eq")
+    rowless = CTX.for_index("email-eq")
+    assert rowless.row_id is None and len(with_row.row_id or b"") == 4096
+    assert (fs.blind_index("alice@example.com", with_row)
+            == fs.blind_index("alice@example.com", rowless))
+    assert fs.unindexable_marker(with_row) == fs.unindexable_marker(rowless)
+    assert rec.seen and all(c.row_id is None for c in rec.seen)
+    assert (kdf.index_key(INDEX_KEY, with_row.with_suite(0xFF01), "email-eq")
+            == kdf.index_key(INDEX_KEY, rowless.with_suite(0xFF01),
+                             "email-eq"))
+    assert canonical_context(index_derivation_context(
+        with_row.with_suite(0xFF01), "email-eq")) == canonical_context(
+            rowless.with_suite(0xFF01))
+
+
 @pytest.mark.parametrize("field", CONTEXT_FIELDS)
 def test_where_this_core_refuses_an_over_bound_context(field):
     """`pinned_decisions.api-boundary-order`, measured. The spec leaves the
@@ -1203,7 +1269,7 @@ def test_where_this_core_refuses_an_over_bound_context(field):
     unindexable_marker: first, before the purpose names an index, before the
     index's declaration is looked up, and before the operand."""
     over = _sized(field, 4097)
-    index_over = dataclasses.replace(over, purpose="index:email-eq")
+    index_over = over.for_index("email-eq")
     blob = _client().encrypt(b"secret", CTX)
 
     def fs(mode="strict", **kw):
@@ -1243,8 +1309,7 @@ def test_where_this_core_refuses_an_over_bound_context(field):
     with pytest.raises(ContextLengthExceeded):
         fs().decrypt(blob, index_over)
 
-    for target in (over, index_over,
-                   dataclasses.replace(over, purpose="index:undeclared")):
+    for target in (over, index_over, over.for_index("undeclared")):
         with pytest.raises(ContextLengthExceeded):
             fs().blind_index(42, target)
         with pytest.raises(ContextLengthExceeded):

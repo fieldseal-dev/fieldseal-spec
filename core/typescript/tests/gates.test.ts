@@ -16,7 +16,9 @@ import { describe, expect, it } from "vitest";
 import { ARM_PROVISIONAL_ENV, canonicalContext, ContextLengthExceededError, MAX_CONTEXT_FIELD_LEN, ModeViolationError, NORMALIZER_IDS, SUITE_FF01, SuiteProvisionalError, indexRegistryKey, normalize, validateIndexDeclaration, type ValidatedIndex, type Warning } from "../src/index.ts";
 import { INTERNALS } from "../src/internal.ts";
 import { encrypt_with_materials, TestModeNotArmedError } from "../src/testing/index.ts";
-import { bytes, codeOf, CTX, makeClient, messageOf, noIndexKey, withEnv } from "./helpers.ts";
+import { deriveIndexKey, deriveRecordKey } from "../src/kdf.ts";
+import { getSuite } from "../src/registry.ts";
+import { bytes, codeOf, CTX, DEK, INDEX_KEY, KEY_ID, makeClient, messageOf, noIndexKey, withEnv } from "./helpers.ts";
 
 const PT = bytes("123456789");
 const SEED = new Uint8Array(32).fill(0x41);
@@ -284,8 +286,9 @@ describe("spec §6.1 context field bound (G14)", () => {
   // caps `info` at 1024 bytes; an implementation built on it cannot derive
   // the key for a context another core can write once tenant_id + row_id
   // pass ~930 bytes. src/kdf.ts implements RFC 5869 over createHmac so that
-  // every context within the §6.1 bound (4,096 bytes per field, so up to an
-  // 8,313-byte canonical_context) derives; one byte over is refused at the
+  // every context within the §6.1 bound (4,096 bytes per field, so a KDF
+  // info of up to 8,282 bytes on the record path and 4,209 on the index path)
+  // derives; one byte over is refused at the
   // API boundary with CONTEXT_LENGTH_EXCEEDED (tests/boundary-order.test.ts
   // pins that it comes before key acquisition).
   const LONG_ID = "a".repeat(32);
@@ -314,10 +317,36 @@ describe("spec §6.1 context field bound (G14)", () => {
     }
   });
 
-  it("the longest canonical_context is 121 + 4,096 + 4,096 = 8,313 bytes, and it derives", () => {
-    const ctx = { ...CTX, tenantId: new Uint8Array(4096).fill(1), rowId: new Uint8Array(4096).fill(2), purpose: `index:${LONG_ID}` };
-    expect(canonicalContext({ ...ctx, suiteId: SUITE_FF01 }).length).toBe(8313);
+  it("the longest canonical_context encoding is 121 + 4,096 + 4,096 = 8,313 bytes; the largest KDF info, 8,282 bytes on the record path and 4,209 on the index path, derives", () => {
+    const tenantId = new Uint8Array(4096).fill(1);
+    const rowId = new Uint8Array(4096).fill(2);
+    // The longest encoding: an index purpose together with a row_id, which no derivation sees.
+    expect(canonicalContext({ ...CTX, tenantId, rowId, purpose: `index:${LONG_ID}`, suiteId: SUITE_FF01 }).length).toBe(8313);
     expect(MAX_CONTEXT_FIELD_LEN).toBe(4096);
+
+    // Record path (spec §5.3): purpose "encrypt", row_id kept.
+    const suite = getSuite(SUITE_FF01);
+    if (suite === undefined) throw new Error("0xFF01 is not registered");
+    const msgSeed = new Uint8Array(32).fill(7);
+    const recordInfo = canonicalContext({ ...CTX, tenantId, rowId, suiteId: SUITE_FF01 });
+    expect(recordInfo.length).toBe(8282);
+    const rk = deriveRecordKey(suite, DEK, KEY_ID, msgSeed, recordInfo);
+    expect(rk.length).toBe(suite.keyLen);
+    // The whole info reaches the KDF: its last byte (row_id's last) changes the key.
+    const lastChanged = new Uint8Array(rowId);
+    lastChanged[4095] = 3;
+    const rk2 = deriveRecordKey(suite, DEK, KEY_ID, msgSeed, canonicalContext({ ...CTX, tenantId, rowId: lastChanged, suiteId: SUITE_FF01 }));
+    expect(Buffer.from(rk2).equals(Buffer.from(rk))).toBe(false);
+
+    // Index path (spec §7.2): the longest purpose, row_id dropped.
+    const idxCtx = { ...CTX, tenantId, rowId, purpose: `index:${LONG_ID}`, suiteId: SUITE_FF01 };
+    expect(canonicalContext({ ...idxCtx, rowId: null }).length).toBe(4209);
+    const ik = deriveIndexKey(INDEX_KEY, idxCtx);
+    expect(ik.length).toBe(32);
+    expect(Buffer.from(deriveIndexKey(INDEX_KEY, { ...idxCtx, rowId: null })).equals(Buffer.from(ik))).toBe(true);
+    const tenantChanged = new Uint8Array(tenantId);
+    tenantChanged[4095] = 9;
+    expect(Buffer.from(deriveIndexKey(INDEX_KEY, { ...idxCtx, tenantId: tenantChanged })).equals(Buffer.from(ik))).toBe(false);
   });
 
   it("a 4,097-byte tenant_id or row_id is refused on every operation; 70,000 bytes too", () => {

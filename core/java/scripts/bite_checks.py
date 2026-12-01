@@ -121,6 +121,15 @@ MUTATIONS = [
      "if (c.tenantIdLength() > ContextLengthExceededError.MAX_CONTEXT_FIELD_LEN) {",
      "if (c.tenantIdLength() >= ContextLengthExceededError.MAX_CONTEXT_FIELD_LEN) {",
      [CORE + "*LargeContextTest", CORE + "*ApiBoundaryOrderTest"], "red"),
+    # Spec §6.1, §10.3 (G14, owner's review of #382): in permissive and readonly, a non-envelope
+    # is passed through whatever the context holds. Checking the bound before recognition (the
+    # null guard keeps a null context's behaviour as it was) turns that pass-through into a
+    # refusal; the unit test and errors/policy/decrypt-pass-through-row-id-4097b-permissive see it.
+    ("g14 client: decrypt checks the bound before recognition", M / "Fieldseal.java",
+     "        return switch (EnvelopeCodec.frontOfDecrypt(envelope)) {\n",
+     "        if (ctx != null) {\n            requireContextWithinBound(ctx);\n        }\n"
+     "        return switch (EnvelopeCodec.frontOfDecrypt(envelope)) {\n",
+     [CORE + "*LargeContextTest", VEC + "*ClientVectorsTest"], "red"),
     ("s4b client: SUITE_PROVISIONAL before MODE_VIOLATION", M / "Fieldseal.java",
      "        refuseInReadonly(\"encrypt\");\n        requireArmed();\n",
      "        requireArmed();\n        refuseInReadonly(\"encrypt\");\n",

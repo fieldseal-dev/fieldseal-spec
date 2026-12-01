@@ -369,8 +369,9 @@ one tenant fails to decrypt under another: the binding is cryptographic, not a
 filter.
 
 **Tenant identifiers are at most 4,096 bytes** once encoded (spec §6.1). The core refuses a
-longer one with `CONTEXT_LENGTH_EXCEEDED` on every read and write, before any
-key is fetched. UUIDs, integers, slugs and tenant paths are far below that. If
+longer one with `CONTEXT_LENGTH_EXCEEDED` on every write, lookup and read of an
+encrypted value, before any key is fetched (a stored value that is not
+encrypted yet, read in `permissive` or `readonly`, is still returned as stored). UUIDs, integers, slugs and tenant paths are far below that. If
 your natural tenant identifier can be longer, bind a stable, collision-resistant
 surrogate instead, such as its SHA-256 digest (32 bytes), and use the same
 surrogate everywhere the tenant is set, because a value written under one

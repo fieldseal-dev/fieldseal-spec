@@ -21,8 +21,8 @@
     },
     {
       "path": "context/canonical.json",
-      "sha256": "a65f963d2735e0b9b9513993a948f6ff4ed1e9b700c55f545aa97a39f4cf9591",
-      "bytes": 77096
+      "sha256": "8b49d4d75ce4e552f03891d812521e56f0f73ff01bfc19e75134f7d06a67c01f",
+      "bytes": 77256
     },
     {
       "path": "envelope/ff01.json",
@@ -41,8 +41,8 @@
     },
     {
       "path": "errors/policy.json",
-      "sha256": "b79ea735ee9b9e36a7ebebc59c97cb34353f493ec9b13d007f47b6d8f3416893",
-      "bytes": 181279
+      "sha256": "f86941f250a848d9335a44a9e89581bdf837a7c9c4c4b97c25d5be7c319f3deb",
+      "bytes": 199052
     },
     {
       "path": "kdf/index-key.json",

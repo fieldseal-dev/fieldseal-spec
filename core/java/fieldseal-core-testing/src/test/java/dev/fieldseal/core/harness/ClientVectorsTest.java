@@ -54,7 +54,7 @@ class ClientVectorsTest {
     static {
         ERRORS.put("errors/format.json", new int[] {41, 0});
         ERRORS.put("errors/crypto.json", new int[] {12, 0});
-        ERRORS.put("errors/policy.json", new int[] {21, 4});
+        ERRORS.put("errors/policy.json", new int[] {22, 4});
     }
 
     /**

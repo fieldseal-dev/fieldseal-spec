@@ -265,7 +265,7 @@ describe("report invariants (docs/14 §4)", () => {
 
   it("runs the context-length vectors (suite 0.12.0, spec §6.1, §9; G14), each with its #async twin", () => {
     // 4,096 bytes per field is accepted and derives (the 8,313-byte maximum
-    // canonical_context among them); 4,097 is CONTEXT_LENGTH_EXCEEDED on every
+    // canonical_context encoding among them); 4,097 is CONTEXT_LENGTH_EXCEEDED on every
     // operation, the blind_index ones through blindIndexAsync on the second pass.
     const accepted = [
       "context/canonical/max-context-4096b",
@@ -288,6 +288,15 @@ describe("report invariants (docs/14 §4)", () => {
     }
     for (const f of ["tenant-id", "row-id"]) {
       expect(report.results.find((x) => x.id === `errors/policy/blind-index-${f}-4097b#async`)?.details?.async_route).toBe("companion");
+    }
+    // Spec §6.1's one exception (suite 0.12.0, 180 vectors): non-envelope input
+    // under a 4,097-byte row_id is passed through by decrypt in permissive.
+    for (const suffix of ["", "#async"]) {
+      const id = `errors/policy/decrypt-pass-through-row-id-4097b-permissive${suffix}`;
+      const r = report.results.find((x) => x.id === id);
+      expect(r, id).toBeDefined();
+      expect(r?.status, id).toBe("pass");
+      expect(r?.details?.raised, id).toBeUndefined();
     }
   });
 

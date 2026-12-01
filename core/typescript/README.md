@@ -238,7 +238,11 @@ and `INVALID_ARGUMENT` for bad setup and arguments. Each has its own class
 `CONTEXT_LENGTH_EXCEEDED` means a `tenantId` or `rowId` longer than 4,096 bytes
 (`MAX_CONTEXT_FIELD_LEN`). Every operation that takes a context refuses it,
 `decrypt` and `blindIndex` included, before any key is fetched; 4,096 bytes and
-less is always accepted. If your natural identifier can be longer, bind a
+less is always accepted. The one exception is a value that is not encrypted at
+all: in `permissive` and `readonly`, `decrypt` returns it as-is whatever the
+context holds, because nothing is derived from it (spec §6.1); in `strict` it is
+`NOT_CIPHERTEXT`. `metrics.decryptErrors` counts `CONTEXT_LENGTH_EXCEEDED` from
+`decrypt` like its other codes. If your natural identifier can be longer, bind a
 stable surrogate instead, such as its SHA-256 (32 bytes). This bound is
 provisional and may change before 1.0.
 Messages never contain plaintext or key material. A wrong key and a wrong

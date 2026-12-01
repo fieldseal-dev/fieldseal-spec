@@ -64,17 +64,22 @@ CASES = [
      _ctx(tenant_id=I.TENANT_ID_2000B, purpose="index:" + MAX_INDEX_ID),
      "G14"),
     ("max-context-4096b",
-     "the longest canonical_context there is: tenant_id and row_id each at "
-     "G14's 4,096-byte bound and purpose index:<32-char index-id>, "
-     "121 + 4,096 + 4,096 = 8,313 bytes. Every core MUST encode it; a "
-     "platform HKDF capping info below this length is non-conformant",
+     "the longest canonical_context encoding there is: tenant_id and row_id "
+     "each at G14's 4,096-byte bound and purpose index:<32-char index-id>, "
+     "121 + 4,096 + 4,096 = 8,313 bytes. Every core MUST encode it. It is "
+     "not a KDF info: no derivation sees an index purpose together with a "
+     "row_id. The largest info is 8,282 bytes on the record path (purpose "
+     "encrypt, row_id kept) and 4,209 on the index path (row_id dropped, "
+     "§7.2)",
      _ctx(tenant_id=I.TENANT_ID_4096B, row_id=I.ROW_ID_4096B,
           purpose="index:" + MAX_INDEX_ID), "G14"),
 ]
 
-#: G14: the longest canonical_context, fixed by the 4,096-byte field bound
-#: and the 32-character index-id; asserted below, so a change to either
-#: shows up here rather than in a core.
+#: G14: the longest canonical_context encoding, fixed by the 4,096-byte field
+#: bound and the 32-character index-id; asserted below, so a change to either
+#: shows up here rather than in a core. It is not a KDF info length: the
+#: record-path info is at most 8,282 bytes and the index-path one 4,209
+#: (kdf_family asserts both).
 MAX_CANONICAL_CONTEXT = 8313
 
 

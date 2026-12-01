@@ -41,7 +41,12 @@ from .blindindex import (
     truncate,
     validate_index_declaration,
 )
-from .context import FieldContext, aad, check_context_lengths
+from .context import (
+    FieldContext,
+    aad,
+    check_context_lengths,
+    index_derivation_context,
+)
 from .envelope import (
     FMT_VER,
     MAX_PLAINTEXT,
@@ -179,10 +184,10 @@ def _require_context(ctx: object, op: str) -> FieldContext:
             f"{op} takes a FieldContext, not {type(ctx).__name__}")
     # Spec §6.1, §9 (G14): every operation's first read of the context is
     # here, so the CONTEXT_LENGTH_EXCEEDED refusal sits here too -- before
-    # any key acquisition, and on the caller's context, before `for_index`
-    # drops `row_id`. Its order among the boundary refusals is the spec's to
-    # leave free; this core's is declared under
-    # `pinned_decisions.api-boundary-order`.
+    # any key acquisition, and on the caller's context, before the index
+    # derivation drops `row_id` (spec §7.2; `for_index` keeps it). Its order
+    # among the boundary refusals is the spec's to leave free; this core's is
+    # declared under `pinned_decisions.api-boundary-order`.
     check_context_lengths(ctx)
     return ctx
 
@@ -610,11 +615,15 @@ class Fieldseal:
     def _derive_index(self, decl: ValidatedIndex, normalized: bytes,
                       ctx: FieldContext) -> bytes:
         # Spec §7.2: the index context is the field's with purpose retargeted
-        # and row_id dropped; spec §8 (#332): `index_key` returns the tenant
-        # INDEX key in the version the declaration names, never the DEK.
-        # Spec §7.2 (#213): the context's suite is the index's DECLARED suite.
-        # The write suite is not read anywhere on this path.
-        bound = ctx.for_index(decl.index_id).with_suite(decl.suite_id)
+        # and row_id dropped. The drop is made here, after `_declaration` has
+        # checked the caller's row_id against the §6.1 bound: `for_index`
+        # keeps it (G14). The provider sees the row-less context too, so one
+        # value has one index key across rows. Spec §8 (#332): `index_key`
+        # returns the tenant INDEX key in the version the declaration names,
+        # never the DEK. Spec §7.2 (#213): the context's suite is the index's
+        # DECLARED suite. The write suite is not read anywhere on this path.
+        bound = index_derivation_context(
+            ctx, decl.index_id).with_suite(decl.suite_id)
         tenant_index_key = self._provider.index_key(bound,
                                                     decl.index_key_version)
         ik = index_key(tenant_index_key, bound, decl.index_id)

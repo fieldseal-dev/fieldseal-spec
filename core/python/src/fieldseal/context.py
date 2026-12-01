@@ -72,9 +72,17 @@ class FieldContext:
         return replace(self, suite_id=suite_id)
 
     def for_index(self, index_id: str) -> "FieldContext":
-        """Spec §7.2: retarget purpose, drop row_id. An index spans rows, so
-        binding one to a row would make every lookup miss."""
-        return replace(self, purpose=f"index:{index_id}", row_id=None)
+        """Retarget `purpose` to `index:<index_id>` and keep everything else,
+        `row_id` included.
+
+        The caller's `row_id` stays on the context so that `blind_index` and
+        `unindexable_marker` check it against the spec §6.1 bound (G14)
+        exactly as the caller passed it. The index derivation then drops it
+        (spec §7.2, `index_derivation_context`): an index spans rows, so
+        binding one to a row would make every lookup miss. A context with a
+        `row_id` therefore derives the same index value as the same context
+        without one."""
+        return replace(self, purpose=f"index:{index_id}")
 
     @property
     def index_id(self) -> str | None:
@@ -107,7 +115,8 @@ def check_context_lengths(ctx: FieldContext) -> None:
     construction answering it with the non-§9 CONFIGURATION_ERROR, or with a
     code no other construction-time failure carries. The operations call
     this on the caller's context before anything else reads it for key
-    acquisition -- `blind_index` before §7.2 drops `row_id`.
+    acquisition -- on `blind_index`, before the §7.2 derivation drops
+    `row_id` (`index_derivation_context`).
 
     The message names the field, its length and the bound. Never the bytes
     (spec §9)."""
@@ -117,6 +126,17 @@ def check_context_lengths(ctx: FieldContext) -> None:
             raise ContextLengthExceeded(
                 f"{name} is {len(value)} bytes, over the "
                 f"{MAX_CONTEXT_FIELD_LEN}-byte bound (spec §6.1)")
+
+
+def index_derivation_context(ctx: FieldContext,
+                             index_id: str) -> FieldContext:
+    """Spec §7.2: the context an index key is derived under -- the field's
+    with `purpose` retargeted to `index:<index_id>` and `row_id` dropped.
+
+    The one place the drop is made. `FieldContext.for_index` keeps `row_id`,
+    so the §6.1 length check sees the caller's; this is what the key
+    acquisition and `kdf.index_key` read after it."""
+    return replace(ctx, purpose=f"index:{index_id}", row_id=None)
 
 
 def canonical_context(ctx: FieldContext) -> bytes:

@@ -452,7 +452,13 @@ def _context_length_vectors(basis: _Basis, index_decl: dict) -> list[dict]:
     `decrypt-sealed-under-over-bound-context` is the one whose operand was
     sealed under the over-bound context itself. Without the bound it would
     open; with it, decrypt refuses whatever is stored, because the check is on
-    the caller's context (spec §6.1)."""
+    the caller's context (spec §6.1).
+
+    The tenth vector is not a refusal. It pins the one interaction spec §6.1
+    and §9 do fix: in `permissive` (and `readonly`, G6), decrypt of input
+    that is not an envelope passes it through (§10.3) even under an
+    over-bound context, because nothing is derived from it
+    (`decrypt-pass-through-row-id-4097b-permissive`)."""
     ref = "envelope/ff01/max-context-4096b"
     env = basis.envelope("max-context-4096b")
     pt = basis.plaintext("max-context-4096b")
@@ -542,6 +548,36 @@ def _context_length_vectors(basis: _Basis, index_decl: dict) -> list[dict]:
         assert v["config"]["read_mode"] == "strict" and v["config"]["arm_provisional_suites"]
         assert v["context"]["purpose"] == "encrypt"
     assert len(vectors) == 9
+
+    # The pinned interaction: non-envelope input under the over-bound context
+    # of decrypt-row-id-4097b, in permissive, is passed through (spec §6.1,
+    # §10.3). The operand is the unmigrated value every other pass-through
+    # vector in errors/ uses.
+    twin = next(v for v in vectors
+                if v["id"] == "errors/policy/decrypt-row-id-4097b")
+    plain = b"123-45-6789"
+    pass_through = _vec(
+        "policy", "decrypt-pass-through-row-id-4097b-permissive",
+        "decrypt() in permissive of non-envelope input (an unmigrated "
+        "11-byte value) with a row_id of 4,097 bytes, one past G14's "
+        "4,096-byte bound (tenant_id at the bound): returned as-is (§10.3). "
+        "Pins that an over-bound context does not turn a §10.3 pass-through "
+        "into a refusal, since no key is derived from input that is not an "
+        "envelope (spec §6.1); the context is decrypt-row-id-4097b's",
+        spec_ref=spec_ref + ", §10.3", config=_config("permissive"),
+        input_bytes=plain, context=twin["context"],
+        expected={"value": plain.hex()}, provisional_on=["G14"])
+    assert pass_through["context"] == twin["context"]
+    assert (len(bytes.fromhex(pass_through["context"]["row_id"]))
+            == I.CONTEXT_FIELD_MAX + 1)
+    assert (len(bytes.fromhex(pass_through["context"]["tenant_id"]))
+            == I.CONTEXT_FIELD_MAX)
+    assert len(plain) < MIN_FF01            # not an envelope (§3.4)
+    assert pass_through["operation"] == "decrypt"
+    assert pass_through["config"]["read_mode"] == "permissive"
+    assert pass_through["config"]["arm_provisional_suites"]
+    assert pass_through["expected"] == {"value": pass_through["input"]}
+    vectors.append(pass_through)
     return vectors
 
 

@@ -106,9 +106,11 @@ sibling column; *Blind indexes* below explains how to look values up.
 
 A blind index is what makes an encrypted column searchable. Next to each
 encrypted value, you store a short keyed hash of it: `blind_index(value,
-ctx.for_index(index_id))`. To find a value, derive its hash the same way,
-select the rows whose index column matches, then **decrypt each candidate and
-compare**. The hash is deliberately truncated, so unrelated values share
+ctx.for_index(index_id))`. `for_index` changes only the context's purpose and
+keeps its `row_id`, which the derivation then ignores, so one value has the
+same hash in every row (and a `row_id` over 4,096 bytes is still refused). To
+find a value, derive its hash the same way, select the rows whose index column
+matches, then **decrypt each candidate and compare**. The hash is deliberately truncated, so unrelated values share
 hashes and the query returns a few rows that do not match; the comparison is
 what makes the answer correct. The ORM adapters do this for you.
 

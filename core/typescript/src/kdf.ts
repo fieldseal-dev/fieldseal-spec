@@ -6,12 +6,13 @@
  * `deriveBits`. Both of Node's built-in HKDF entry points reject an `info`
  * longer than 1024 bytes (`ERR_OUT_OF_RANGE`), and this library's `info` is
  * `canonical_context` (spec §6.2), which carries caller-supplied `tenant_id`
- * and `row_id` of up to 4,096 bytes each (§6.1, G14), so up to 8,313 bytes.
+ * and `row_id` of up to 4,096 bytes each (§6.1, G14): up to 8,282 bytes on
+ * the record path and 4,209 on the index path, which drops `row_id` (§7.2).
  * Spec §5.3 makes a capped platform HKDF non-conformant: a core that cannot
  * derive the key for a context another core can write is the central claim
  * failing, so the primitive must accept whatever `canonical_context`
  * produces. (The primitive itself imposes no bound; the §6.1 refusal is at
- * the API boundary, `validateFieldContext`.) The primitive
+ * the API boundary, `checkContextLength`.) The primitive
  * test pins this implementation to RFC 5869's published vectors and to
  * `hkdfSync` on every input the latter accepts.
  */

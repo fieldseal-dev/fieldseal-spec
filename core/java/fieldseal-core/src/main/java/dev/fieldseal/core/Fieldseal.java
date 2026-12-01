@@ -66,7 +66,9 @@ import java.util.function.Function;
  * {@code tenant_id} or {@code row_id} longer than 4,096 bytes is {@code CONTEXT_LENGTH_EXCEEDED}
  * (spec §6.1, §9; G14, #43); on a value operation, a context naming an index is {@code
  * INVALID_ARGUMENT}. It always precedes key acquisition; where it sits among the other boundary
- * refusals is this core's, and spec §6.1 does not pin it.
+ * refusals is this core's, and spec §6.1 does not pin it. On {@code decrypt} it follows
+ * recognition, so a non-envelope passed through in {@code permissive} or {@code readonly} never
+ * reaches it: spec §6.1 pins that pass-through whatever the context holds (§10.3).
  *
  * <p><b>Order on {@code decrypt}</b> ({@code decrypt-order}): recognition ({@code
  * UNKNOWN_FORMAT_VERSION}; a non-envelope is {@code NOT_CIPHERTEXT} in {@code strict} and returned

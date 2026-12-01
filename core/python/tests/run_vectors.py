@@ -550,7 +550,9 @@ def run_kdf(doc: dict, results: list[dict]) -> None:
             # drop (suite 0.9.0, #191).
             ctx = _ctx(v, sid)
             got = _index_key_from(H(v["tenant_index_key"]), ctx)
-            info = canonical_context(ctx.for_index(ctx.index_id))
+            # Spelled here rather than through the core's
+            # `index_derivation_context`, so the check stays independent.
+            info = canonical_context(dataclasses.replace(ctx, row_id=None))
             bad = [name for name, ok in (
                 ("index_key", got.hex() == v["expected"]["index_key"]),
                 ("info", info.hex() == v["expected"]["info"])) if not ok]
@@ -861,12 +863,10 @@ def run_errors(doc: dict, results: list[dict]) -> None:
                 got = fs.is_ciphertext(data)
             elif op == "blind_index":
                 d = v["index_declaration"]
-                # The caller's context with only `purpose` retargeted, not
-                # `for_index`, which also drops `row_id`: spec §7.2's drop is
-                # the core's to make, and the G14 refusal of an over-bound
-                # `row_id` is made on the context before it (spec §6.1).
-                got = fs.blind_index(data, dataclasses.replace(
-                    ctx, purpose=f"index:{d['index_id']}"))
+                # `for_index` retargets `purpose` and keeps `row_id`, so the
+                # G14 refusal of an over-bound `row_id` (spec §6.1) and the
+                # §7.2 drop after it are both the core's to make.
+                got = fs.blind_index(data, ctx.for_index(d["index_id"]))
             else:
                 raise ValueError(f"unknown operation {op!r}")
         except FieldsealError as exc:
@@ -1256,8 +1256,8 @@ def run() -> dict:
             "the vector's config; a raised FieldsealError is matched by code, "
             "a non-Fieldseal exception is a failure. The blind_index cases "
             "pass the preimage bytes and the vector's index_declaration, "
-            "under the vector's context with only purpose retargeted to "
-            "'index:<index_id>': row_id is passed as the vector carries it, "
+            "under ctx.for_index(index_id), which retargets purpose to "
+            "'index:<index_id>' and keeps row_id as the vector carries it, "
             "so the core's own §7.2 drop, and the §6.1 (G14) "
             "CONTEXT_LENGTH_EXCEEDED refusal of an over-bound row_id made "
             "before it, are both the core's.",

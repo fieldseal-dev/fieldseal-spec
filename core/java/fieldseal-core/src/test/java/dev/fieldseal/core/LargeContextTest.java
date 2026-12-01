@@ -6,6 +6,7 @@ import static dev.fieldseal.core.Fixtures.builder;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -32,6 +33,11 @@ import org.junit.jupiter.api.function.Executable;
  *
  * <p>Until G14 these were 70,000-byte fields that every operation accepted. They are refusals now
  * ({@link #seventyThousandBytesIsRefusedEverywhere}).
+ *
+ * <p>The one input the bound does not refuse is a non-envelope under {@code permissive} or {@code
+ * readonly}: spec §6.1 has {@code decrypt} pass it through (§10.3) whatever the context holds, since
+ * nothing is derived from it ({@link #aNonEnvelopeIsPassedThroughWhateverTheContextHolds};
+ * {@code errors/policy/decrypt-pass-through-row-id-4097b-permissive}).
  */
 class LargeContextTest {
 
@@ -113,6 +119,36 @@ class LargeContextTest {
     @Test
     void oneByteOverTheBoundIsRefusedByEveryOperation() {
         assertRefusedEverywhere(MAX + 1);
+    }
+
+    /**
+     * Spec §6.1, §10.3 (G14): in {@code permissive} and {@code readonly}, {@code decrypt} of input
+     * that is not an envelope returns it unchanged (the same array) with a 4,097-byte {@code
+     * row_id}, {@code tenant_id}, or both, and asks the provider for nothing; a valid envelope
+     * under the same context is still {@code CONTEXT_LENGTH_EXCEEDED}, so the bound is not lifted
+     * by the mode, only kept off the input nothing is derived from. The first case is the context
+     * of {@code errors/policy/decrypt-pass-through-row-id-4097b-permissive}: {@code tenant_id} at
+     * the bound, {@code row_id} one past it.
+     */
+    @Test
+    void aNonEnvelopeIsPassedThroughWhateverTheContextHolds() {
+        for (ReadMode mode : List.of(ReadMode.PERMISSIVE, ReadMode.READONLY)) {
+            Fixtures.SpyProvider p = new Fixtures.SpyProvider();
+            byte[] env = client(new Fixtures.SpyProvider()).encrypt(PT, atMax(1, 1));
+            Fieldseal fs = builder(p).readMode(mode)
+                    .indexes(List.of(Fixtures.emailIndex().build())).build();
+            for (FieldContext over : List.of(sized(MAX, MAX + 1, 1, 1), sized(MAX + 1, MAX, 1, 1),
+                    sized(MAX + 1, MAX + 1, 1, 1))) {
+                byte[] plain = PT.clone();
+                byte[] out = fs.decrypt(plain, over);
+                assertSame(plain, out, mode + ": the non-envelope is not returned as-is");
+                assertArrayEquals(PT, out, mode + ": the non-envelope was changed");
+                FieldsealError e = assertThrows(ContextLengthExceededError.class,
+                        () -> fs.decrypt(env, over), mode + ": a valid envelope");
+                assertEquals("CONTEXT_LENGTH_EXCEEDED", e.code());
+            }
+            assertTrue(p.calls.isEmpty(), mode + ": provider reached: " + p.calls);
+        }
     }
 
     /** The 70,000-byte fields this test used to accept (S8): refused now, as any over the bound. */
