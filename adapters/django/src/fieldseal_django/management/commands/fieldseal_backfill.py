@@ -13,10 +13,14 @@ is counted and left alone. A run is not proof that an old key is unused;
 the census that would be is `verify`'s, as the run says at its end.
 
 `verify` reads and never writes, under a `readonly` client (PROCEDURE §8):
-a census of every row from its stored bytes, envelopes against the rest
-and envelopes by `(suite_id, key_id)`, and a decrypt of `N` sampled rows,
-compared with the legacy column where `--source` names one. It exits
-non-zero when the sample records a failure or a mismatch.
+each column verified in the shape the operator states (`--source` for two
+columns, `--in-place`), a census of every row from its stored bytes by
+§6.2's classes (`current`, `null`, `pending`, `anomalous`) and of `current`
+values by `(suite_id, key_id)`, and a decrypt of `N` sampled rows, compared
+with the legacy column where `--source` names one. By default it exits
+non-zero when the sample records a failure or a mismatch; with
+`--gate strict`, unless every requirement of the strict switch it can see
+holds, a stated shape included.
 
 `reindex` fills an index declared in `building=[...]` (#327) over values that
 are already envelopes (PROCEDURE §13): it writes that index column alone, and
@@ -181,6 +185,13 @@ class Command(BaseCommand):  # type: ignore[misc]
                  "two-column shape, while the legacy column exists). "
                  "Repeatable.")
         verify.add_argument(
+            "--in-place", action="append", default=[],
+            metavar="FIELD[,FIELD...]",
+            help="Declare FIELD in place (PROCEDURE §6.1). With --source, "
+                 "this states each column's shape; a column with neither is "
+                 "verified in place and its strict switch is not "
+                 "determinable (PROCEDURE §8). Repeatable.")
+        verify.add_argument(
             "--tenant", metavar="FIELD",
             help="The model field that holds each row's tenant, for the "
                  "tenant-bound columns covered (PROCEDURE §5.5). Required "
@@ -194,7 +205,8 @@ class Command(BaseCommand):  # type: ignore[misc]
             help="strict: exit non-zero unless every requirement of the "
                  "strict switch that verify can see holds in every covered "
                  "column: no pending or anomalous value, a clean sample, and "
-                 "a shape that is not undeterminable (PROCEDURE §8). Without "
+                 "a shape stated with --source or --in-place and not "
+                 "contradicted by a recorded run (PROCEDURE §8). Without "
                  "it, only a failure or mismatch in the sample sets the "
                  "exit status.")
         _add_limits(verify, run=False)
@@ -369,8 +381,10 @@ class Command(BaseCommand):  # type: ignore[misc]
         model = _model(options["model"])
         columns = (None if options["columns"] is None
                    else [c for c in options["columns"].split(",") if c])
+        in_place = [c for item in options["in_place"]
+                    for c in item.split(",") if c]
         plan = verify.plan(model, columns, _sources(options["source"]),
-                           options["tenant"])
+                           options["tenant"], in_place)
         # An explicit 0 reaches `verify.run`'s refusal: §8 refuses an N
         # below 1 rather than replacing it with the default.
         n = (verify.DEFAULT_N if options["sample"] is None

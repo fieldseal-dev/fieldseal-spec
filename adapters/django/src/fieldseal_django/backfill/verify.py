@@ -3,13 +3,17 @@
 Reads only, under a `readonly` client (PROCEDURE §2 item 4): no run row, no
 lock, no write.
 
-- **The shape.** Each covered column is verified in place, or in the two
-  columns shape where the operator names the legacy column. Where the state
-  tables exist, the most recent `encrypt` run on the table is read: if its
-  `config` names a legacy column for a covered column the operator named
-  none for, the report warns and that column's strict gate is not
-  determinable. With none of the state tables, nothing is compared, refused
-  or created, and the report says so (§14.6's precedent).
+- **The shape.** The operator states each covered column's shape: two
+  columns, naming the legacy column (`--source`), or in place (`--in-place`).
+  A column whose shape is not stated is verified in place, and its strict
+  gate is not determinable: nothing read here tells a two-column table no
+  run has reached from an in-place table of NULLs. Where the state tables
+  exist, each column verified in place is compared with the `encrypt` runs
+  whose `config` covers it, those with the latest `started_at` (all of
+  them, where several share it): if any names a legacy column, the report
+  warns and that column's strict gate is not determinable, whatever was
+  stated. With none of the state tables, nothing is compared, refused or
+  created, and the report says so (§14.6's precedent).
 - **The census.** One keyset pass over the table, rate-limited as a run is
   (§5.3), classifies every value of every covered column from its stored
   bytes, without a key, by §6.2's table: the same `encrypt.classify` a
@@ -27,7 +31,8 @@ lock, no write.
   tenant-bound column (§5.5). In the two-column shape, the plaintext is
   compared with the legacy value as the adapter's write path converts it
   (`codec.to_bytes`, which `Encrypted.get_db_prep_value` encrypts): the
-  value an `encrypt` run would have sealed.
+  value an `encrypt` run would have sealed. The two renderings are compared
+  byte for byte, not as values (§8).
 
 Only counts, codes and header identifiers leave this module: never a value,
 an envelope or an index value (§9 item 5). A `key_id` is the header's key
@@ -82,6 +87,9 @@ class VerifyPlan:
     #: covered column is tenant-bound.
     tenant: Any = None
     tenant_kind: str | None = None
+    #: The covered columns the operator declared in place (§8): with the
+    #: columns a source names, the columns whose shape is stated.
+    in_place: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -93,10 +101,14 @@ class ColumnResult:
     #: The legacy column the operator named, which makes the column's shape
     #: two columns, or None: in place.
     legacy: str | None = None
-    #: The legacy column (its database column name) the most recent
-    #: `encrypt` run on the table recorded for this column, when the
-    #: operator named none: the shape verified may not be the column's, so
+    #: Whether the operator stated the shape: a legacy column named, or the
+    #: column declared in place. An unstated shape is verified in place and
     #: its strict gate is not determinable (§8).
+    stated: bool = False
+    #: The legacy column the most recent `encrypt` runs covering this column
+    #: recorded for it (one of them, where several share the latest
+    #: `started_at`), when it is verified in place: the shape verified may
+    #: not be the column's, so its strict gate is not determinable (§8).
     recorded_source: str | None = None
     # -- the census, over every row scanned: §6.2's four classes
     current: int = 0
@@ -124,7 +136,7 @@ class ColumnResult:
 
     @property
     def shape_known(self) -> bool:
-        return self.recorded_source is None
+        return self.stated and self.recorded_source is None
 
     @property
     def census_clean(self) -> bool:
@@ -156,7 +168,7 @@ class VerifyResult:
     def strict_gate(self) -> bool:
         """Every requirement of §8's strict-switch row this command can
         see, in every covered column: zero `pending` and zero `anomalous`,
-        a clean sample, and a shape that is not undeterminable. The third
+        a clean sample, and a shape stated and not contradicted. The third
         input, the plaintext-read count, is per process and not visible
         here."""
         return self.sample_clean and all(
@@ -165,13 +177,16 @@ class VerifyResult:
 
 def plan(model: Any, columns: list[str] | None,
          sources: dict[str, str] | None = None,
-         tenant: str | None = None) -> VerifyPlan:
+         tenant: str | None = None,
+         in_place: list[str] | None = None) -> VerifyPlan:
     """Resolve and check what `verify` over `model` would read. Reads
     nothing from the table.
 
     Refused: a client that is not `readonly` (§2 item 4); a column that is
     not an `Encrypted` column of the model; a legacy column that is not a
-    plaintext column of it; and, as for a run (§5.5), a tenant-bound column
+    plaintext column of it; a column declared in place that is not covered,
+    or that a legacy column is also named for; and, as for a run (§5.5), a
+    tenant-bound column
     with no tenant column, or a tenant column with no tenant-bound column.
     """
     name = model.__name__
@@ -194,6 +209,17 @@ def plan(model: Any, columns: list[str] | None,
         raise BackfillError(
             f"--source names {', '.join(stray)}, which this verify does not "
             "cover.")
+    declared = set(in_place or [])
+    stray = sorted(declared - set(names))
+    if stray:
+        raise BackfillError(
+            f"--in-place names {', '.join(stray)}, which this verify does "
+            "not cover.")
+    both = sorted(declared & set(sources))
+    if both:
+        raise BackfillError(
+            f"{', '.join(both)}: named with both --source and --in-place. A "
+            "column has one shape (PROCEDURE §6.1, §8).")
 
     client = get_client()
     if client.read_mode != "readonly":
@@ -239,7 +265,8 @@ def plan(model: Any, columns: list[str] | None,
     pk, _ = cursor.key_field(model)
     return VerifyPlan(model=model, alias=router.db_for_write(model), pk=pk,
                       targets=targets, tenant=tenant_field,
-                      tenant_kind=tenant_kind)
+                      tenant_kind=tenant_kind,
+                      in_place=frozenset(declared))
 
 
 def run(p: VerifyPlan, n: int = DEFAULT_N, limits: Limits | None = None, *,
@@ -258,7 +285,8 @@ def run(p: VerifyPlan, n: int = DEFAULT_N, limits: Limits | None = None, *,
         raise BackfillError(
             "verify runs under a `readonly` client (PROCEDURE §2 item 4).")
     results = [ColumnResult(column=t.name, column_uuid=t.column_uuid.hex(),
-                            legacy=None if s is None else s.name)
+                            legacy=None if s is None else s.name,
+                            stated=s is not None or t.name in p.in_place)
                for t, s in p.targets]
     tables = _check_shape(p, connection, results)
     bucket = TokenBucket(limits.rows_per_second, limits.batch_size,
@@ -321,28 +349,45 @@ def _check_shape(p: VerifyPlan, connection: Any,
                  results: list[ColumnResult]) -> bool:
     """§8's shape check. Returns False when none of the state tables
     exists, which is said and not refused (§14.6's precedent); refuses as
-    §3 does when only some exist. Reads only."""
+    §3 does when only some exist. Reads only.
+
+    Per column verified in place: the `encrypt` runs whose `config` covers
+    it, those with the latest `started_at`. `started_at` has one-second
+    resolution, so several runs can share it; §8 takes them all rather than
+    choosing among them, and any that recorded a legacy column makes the
+    shape not determinable. A run that does not cover a column says nothing
+    about it."""
     if state.has_no_tables(connection):
         return False
     state.require_tables(connection)
     table_uuid = p.model.fieldseal.table_uuid_bytes.hex()
     with connection.cursor() as cur:
         cur.execute(
-            f"SELECT config FROM {state.RUNS} WHERE table_uuid = %s "
-            "AND job = 'encrypt' ORDER BY started_at DESC, run_id DESC",
-            [table_uuid])
-        latest = cur.fetchone()
-    if latest is None:
-        return True
-    recorded = {entry["column_uuid"]: entry.get("source")
-                for entry in json.loads(latest[0])["columns"]}
+            f"SELECT started_at, config FROM {state.RUNS} "
+            "WHERE table_uuid = %s AND job = 'encrypt'", [table_uuid])
+        runs = cur.fetchall()
+    # Per column_uuid: the latest started_at covering it, and the sources
+    # every run at that started_at recorded for it.
+    latest: dict[str, tuple[str, set[str]]] = {}
+    for started_at, config in runs:
+        for entry in json.loads(config)["columns"]:
+            uuid, source = entry["column_uuid"], entry.get("source")
+            seen = latest.get(uuid)
+            if seen is None or started_at > seen[0]:
+                seen = latest[uuid] = (started_at, set())
+            elif started_at < seen[0]:
+                continue
+            if source is not None:
+                seen[1].add(str(source))
     # `config` names a column by its database name (§4); the report names
     # the model field where one still has it.
     fields = {f.column: f.name for f in p.model._meta.concrete_fields}
     for result in results:
-        source = recorded.get(result.column_uuid)
-        if result.legacy is None and source is not None:
-            result.recorded_source = fields.get(str(source), str(source))
+        if result.legacy is not None or result.column_uuid not in latest:
+            continue
+        recorded = sorted(latest[result.column_uuid][1])
+        if recorded:
+            result.recorded_source = fields.get(recorded[0], recorded[0])
     return True
 
 
@@ -432,16 +477,24 @@ def _sample(p: VerifyPlan, connection: Any, row: cursor.Row, i: int,
         # What `Encrypted.get_db_prep_value` encrypts: the legacy value as
         # the adapter's write path converts it (§6.3 step 2). A refusal is
         # a failure with its code, never a mismatch, and carries no value.
-        sealed = codec.to_bytes(target.inner, legacy)
-        plain = codec.to_bytes(target.inner, value)
+        same = renders_alike(target.inner, legacy, value)
     except DatabaseError:
         raise
     except Exception as e:  # noqa: BLE001 - a value failure, by its code
         _fail(result, _error_code(e))
         return
     result.compared += 1
-    if plain != sealed:
+    if not same:
         result.mismatched += 1
+
+
+def renders_alike(inner: Any, legacy: Any, value: Any) -> bool:
+    """§8's comparison: the spec §3.6 rendering of the legacy value as the
+    write path converts it, byte for byte against the decrypted value's.
+    Bytes, not values, so that every frontend finds the same mismatches:
+    `-0.0` and `0.0` are equal as values and render differently."""
+    return bytes(codec.to_bytes(inner, legacy)) == bytes(
+        codec.to_bytes(inner, value))
 
 
 def _fail(result: ColumnResult, code: str) -> None:

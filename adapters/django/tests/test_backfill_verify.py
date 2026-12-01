@@ -120,9 +120,9 @@ def client(mode="readonly", provider=None):
 
 
 def check(model, *, columns=None, sources=None, tenant=None, n=1000,
-          limits=FAST, rng=None, clock=None):
+          limits=FAST, rng=None, clock=None, in_place=None):
     """Plan and run `verify`, as `fieldseal_backfill verify` does."""
-    p = verify.plan(model, columns, sources, tenant)
+    p = verify.plan(model, columns, sources, tenant, in_place)
     t = clock or FakeTime()
     return verify.run(p, n, limits, rng=rng or random.Random(7),
                       clock=t.clock, sleep=t.sleep)
@@ -343,7 +343,7 @@ def test_a_clean_table_is_at_the_strict_gate_and_exits_zero():
     for v in values:
         LegacyInPlace.objects.create(secret=v)
     with client():
-        out, _, error = verify_command()
+        out, _, error = verify_command("--in-place", "secret,memo")
     assert error is None
     assert ("The strict switch's requirements verify can see hold for "
             "LegacyInPlace (secret, memo)") in out
@@ -648,13 +648,13 @@ def test_bf63_a_recorded_legacy_column_the_operator_did_not_name():
     assert result.sample_clean and not result.strict_gate
     assert error is None
     assert ("WARNING: column email was verified in place, and the most "
-            "recent encrypt run on this table recorded the legacy column "
-            "email_legacy") in out
+            "recent encrypt run covering it on this table recorded the "
+            "legacy column email_legacy") in out
     assert "NOT DETERMINABLE" in out
     assert "a shape not determinable (email)" in out
     shape = last_json(out)["columns"][0]["shape"]
     assert shape == {"verified": "in place", "legacy": None,
-                     "recorded_source": "email_legacy",
+                     "stated": False, "recorded_source": "email_legacy",
                      "determinable": False}
     assert gated is not None
 
@@ -699,6 +699,159 @@ def test_bf63_the_most_recent_encrypt_run_decides():
     with client():
         result = check(LegacyTwoColumn, columns=["email"])
     assert column(result, "email").recorded_source is None
+
+
+def _late_two_column_rows(n=5):
+    """Two-column rows no run has reached: legacy set, target NULL."""
+    for v in emails(n):
+        LegacyTwoColumn.objects.create(email_legacy=v)
+
+
+def _email_gate(*args):
+    with client():
+        out, _, error = verify_command("--columns", "email", "--gate",
+                                       "strict", *args,
+                                       model="tests.LegacyTwoColumn")
+    return out, error
+
+
+def test_bf63_an_unstated_shape_with_no_state_tables():
+    """(a) Reviewer's S1: rows no run has reached count `null` in place, so
+    without a stated shape the census looks clean. Not determinable."""
+    _late_two_column_rows()
+    _drop_state_tables()
+    out, error = _email_gate()
+    assert error is not None
+    assert "null 5, pending 0" in out
+    assert "verified in place, shape not stated" in out
+    assert "The shape of column email was not stated" in out
+    assert "requirements verify can see hold" not in out
+    shape = last_json(out)["columns"][0]["shape"]
+    assert (shape["stated"], shape["determinable"]) == (False, False)
+    assert last_json(out)["state_tables"] is False
+    assert "fieldseal_backfill_runs" not in connection.introspection.table_names()
+
+
+def test_bf63_an_unstated_shape_with_state_tables_and_no_run():
+    """(b) The state tables exist, and no encrypt run was ever recorded."""
+    _late_two_column_rows()
+    out, error = _email_gate()
+    assert error is not None
+    assert "null 5, pending 0" in out
+    assert "requirements verify can see hold" not in out
+    assert "WARNING" not in out
+    assert last_json(out)["columns"][0]["shape"]["determinable"] is False
+
+
+def test_bf63_a_more_recent_run_over_another_column_hides_nothing():
+    """(c) The most recent encrypt run covering email recorded its legacy
+    column; a later run covered only age. Per column, the runs covering it
+    decide (§8), so the warning stays, stated or not."""
+    from .test_backfill import go
+
+    _late_two_column_rows(3)
+    go(LegacyTwoColumn, columns=["email"], sources={"email": "email_legacy"})
+    LegacyTwoColumn.objects.create(email_legacy="late@verify.example")
+    go(LegacyTwoColumn, columns=["age"], sources={"age": "age_legacy"})
+    _make_latest("age_legacy")
+    warning = ("most recent encrypt run covering it on this table recorded "
+               "the legacy column email_legacy")
+    out, error = _email_gate()
+    assert error is not None and warning in out
+    assert "requirements verify can see hold" not in out
+    out, error = _email_gate("--in-place", "email")
+    assert error is not None and warning in out
+    assert "verified in place, as declared with --in-place" in out
+    with client():
+        declared = check(LegacyTwoColumn, columns=["email"],
+                         in_place=["email"])
+        named = check(LegacyTwoColumn, columns=["email"],
+                      sources={"email": "email_legacy"})
+    assert column(declared, "email").recorded_source == "email_legacy"
+    assert not declared.strict_gate
+    # With the shape stated as it is, the unreached row is `pending`.
+    assert column(named, "email").pending == 1
+
+
+def _make_latest(source):
+    """Move the run that recorded `source` to a later `started_at`: `go`
+    can start two runs within one second, and the test needs that one
+    later."""
+    from fieldseal_django.backfill import state
+
+    with connection.cursor() as cur:
+        cur.execute(f"SELECT run_id, config FROM {state.RUNS}")
+        for run_id, config in cur.fetchall():
+            names = {c["source"] for c in json.loads(config)["columns"]}
+            if source in names:
+                cur.execute(
+                    f"UPDATE {state.RUNS} SET started_at = "
+                    "'9999-01-01T00:00:00Z' WHERE run_id = %s", [run_id])
+
+
+def test_bf63_runs_that_share_the_latest_started_at_are_all_read():
+    """N1: three runs covering email in the same second, the one between
+    the others recording a legacy column. §8 takes them all, so neither the
+    run ids nor the order the database returns them decides."""
+    from fieldseal_django.backfill import state
+
+    from .test_backfill import go
+
+    _late_two_column_rows(3)
+    go(LegacyTwoColumn, columns=["email"], sources={"email": "email_legacy"})
+    with connection.cursor() as cur:
+        cur.execute(f"SELECT run_id, config FROM {state.RUNS}")
+        ((first, config),) = cur.fetchall()
+        doc = json.loads(config)
+        recorded = json.dumps(doc)
+        doc["columns"][0]["source"] = None
+        none = json.dumps(doc)
+        for run_id, cfg in (("00000000", recorded), ("ffffffff", none)):
+            cur.execute(
+                f"INSERT INTO {state.RUNS} SELECT %s, procedure_version, "
+                "job, table_uuid, NULL, table_name, config_hash, %s, status, "
+                "batch_seq, cursor_value, rows_scanned, values_written, "
+                "values_current, values_null, values_anomalous, "
+                "values_failed, started_at, updated_at, completed_at, "
+                f"frontend FROM {state.RUNS} WHERE run_id = %s",
+                [run_id, cfg, first])
+        cur.execute(f"UPDATE {state.RUNS} SET config = %s WHERE run_id = %s",
+                    [none, first])
+    with client():
+        result = check(LegacyTwoColumn, columns=["email"], in_place=["email"])
+    email = column(result, "email")
+    assert email.recorded_source == "email_legacy"
+    assert not email.shape_known and not result.strict_gate
+
+
+def test_bf63_an_in_place_table_declared_in_place_needs_no_state_tables():
+    """The case a stated shape keeps open: an in-place table whose state
+    tables are gone meets the row, because the operator says so."""
+    values = emails(4)
+    for v in values:
+        LegacyInPlace.objects.create(secret=v)
+    _drop_state_tables()
+    with client():
+        out, _, error = verify_command("--columns", "secret", "--in-place",
+                                       "secret", "--gate", "strict")
+    assert error is None
+    assert VERIFY_NO_STATE_TABLES in out
+    assert "requirements verify can see hold for LegacyInPlace (secret)" in out
+    shape = last_json(out)["columns"][0]["shape"]
+    assert (shape["stated"], shape["determinable"]) == (True, True)
+
+
+def test_in_place_is_refused_for_a_column_not_covered_or_also_named():
+    LegacyTwoColumn.objects.create(email_legacy="a@verify.example")
+    with client():
+        _, _, stray = verify_command("--columns", "email", "--in-place", "age",
+                                     model="tests.LegacyTwoColumn")
+        _, _, both = verify_command(
+            "--columns", "email", "--source", "email=email_legacy",
+            "--in-place", "email", model="tests.LegacyTwoColumn")
+    assert stray is not None and "--in-place names age" in str(stray)
+    assert both is not None
+    assert "both --source and --in-place" in str(both)
 
 
 # -- BF-60: compared as the write path converts -----------------------------
@@ -825,6 +978,19 @@ def test_a_sampled_row_deleted_before_the_sample_is_gone():
     assert "1 sampled row(s) were deleted" in "\n".join(verify_lines(result))
 
 
+def test_the_comparison_is_of_renderings_byte_for_byte():
+    """N2, §8: two values equal as values but rendered differently are a
+    mismatch, so every frontend finds the same ones."""
+    from django.db import models
+
+    inner = models.FloatField()
+    assert -0.0 == 0.0
+    assert not verify.renders_alike(inner, -0.0, 0.0)
+    assert verify.renders_alike(inner, "-0.0", -0.0)
+    # The integer case BF-60 covers: text converted as the write path does.
+    assert verify.renders_alike(models.IntegerField(), "007", 7)
+
+
 # -- BF-62: the exit status ---------------------------------------------------
 
 def test_bf62_the_default_exit_status():
@@ -863,12 +1029,15 @@ def test_bf62_the_strict_gate_mode():
                                            model=model)
         return out, error
 
-    out, error = gate("--columns", "secret")
+    out, error = gate("--columns", "secret", "--in-place", "secret")
     assert error is None
     assert "requirements verify can see hold" in out
+    # The same clean table, its shape not stated: not determinable (§8).
+    out, error = gate("--columns", "secret")
+    assert error is not None and "a shape not determinable (secret)" in out
     # A planted plaintext: `pending` in place.
     plant(LegacyInPlace, pks[1], "secret", b"plain@verify.example")
-    out, error = gate("--columns", "secret")
+    out, error = gate("--columns", "secret", "--in-place", "secret")
     assert error is not None and "--gate strict" in str(error)
     assert_no_leak(out + str(error), LegacyInPlace,
                    values + ["plain@verify.example"], ["secret"])

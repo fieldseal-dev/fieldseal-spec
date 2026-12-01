@@ -378,18 +378,31 @@ def verify_lines(result: Any) -> list[str]:
         lines.append(VERIFY_NO_STATE_TABLES)
     lines.append("shape (per column):")
     for c in result.columns:
-        how = ("in place" if c.legacy is None
-               else f"two columns, legacy column {c.legacy}")
+        if c.legacy is not None:
+            how = f"two columns, legacy column {c.legacy}"
+        elif c.stated:
+            how = "in place, as declared with --in-place"
+        else:
+            how = "in place, shape not stated"
         lines.append(f"  column {c.column}: verified {how}")
+        if not c.stated:
+            lines.append(
+                f"The shape of column {c.column} was not stated, so it was "
+                "verified in place. In the two-column shape a row no run has "
+                "reached has a NULL target, which counts here as null, and "
+                "nothing verify reads tells the two apart: the strict switch "
+                f"is NOT DETERMINABLE for {c.column}. State the shape with "
+                f"--source {c.column}=LEGACY_FIELD or --in-place {c.column} "
+                "(PROCEDURE §8).")
         if c.recorded_source is not None:
             lines.append(
                 f"WARNING: column {c.column} was verified in place, and the "
-                "most recent encrypt run on this table recorded the legacy "
-                f"column {c.recorded_source} for it. In the two-column shape "
-                "a row no run has reached has a NULL target, which counts "
-                "here as null: the strict switch is NOT DETERMINABLE for "
-                f"{c.column}. Run verify again naming the legacy column with "
-                "--source (PROCEDURE §8).")
+                "most recent encrypt run covering it on this table recorded "
+                f"the legacy column {c.recorded_source} for it. In the "
+                "two-column shape a row no run has reached has a NULL "
+                "target, which counts here as null: the strict switch is NOT "
+                f"DETERMINABLE for {c.column}. Run verify again naming the "
+                "legacy column with --source (PROCEDURE §8).")
     lines.append("census (every row, from stored bytes, no decrypt; "
                  "PROCEDURE §6.2's classes, as encrypt classifies):")
     for c in result.columns:
@@ -418,6 +431,7 @@ def verify_lines(result: Any) -> list[str]:
         doc["columns"].append({
             "column": c.column, "column_uuid": c.column_uuid,
             "shape": {"verified": c.shape, "legacy": c.legacy,
+                      "stated": c.stated,
                       "recorded_source": c.recorded_source,
                       "determinable": c.shape_known},
             "census": {
