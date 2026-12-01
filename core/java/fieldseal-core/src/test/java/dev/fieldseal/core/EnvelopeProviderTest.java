@@ -294,10 +294,25 @@ class EnvelopeProviderTest {
         }
     }
 
-    /** A store that keeps no index keys (the default {@code indexKeys}) serves no index key. */
+    /**
+     * #347 review, point 2: {@code indexKeys} has no default, so a key store written to the
+     * shape before #332, which listed index keys through {@code keys}, does not compile against
+     * this interface, as a provider without {@code indexKey} does not. A default would let it
+     * compile, list no index key, and fail every blind index at run time.
+     */
+    @Test
+    void aKeyStoreMustDeclareItsIndexKeys() throws NoSuchMethodException {
+        var m = dev.fieldseal.core.keyprovider.WrappedKeyStore.class.getMethod("indexKeys",
+                dev.fieldseal.core.keyprovider.KeyRequest.class);
+        assertTrue(java.lang.reflect.Modifier.isAbstract(m.getModifiers()), "indexKeys is abstract");
+        assertTrue(!m.isDefault(), "indexKeys has no default");
+    }
+
+    /** A store that lists no index keys serves none. */
     @Test
     void aStoreWithoutIndexKeysServesNone() {
-        var keys = KeyProviders.envelope(kms, r -> store.keys(r), POLICY);
+        store.indexKeys = List.of();
+        var keys = KeyProviders.envelope(kms, store, POLICY);
         keys.warm(List.of(indexRequest())).join();
         assertThrows(KeyUnavailableError.class, () -> keys.indexKey(indexRequest(), 1));
     }
@@ -433,10 +448,21 @@ class EnvelopeProviderTest {
     void warmDefaultsToTheDaemonPoolNotTheCommonPool() {
         java.util.concurrent.atomic.AtomicReference<Thread> ran =
                 new java.util.concurrent.atomic.AtomicReference<>();
-        Fieldseal fs = builder(KeyProviders.envelope(kms, r -> {
-            ran.set(Thread.currentThread());
-            return store.keys(r);
-        }, POLICY)).build();
+        Fieldseal fs = builder(KeyProviders.envelope(kms,
+                new dev.fieldseal.core.keyprovider.WrappedKeyStore() {
+                    @Override
+                    public List<dev.fieldseal.core.keyprovider.WrappedKeyStore.WrappedKey> keys(
+                            dev.fieldseal.core.keyprovider.KeyRequest r) {
+                        ran.set(Thread.currentThread());
+                        return store.keys(r);
+                    }
+
+                    @Override
+                    public List<dev.fieldseal.core.keyprovider.WrappedKeyStore.WrappedIndexKey>
+                            indexKeys(dev.fieldseal.core.keyprovider.KeyRequest r) {
+                        return store.indexKeys(r);
+                    }
+                }, POLICY)).build();
         fs.warm(List.of(ctx())).join();
         Thread t = ran.get();
         assertTrue(!(t instanceof java.util.concurrent.ForkJoinWorkerThread), t.getName());
@@ -472,17 +498,28 @@ class EnvelopeProviderTest {
         var release = new java.util.concurrent.CountDownLatch(1);
         var inside = new java.util.concurrent.atomic.AtomicInteger();
         var peak = new java.util.concurrent.atomic.AtomicInteger();
-        dev.fieldseal.core.keyprovider.WrappedKeyStore blocking = r -> {
-            peak.accumulateAndGet(inside.incrementAndGet(), Math::max);
-            try {
-                release.await(5, java.util.concurrent.TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            } finally {
-                inside.decrementAndGet();
-            }
-            return store.keys(r);
-        };
+        dev.fieldseal.core.keyprovider.WrappedKeyStore blocking =
+                new dev.fieldseal.core.keyprovider.WrappedKeyStore() {
+                    @Override
+                    public List<dev.fieldseal.core.keyprovider.WrappedKeyStore.WrappedKey> keys(
+                            dev.fieldseal.core.keyprovider.KeyRequest r) {
+                        peak.accumulateAndGet(inside.incrementAndGet(), Math::max);
+                        try {
+                            release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        } finally {
+                            inside.decrementAndGet();
+                        }
+                        return store.keys(r);
+                    }
+
+                    @Override
+                    public List<dev.fieldseal.core.keyprovider.WrappedKeyStore.WrappedIndexKey>
+                            indexKeys(dev.fieldseal.core.keyprovider.KeyRequest r) {
+                        return store.indexKeys(r);
+                    }
+                };
         List<Fieldseal> clients = List.of(blockingClient(blocking), blockingClient(blocking));
         var warms = new java.util.ArrayList<java.util.concurrent.CompletableFuture<Void>>();
         try {

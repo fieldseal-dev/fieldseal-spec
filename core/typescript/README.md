@@ -178,6 +178,19 @@ spec §3.6, so follow them if another implementation will read your data.
 | `DerivedKeyProvider({ rootSecret, versions, activeVersion })` | Data and index keys derived from one root secret (32 bytes or more) with HKDF-SHA-512. Several data-key versions can be valid at once; `activeVersion` is the one new values are written under. Every index-key version exists, and none depends on `activeVersion`. |
 | `EnvelopeKeyProvider({ wrapper, directory, cache })` | Keys stored wrapped by your KMS. `wrapper` is your object with an `unwrap` method; no KMS client ships with the package. `directory` lists the wrapped keys (`InMemoryKeyDirectory`, or your own): per tenant, the data-key `versions` and `activeVersion`, and the index-key versions as `indexKeys: [{ version, wrapped }]`. `cache` is `{ maxAgeMs, maxUses, capacity }`. |
 
+**Migrating a key directory from 0.1.3.** In 0.1.3 each data-key version carried
+a `wrappedIndexKey`, and the provider served the one beside the *active*
+data-key version. That member is no longer read: `InMemoryKeyDirectory` refuses
+it when it is built, and `warm` refuses it from a directory of your own, so an
+old directory fails loudly instead of serving no index key. List the scope's
+index key in `indexKeys` instead, as version 1, and make version 1 **the index
+key the active data-key version carried**: every stored index value was derived
+under it. Registering another one, such as the key beside data-key version 1
+when version 2 is active, makes every lookup return nothing, and nothing is
+raised. If the carried index keys ever differed between data-key versions that
+were active in turn, the stored index values are already mixed, and the column
+needs a reindex (spec §7.8).
+
 Index keys have versions of their own, separate from the data key's, and no
 active version: each index declaration names the version it uses, and making a
 new data-key version active never changes an index. A custom provider

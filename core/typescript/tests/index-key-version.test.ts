@@ -368,4 +368,38 @@ describe("EnvelopeKeyProvider index-key versions are independent of DEK versions
     const legacy = { ...base, versions: [{ version: 1, keyId: KEY_ID, wrappedDek: wrap(DEK), wrappedIndexKey: wrap(INDEX_KEY) }] };
     expect(messageOf(() => new InMemoryKeyDirectory([legacy as WrappedKeySet]))).toMatch(/wrappedIndexKey.*indexKeys/);
   });
+
+  // #347 review, points 2 and 6: a custom KeyDirectory reaches the provider
+  // unchecked, so warm checks the same shapes before it unwraps anything.
+  const custom = (s: unknown): KeyDirectory => ({
+    byScope: () => s as WrappedKeySet,
+    byKeyId: () => ({ scope, version: 1 }),
+  });
+
+  it("warm refuses a custom directory's pre-#332 wrappedIndexKey, naming the migration, and unwraps nothing", async () => {
+    const legacy = {
+      scope,
+      activeVersion: 1,
+      versions: [{ version: 1, keyId: KEY_ID, wrappedDek: wrap(DEK), wrappedIndexKey: wrap(INDEX_KEY) }],
+    };
+    const p = new EnvelopeKeyProvider({ wrapper, directory: custom(legacy), cache });
+    unwraps.length = 0;
+    expect(await codeOfAsync(() => p.warm([CTX]))).toBe("KEY_UNAVAILABLE");
+    await expect(p.warm([CTX])).rejects.toThrow(/wrappedIndexKey.*version 1 being the key the active DEK version carried/);
+    expect(unwraps.length).toBe(0);
+  });
+
+  it("warm refuses a custom directory listing an index-key version twice, or a malformed one, and unwraps nothing", async () => {
+    const base = { scope, activeVersion: 1, versions: [{ version: 1, keyId: KEY_ID, wrappedDek: wrap(DEK) }] };
+    const twice = { ...base, indexKeys: [{ version: 2, wrapped: wrap(INDEX_KEY) }, { version: 2, wrapped: wrap(IK2) }] };
+    const p = new EnvelopeKeyProvider({ wrapper, directory: custom(twice), cache });
+    unwraps.length = 0;
+    await expect(p.warm([CTX])).rejects.toThrow(/version 2 twice/);
+    expect(unwraps.length).toBe(0);
+    expect(codeOf(() => p.indexKey(RESOLVED, 2))).toBe("KEY_UNAVAILABLE");
+    for (const indexKeys of [[{ version: 0, wrapped: wrap(INDEX_KEY) }], [{ version: 1 }], { version: 1, wrapped: wrap(INDEX_KEY) }]) {
+      const q = new EnvelopeKeyProvider({ wrapper, directory: custom({ ...base, indexKeys }), cache });
+      expect(await codeOfAsync(() => q.warm([CTX])), JSON.stringify(indexKeys)).toBe("KEY_UNAVAILABLE");
+    }
+  });
 });
