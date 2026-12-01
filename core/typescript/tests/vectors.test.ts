@@ -135,6 +135,7 @@ describe("report invariants (docs/14 §4)", () => {
       "commitment-construction",
       "key-material-ownership",
       "index-role-use-budget",
+      "wrong-typed-operand",
     ]) {
       expect(report.pinned_decisions[key], key).toBeTruthy();
     }
@@ -161,10 +162,11 @@ describe("report invariants (docs/14 §4)", () => {
     expect([...a].sort((x, y) => x - y)).toEqual(a);
     for (const text of [dec, api]) expect(text).toContain("tests/boundary-order.test.ts > ");
   });
-  // docs/14 §4's test-backed keys in this core: index-role-use-budget (#225)
-  // and, since 2026-11-30 (the owner's decision that every core's generator
-  // re-runs its context tests rather than citing them), decrypt-order (#279).
-  const TEST_BACKED = ["index-role-use-budget", "decrypt-order"];
+  // docs/14 §4's test-backed keys in this core: index-role-use-budget (#225),
+  // since 2026-11-30 (the owner's decision that every core's generator re-runs
+  // its context tests rather than citing them) decrypt-order (#279), and
+  // wrong-typed-operand (#254 to-do 3), which shipped with the #241 accessor.
+  const TEST_BACKED = ["index-role-use-budget", "decrypt-order", "wrong-typed-operand"];
   it("runs exactly the test-backed keys docs/14 §4 names for this core", () => {
     expect(Object.keys(PINNED_TESTS).sort()).toEqual([...TEST_BACKED].sort());
   });

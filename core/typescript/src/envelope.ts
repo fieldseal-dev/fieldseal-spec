@@ -10,7 +10,6 @@
  * describes.
  */
 
-import { InvalidArgumentError } from "./errors.ts";
 import {
   FMT_VER,
   HEADER_FIXED_LEN,
@@ -61,9 +60,36 @@ export type Recognition =
  */
 export const RESERVED_FUTURE_FMT_VERS: ReadonlySet<number> = new Set([0x02]);
 
+/**
+ * Whether `value` is this binding's byte type (docs/09 §12, "Wrong-typed
+ * operand"): a `Uint8Array`, `Buffer` included because it is a subclass.
+ * Nothing else is bytes -- not a string, an array of numbers, an
+ * `ArrayBuffer`, a `DataView`, an `Int8Array` or a `Uint8ClampedArray`, and
+ * never an object that merely has a `length` -- and nothing is coerced.
+ *
+ * `ArrayBuffer.isView` comes first and is what makes this a test of the value
+ * rather than of its prototype chain: it reads the typed array's internal
+ * slot, which a `Proxy` does not have. So a `Proxy` around a real
+ * `Uint8Array` -- which passes `instanceof` and then fails every typed-array
+ * method with a `TypeError` -- is not bytes, and a `Proxy` whose
+ * `getPrototypeOf` trap throws never reaches `instanceof` at all.
+ */
+export function isBytes(value: unknown): value is Uint8Array {
+  return ArrayBuffer.isView(value) && value instanceof Uint8Array;
+}
+
+/**
+ * Recognition (spec §3.4) over bytes. It carries no type guard: a wrong-typed
+ * operand is refused at each operation's boundary (`decrypt`, `rotate` and
+ * `encrypt` in api.ts, docs/09 §3.1-3.5), not here, because the predicate and
+ * the accessor built on recognition must answer `false` and `null` for it
+ * rather than throw (docs/09 §3.4, §4; #254 to-do 3). A non-`Uint8Array`
+ * reaching this function is therefore not an envelope, which is the only
+ * answer recognition can give without inventing bytes.
+ */
 export function recognize(input: Uint8Array): Recognition {
-  if (!(input instanceof Uint8Array)) {
-    throw new InvalidArgumentError("input must be a Uint8Array (strings are never accepted; encoding is the adapter's job)");
+  if (!isBytes(input)) {
+    return { kind: "not-ciphertext", detail: "not a Uint8Array" };
   }
   if (input.length < 3) {
     return { kind: "not-ciphertext", detail: `${input.length} byte(s) is too short to carry fmt_ver and suite_id` };
@@ -112,9 +138,63 @@ export function recognize(input: Uint8Array): Recognition {
   };
 }
 
-/** Spec §3.4 / docs/09 §3.4: registry-only, never decrypts, never trial-decrypts. */
+/**
+ * Spec §3.4 / docs/09 §3.4: registry-only, never decrypts, never trial-decrypts.
+ *
+ * Total (docs/09 §3.4, #254 to-do 3): it never raises, for any operand. A
+ * non-`Uint8Array` (`isBytes`), `null` and `undefined` included, answers
+ * `false`, which is what the operations refuse, so it never answers `true`
+ * for an operand they refuse. The `catch` is for what `isBytes` cannot see: a
+ * genuine `Uint8Array` subclass whose own accessors throw.
+ */
 export function isCiphertext(input: Uint8Array): boolean {
-  return recognize(input).kind === "envelope";
+  try {
+    return recognize(input).kind === "envelope";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The header fields `isCiphertext` vouches for (docs/09 §4, [#241]).
+ * Unauthenticated: a `decrypt` of the same bytes that succeeds is what
+ * verifies them, and nothing before it does.
+ */
+export interface HeaderFields {
+  /** The big-endian u16 at bytes 1-2 (spec §3.1). */
+  readonly suiteId: number;
+  /** The 16 bytes at 3-18 (spec §3.1): a fresh copy on every call, never a view of the operand. */
+  readonly keyId: Uint8Array;
+}
+
+/**
+ * docs/09 §4 header accessor ([#241]): `HeaderFields` exactly when
+ * `isCiphertext(value)` is true, and `null` otherwise, for every operand.
+ *
+ * - Total: never raises, on the same terms as `isCiphertext` (a wrong-typed
+ *   operand and the language's `null` give `null`).
+ * - Reserved-version input (`fmt_ver 0x02`, 111 bytes or more) is `null`, not
+ *   `UNKNOWN_FORMAT_VERSION`: a future format may move `suite_id`, so there is
+ *   none to return (spec §3.4).
+ * - Registry-only: no client, no key, no provider, no read mode, no
+ *   allow-list. A `0xFF02` envelope is reported though no client here can be
+ *   configured for `0xFF02`.
+ * - No aliasing (docs/09 §2, docs/11 §5): the object is frozen, and `keyId` is
+ *   an unpooled copy whose `ArrayBuffer` is exactly those 16 bytes.
+ * - No `writeKeyId(ctx)` exists, deliberately (`tools/backfill/PROCEDURE.md`
+ *   §11, D-5): the key id a write would carry comes from an empty `encrypt`.
+ */
+export function readHeader(value: Uint8Array): HeaderFields | null {
+  let rec: Recognition;
+  try {
+    rec = recognize(value);
+  } catch {
+    return null;
+  }
+  if (rec.kind !== "envelope") return null;
+  const keyId = new Uint8Array(KEY_ID_LEN);
+  keyId.set(rec.parsed.header.keyId);
+  return Object.freeze({ suiteId: rec.parsed.header.suiteId, keyId });
 }
 
 export function serialize(
