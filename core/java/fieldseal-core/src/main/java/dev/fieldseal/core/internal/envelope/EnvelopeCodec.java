@@ -95,12 +95,21 @@ public final class EnvelopeCodec {
     static ParsedEnvelope parse(Operand op, Suite suite) {
         long n = op.length();
         long ctOffset = ciphertextOffset(suite);
-        byte[] keyId = copy(op, 3, 16);
+        byte[] keyId = keyIdOf(op);
         byte[] msgSeed = copy(op, 19, 32);
         byte[] nonce = copy(op, BufferLimits.HEADER_LEN, suite.nonceLen());
         byte[] commitment = copy(op, n - suite.commitLen(), suite.commitLen());
         return new ParsedEnvelope(suite, keyId, msgSeed, nonce, commitment, ctOffset,
                 n - ctOffset - suite.commitLen());
+    }
+
+    /**
+     * The {@code key_id} of an operand recognition has accepted as an envelope: a fresh copy of
+     * bytes 3–18 (spec §3.1), which the caller owns. {@link #parse} reads it here, and so does
+     * the header accessor (docs/09 §4, #241), so the two cannot disagree on where it is.
+     */
+    public static byte[] keyIdOf(Operand op) {
+        return copy(op, 3, 16);
     }
 
     private static byte[] copy(Operand op, long from, int len) {

@@ -32,6 +32,8 @@ class PublicSurfaceTest {
                 "indexes()",
                 "isCiphertext(byte[])",
                 "provisionalArmed()",
+                // #241: the header accessor, a static that takes bytes and nothing else.
+                "readHeader(byte[])",
                 "readMode()",
                 "rotate(byte[],FieldContext)",
                 "unindexableMarker(FieldContext)",
