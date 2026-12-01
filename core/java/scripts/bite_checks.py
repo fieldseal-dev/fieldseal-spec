@@ -108,13 +108,13 @@ MUTATIONS = [
      [CORE + "*ApiBoundaryOrderTest", VEC + "*ClientVectorsTest"], "red"),
     ("s4b client: AEAD opened without a verified commitment", M / "Fieldseal.java",
      "                if (!Commitment.verify(suite, recordKey, p.commitment(), KDF)) {\n"
-     "                    continue;\n                }\n",
+     "                    return null;\n                }\n",
      "                Commitment.verify(suite, recordKey, p.commitment(), KDF);\n",
      [VEC + "*ClientVectorsTest", CORE + "*ApiBoundaryOrderTest"], "red"),
     ("s4b client: record_key not erased on decrypt", M / "Fieldseal.java",
      "            } finally {\n                Arrays.fill(recordKey, (byte) 0);\n            }\n"
-     "        }\n        throw new CommitmentInvalidError",
-     "            } finally {\n            }\n        }\n        throw new CommitmentInvalidError",
+     "        });\n",
+     "            } finally {\n            }\n        });\n",
      [CORE + "*KeyMaterialOwnershipTest"], "red"),
     ("s4b client: record_key not erased on encrypt", M / "Fieldseal.java",
      "            return env;\n        } finally {\n            Arrays.fill(recordKey, (byte) 0);\n"
@@ -123,10 +123,9 @@ MUTATIONS = [
      [CORE + "*KeyMaterialOwnershipTest"], "red"),
     ("s4b client: the core erases the provider's candidate key", M / "Fieldseal.java",
      "            } finally {\n                Arrays.fill(recordKey, (byte) 0);\n            }\n"
-     "        }\n        throw new CommitmentInvalidError",
+     "        });\n",
      "            } finally {\n                Arrays.fill(recordKey, (byte) 0);\n"
-     "                Arrays.fill(dek, (byte) 0);\n            }\n        }\n"
-     "        throw new CommitmentInvalidError",
+     "                Arrays.fill(dek, (byte) 0);\n            }\n        });\n",
      [CORE + "*KeyMaterialOwnershipTest"], "red"),
     ("s4b client: strict mode passes non-envelopes through", M / "Fieldseal.java",
      "                if (readMode == ReadMode.STRICT) {\n", "                if (false) {\n",
@@ -177,8 +176,11 @@ MUTATIONS = [
      [CORE + "*DekCacheTest", CORE + "*EnvelopeProviderTest"], "red"),
     # Iterating an access-ordered LinkedHashMap's entrySet leaves the order alone, so this is a
     # lookup that finds the key without marking it recently used.
+    # The anchor names takeForEncrypt: since #200, withKey opens with the same two lines.
     ("212 cache: an index fetch does not mark the key recently used", I / "cache/DekCache.java",
+     "    public Optional<byte[][]> takeForEncrypt(Key key) {\n        synchronized (entries) {\n"
      "            Entry e = entries.get(key);\n            if (e == null || !fresh(key, e)) {",
+     "    public Optional<byte[][]> takeForEncrypt(Key key) {\n        synchronized (entries) {\n"
      "            Entry e = key.slot().role() != Role.INDEX ? entries.get(key)"
      " : entries.entrySet().stream().filter(x -> x.getKey().equals(key))"
      ".map(Map.Entry::getValue).findFirst().orElse(null);\n"
@@ -300,11 +302,15 @@ MUTATIONS = [
      [CORE + "*FieldsealTest"], "red"),
 
     # ---- #192: the cache indexed by slot ---------------------------------------------------
+    # The three read mutations are anchored in candidates(), the read the SPI's decryptionKeys
+    # makes: since #200, freshVersions walks the slot with the same lines.
     ("192 cache: the pre-index read (every slot walked, no recency)", I / "cache/DekCache.java",
+     "        Map<String, byte[]> out = new LinkedHashMap<>();\n        synchronized (entries) {\n"
      "            lastWalked = 0;\n"
      "            for (Key k : keysOf(slot)) {\n"
      "                lastWalked++;\n"
      "                Entry e = entries.get(k);\n",
+     "        Map<String, byte[]> out = new LinkedHashMap<>();\n        synchronized (entries) {\n"
      "            lastWalked = 0;\n"
      "            for (Key k : List.copyOf(entries.keySet())) {\n"
      "                lastWalked++;\n"
@@ -312,10 +318,12 @@ MUTATIONS = [
      "                if (!k.slot().equals(slot)) {\n                    continue;\n                }\n",
      [CORE + "*DekCacheTest"], "red"),
     ("192 cache: every slot walked, recency kept (review of #198)", I / "cache/DekCache.java",
+     "        Map<String, byte[]> out = new LinkedHashMap<>();\n        synchronized (entries) {\n"
      "            lastWalked = 0;\n"
      "            for (Key k : keysOf(slot)) {\n"
      "                lastWalked++;\n"
      "                Entry e = entries.get(k);\n",
+     "        Map<String, byte[]> out = new LinkedHashMap<>();\n        synchronized (entries) {\n"
      "            lastWalked = 0;\n"
      "            for (Key k : List.copyOf(entries.keySet())) {\n"
      "                lastWalked++;\n"
@@ -323,7 +331,9 @@ MUTATIONS = [
      "                Entry e = entries.get(k);\n",
      [CORE + "*DekCacheTest"], "red"),
     ("192 cache: a read age-checks other slots", I / "cache/DekCache.java",
+     "        Map<String, byte[]> out = new LinkedHashMap<>();\n        synchronized (entries) {\n"
      "            lastWalked = 0;\n",
+     "        Map<String, byte[]> out = new LinkedHashMap<>();\n        synchronized (entries) {\n"
      "            for (Key o : List.copyOf(entries.keySet())) {\n"
      "                fresh(o, entries.get(o));\n            }\n"
      "            lastWalked = 0;\n",
