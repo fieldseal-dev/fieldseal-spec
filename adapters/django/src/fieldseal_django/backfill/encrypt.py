@@ -1707,13 +1707,17 @@ class KeyIdMismatch(BackfillError):
     def __init__(self, run_id: str) -> None:
         super().__init__(
             f"run {run_id} stopped: an envelope this run rotated carries a "
-            "key id other than the one an encryption under the same context "
-            "carries, so the key provider's key id depends on something the "
-            "context does not carry, and this run could never find a value "
-            "current (PROCEDURE §7.2, §7.3 step 2). The batch was rolled "
-            "back and nothing was recorded for it; the run is still "
-            "`running`. Resume it only once the provider's key id depends on "
-            "the context alone, or abandon it.")
+            "key id other than the one this batch's encryption under the "
+            "same context carried (PROCEDURE §7.2, §7.3 step 2). The batch "
+            "was rolled back and nothing was recorded for it; the run is "
+            "still `running`. There are two causes. If a key version was "
+            "activated while this batch ran, nothing is wrong: `resume` "
+            "reads the write key id again and carries on. If the stop comes "
+            "back on `resume` with no new version activated, the key "
+            "provider's key id depends on something the context does not "
+            "carry, and no run could ever find a value current: abandon the "
+            "run, or resume it once the provider's key id depends on the "
+            "context alone.")
 
 
 def _error_code(e: Exception) -> str:

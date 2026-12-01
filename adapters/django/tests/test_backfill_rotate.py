@@ -58,7 +58,10 @@ from .test_backfill import (
     state_dump,
     state_tables,  # noqa: F401 - the autouse fixture
 )
-from .test_backfill_reindex import base64_doc  # noqa: F401 - a fixture
+from .test_backfill_reindex import (
+    base64_doc,  # noqa: F401 - a fixture
+    plant_run,
+)
 
 pytestmark = [
     pytest.mark.django_db(transaction=True),
@@ -354,6 +357,10 @@ def test_the_key_id_stop_through_the_command(keys):
     out, _, error = rotate_command()
 
     assert error is not None and "PROCEDURE §7.2, §7.3 step 2" in str(error)
+    # Both causes are named: a version activated mid-batch, which `resume`
+    # picks up, and a provider whose key id the context does not decide.
+    assert "activated while this batch ran" in str(error)
+    assert "`resume` reads the write key id again" in str(error)
     (run_id,) = [line.split()[1].rstrip(":") for line in out.splitlines()
                  if line.startswith("run ")]
     assert state.load_run(connection, run_id).status == "running"
@@ -538,18 +545,26 @@ def test_the_config_records_the_write_suite_and_no_index(keys):
         assert column["indexes"] == [] and column["source"] is None
 
 
-def test_a_new_rotate_run_is_compared_with_no_earlier_run(keys, monkeypatch):
+def test_a_new_rotate_run_is_compared_with_no_earlier_run(keys):
     """§4: the comparison with earlier runs is for a new `encrypt` or
-    `reindex` run. A rotate run under another write suite starts after one
-    that wrote values."""
+    `reindex` run. An earlier `encrypt` run that the comparison refuses (one
+    written under a procedure version it cannot compare) does not stop a
+    rotate run from starting and completing."""
     seed(keys, emails(3))
     keys.active = NEW
-    go()
+    p = encrypt.rotate_plan(LegacyInPlace, None)
+    document = json.loads(p.config_text)
+    planted = plant_run(
+        LegacyInPlace, document,
+        {c["column_uuid"]: 3 for c in document["columns"]}, version=6)
+    with pytest.raises(BackfillError, match="procedure version 6") as refused:
+        encrypt.check_earlier_runs(p)
+    assert planted in str(refused.value)
 
-    with other_write_suite(monkeypatch):
-        outcome = go()
+    outcome = go()
 
     assert outcome.run.status == "complete"
+    assert outcome.run.values_written == 3
 
 
 # -- through the command, and BF-16 --------------------------------------------
