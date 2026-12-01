@@ -1338,6 +1338,20 @@ export const PINNED_DECISIONS: Record<string, string> = {
     "then decrypt-order from the context on (so rotate's LENGTH_EXCEEDED is the §3.5 decrypt-side bound, after the context) → encrypt under writeSuite. " +
     "readonly answers MODE_VIOLATION, and an unarmed provisional write suite SUITE_PROVISIONAL, for any operand and context; every refusal here precedes key acquisition (#254 to-do 3, docs/09 §3.1, §3.5). Measured by " +
     "tests/boundary-order.test.ts > api-boundary-order (docs/14 §4; docs/09 §3.1, §3.5; #254 to-do 3), which npm test runs; this key is not test-backed (docs/14 §4)",
+  "wrong-typed-operand":
+    "bytes are a Uint8Array, Buffer included as its subclass: a value with a typed array's internal slots (ArrayBuffer.isView) that is an instance of Uint8Array and whose length is its own element count, so a Proxy around one, or a subclass whose length throws or misreports, is not bytes; text, for blindIndex only, is a string. " +
+    "encrypt, decrypt and rotate refuse anything else, and blindIndex and blindIndexAsync anything that is neither, with INVALID_ARGUMENT (non-§9) in every read mode, never coerced: not an ArrayBuffer, DataView, Int8Array, Uint8ClampedArray, array, array-like, hex string or object with valueOf; " +
+    "decrypt never passes one through as non-envelope input in permissive or readonly, and blindIndex never files one under on_unindexable = bucket. " +
+    "Where the step sits: encrypt and rotate after MODE_VIOLATION and SUITE_PROVISIONAL (so readonly answers MODE_VIOLATION for any operand); decrypt after the context, which this core checks first (#279), and before recognition; " +
+    "blindIndex and blindIndexAsync on the value first, before the context and the declaration lookup (docs/09 §3.3 leaves this position to each core); every refusal precedes key acquisition. " +
+    "isCiphertext answers false for such an operand and never raises. " +
+    "rotate's non-Uint8Array operand is read as outside spec §11.1's bytes signature (INVALID_ARGUMENT), not as non-envelope input; bytes that are not an envelope stay NOT_CIPHERTEXT (docs/09 §3.5; a reading, revisitable at Gate 0b). " +
+    "Test-backed (docs/14 §4; mandatory for every core since #254 to-do 3): no vector can carry a typed operand, so this harness runs " +
+    "tests/wrong-typed-operand.test.ts > wrong-typed-operand (docs/14 §4; docs/09 §3.1–3.5, §12; #254 to-do 3) > encrypt, decrypt and rotate refuse a non-Uint8Array operand with INVALID_ARGUMENT, never coerced and never passed through, before key acquisition, " +
+    "tests/wrong-typed-operand.test.ts > wrong-typed-operand (docs/14 §4; docs/09 §3.1–3.5, §12; #254 to-do 3) > rotate reads a non-Uint8Array as outside spec §11.1's domain: INVALID_ARGUMENT, while bytes that are not an envelope stay NOT_CIPHERTEXT, " +
+    "tests/wrong-typed-operand.test.ts > wrong-typed-operand (docs/14 §4; docs/09 §3.1–3.5, §12; #254 to-do 3) > blindIndex and blindIndexAsync refuse what is neither a string nor a Uint8Array with INVALID_ARGUMENT in every read mode, on the value first, never into the bucket and " +
+    "tests/wrong-typed-operand.test.ts > wrong-typed-operand (docs/14 §4; docs/09 §3.1–3.5, §12; #254 to-do 3) > isCiphertext answers false for a wrong-typed operand, and never raises, " +
+    "and claims no level if any did not run or did not pass [#254]",
   "unimplemented-registered-suite": "0xFF02 is registered (isCiphertext → true) but refused at construction if allow-listed or set as writeSuite (CONFIGURATION_ERROR naming G7); no §9 code is reachable for it because no client can be built that accepts it",
   "commitment-construction": 'HKDF-SHA-512(ikm = record_key, salt = "", info = "fieldseal-commit-v1", 32) -- as spec §4.6 states under its [PROVISIONAL — G1] marker (since 2026-08-23); provisional until G1 closes',
   "key-material-ownership":
@@ -1408,6 +1422,29 @@ export const PINNED_TESTS: Record<string, readonly PinnedTest[]> = {
       file: "tests/boundary-order.test.ts",
       ancestors: ["decrypt-order: where decrypt refuses a bad field context (#279, measured)"],
       title: "an envelope implying a 2^31-byte plaintext with a bad context: the context is refused before the decrypt-side LENGTH_EXCEEDED",
+    },
+  ],
+  // Test-backed since #254 to-do 3 (docs/14 §4, mandatory for every core).
+  "wrong-typed-operand": [
+    {
+      file: "tests/wrong-typed-operand.test.ts",
+      ancestors: ["wrong-typed-operand (docs/14 §4; docs/09 §3.1–3.5, §12; #254 to-do 3)"],
+      title: "encrypt, decrypt and rotate refuse a non-Uint8Array operand with INVALID_ARGUMENT, never coerced and never passed through, before key acquisition",
+    },
+    {
+      file: "tests/wrong-typed-operand.test.ts",
+      ancestors: ["wrong-typed-operand (docs/14 §4; docs/09 §3.1–3.5, §12; #254 to-do 3)"],
+      title: "rotate reads a non-Uint8Array as outside spec §11.1's domain: INVALID_ARGUMENT, while bytes that are not an envelope stay NOT_CIPHERTEXT",
+    },
+    {
+      file: "tests/wrong-typed-operand.test.ts",
+      ancestors: ["wrong-typed-operand (docs/14 §4; docs/09 §3.1–3.5, §12; #254 to-do 3)"],
+      title: "blindIndex and blindIndexAsync refuse what is neither a string nor a Uint8Array with INVALID_ARGUMENT in every read mode, on the value first, never into the bucket",
+    },
+    {
+      file: "tests/wrong-typed-operand.test.ts",
+      ancestors: ["wrong-typed-operand (docs/14 §4; docs/09 §3.1–3.5, §12; #254 to-do 3)"],
+      title: "isCiphertext answers false for a wrong-typed operand, and never raises",
     },
   ],
   "index-role-use-budget": [

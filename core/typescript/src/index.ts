@@ -17,8 +17,10 @@ export { canonicalContext, aad, isValidIndexId, isValidPurpose } from "./context
 export type { ResolvedContext } from "./context.ts";
 export type { FieldsealConfig, ArmingOptions, ReadMode, Warning, WarningKind, Metrics } from "./config.ts";
 export { ARM_PROVISIONAL_ENV } from "./config.ts";
-export type { EnvelopeHeader } from "./envelope.ts";
-export { isCiphertext } from "./envelope.ts";
+export type { EnvelopeHeader, HeaderFields } from "./envelope.ts";
+// docs/09 §4 header accessor (#241): a package-level function, not a client
+// method, because it needs neither a client nor a key.
+export { isCiphertext, readHeader } from "./envelope.ts";
 export {
   FieldsealError,
   UnknownFormatVersionError,

@@ -162,10 +162,13 @@ or column name, or a rename makes every existing value unreadable.
 | `unindexableMarker(indexCtx)`, `unindexableMarkerAsync(indexCtx)` | The column's reserved index value for values that cannot be indexed. |
 | `rotate(envelope, ctx)` | Re-encrypts under the active key version. Needs arming. |
 | `isCiphertext(value)` | Recognises an envelope without decrypting it. Never throws. |
+| `readHeader(value)` | A package export, not a method: returns `{ suiteId, keyId }` exactly when `isCiphertext(value)` is true, and `null` otherwise. Needs no client and no key, and never throws. Unauthenticated until a `decrypt` of the same bytes succeeds. |
 | `warm(contexts)` | Async. Loads keys ahead of time; see *Keys* below. |
 
 Everything except `warm()` and the two `Async` methods is synchronous and
-never touches the network. Inputs are `Uint8Array` and outputs are `Buffer`.
+never touches the network. Inputs are `Uint8Array` and outputs are `Buffer`;
+anything else is refused with `INVALID_ARGUMENT` (REFERENCE.md says exactly
+what counts as bytes).
 The envelope operations refuse strings: encode text yourself, and encode other
 types the same way every time. The ORM adapters use the canonical forms in
 spec §3.6, so follow them if another implementation will read your data.

@@ -27,7 +27,8 @@
  * Uint8Array". Every refusal is also checked to come before key acquisition.
  *
  * Nothing here exercises `isCiphertext`: its answer for a wrong-typed operand
- * is owed by the change that ships with #241 (docs/11 §4).
+ * (`false`, never a throw) is pinned in tests/wrong-typed-operand.test.ts, the
+ * tests behind `pinned_decisions.wrong-typed-operand`.
  */
 
 import { describe, expect, it } from "vitest";

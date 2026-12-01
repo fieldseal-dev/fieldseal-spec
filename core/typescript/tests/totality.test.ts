@@ -81,11 +81,13 @@ describe("decrypt is total over arbitrary bytes", () => {
     );
   });
 
-  it("non-bytes input is a typed INVALID_ARGUMENT, not a TypeError", () => {
+  it("non-bytes input is a typed INVALID_ARGUMENT, not a TypeError, and isCiphertext answers false", () => {
     for (const bad of ["a string", 42, null, undefined, {}, [1, 2, 3]]) {
       expect(decryptCode(bad as unknown as Uint8Array)).toBe("INVALID_ARGUMENT");
       expect(codeOf(() => c.encrypt(bad as unknown as Uint8Array, CTX))).toBe("INVALID_ARGUMENT");
-      expect(codeOf(() => c.isCiphertext(bad as unknown as Uint8Array))).toBe("INVALID_ARGUMENT");
+      // isCiphertext is total (docs/09 §3.4, #254 to-do 3): false, never a throw.
+      expect(codeOf(() => c.isCiphertext(bad as unknown as Uint8Array))).toBe("NO_ERROR");
+      expect(c.isCiphertext(bad as unknown as Uint8Array)).toBe(false);
     }
     // `blindIndex` is the exception, deliberately: it takes text as well as
     // bytes (docs/09 §7.1; G16 part A), because it is the one entry point
