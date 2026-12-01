@@ -13,7 +13,7 @@ README's warning applies to all of it.
 ## No cryptography in this package
 
 **AD-1 (spec §11.3): this package contains no cryptography.** It calls the
-core's published operations and nothing else. Installing it pulls in
+core only where spec §11.3 permits, and `docs/13` lists each call. Installing it pulls in
 `@fieldseal/core`, and that is where every cipher, KDF and random draw lives.
 CI asserts this with a grep rather than trusting review — a tripwire, not a
 proof: it matches `import`/`from` lines and would not catch a dynamic

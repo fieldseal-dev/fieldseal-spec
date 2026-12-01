@@ -6,7 +6,7 @@
 
 **Built as of 2026-08-27:** L0, L1 and L2(b). L2 is served at the two `where` sites §2.0 identifies and refused everywhere the database answers first, which is narrower than the Django adapter's L2 — §2.0 states why, and §6 does not claim parity. L4 and the cross-language producer are the next increment.
 
-**Hard rule:** zero cryptography; only the core's published operations from `@fieldseal/core`. (Seven, not the five this line long claimed: `encrypt`, `decrypt`, `blindIndex`, `isCiphertext`, `rotate`, `unindexableMarker`, and the async `warm` — `unindexableMarker` is the one §9's `bucket` row needs.)
+**Hard rule (spec §11.3, AD-1):** zero cryptography in this package. It constructs the core's `Fieldseal` client and calls `encrypt`, `decrypt`, `blindIndex`, `isCiphertext` and the async `warm` on it; the client's configuration reflection, `readMode` (`docs/09` §2), on the read path (§3); `validateIndexDeclaration` (`docs/09` §7), so that a declaration the core refuses when the client is built is reported with its model and field; `normalize` for spec §7.5's comparison and §9's message, and the normalizer ids, `NORMALIZER_IDS`, to check a declaration's `normalize` annotation; and `UNICODE_VERSION` for §9's message. It calls neither `rotate` nor `unindexableMarker`, which this line used to list: under `bucket` the core's `blindIndex` returns the marker itself (§9). Each is a call spec §11.3 permits; a new one is added here when the package starts making it.
 
 ---
 

@@ -46,8 +46,8 @@
     "bench:argon2": "node --no-warnings=ExperimentalWarning tests/bench/argon2-request-path.ts"
   },
   "//": [
-    "AD-1 (spec §11.3): zero cryptography in this package. The only calls into",
-    "@fieldseal/core are its published operations plus warm(), and the only",
+    "AD-1 (spec §11.3): zero cryptography in this package. It calls into",
+    "@fieldseal/core only where spec §11.3 permits (docs/13 lists each call), and the only",
     "reason any cipher exists in this tree is transitively, through the core.",
     "A direct crypto dependency here is a conformance failure, not a style",
     "question -- CI asserts it rather than trusting review.",
