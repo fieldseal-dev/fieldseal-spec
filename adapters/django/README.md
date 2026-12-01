@@ -479,22 +479,24 @@ your middleware, so they must set the tenant themselves.
 Destroying a tenant's keys makes its envelopes unreadable, but its blind-index
 values stay in the table, and an equality lookup can still find its rows.
 `manage.py fieldseal_backfill clear` sets those index values to NULL. It
-never touches an envelope:
+never touches an envelope. The job needs the tenant stored in a column of each
+row, here a model field named `tenant_id`:
 
 ```sh
 python manage.py fieldseal_backfill clear patients.Patient \
-    --tenant tenant --scope tenant-a --acknowledge-lookups-end
+    --tenant tenant_id --scope tenant-a --acknowledge-lookups-end
 python manage.py fieldseal_backfill clear patients.Patient \
-    --tenant tenant --scope tenant-a --check
+    --tenant tenant_id --scope tenant-a --check
 ```
 
-`--tenant` names the model field that holds each row's tenant, so a tenant
-that is not in the row (a schema or a database per tenant) cannot be cleared
+`--tenant` names that field. A tenant that is not in the row (a schema or a
+database per tenant, or one known only to `tenant_scope()`) cannot be cleared
 this way. `--scope-hex` gives a binary tenant, and `--all-rows` is for a table
 with no tenant-bound column. `--check` writes nothing and exits non-zero while
 the tenant's rows still hold an index value or a value that is not an
-envelope. The shred is complete when the keys are destroyed and a check
-started after that reports its gate
+envelope. The shred is complete when the keys are destroyed and a check,
+started after that and after the last `clear` run, reports its gate for every
+model the tenant has rows in
 ([`tools/backfill/PROCEDURE.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/tools/backfill/PROCEDURE.md)
 §14). The job clears the index columns this adapter declares and nothing else:
 backups, snapshots, replicas and exports keep the values they hold.

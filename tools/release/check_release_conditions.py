@@ -39,6 +39,10 @@ import tarfile
 import zipfile
 from pathlib import Path
 
+# `build`, which the release jobs install to make the artifacts, depends on
+# `packaging`, so it is there wherever this script runs after a build.
+from packaging.requirements import Requirement
+
 WARN = "EXPERIMENTAL, NOT INDEPENDENTLY REVIEWED, NOT FOR PRODUCTION DATA"
 README_WARN = "**Experimental release: not independently reviewed, not for production data.**"
 README_MUST = ("re-encrypted", "format may change", "arm")
@@ -128,13 +132,20 @@ def wheel(path: Path) -> None:
         # The adapter and the core release together, and a 0.x minor may
         # break: the adapter takes the core of its own minor and no other.
         minor = int(meta["Version"].split(".")[1])
-        floor, ceiling = f">=0.{minor}.0", f"<0.{minor + 1}"
         for dep in meta.get_all("Requires-Dist", []):
-            spec = dep.replace(" ", "")
-            if dep.startswith("fieldseal") and not (
-                    floor in spec and ceiling in spec):
+            req = Requirement(dep)
+            if req.name != "fieldseal":
+                continue
+            # Read as a version set, not as text: `<0.30` and a missing
+            # floor both contain the wanted bound as a substring.
+            allowed = req.specifier
+            below = (
+                allowed.contains(f"0.{minor}.0.dev0", prereleases=True)
+                or (minor and allowed.contains(f"0.{minor - 1}.999")))
+            if (not allowed.contains(f"0.{minor}.0") or below
+                    or allowed.contains(f"0.{minor + 1}.0")):
                 fail(pkg, f"{dep!r} does not pin the core to the 0.{minor} "
-                          f"minor ({floor},{ceiling})")
+                          f"minor (>=0.{minor}.0,<0.{minor + 1})")
         print(f"ok  {path.name}: {pkg} {meta['Version']}")
 
 
