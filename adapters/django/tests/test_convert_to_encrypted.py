@@ -24,7 +24,7 @@ import textwrap
 import pytest
 from django.conf import settings
 from django.core.management import call_command
-from django.db import DEFAULT_DB_ALIAS, connection, connections, models
+from django.db import connection, models
 from django.db.migrations.writer import MigrationWriter
 from django.test.utils import isolate_apps, override_settings
 
@@ -32,6 +32,7 @@ from fieldseal_django import Encrypted, FieldsealMeta, FieldsealNotSupported
 from fieldseal_django.apps import get_client, reset_client
 from fieldseal_django.operations import ConvertToEncrypted
 
+from .conftest import set_on_connection
 from .migration_cases import alter, create, guard_off, mig, serial
 
 pytestmark = [
@@ -72,19 +73,6 @@ def _encrypted(inner: str, **kw: str) -> str:
 def _convert(field: str) -> str:
     return (f'[fieldseal_django.operations.ConvertToEncrypted('
             f'model_name="thing", name="v", field={field})]')
-
-
-def _relabel(mp: pytest.MonkeyPatch, vendor: str) -> None:
-    """Relabel the default connection's backend for the length of `mp`.
-
-    Into the wrapper's own `__dict__`, so the undo deletes the entry.
-    `setattr` on the `connection` proxy writes the same entry, but pytest
-    < 9.2 undoes it by writing the class's value back onto the instance
-    (pytest #10644), which then shadows the class attribute for the rest of
-    the session: a later test that patches the class `vendor` reads the
-    stale one.
-    """
-    mp.setitem(vars(connections[DEFAULT_DB_ALIAS]), "vendor", vendor)
 
 
 CHAR = "models.CharField(max_length=100, null=True, db_index=True)"
@@ -643,7 +631,7 @@ def test_fake_records_a_hand_converted_column_on_an_unmeasured_backend(
             cur.execute(f"ALTER TABLE {c.table} ALTER COLUMN v TYPE bytea "
                         "USING convert_to(v, 'UTF8')")
     with monkeypatch.context() as mp:
-        _relabel(mp, "unmeasured")
+        set_on_connection(mp, "vendor", "unmeasured")
         call_command("migrate", "app252", "0002", fake=True, verbosity=0)
     assert "0002_change" in c.applied()
 
@@ -655,7 +643,7 @@ def test_fake_still_refuses_a_wrong_declaration_on_an_unmeasured_backend(
                                  storage='"base64"')))
     c.migrate("0001")
     with monkeypatch.context() as mp:
-        _relabel(mp, "unmeasured")
+        set_on_connection(mp, "vendor", "unmeasured")
         with pytest.raises(FieldsealNotSupported, match="one side must be"):
             call_command("migrate", "app252", "0002", fake=True,
                          verbosity=0)

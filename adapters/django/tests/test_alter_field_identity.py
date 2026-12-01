@@ -19,7 +19,7 @@ import textwrap
 
 import pytest
 from django.core.management import call_command
-from django.db import DEFAULT_DB_ALIAS, connection, connections, models
+from django.db import connection, models
 from django.test.utils import isolate_apps, override_settings
 from fieldseal.errors import FieldsealError
 
@@ -31,6 +31,7 @@ from fieldseal_django import (
 )
 from fieldseal_django import operations as ops
 
+from .conftest import set_on_connection
 from .migration_cases import alter, create, guard_off, mig
 
 pytestmark = [
@@ -431,14 +432,7 @@ def test_the_cast_message_is_reversed_when_unapplying(case, monkeypatch):
     binary = connection.data_types["BinaryField"]
     text = connection.data_types["TextField"]
     with monkeypatch.context() as mp:
-        # Into the wrapper's own `__dict__`, so the undo deletes the entry.
-        # `setattr` on the `connection` proxy writes the same entry, but
-        # pytest < 9.2 undoes it by writing the class's value back onto the
-        # instance (pytest #10644), which then shadows the class attribute for
-        # the rest of the session: a later test that patches the class
-        # `vendor` reads the stale one.
-        mp.setitem(vars(connections[DEFAULT_DB_ALIAS]), "vendor",
-                   "postgresql")
+        set_on_connection(mp, "vendor", "postgresql")
         with pytest.raises(FieldsealNotSupported) as e:
             c.migrate("0001")
     msg = str(e.value)
