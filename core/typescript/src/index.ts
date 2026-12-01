@@ -66,7 +66,7 @@ export type { NormalizerId } from "./normalize.ts";
 // a package root -- `normalize.ts` re-exported it and the `exports` map stops
 // at `./dist/index.js`, so it was unreachable by construction rather than by
 // omission. G22 (#88). `UNICODE_VERSION` travels with it: an adapter rendering
-// "not assigned in Unicode 17.0.0" needs the version the check was made
+// "not assigned in Unicode 18.0.0" needs the version the check was made
 // against, and reading it from a constant of its own is how two copies drift.
 export { firstUnassigned, UNICODE_VERSION } from "./normalize.ts";
 export type { Unassigned } from "./normalize.ts";

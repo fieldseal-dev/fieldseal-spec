@@ -1,6 +1,6 @@
 {
   "schema": "fieldseal-vectors/blind-index/v1",
-  "vector_suite_version": "0.11.0-provisional",
+  "vector_suite_version": "0.12.0-provisional",
   "group": "blind-index",
   "spec_version": "0.1-draft",
   "status": "pinned",
@@ -311,6 +311,99 @@
         "stored": {
           "binary": "c990",
           "hex": "c990",
+          "octets": 2
+        }
+      }
+    },
+    {
+      "id": "blind-index/hmac-sha512/folding-added-in-18-b15",
+      "description": "hmac-sha512 index over '\\ua7dd@example.com' truncated to 15 bits",
+      "spec_ref": "§7.2, §7.3, §7.4, §7.11",
+      "suite_id": "0xFF01",
+      "idf": "hmac-sha512",
+      "idf_params": {},
+      "index_key": "5054c7402f241c6272e81aad0b670470e098406f1ce6ea72a89eb27da1d7d46e",
+      "tenant_index_key": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "index_id": "email-eq",
+      "context": {
+        "table_uuid": "3f2504e04f8911d39a0c0305e82c3301",
+        "column_uuid": "7d4448409dc011d1b2455ffdce74fad2",
+        "tenant_id": "74656e616e742d30303031",
+        "row_id": null,
+        "purpose": "index:email-eq"
+      },
+      "normalize": "nfc-casefold-v1",
+      "plaintext": "c9b7406578616d706c652e636f6d",
+      "plaintext_preimage": "꟝@example.com",
+      "truncate_bits": 15,
+      "expected": {
+        "raw": "365ae6096daeff0ced5291a7a30609369499b5e68af49d9d9aeb12f86c08a54be4e407fb60e5979407ef7107e86a33e39480091a68897cbae9005bd2fc7e52a2",
+        "index": "365a",
+        "stored": {
+          "binary": "365a",
+          "hex": "365a",
+          "octets": 2
+        }
+      }
+    },
+    {
+      "id": "blind-index/hmac-sha512/assigned-in-18-b15",
+      "description": "hmac-sha512 index over '\\u0558@example.com' truncated to 15 bits",
+      "spec_ref": "§7.2, §7.3, §7.4, §7.11",
+      "suite_id": "0xFF01",
+      "idf": "hmac-sha512",
+      "idf_params": {},
+      "index_key": "5054c7402f241c6272e81aad0b670470e098406f1ce6ea72a89eb27da1d7d46e",
+      "tenant_index_key": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "index_id": "email-eq",
+      "context": {
+        "table_uuid": "3f2504e04f8911d39a0c0305e82c3301",
+        "column_uuid": "7d4448409dc011d1b2455ffdce74fad2",
+        "tenant_id": "74656e616e742d30303031",
+        "row_id": null,
+        "purpose": "index:email-eq"
+      },
+      "normalize": "nfc-casefold-v1",
+      "plaintext": "d598406578616d706c652e636f6d",
+      "plaintext_preimage": "՘@example.com",
+      "truncate_bits": 15,
+      "expected": {
+        "raw": "266132da800b20e53d398d749c8326dbd1b022e95993ff3ac8e3717f41531fe0eb90413fd4d4a6456ffe4a4171a1e066484706b4bf0fbde8bfcd2e45adab5498",
+        "index": "2660",
+        "stored": {
+          "binary": "2660",
+          "hex": "2660",
+          "octets": 2
+        }
+      }
+    },
+    {
+      "id": "blind-index/hmac-sha512/nfc-reordering-18-b15",
+      "description": "hmac-sha512 index over 'a\\u1ade̖@example.com' truncated to 15 bits",
+      "spec_ref": "§7.2, §7.3, §7.4, §7.11",
+      "suite_id": "0xFF01",
+      "idf": "hmac-sha512",
+      "idf_params": {},
+      "index_key": "5054c7402f241c6272e81aad0b670470e098406f1ce6ea72a89eb27da1d7d46e",
+      "tenant_index_key": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "index_id": "email-eq",
+      "context": {
+        "table_uuid": "3f2504e04f8911d39a0c0305e82c3301",
+        "column_uuid": "7d4448409dc011d1b2455ffdce74fad2",
+        "tenant_id": "74656e616e742d30303031",
+        "row_id": null,
+        "purpose": "index:email-eq"
+      },
+      "normalize": "nfc-casefold-v1",
+      "plaintext": "61cc96e1ab9e406578616d706c652e636f6d",
+      "plaintext_preimage": "a᫞̖@example.com",
+      "truncate_bits": 15,
+      "expected": {
+        "raw": "24e0ae15765869395bc923eb9489baf9c196cb018236e284c407f87da481b01c36273f7c0d4ce80d429fa3e4c908858606182885876bb8bd2ef00763bc74fab5",
+        "index": "24e0",
+        "stored": {
+          "binary": "24e0",
+          "hex": "24e0",
           "octets": 2
         }
       }

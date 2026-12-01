@@ -1,11 +1,11 @@
 /**
- * Unicode NFC and full case folding over vendored UCD 17.0.0 tables.
+ * Unicode NFC and full case folding over vendored UCD 18.0.0 tables.
  *
  * `nfc-casefold-v1` is pinned to one Unicode version (docs/09 §7). Neither
  * step may come from the platform here. `String.prototype.normalize` follows
  * whatever ICU the runtime was built against, so the same input would index
  * differently on two Node builds -- and a blind-index mismatch is a silent
- * lookup miss, not an error. The tables in `tables-17.0.0.ts` are generated
+ * lookup miss, not an error. The tables in `tables-18.0.0.ts` are generated
  * from the published UCD by `tools/ucd-gen/generate.py`.
  *
  * The spec permits platform NFC when the platform's Unicode version is at
@@ -27,14 +27,14 @@ import {
   DECOMP,
   EXCLUSIONS,
   UNICODE_VERSION,
-} from "./tables-17.0.0.ts";
+} from "./tables-18.0.0.ts";
 
 export { UNICODE_VERSION };
 export {
   ASSIGNED_RANGE_COUNT,
   CASEFOLD_ENTRY_COUNT,
   DECOMPOSITION_COUNT,
-} from "./tables-17.0.0.ts";
+} from "./tables-18.0.0.ts";
 
 // Hangul composes algorithmically rather than from the tables (UAX #15 §3.12).
 const S_BASE = 0xac00;

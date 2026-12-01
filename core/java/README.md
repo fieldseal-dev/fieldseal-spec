@@ -85,7 +85,7 @@ To look a value up, compute its index, query the index column, then decrypt the 
 
 The client checks each declaration when it is built, and refuses one that breaks the rules: a truncation length outside the band for its population, fewer than 2¹⁰ distinct values, or a column declared `skewed`, without a recorded, reviewed override, or an Argon2id cost below the minimum. `Fieldseal.validateIndexDeclaration` runs the same checks on its own, and `fs.indexes()` reports what the client was built with, defaults filled in.
 
-`nfc-casefold-v1` is pinned to Unicode 17.0.0 and refuses a value containing a character that version does not define. By default that refusal is an `INVALID_ARGUMENT` error. A column declared `onUnindexable(BUCKET)`, with a reviewed override, indexes such a value under a reserved marker instead (`fs.unindexableMarker(ctx)`), so the row is still stored and findable. `Fieldseal.firstUnassigned(text)` finds the offending character, and its position in characters, before you call.
+`nfc-casefold-v1` is pinned to Unicode 18.0.0 and refuses a value containing a character that version does not define. By default that refusal is an `INVALID_ARGUMENT` error. A column declared `onUnindexable(BUCKET)`, with a reviewed override, indexes such a value under a reserved marker instead (`fs.unindexableMarker(ctx)`), so the row is still stored and findable. `Fieldseal.firstUnassigned(text)` finds the offending character, and its position in characters, before you call.
 
 ## Concepts
 

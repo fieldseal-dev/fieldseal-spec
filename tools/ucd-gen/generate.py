@@ -26,7 +26,7 @@ than the input.
 exiting non-zero if they differ; that is what CI runs so a hand-edited
 table cannot survive.
 
-Bumping the pin (17.0.0 -> 18.0.0) means: change VERSION below, re-run with
+Bumping the pin (e.g. 18.0.0 -> 19.0.0) means: change VERSION below, re-run with
 `--download`, and re-run both cores' vector suites. The stored index values
 change for any input containing a code point whose folding or decomposition
 changed, which is why the pin is part of the normalizer id.
@@ -54,7 +54,7 @@ import io
 import os
 import sys
 
-VERSION = "17.0.0"
+VERSION = "18.0.0"
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PY_OUT = os.path.join(REPO, "core", "python", "src", "fieldseal", "unicode", "_tables.py")

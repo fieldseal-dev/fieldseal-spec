@@ -1,4 +1,4 @@
-"""Unicode NFC and full case folding over vendored UCD 17.0.0 tables.
+"""Unicode NFC and full case folding over vendored UCD 18.0.0 tables.
 
 `nfc-casefold-v1` is pinned to one Unicode version (docs/09 §7). Neither step
 may come from the platform here: CPython's `unicodedata` carries whatever
@@ -11,7 +11,7 @@ UCD by `tools/ucd-gen/generate.py`.
 The spec permits taking NFC from the platform when the platform's Unicode
 version is at least the pinned one and the core proves agreement
 exhaustively in its own tests. This core does not take that route -- CPython
-has not shipped 17.0.0 yet, and once it does, the vendored path costs little
+has not shipped 18.0.0 yet, and once it does, the vendored path costs little
 enough that dropping it would trade determinism for nothing.
 
 Everything here operates on `str`. Decoding bytes and refusing invalid UTF-8

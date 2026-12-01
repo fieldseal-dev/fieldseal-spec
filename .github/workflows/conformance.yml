@@ -85,6 +85,19 @@ jobs:
       - name: Emit the conformance report
         run: npm run --silent vectors > ../../conformance-typescript.json
 
+      # The exhaustive NFC cross-check against the runtime's ICU runs only where
+      # the runtime's Unicode is at least the pin (18.0.0), and Node 24's is not.
+      # The suite above therefore skips it; this step is the one that must not
+      # (#209). Node 26 carries ICU 79 (Unicode 18.0).
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "26"
+
+      - name: Unicode oracle (vendored NFC against ICU, exhaustive; must not skip)
+        run: npx vitest run tests/unicode.test.ts
+        env:
+          FIELDSEAL_REQUIRE_UNICODE_ORACLE: "1"
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:

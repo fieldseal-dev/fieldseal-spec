@@ -37,7 +37,7 @@ from .registry import SUITES, is_provisional
 # earlier and can give a better-sited error." It lived in `fieldseal.unicode`
 # and never reached this root, so the MUST had no public surface. G22 (#88).
 # `UNICODE_VERSION` travels with it: an adapter rendering "not assigned in
-# Unicode 17.0.0" needs the version the check was made against, and a constant
+# Unicode 18.0.0" needs the version the check was made against, and a constant
 # of its own is how two copies drift apart.
 from .unicode import UNICODE_VERSION, Unassigned, first_unassigned
 

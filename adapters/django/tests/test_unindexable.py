@@ -8,7 +8,7 @@ keeps `refuse`; `Person.legal_name` is exactly where a rare character
 legitimately appears and takes `bucket`.
 
 U+0378 is used throughout as the unassigned code point. It is unassigned in
-Unicode 17.0.0 -- the version `nfc-casefold-v1` pins -- and the assertion
+Unicode 18.0.0 -- the version `nfc-casefold-v1` pins -- and the assertion
 that it still is belongs to the core's own suite, not here.
 """
 
@@ -23,7 +23,7 @@ from .models import Patient, Person
 
 pytestmark = pytest.mark.django_db
 
-#: Unassigned in Unicode 17.0.0, so `nfc-casefold-v1` refuses it.
+#: Unassigned in Unicode 18.0.0, so `nfc-casefold-v1` refuses it.
 UNASSIGNED = "͸"
 
 

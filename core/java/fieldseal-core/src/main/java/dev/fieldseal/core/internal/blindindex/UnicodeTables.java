@@ -24,7 +24,7 @@ import java.util.Map;
  */
 final class UnicodeTables {
 
-    static final String VERSION = "17.0.0";
+    static final String VERSION = "18.0.0";
 
     private static final String RESOURCE = "ucd-" + VERSION + ".txt";
 

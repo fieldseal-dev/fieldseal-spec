@@ -45,6 +45,18 @@ CASES = [
     # U+1AD9 is a combining mark assigned in 17.0.0 with a non-zero combining
     # class, so it participates in canonical ordering. Pins NFC at 17.0.0.
     ("nfc-reordering-17", "a᫙̖@example.com", 15, None),
+    # U+A7DD (LATIN CAPITAL LETTER LAMBDA WITH STROKE) was assigned in 18.0.0
+    # with a C folding to U+0277. A core pinned to 17.0.0 would refuse it, and
+    # one that took the code point but not the folding would leave it as it
+    # is. Pins the version of the folding table, as folding-added-in-17 does.
+    ("folding-added-in-18", "\ua7dd@example.com", 15, None),
+    # U+0558 is the lowest of the 13,007 code points assigned in 18.0.0. A core
+    # pinned to 17.0.0 would refuse it; one pinned to 18.0.0 must index it.
+    ("assigned-in-18", "\u0558@example.com", 15, None),
+    # U+1ADE is a combining mark assigned in 18.0.0 with combining class 230,
+    # so it sorts after U+0316 (class 220) under canonical ordering: the
+    # input carries the two the other way round. Pins NFC at 18.0.0.
+    ("nfc-reordering-18", "a\u1ade\u0316@example.com", 15, None),
     # U+FFFD is an ordinary assigned character and MUST index normally. This
     # pins the alternative declined in G16 part A: a core that rejected the
     # replacement character as a data-quality signal would refuse a value

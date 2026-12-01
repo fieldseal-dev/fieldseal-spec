@@ -135,7 +135,7 @@ rebuilt.
 | `unindexable_override` | `None` | A `CardinalityOverride`, required for `"bucket"`. |
 | `index_key_version` | `1` | Which version of the tenant index key the index derives under, an integer from 1 to 2<sup>31</sup> − 1. Index-key versions are independent of data-key versions, and there is no "active" one: promoting a data key never changes an index. To rotate the index key, give the provider the new version and rebuild each index under a new `index_id` that names it; the old index keeps serving under the old version until lookups move. Spec §5.6, §7.8; [#332](https://github.com/fieldseal-dev/fieldseal-spec/issues/332). |
 
-`nfc-casefold-v1` uses Unicode 17.0.0 tables bundled with the package
+`nfc-casefold-v1` uses Unicode 18.0.0 tables bundled with the package
 (`fieldseal.UNICODE_VERSION`), so an index value does not depend on the Python
 version, and matches the TypeScript core's.
 

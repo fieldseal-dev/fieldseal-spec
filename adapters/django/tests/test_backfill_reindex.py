@@ -56,7 +56,7 @@ pytestmark = [
         "ignore::fieldseal.errors.FieldsealWarning"),
 ]
 
-#: Unassigned in Unicode 17.0.0, so `nfc-casefold-v1` cannot index it.
+#: Unassigned in Unicode 18.0.0, so `nfc-casefold-v1` cannot index it.
 UNASSIGNED = "͸"
 
 EMAIL = [("email", "exact2")]

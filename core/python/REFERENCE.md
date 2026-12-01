@@ -50,7 +50,7 @@ reserves. The ones an operator will meet:
   rather than folding through replacement characters; `identity` and
   `digits-only-v1` never decode. An unknown IDF or normalizer is a
   `CONFIGURATION_ERROR`, never a default. `nfc-casefold-v1` uses
-  vendored Unicode 17.0.0 tables (`fieldseal.UNICODE_VERSION`) for both NFC and
+  vendored Unicode 18.0.0 tables (`fieldseal.UNICODE_VERSION`) for both NFC and
   case folding, byte-identical to the TypeScript core's, so an index value does
   not depend on the interpreter's `unicodedata`. That closed D-10, which this
   file used to describe as open: CPython 3.14 ships Unicode 16.0, so folding

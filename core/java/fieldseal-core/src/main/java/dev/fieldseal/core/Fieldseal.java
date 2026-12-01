@@ -79,7 +79,7 @@ import java.util.function.Function;
 public final class Fieldseal {
 
     /** The Unicode version {@code nfc-casefold-v1} is pinned to (docs/09 §7.1, §12). */
-    public static final String UNICODE_VERSION = "17.0.0";
+    public static final String UNICODE_VERSION = "18.0.0";
 
     /** The in-code arming form spec §4.8 asks each binding to name. */
     static final String IN_CODE_ARMING = "Fieldseal.builder().armProvisionalSuites(true)";

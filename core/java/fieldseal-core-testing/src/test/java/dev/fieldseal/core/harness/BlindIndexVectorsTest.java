@@ -57,13 +57,15 @@ class BlindIndexVectorsTest {
     private static final Map<String, Map<String, Integer>> PINNED = new LinkedHashMap<>();
 
     static {
-        PINNED.put("blind-index/argon2id.json", new TreeMap<>(Map.of("primitive", 12, "equal", 6,
+        // Since 0.12.0-provisional (#209), three more primitives in each file: the Unicode 18.0.0
+        // companions folding-added-in-18, assigned-in-18 and nfc-reordering-18.
+        PINNED.put("blind-index/argon2id.json", new TreeMap<>(Map.of("primitive", 15, "equal", 6,
                 "unindexable-marker", 2, "unindexable-bucket", 1, "refuse", 2)));
         // Since suite 0.10.0-provisional, spec §7.6's gate as six declaration vectors (#211),
         // in this file only: the gate never reads the IDF (docs/08 §4.4).
         // Since 0.11.0-provisional (#213), one more primitive (the 0xFF02 index) and three more
         // declaration vectors (the declared suite).
-        PINNED.put("blind-index/hmac-sha512.json", new TreeMap<>(Map.of("primitive", 12,
+        PINNED.put("blind-index/hmac-sha512.json", new TreeMap<>(Map.of("primitive", 15,
                 "equal", 6, "unindexable-marker", 1, "unindexable-bucket", 1, "refuse", 2,
                 "declaration", 9)));
     }

@@ -137,7 +137,7 @@ adapters/
   sqlalchemy/  efcore/  gorm/  typeorm/   placeholders
 tools/
   vector-gen/          emits the vector suite; imports neither core
-  ucd-gen/             regenerates the vendored Unicode 17.0.0 tables
+  ucd-gen/             regenerates the vendored Unicode 18.0.0 tables
   release/             builds, checks and smoke-tests the four packages
   figures/             extracts the static SVGs in docs/figures/
   backfill/            PROCEDURE.md, the shared backfill procedure (version 5); the Django

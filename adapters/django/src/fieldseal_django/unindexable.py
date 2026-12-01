@@ -7,7 +7,7 @@ the write is rejected, and §10.2 makes three normative demands of how that
 rejection reads. The core's own message meets none of them, and correctly so
 -- it is addressed to whoever wired the column:
 
-    value contains U+0378, which is not assigned in Unicode 17.0.0;
+    value contains U+0378, which is not assigned in Unicode 18.0.0;
     `nfc-casefold-v1` is pinned to that version and cannot index a character
     it does not define
 

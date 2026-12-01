@@ -7,11 +7,11 @@ Database, into three places:
 | Target | Contents |
 |---|---|
 | `core/python/src/fieldseal/unicode/_tables.py` | data only; the algorithms live in that package's `__init__.py` |
-| `core/typescript/src/unicode/tables-17.0.0.ts` | data only; the algorithms live in `src/unicode/index.ts` |
+| `core/typescript/src/unicode/tables-18.0.0.ts` | data only; the algorithms live in `src/unicode/index.ts` |
 | `tools/vector-gen/fieldseal_vectorgen/_ucd_tables.py` | data only; the generator's own algorithms live in `normalizer.py` |
-| `core/java/fieldseal-core/src/main/resources/dev/fieldseal/core/internal/blindindex/ucd-17.0.0.txt` | data only, as a text resource (a Java string constant cannot hold the folding table); the algorithms live in that package's `Nfc` and `Normalizers` |
+| `core/java/fieldseal-core/src/main/resources/dev/fieldseal/core/internal/blindindex/ucd-18.0.0.txt` | data only, as a text resource (a Java string constant cannot hold the folding table); the algorithms live in that package's `Nfc` and `Normalizers` |
 
-**Pinned version: Unicode 17.0.0.**
+**Pinned version: Unicode 18.0.0.**
 
 ## Why the tables are vendored at all
 

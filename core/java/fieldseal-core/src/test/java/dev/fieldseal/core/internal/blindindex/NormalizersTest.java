@@ -67,7 +67,7 @@ class NormalizersTest {
     @Test
     void refusesAnUnassignedCodePointNamingItAndItsOffset() {
         String r = refused(Normalizers.apply(Id.NFC_CASEFOLD_V1, "a͸b"));
-        assertTrue(r.contains("U+0378") && r.contains("offset 1") && r.contains("17.0.0"), r);
+        assertTrue(r.contains("U+0378") && r.contains("offset 1") && r.contains("18.0.0"), r);
         assertTrue(!r.contains("a͸b"), "a refusal never echoes the value");
     }
 

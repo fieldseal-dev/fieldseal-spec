@@ -1,6 +1,6 @@
 {
   "schema": "fieldseal-vectors/blind-index/v1",
-  "vector_suite_version": "0.11.0-provisional",
+  "vector_suite_version": "0.12.0-provisional",
   "group": "blind-index",
   "spec_version": "0.1-draft",
   "status": "pinned",
@@ -408,6 +408,129 @@
         "stored": {
           "binary": "bdb0",
           "hex": "bdb0",
+          "octets": 2
+        }
+      },
+      "provisional_on": [
+        "G2"
+      ]
+    },
+    {
+      "id": "blind-index/argon2id/folding-added-in-18-b15",
+      "description": "argon2id index over '\\ua7dd@example.com' truncated to 15 bits",
+      "spec_ref": "§7.2, §7.3, §7.4, §7.11",
+      "suite_id": "0xFF01",
+      "idf": "argon2id",
+      "idf_params": {
+        "version": 19,
+        "time_cost": 3,
+        "memory_kib": 32768,
+        "parallelism": 1,
+        "output_len": 64,
+        "salt": "b6cb6a3b952b2a2a6d27b4e3e11cf4f7"
+      },
+      "index_key": "2a85bd94c53499a05e326f588ba638079bb51ecd7b58804cb97037a0ff0654ab",
+      "tenant_index_key": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "index_id": "ssn-eq",
+      "context": {
+        "table_uuid": "3f2504e04f8911d39a0c0305e82c3301",
+        "column_uuid": "7d4448409dc011d1b2455ffdce74fad2",
+        "tenant_id": "74656e616e742d30303031",
+        "row_id": null,
+        "purpose": "index:ssn-eq"
+      },
+      "normalize": "nfc-casefold-v1",
+      "plaintext": "c9b7406578616d706c652e636f6d",
+      "plaintext_preimage": "꟝@example.com",
+      "truncate_bits": 15,
+      "expected": {
+        "raw": "b65425441455b8202eba55c381ec54bc2351da291561d85cc8c3daac2c183a6b9511fa156b584a0b7346b4c8bba01fdfe43103f17f42cc292cc7e6b370f42295",
+        "index": "b654",
+        "stored": {
+          "binary": "b654",
+          "hex": "b654",
+          "octets": 2
+        }
+      },
+      "provisional_on": [
+        "G2"
+      ]
+    },
+    {
+      "id": "blind-index/argon2id/assigned-in-18-b15",
+      "description": "argon2id index over '\\u0558@example.com' truncated to 15 bits",
+      "spec_ref": "§7.2, §7.3, §7.4, §7.11",
+      "suite_id": "0xFF01",
+      "idf": "argon2id",
+      "idf_params": {
+        "version": 19,
+        "time_cost": 3,
+        "memory_kib": 32768,
+        "parallelism": 1,
+        "output_len": 64,
+        "salt": "b6cb6a3b952b2a2a6d27b4e3e11cf4f7"
+      },
+      "index_key": "2a85bd94c53499a05e326f588ba638079bb51ecd7b58804cb97037a0ff0654ab",
+      "tenant_index_key": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "index_id": "ssn-eq",
+      "context": {
+        "table_uuid": "3f2504e04f8911d39a0c0305e82c3301",
+        "column_uuid": "7d4448409dc011d1b2455ffdce74fad2",
+        "tenant_id": "74656e616e742d30303031",
+        "row_id": null,
+        "purpose": "index:ssn-eq"
+      },
+      "normalize": "nfc-casefold-v1",
+      "plaintext": "d598406578616d706c652e636f6d",
+      "plaintext_preimage": "՘@example.com",
+      "truncate_bits": 15,
+      "expected": {
+        "raw": "8d3010b49b7caa89078734a765eef2590d1d00a19eebe03191440057dbf8263636b44aed338e0fbffdf48385dc7589773b7ae9669e43c7cde7bb73b7db4a1b82",
+        "index": "8d30",
+        "stored": {
+          "binary": "8d30",
+          "hex": "8d30",
+          "octets": 2
+        }
+      },
+      "provisional_on": [
+        "G2"
+      ]
+    },
+    {
+      "id": "blind-index/argon2id/nfc-reordering-18-b15",
+      "description": "argon2id index over 'a\\u1ade̖@example.com' truncated to 15 bits",
+      "spec_ref": "§7.2, §7.3, §7.4, §7.11",
+      "suite_id": "0xFF01",
+      "idf": "argon2id",
+      "idf_params": {
+        "version": 19,
+        "time_cost": 3,
+        "memory_kib": 32768,
+        "parallelism": 1,
+        "output_len": 64,
+        "salt": "b6cb6a3b952b2a2a6d27b4e3e11cf4f7"
+      },
+      "index_key": "2a85bd94c53499a05e326f588ba638079bb51ecd7b58804cb97037a0ff0654ab",
+      "tenant_index_key": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "index_id": "ssn-eq",
+      "context": {
+        "table_uuid": "3f2504e04f8911d39a0c0305e82c3301",
+        "column_uuid": "7d4448409dc011d1b2455ffdce74fad2",
+        "tenant_id": "74656e616e742d30303031",
+        "row_id": null,
+        "purpose": "index:ssn-eq"
+      },
+      "normalize": "nfc-casefold-v1",
+      "plaintext": "61cc96e1ab9e406578616d706c652e636f6d",
+      "plaintext_preimage": "a᫞̖@example.com",
+      "truncate_bits": 15,
+      "expected": {
+        "raw": "5027774aa3aeb02f7ee375a8d3644a7f58e469834533dc9a82cecd614cd562a2a1e1df8c7901b19675f64902d95987c9c410b88ea2611ae09d3e443e58baa9be",
+        "index": "5026",
+        "stored": {
+          "binary": "5026",
+          "hex": "5026",
           "octets": 2
         }
       },

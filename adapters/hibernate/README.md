@@ -132,7 +132,7 @@ Every row cites the tests that prove it. `scripts/coverage_report.py` reads this
 
 ## Unindexable values
 
-A value containing a character the pinned Unicode tables (17.0.0) do not define can be encrypted but not fingerprinted by `NFC_CASEFOLD_V1`. With `onUnindexable = REFUSE` (the default) the write fails with `FieldsealUnindexableException`, which names the character and its position so you can tell the user; it is a gap in the system's tables, not a fault in the value. With `onUnindexable = BUCKET` the row is stored under the column's reserved index value and is still found, at a cost: those rows are visible as one unusually frequent index value, and anyone who can write to the column can make that bucket, and so every lookup against it, larger. `BUCKET` requires `unindexableOverride` with a reason, an approver and a date. See `docs/12` §10 for choosing per column.
+A value containing a character the pinned Unicode tables (18.0.0) do not define can be encrypted but not fingerprinted by `NFC_CASEFOLD_V1`. With `onUnindexable = REFUSE` (the default) the write fails with `FieldsealUnindexableException`, which names the character and its position so you can tell the user; it is a gap in the system's tables, not a fault in the value. With `onUnindexable = BUCKET` the row is stored under the column's reserved index value and is still found, at a cost: those rows are visible as one unusually frequent index value, and anyone who can write to the column can make that bucket, and so every lookup against it, larger. `BUCKET` requires `unindexableOverride` with a reason, an approver and a date. See `docs/12` §10 for choosing per column.
 
 ## Limits of this version
 

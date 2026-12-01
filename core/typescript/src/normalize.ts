@@ -7,7 +7,7 @@
  *   nfc-casefold-v1   UTF-8 decode → Unicode NFC → full case folding → UTF-8 encode
  *   digits-only-v1    strip every byte that is not an ASCII digit
  *
- * `nfc-casefold-v1` is pinned to Unicode 17.0.0 for both steps, from tables
+ * `nfc-casefold-v1` is pinned to Unicode 18.0.0 for both steps, from tables
  * vendored under `unicode/` rather than from the platform: folding via
  * `toLowerCase` would be locale-sensitive and is not full folding (it maps
  * "ß" to "ß", where full folding maps it to "ss"), and NFC via

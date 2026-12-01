@@ -1,7 +1,7 @@
 /**
  * The vendored Unicode tables (docs/09 §7).
  *
- * `nfc-casefold-v1` is pinned to Unicode 17.0.0 and this core reads vendored
+ * `nfc-casefold-v1` is pinned to Unicode 18.0.0 and this core reads vendored
  * tables rather than the platform's. docs/09 §7 permits a core to take NFC
  * from the platform only when the platform's version is at least the pin
  * *and* the core proves agreement exhaustively in its own tests. This core
@@ -48,8 +48,8 @@ const platformQualifies = cmp(platformVersion, UNICODE_VERSION) >= 0;
 
 describe("vendored Unicode tables", () => {
   it("carries the pinned version and the expected table sizes", () => {
-    expect(UNICODE_VERSION).toBe("17.0.0");
-    expect(CASEFOLD_ENTRY_COUNT).toBe(1585);
+    expect(UNICODE_VERSION).toBe("18.0.0");
+    expect(CASEFOLD_ENTRY_COUNT).toBe(1606);
     expect(ASSIGNED_RANGE_COUNT).toBe(743);
     expect(DECOMPOSITION_COUNT).toBe(2081);
   });
@@ -167,6 +167,20 @@ describe("vendored NFC against the platform", () => {
   it(`platform is Unicode ${platformVersion}; pin is ${UNICODE_VERSION}`, () => {
     expect(platformVersion).not.toBe("0");
   });
+
+  // A platform below the pin silently turns the three checks below into skips,
+  // which is what happens the moment the pin moves ahead of the Node in CI. A
+  // job that exists to run the oracle sets FIELDSEAL_REQUIRE_UNICODE_ORACLE=1
+  // and gets a failure instead of a quiet pass (#209).
+  it.runIf(process.env.FIELDSEAL_REQUIRE_UNICODE_ORACLE === "1")(
+    "the platform qualifies as an oracle (FIELDSEAL_REQUIRE_UNICODE_ORACLE=1)",
+    () => {
+      expect(
+        platformQualifies,
+        `Node ${process.version} carries Unicode ${platformVersion}, below the pin ${UNICODE_VERSION}: the exhaustive ICU cross-check would be skipped`,
+      ).toBe(true);
+    },
+  );
 
   it.skipIf(!platformQualifies)("agrees on every single code point", () => {
     const disagree: number[] = [];

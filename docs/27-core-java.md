@@ -89,8 +89,8 @@ No change to the comparison or to the existing consumers is needed.
 | AES-256-GCM, HMAC-SHA-512, constant-time compare, CSPRNG | the JDK (SunJCE, `SecureRandom`) | No third-party crypto for suite `0xFF01` apart from Argon2id |
 | HKDF-SHA-512 | written in the core over `Mac.getInstance("HmacSHA512")` | RFC 5869; about 20 lines; checked by `kdf/` (§5.2) |
 | Argon2id (spec §7.3) | `org.bouncycastle:bcprov-jdk18on` 1.86, **for Argon2id only**, the core's one runtime dependency since S5 (`requires org.bouncycastle.provider`) | SunJCE has no Argon2. BouncyCastle is pure JVM, while `argon2-jvm` goes through JNA to native code. **Confirmed at S2:** the class names (`org.bouncycastle.crypto.generators.Argon2BytesGenerator`, `org.bouncycastle.crypto.params.Argon2Parameters.Builder`), and that `withVersion(ARGON2_VERSION_13)`, `withParallelism(1)` and a 16-byte salt reproduce all 12 `raw` values in `blind-index/argon2id.json`, at both cost points it pins (t = 3 and t = 4, m = 32768). **The salt, answered:** the builder copies it (`withSalt`), `build()` copies it again, and `getSalt()` returns a copy. `Builder.clear()` and `Argon2Parameters.clear()` erase the two copies they hold, and the core is to call both (S5). A third copy, taken through `getSalt()` inside every `generateBytes` call, is never erased; that is read from the 1.86 bytecode, since no test can observe it, and §5.4 counts it. The builder also caps `m` at 2²⁴ KiB (16 GiB) through the system property `org.bouncycastle.argon2.max_memory_exp`, far above any cost spec §7.3 contemplates |
-| Unicode 17.0.0 tables (`docs/09` §7.1) | vendored: a text resource `tools/ucd-gen` generates into `internal/blindindex`, never the platform's | JDK 21's character tables are at Unicode 15.0, below the pin. (This row said 15.1 until S6. Measured on Temurin 21.0.12: U+31350, added in 15.0, is defined; U+2FFC, U+31EF and U+2EBF0, added in 15.1, are not.). The resource rather than generated source because a Java string constant is capped at 65,535 bytes and the folding table is larger; one copy per core rather than one shared, hashed resource, so that each is checked by the same `--check` (decided at S5, `docs/07` §7, 2026-09-27) |
-| Tests only | JUnit 5, jqwik (property and fuzz testing), Jackson (vector JSON), ArchUnit, ICU4J 78.3 (the Unicode 17.0.0 oracle, since S5) | None of these ships in the published artifact |
+| Unicode 18.0.0 tables (`docs/09` §7.1) | vendored: a text resource `tools/ucd-gen` generates into `internal/blindindex`, never the platform's | JDK 21's character tables are at Unicode 15.0, below the pin. (This row said 15.1 until S6. Measured on Temurin 21.0.12: U+31350, added in 15.0, is defined; U+2FFC, U+31EF and U+2EBF0, added in 15.1, are not.). The resource rather than generated source because a Java string constant is capped at 65,535 bytes and the folding table is larger; one copy per core rather than one shared, hashed resource, so that each is checked by the same `--check` (decided at S5, `docs/07` §7, 2026-09-27) |
+| Tests only | JUnit 5, jqwik (property and fuzz testing), Jackson (vector JSON), ArchUnit, ICU4J 79.1 (the Unicode 18.0.0 oracle; 78.3, Unicode 17.0.0, until #209) | None of these ships in the published artifact |
 
 ## 3. Module layout
 
@@ -108,7 +108,7 @@ core/java/
     dev/fieldseal/core/internal/kdf/          HKDF, record_key, index_key
     dev/fieldseal/core/internal/aead/         0xFF01 over javax.crypto.Cipher
     dev/fieldseal/core/internal/commitment/   §4.6 compute/verify (provisional, G1)
-    dev/fieldseal/core/internal/blindindex/   IDFs, truncation, normalizers, UCD tables (resource ucd-17.0.0.txt)
+    dev/fieldseal/core/internal/blindindex/   IDFs, truncation, normalizers, UCD tables (resource ucd-18.0.0.txt)
     dev/fieldseal/core/internal/cache/        DekCache
     dev/fieldseal/core/internal/config/       (empty since S4b: the builder validates, in api)
     dev/fieldseal/core/internal/testing/      MaterialsSeam: the arming gate, and the hook the api installs (S6)
@@ -422,7 +422,7 @@ Relative sizing only; `docs/07` §3 rejects invented week numbers. These are sta
 
 **S5 — Blind indexes and normalizers.**
 - A Java emitter for `tools/ucd-gen`, so that CI's `--check` covers the Java tables. Decide it jointly with WS-J; one shared, hashed resource is the alternative.
-- `nfc-casefold-v1` on Unicode 17.0.0 (`docs/09` §7.1), refusing unassigned code points and lone surrogates, with `firstUnassigned` offsets in code points and `UNICODE_VERSION`.
+- `nfc-casefold-v1` on Unicode 18.0.0 (17.0.0 until #209) (`docs/09` §7.1), refusing unassigned code points and lone surrogates, with `firstUnassigned` offsets in code points and `UNICODE_VERSION`.
 - `identity` and `digits-only-v1`.
 - `IndexDeclaration` validation, the declared suite (#213), the §7.4 band, the §7.6 cardinality gate and `on_unindexable`.
 - *Exit:* `blind-index/` green, including `argon2id.json` at every cost point it pins and the four `refuse` vectors; the lone-surrogate entry passes.

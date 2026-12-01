@@ -67,7 +67,7 @@ Every harness (core or adapter) emits `conformance-report.json`:
   "provisional_suites": true,
   "environment": { "runtime": "CPython 3.12.x", "os": "ubuntu-24.04", "crypto_backend": "OpenSSL 3.x",
                    "unicode_platform": "CPython unicodedata 16.0.0 (not used for nfc-casefold-v1)",
-                   "unicode_tables": "vendored UCD 17.0.0 (NFC + CaseFolding C+F)" },
+                   "unicode_tables": "vendored UCD 18.0.0 (NFC + CaseFolding C+F)" },
   "pinned_decisions": {
     "decrypt-order": "recognition → LENGTH_EXCEEDED → SUITE_NOT_ALLOWED → KEY_UNAVAILABLE → per-candidate commitment-then-open …",
     "aad-mismatch": "never raised on the 0xFF01 path …"

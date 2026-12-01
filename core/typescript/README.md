@@ -129,7 +129,7 @@ later changes every stored hash, so the index has to be rebuilt.
 | `onUnindexable` | `"refuse"` | For a value containing a character `"nfc-casefold-v1"` cannot index: `"refuse"` it, or `"bucket"` it under the column's reserved hash (`unindexableMarker`). |
 | `unindexableOverride` | none | `{ reason, approvedBy, date }`, required for `"bucket"`. |
 
-`nfc-casefold-v1` uses Unicode 17.0.0 tables bundled with the package
+`nfc-casefold-v1` uses Unicode 18.0.0 tables bundled with the package
 (`UNICODE_VERSION`), so an index value does not depend on the Node version's
 ICU, and matches the Python core's.
 

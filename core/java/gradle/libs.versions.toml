@@ -10,9 +10,9 @@ bouncycastle = "1.86"
 # Resolved from Maven Central on 2026-09-24; its engine is built on JUnit Platform 1.14.4,
 # the version the junit BOM above pins. Property tests (docs/27 §7). Test-only.
 jqwik = "1.10.1"
-# Resolved from Maven Central on 2026-09-27: ICU 78, the Unicode 17.0.0 release. Test-only: the
+# Resolved from Maven Central on 2026-12-01: ICU 79, the Unicode 18.0.0 release. Test-only: the
 # oracle UnicodeAgreementTest checks the vendored nfc-casefold-v1 tables against (docs/27 §7).
-icu4j = "78.3"
+icu4j = "79.1"
 
 [libraries]
 junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }

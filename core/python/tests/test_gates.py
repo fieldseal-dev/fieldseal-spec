@@ -303,7 +303,7 @@ def test_first_unassigned_is_on_the_package_root():
     "for adapters that hold the text earlier and can give a better-sited
     error". It lived in `fieldseal.unicode` and never reached this root, so
     the MUST had no public surface at all (G22, #88). `UNICODE_VERSION` is
-    exported with it: an adapter rendering "not assigned in Unicode 17.0.0"
+    exported with it: an adapter rendering "not assigned in Unicode 18.0.0"
     needs the version the check was made against, and a constant of its own
     is how two copies drift apart."""
     import fieldseal

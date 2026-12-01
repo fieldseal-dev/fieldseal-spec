@@ -47,7 +47,7 @@ from a wrong key and surfaces as `COMMITMENT_INVALID`.
 
 ## Unicode tables
 
-- **`nfc-casefold-v1`** uses vendored Unicode 17.0.0 tables for **both** NFC
+- **`nfc-casefold-v1`** uses vendored Unicode 18.0.0 tables for **both** NFC
   and full case folding, so an index value does not depend on the runtime's
   ICU. The conformance report records the platform's ICU/Unicode versions for
   information only, and names the vendored version it actually used. A value
