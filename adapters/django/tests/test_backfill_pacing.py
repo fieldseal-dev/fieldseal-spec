@@ -156,11 +156,17 @@ def test_the_yield_has_a_floor():
     assert encrypt.Limits().sqlite_yield == 0.25
 
 
-def test_the_start_lines_name_the_yield():
+def test_the_start_lines_name_the_yield_on_sqlite_only():
     TwoColumn().seed(emails(3))
-    _, run = begin(TwoColumn())
-    lines = start_lines(run, False, encrypt.Limits(sqlite_yield=0.5))
-    assert any("sqlite_yield=0.5" in line for line in lines)
+    p, run = begin(TwoColumn())
+    limits = encrypt.Limits(sqlite_yield=0.5)
+    on = start_lines(run, False, limits, sqlite=True)
+    assert any("sqlite_yield=0.5" in line for line in on)
+    off = start_lines(run, False, limits)
+    assert not any("sqlite_yield" in line for line in off)
+    # The runner says which applies.
+    runner = encrypt.Runner(p, run, limits)
+    assert runner.sqlite_yield == (0.5 if SQLITE else 0.0)
 
 
 def test_the_command_takes_and_checks_the_yield():
@@ -174,4 +180,4 @@ def test_the_command_takes_and_checks_the_yield():
 
     out, _, error = command(*args, "--sqlite-yield", "0.3")
     assert error is None
-    assert "sqlite_yield=0.3" in out
+    assert ("sqlite_yield=0.3" in out) == SQLITE

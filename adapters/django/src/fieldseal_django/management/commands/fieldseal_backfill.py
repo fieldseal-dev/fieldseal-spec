@@ -380,7 +380,8 @@ class Command(BaseCommand):  # type: ignore[misc]
         from ...backfill import report
 
         for line in report.start_lines(run, runner.resumed, limits,
-                                       runner.plan.prefilter_line):
+                                       runner.plan.prefilter_line,
+                                       sqlite=bool(runner.sqlite_yield)):
             self.stdout.write(line)
         outcome = runner.run()
         for line in report.final_lines(outcome):
@@ -433,7 +434,7 @@ def _add_limits(parser: Any) -> None:
         "--sqlite-yield", type=float, default=0.25, metavar="SECONDS",
         help="On SQLite, the pause between one batch's commit and the next "
              "batch's begin, in which a waiting application write takes "
-             "the database lock. At least 0.1. Ignored on other databases.")
+             "the database lock. At least 0.1. Has no effect on other databases.")
 
 
 def _limits(options: dict[str, Any]) -> Any:

@@ -1256,6 +1256,12 @@ class Runner:
         self._yield = (limits.sqlite_yield
                        if self._connection.vendor == "sqlite" else 0.0)
 
+    @property
+    def sqlite_yield(self) -> float:
+        """The pause this run takes between batches: §5.2 step 9's on
+        SQLite, none on other databases."""
+        return self._yield
+
     def run(self) -> Outcome:
         check_connection(self._connection)
         bucket = TokenBucket(self.limits.rows_per_second,
