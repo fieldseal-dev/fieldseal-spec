@@ -11,7 +11,7 @@ from __future__ import annotations
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from .context import FieldContext, canonical_context
+from .context import FieldContext, canonical_context, index_derivation_context
 from .errors import ConfigurationError
 
 INDEX_KEY_SALT = b"fieldseal-index-v1"
@@ -40,10 +40,12 @@ def record_key(tenant_dek: bytes, key_id: bytes, msg_seed: bytes,
 def index_key(tenant_index_key: bytes, ctx: FieldContext,
               index_id: str) -> bytes:
     """Spec §7.2. Derived from the tenant index key, a sibling of the DEK under
-    the KEK -- never from the DEK (spec §5.2)."""
-    return hkdf_sha512(ikm=tenant_index_key, salt=INDEX_KEY_SALT,
-                       info=canonical_context(ctx.for_index(index_id)),
-                       length=32)
+    the KEK -- never from the DEK (spec §5.2). `info` is the index
+    derivation context, `row_id` dropped whatever `ctx` carries."""
+    return hkdf_sha512(
+        ikm=tenant_index_key, salt=INDEX_KEY_SALT,
+        info=canonical_context(index_derivation_context(ctx, index_id)),
+        length=32)
 
 
 def commitment(record_key_bytes: bytes) -> bytes:

@@ -98,8 +98,8 @@ The construction that remains is close to what CipherSweet ships — Argon2id "w
 |---|---|
 | **Read** | Spec §6.1–§6.4 (context binding — 2 pp.) |
 | **Time** | ~20–30 min |
-| **Proposal** | [issue #4](https://github.com/fieldseal-dev/fieldseal-spec/issues/4), incl. [#11](https://github.com/fieldseal-dev/fieldseal-spec/issues/11) |
-| **Provisional status** | Adopted; spec §6.2 carries a `[PROVISIONAL]` marker |
+| **Proposal** | [issue #4](https://github.com/fieldseal-dev/fieldseal-spec/issues/4), incl. [#11](https://github.com/fieldseal-dev/fieldseal-spec/issues/11); the length bound, [issue #43](https://github.com/fieldseal-dev/fieldseal-spec/issues/43) (G14) |
+| **Provisional status** | Adopted; spec §6.2 carries a `[PROVISIONAL]` marker, and §6.1's length bound its own (G14) |
 
 `canonical_context` is used twice — as the KDF `info` parameter and inside the AEAD's AAD — so an aliasing collision is a key-reuse bug and an authentication bug simultaneously. The optional fields are where it is weak: `row_id` is "omitted entirely if null" while `tenant_id` has no stated null encoding at all, so under the original positional encoding an absent `tenant_id` and a present-but-zero-length one produced identical bytes. The fix — a presence bitmap — is in §6.2 provisionally under Gate 0a and is what the cores and vectors now use; the question for you is whether it is the right fix.
 
@@ -136,6 +136,8 @@ One thing the exchange sharpens, recorded for whoever takes this question. Three
 Consequence for this question: the first half of "what closes it" is confirmed by a credible practitioner and the second half is now answered conditionally, with a recommendation attached and no counterexample anywhere in the exchange. That is real input and it is logged as such — but it is one practitioner on a Q&A site, not a review, and it does not close a Gate-0b question. [Issue #4](https://github.com/fieldseal-dev/fieldseal-spec/issues/4) stays open and §6.2 keeps its `[PROVISIONAL]` marker.
 
 What the exchange did produce is a decidable proposal where there was an open-ended question. [`issues/G04`](issues/G04-tenant-id-null-encoding.md) now carries the version byte as option 4 — split into the encoder-pinned and envelope-dispatched variants, which differ in whether they separate anything at all — against option 5, an extension rule that changes no byte and regenerates no vector. Option 5 is proposed there; neither is adopted, and nothing has been written into §6.2.
+
+**A second, narrower question on this card: the extension budget (G14, [#43](https://github.com/fieldseal-dev/fieldseal-spec/issues/43), added 2026-12-01).** §6.1 now bounds `tenant_id` and `row_id` at 4,096 bytes each, so the longest `canonical_context` is 8,313 bytes. The bound exists because platform HKDFs cap `info` and disagree about where (Node.js at 1,024 bytes, OpenSSL 3.0–3.5 at 32,768, and .NET on Linux through OpenSSL); it was sized so that the maximum stays under the 32 KiB cap, leaving about 24 KiB for future optional fields under §6.2's extension path, each of which costs 8 bytes plus its own bound. The bound was settled on engineering judgment, since narrowing the domain of an injective encoding cannot break its injectivity. **The question for you is only the sizing:** is 4,096 bytes per field, and roughly 24 KiB of headroom under 32 KiB, the right budget for the extension path you are being asked to rule on above — or would you size it against something else (a smaller platform cap, a fixed number of future fields, or no platform cap at all)? A different answer changes one number in §6.1, a refusal threshold in the cores and the `provisional_on: ["G14"]` vectors; it changes no byte of any encoding within the bound, but a lower bound would make values already written under longer identifiers unreadable, which is why it is asked now (0.2.0 is released).
 
 <a id="q5"></a>
 ### Q5 — Is the decrypt error precedence free of oracle risk?

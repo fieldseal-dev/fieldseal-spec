@@ -2,6 +2,7 @@ package dev.fieldseal.core;
 
 import dev.fieldseal.core.errors.CommitmentInvalidError;
 import dev.fieldseal.core.errors.ConfigurationError;
+import dev.fieldseal.core.errors.ContextLengthExceededError;
 import dev.fieldseal.core.errors.InvalidArgumentError;
 import dev.fieldseal.core.errors.KeyUnavailableError;
 import dev.fieldseal.core.errors.ModeViolationError;
@@ -60,6 +61,14 @@ import java.util.function.Function;
  * is {@code INVALID_ARGUMENT}; an over-long one {@code LENGTH_EXCEEDED}), then the context, then key
  * acquisition. On {@code rotate}, the same first two, then the operand as {@code decrypt} reads it,
  * except that a non-envelope is {@code NOT_CIPHERTEXT} in every mode (spec §11.1).
+ *
+ * <p><b>The context step</b>, in every operation: a null context is {@code INVALID_ARGUMENT}; a
+ * {@code tenant_id} or {@code row_id} longer than 4,096 bytes is {@code CONTEXT_LENGTH_EXCEEDED}
+ * (spec §6.1, §9; G14, #43); on a value operation, a context naming an index is {@code
+ * INVALID_ARGUMENT}. It always precedes key acquisition; where it sits among the other boundary
+ * refusals is this core's, and spec §6.1 does not pin it. On {@code decrypt} it follows
+ * recognition, so a non-envelope passed through in {@code permissive} or {@code readonly} never
+ * reaches it: spec §6.1 pins that pass-through whatever the context holds (§10.3).
  *
  * <p><b>Order on {@code decrypt}</b> ({@code decrypt-order}): recognition ({@code
  * UNKNOWN_FORMAT_VERSION}; a non-envelope is {@code NOT_CIPHERTEXT} in {@code strict} and returned
@@ -609,11 +618,28 @@ public final class Fieldseal {
         return c;
     }
 
+    /**
+     * Every operation's context: present, and within spec §6.1's bound (G14, #43). The bound is
+     * checked here, on the caller's context, before any key acquisition and any cryptographic
+     * processing: {@code blindIndex} refuses an over-bound {@code row_id} too, though spec §7.2
+     * drops it from the index derivation, and {@code decrypt} refuses whatever the envelope is.
+     */
     private static FieldContext requireAnyContext(FieldContext ctx) {
         if (ctx == null) {
             throw new InvalidArgumentError("the field context is null");
         }
+        requireContextWithinBound(ctx);
         return ctx;
+    }
+
+    /** spec §6.1, §9 (G14): {@code CONTEXT_LENGTH_EXCEEDED} past 4,096 bytes, per field. */
+    private static void requireContextWithinBound(FieldContext c) {
+        if (c.tenantIdLength() > ContextLengthExceededError.MAX_CONTEXT_FIELD_LEN) {
+            throw new ContextLengthExceededError("tenant_id", c.tenantIdLength());
+        }
+        if (c.rowIdLength() > ContextLengthExceededError.MAX_CONTEXT_FIELD_LEN) {
+            throw new ContextLengthExceededError("row_id", c.rowIdLength());
+        }
     }
 
     /** The purpose is always the core's own (spec §6.1): never a string a caller supplied. */

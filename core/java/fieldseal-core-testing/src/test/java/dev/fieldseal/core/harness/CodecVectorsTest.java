@@ -36,7 +36,7 @@ import org.junit.jupiter.api.TestFactory;
 class CodecVectorsTest {
 
     /** Per envelope/ file: its vector count; every one runs. */
-    private static final Map<String, Integer> ENVELOPE = Map.of("envelope/ff01.json", 9);
+    private static final Map<String, Integer> ENVELOPE = Map.of("envelope/ff01.json", 10);
 
     /** The {@code MANIFEST.files} entries under {@code family/}: exactly those {@code pinned}. */
     private static List<VectorHarness.FileWalk> family(String family, Set<String> pinned) {

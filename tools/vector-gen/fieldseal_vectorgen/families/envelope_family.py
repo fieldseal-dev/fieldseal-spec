@@ -31,6 +31,8 @@ CASES = [
     ("tenant-absent", "ssn-9b", _ctx(tenant_id=None), None),
     ("max-context", "ssn-9b",
      _ctx(tenant_id=I.TENANT_ID_2000B, row_id=I.ROW_ID_2000B), "G14"),
+    ("max-context-4096b", "ssn-9b",
+     _ctx(tenant_id=I.TENANT_ID_4096B, row_id=I.ROW_ID_4096B), "G14"),
 ]
 
 
@@ -51,11 +53,17 @@ def generate() -> dict:
         s = seal(SUITE, I.TENANT_DEK, I.KEY_ID, seed, nonce, ctx, pt)
         desc = (f"{len(pt)}-byte plaintext, "
                 f"{'row_id present' if ctx.row_id else 'row_id absent'}")
-        if provisional_on == "G14":
+        if slug == "max-context":
             desc += (" -- 2000-byte tenant_id and row_id: the envelope the "
                      "TypeScript core could not open on 2026-08-22 because "
-                     "node:crypto caps HKDF info at 1024 bytes. Retires if "
-                     "G14 adopts a bound below it")
+                     "node:crypto caps HKDF info at 1024 bytes. Below G14's "
+                     "4,096-byte bound, so every core MUST accept it")
+        elif slug == "max-context-4096b":
+            assert (len(ctx.tenant_id) == len(ctx.row_id)
+                    == I.CONTEXT_FIELD_MAX)
+            desc += (" -- tenant_id and row_id each at G14's 4,096-byte "
+                     "bound: the longest encrypt-path context, an 8,282-byte "
+                     "canonical_context and HKDF info")
         vec = {
             "id": vid,
             "description": desc,

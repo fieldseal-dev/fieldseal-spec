@@ -474,6 +474,14 @@ for one tenant fails to decrypt under another: the binding is cryptographic,
 not a filter. Management commands, Celery tasks and shell sessions run outside
 your middleware, so they must set the tenant themselves.
 
+**Tenant identifiers are at most 4,096 bytes** (spec §6.1). The core refuses a
+longer one with `CONTEXT_LENGTH_EXCEEDED` on every read and write, before any
+key is fetched. UUIDs, integers, slugs and tenant paths are far below that. If
+your natural tenant identifier can be longer, bind a stable, collision-resistant
+surrogate instead, such as its SHA-256 digest (32 bytes), and use the same
+surrogate everywhere the tenant is set, because a value written under one
+identifier only decrypts under the same one.
+
 ### Shredding a tenant
 
 Destroying a tenant's keys makes its envelopes unreadable, but its blind-index
@@ -516,8 +524,17 @@ python manage.py fieldseal_backfill rotate patients.Patient --tenant tenant_id
 is resumable (`resume RUN_ID`), rate-limited, and changes no blind index. A
 value that is not an envelope is counted and left alone. The run is not
 proof that the old key is unused: an old key version may be destroyed only
-when a census shows no envelope under it, and that census (`verify`) is not
-built yet.
+when a census shows no envelope under it, in every table and column the key
+covers. `verify` gives that census, one table per run, as `current` values by
+`(suite_id, key_id)`:
+
+```sh
+python manage.py fieldseal_backfill verify patients.Patient --in-place email --tenant tenant_id
+```
+
+State each column's shape, `--in-place FIELD` or `--source FIELD=LEGACY_FIELD`:
+with neither, `verify --gate strict` reports the strict switch as not
+determinable for that column (`docs/12` §7).
 
 ## Querying encrypted columns
 

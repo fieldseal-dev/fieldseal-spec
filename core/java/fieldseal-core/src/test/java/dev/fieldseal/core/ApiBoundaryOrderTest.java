@@ -26,6 +26,11 @@ import org.junit.jupiter.api.function.Executable;
  * decrypt: operand (null) → recognition → LENGTH_EXCEEDED → SUITE_NOT_ALLOWED → context
  *          → KEY_UNAVAILABLE → per candidate: commitment, then tag → COMMITMENT_INVALID
  * </pre>
+ *
+ * <p>The context step includes G14's {@code CONTEXT_LENGTH_EXCEEDED} (spec §6.1, §9; #43): a
+ * {@code tenant_id} or {@code row_id} over 4,096 bytes. Spec §6.1 pins only that it precedes key
+ * acquisition, and {@link #contextLengthExceededPrecedesKeyAcquisition} asserts exactly that, for
+ * every operation and each field, against a provider that would fail if it were called.
  */
 class ApiBoundaryOrderTest {
 
@@ -116,6 +121,46 @@ class ApiBoundaryOrderTest {
         expect("COMMITMENT_INVALID", p, true,
                 () -> fs.decrypt(both, ctx().withTenant(null)));
         expect("TAG_INVALID", p, true, () -> fs.decrypt(both, ctx()));
+    }
+
+    /**
+     * G14: a context field one byte over the bound is {@code CONTEXT_LENGTH_EXCEEDED} with zero
+     * provider calls, through encrypt, decrypt, rotate and blindIndex, for {@code tenant_id} and
+     * for {@code row_id} (blindIndex included, though spec §7.2 drops {@code row_id} from the
+     * index derivation). The provider is armed to fail, so reaching it would be {@code
+     * KEY_UNAVAILABLE}. Exactly 4,096 bytes passes the step and reaches the provider. warm,
+     * which asks the provider for keys, refuses the same context through its future.
+     */
+    @Test
+    void contextLengthExceededPrecedesKeyAcquisition() {
+        Fixtures.SpyProvider p = new Fixtures.SpyProvider();
+        Fieldseal fs = builder(p).indexes(java.util.List.of(Fixtures.emailIndex().build()))
+                .build();
+        byte[] env = fs.encrypt(PLAIN, ctx());
+        p.calls.clear();
+        p.failWith = new IllegalStateException("the provider was reached");
+        for (int len : new int[] {4097, 4096}) {
+            boolean over = len > 4096;
+            String code = over ? "CONTEXT_LENGTH_EXCEEDED" : "KEY_UNAVAILABLE";
+            for (FieldContext c : java.util.List.of(ctx().withTenant(new byte[len]),
+                    ctx().withRow(new byte[len]))) {
+                expect(code, p, !over, () -> fs.encrypt(PLAIN, c));
+                expect(code, p, !over, () -> fs.decrypt(env, c));
+                expect(code, p, !over, () -> fs.rotate(env, c));
+                expect(code, p, !over, () -> fs.blindIndex("a@example.com",
+                        c.forIndex("email-eq")));
+                expect(code, p, !over, () -> fs.blindIndex(PLAIN, c.forIndex("email-eq")));
+                expect(code, p, !over, () -> fs.unindexableMarker(c.forIndex("email-eq")));
+                if (over) {
+                    java.util.concurrent.ExecutionException e = assertThrows(
+                            java.util.concurrent.ExecutionException.class,
+                            () -> fs.warm(java.util.List.of(c)).get());
+                    assertEquals("CONTEXT_LENGTH_EXCEEDED",
+                            ((FieldsealError) e.getCause()).code());
+                    assertTrue(p.calls.isEmpty(), "warm reached the provider: " + p.calls);
+                }
+            }
+        }
     }
 
     /** The shipped vectors pair two of these, and this core agrees with them. */

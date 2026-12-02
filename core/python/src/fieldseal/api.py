@@ -41,7 +41,12 @@ from .blindindex import (
     truncate,
     validate_index_declaration,
 )
-from .context import FieldContext, aad
+from .context import (
+    FieldContext,
+    aad,
+    check_context_lengths,
+    index_derivation_context,
+)
 from .envelope import (
     FMT_VER,
     MAX_PLAINTEXT,
@@ -172,10 +177,18 @@ def _require_context(ctx: object, op: str) -> FieldContext:
     anything else, `None` included, is refused as INVALID_ARGUMENT rather
     than failing as a raw AttributeError at its first member read (#338).
     `FieldContext.__post_init__` has checked the members' types, so a
-    context that passes here is safe to encode."""
+    context that passes here is safe to encode. A `tenant_id` or `row_id`
+    over 4,096 bytes is then refused as CONTEXT_LENGTH_EXCEEDED (G14)."""
     if not isinstance(ctx, FieldContext):
         raise InvalidArgument(
             f"{op} takes a FieldContext, not {type(ctx).__name__}")
+    # Spec §6.1, §9 (G14): every operation's first read of the context is
+    # here, so the CONTEXT_LENGTH_EXCEEDED refusal sits here too -- before
+    # any key acquisition, and on the caller's context, before the index
+    # derivation drops `row_id` (spec §7.2; `for_index` keeps it). Its order
+    # among the boundary refusals is the spec's to leave free; this core's is
+    # declared under `pinned_decisions.api-boundary-order`.
+    check_context_lengths(ctx)
     return ctx
 
 
@@ -368,10 +381,12 @@ class Fieldseal:
         """Every refusal spec §9 places "at the API boundary, before key
         acquisition", in one order: MODE_VIOLATION, then SUITE_PROVISIONAL,
         then an operand that is not bytes, then LENGTH_EXCEEDED, then the
-        operand's context. Refusals that follow from configuration come before
-        any look at the operand; the spec does not rank its three §9 codes
-        among themselves (docs/18 D-04), so the report declares this order
-        (`pinned_decisions.api-boundary-order`).
+        operand's context (not a FieldContext, then CONTEXT_LENGTH_EXCEEDED,
+        then a purpose other than 'encrypt'). Refusals that follow from
+        configuration come before any look at the operand; the spec does not
+        rank its §9 boundary codes among themselves (docs/18 D-04; G14 leaves
+        CONTEXT_LENGTH_EXCEEDED's place free too), so the report declares
+        this order (`pinned_decisions.api-boundary-order`).
 
         `rotate` passes `max_len=None`: its operand is an envelope, not a
         plaintext, so the §3.5 bound on it is the decrypt side's, which
@@ -491,6 +506,9 @@ class Fieldseal:
         #    above answers without it, and no key is acquired below without
         #    it. Where decrypt checks the context is G5's (Gate 0b); this is
         #    the position the Java core declares for a null context.
+        #    CONTEXT_LENGTH_EXCEEDED (spec §6.1, G14) is refused at the same
+        #    step, on the caller's context and so whatever the envelope holds;
+        #    spec §9 leaves its order to the steps above free.
         bound = _require_context(ctx, "decrypt").with_suite(header.suite_id)
         # 5. All currently-valid versions, preference-ordered (spec §8).
         candidates = list(self._provider.decryption_keys(header))
@@ -597,11 +615,15 @@ class Fieldseal:
     def _derive_index(self, decl: ValidatedIndex, normalized: bytes,
                       ctx: FieldContext) -> bytes:
         # Spec §7.2: the index context is the field's with purpose retargeted
-        # and row_id dropped; spec §8 (#332): `index_key` returns the tenant
-        # INDEX key in the version the declaration names, never the DEK.
-        # Spec §7.2 (#213): the context's suite is the index's DECLARED suite.
-        # The write suite is not read anywhere on this path.
-        bound = ctx.for_index(decl.index_id).with_suite(decl.suite_id)
+        # and row_id dropped. The drop is made here, after `_declaration` has
+        # checked the caller's row_id against the §6.1 bound: `for_index`
+        # keeps it (G14). The provider sees the row-less context too, so one
+        # value has one index key across rows. Spec §8 (#332): `index_key`
+        # returns the tenant INDEX key in the version the declaration names,
+        # never the DEK. Spec §7.2 (#213): the context's suite is the index's
+        # DECLARED suite. The write suite is not read anywhere on this path.
+        bound = index_derivation_context(
+            ctx, decl.index_id).with_suite(decl.suite_id)
         tenant_index_key = self._provider.index_key(bound,
                                                     decl.index_key_version)
         ik = index_key(tenant_index_key, bound, decl.index_id)

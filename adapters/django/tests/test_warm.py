@@ -35,8 +35,9 @@ class TestContexts:
         # and TenantMixed.a (#291; its tenant-bound `b` is not warmed), and
         # BuildingFirst.email and BuildingOnly.handle (#327), and
         # ReindexDoc.email and .handle and ReindexRefuse.name (#328; the
-        # tenant-bound ReindexTenant.secret is not warmed).
-        assert len(columns) == 19
+        # tenant-bound ReindexTenant.secret is not warmed), and
+        # PacedArgon.email (#370).
+        assert len(columns) == 20
 
     def test_an_indexed_column_warms_its_index_key_too(self):
         """spec §5.2: the index key is a **sibling** of the tenant DEK, not

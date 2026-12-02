@@ -6,10 +6,22 @@
  * reserved presence bits beyond writing them as zero.
  */
 
-import { InvalidArgumentError } from "./errors.ts";
+import { ContextLengthExceededError, InvalidArgumentError } from "./errors.ts";
 import { FMT_VER, KEY_ID_LEN, MSG_SEED_LEN } from "./registry.ts";
 
 export const UUID_LEN = 16;
+
+/**
+ * Spec §6.1 [PROVISIONAL -- G14]: `tenant_id` and `row_id`, when present, are
+ * each at most 4,096 bytes. Every length up to and including this is
+ * accepted; one more is CONTEXT_LENGTH_EXCEEDED. The longest
+ * `canonical_context` encoding is then 121 + 4,096 + 4,096 = 8,313 bytes. No
+ * derivation sees that one (an index purpose never travels with a `row_id`):
+ * the largest KDF `info` is 8,282 bytes on the record path and 4,209 on the
+ * index path, both still past Node's 1024-byte HKDF `info` cap -- why
+ * src/kdf.ts is RFC 5869 over HMAC.
+ */
+export const MAX_CONTEXT_FIELD_LEN = 4096;
 
 /**
  * The tuple supplied to every core operation (spec §6.1).
@@ -63,11 +75,31 @@ function isBytes(v: unknown): v is Uint8Array {
 }
 
 /**
- * Validates the caller-supplied shape of a FieldContext (docs/09 §3.1 step 2).
- * Raises a typed, non-§9 error: this is a programming error in the adapter,
- * not a property of any envelope.
+ * Validates a FieldContext in full: its caller-supplied shape
+ * ({@link validateFieldContextShape}), then the spec §6.1 bound on
+ * `tenantId` and `rowId` ({@link checkContextLength}). The shape checks come
+ * first so that a malformed context keeps its INVALID_ARGUMENT; spec §9 does
+ * not pin the bound's position among the API-boundary checks.
+ *
+ * `encrypt` (and `rotate`'s re-encrypt) and all four index entry points call
+ * this before key acquisition and before any cryptographic processing; on the
+ * index path the check is on the caller's context, before spec §7.2 drops
+ * `row_id` from the derivation. `decrypt` calls the two halves separately:
+ * the shape first, the bound only once recognition has found an envelope,
+ * because spec §6.1 makes it pass non-envelope input through in `permissive`
+ * and `readonly` whatever the context holds (nothing is derived from it).
  */
 export function validateFieldContext(ctx: FieldContext, expectedPurpose?: "encrypt" | "index"): void {
+  validateFieldContextShape(ctx, expectedPurpose);
+  checkContextLength(ctx);
+}
+
+/**
+ * The caller-supplied shape of a FieldContext (docs/09 §3.1 step 2). A
+ * malformed shape raises a typed, non-§9 error: this is a programming error
+ * in the adapter, not a property of any envelope.
+ */
+export function validateFieldContextShape(ctx: FieldContext, expectedPurpose?: "encrypt" | "index"): void {
   if (ctx === null || typeof ctx !== "object") {
     throw new InvalidArgumentError("context must be an object");
   }
@@ -93,6 +125,22 @@ export function validateFieldContext(ctx: FieldContext, expectedPurpose?: "encry
   }
   if (expectedPurpose === "index" && ctx.purpose === PURPOSE_ENCRYPT) {
     throw new InvalidArgumentError('blindIndex requires context.purpose = "index:<index-id>" (spec §7.2)');
+  }
+}
+
+/**
+ * Spec §6.1 bound (G14): a present `tenantId` or `rowId` longer than
+ * {@link MAX_CONTEXT_FIELD_LEN} is refused with the §9 code
+ * CONTEXT_LENGTH_EXCEEDED. Absent (`undefined` or `null`) is not subject to
+ * it; a present zero-length field is within it. Call only on a context whose
+ * shape {@link validateFieldContextShape} has accepted.
+ */
+export function checkContextLength(ctx: FieldContext): void {
+  if (isBytes(ctx.tenantId) && ctx.tenantId.length > MAX_CONTEXT_FIELD_LEN) {
+    throw new ContextLengthExceededError("tenant_id", ctx.tenantId.length, MAX_CONTEXT_FIELD_LEN);
+  }
+  if (isBytes(ctx.rowId) && ctx.rowId.length > MAX_CONTEXT_FIELD_LEN) {
+    throw new ContextLengthExceededError("row_id", ctx.rowId.length, MAX_CONTEXT_FIELD_LEN);
   }
 }
 

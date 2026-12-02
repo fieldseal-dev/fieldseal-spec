@@ -93,6 +93,19 @@ public record FieldContext(byte[] tableUuid, byte[] columnUuid, byte[] tenantId,
         return rowId == null ? null : rowId.clone();
     }
 
+    /**
+     * The length of {@code tenantId}, or -1 when absent, read without the copy {@link #tenantId()}
+     * makes: the client's G14 check (spec §6.1) needs the length, not the bytes.
+     */
+    int tenantIdLength() {
+        return tenantId == null ? -1 : tenantId.length;
+    }
+
+    /** As {@link #tenantIdLength()}, for {@code rowId}. */
+    int rowIdLength() {
+        return rowId == null ? -1 : rowId.length;
+    }
+
     @Override
     public boolean equals(Object o) {
         return o instanceof FieldContext c && Arrays.equals(tableUuid, c.tableUuid)

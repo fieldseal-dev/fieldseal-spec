@@ -64,6 +64,21 @@
     "configuration -- nothing in CI runs MySQL, so the 3.15.3 -> 3.24.4 jump",
     "is untested. Drop it when prisma stops depending on mysql2 (8.x already",
     "has) or pins a mysql2 at or above 3.22.0. CI asserts the floor in both",
+    "lockfiles (conformance.yml, prisma-adapter job).",
+    "prisma 7.10.1 pins mysql2 3.24.4 itself, which meets the second of those",
+    "conditions. Dropping the override, and its CI assertion with it, is left",
+    "to a change of its own.",
+    "",
+    "overrides.effect: @prisma/config (7.10.0, 7.10.1) pins effect 3.20.0",
+    "exactly, which has GHSA-7589-6fvf-x4pw (ReDoS in Schema.TemplateLiteral).",
+    "@prisma/config's own dist does not call Schema.TemplateLiteral (checked",
+    "against 7.10.1); whether anything else in the prisma CLI does was not",
+    "checked. effect is dev-only here, and the root-only rule above applies.",
+    "The floor stays on effect 3.x, the major @prisma/config is built",
+    "against. Unlike mysql2, effect is exercised: every `prisma generate`",
+    "loads prisma.config.ts through @prisma/config, and this package's suite",
+    "and the patient-directory demo ran green on 3.22.5. Drop it when",
+    "@prisma/config pins effect 3.22.1 or later. CI asserts the floor in both",
     "lockfiles (conformance.yml, prisma-adapter job)."
   ],
   "dependencies": {
@@ -73,18 +88,19 @@
     "@prisma/client": ">=7.10.0 <8"
   },
   "devDependencies": {
-    "@prisma/adapter-better-sqlite3": "7.10.0",
-    "@prisma/adapter-pg": "7.10.0",
-    "@prisma/client": "7.10.0",
-    "@prisma/generator-helper": "7.10.0",
-    "@prisma/internals": "7.10.0",
+    "@prisma/adapter-better-sqlite3": "7.10.1",
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "@prisma/generator-helper": "7.10.1",
+    "@prisma/internals": "7.10.1",
     "@types/node": "^24.3.0",
-    "prisma": "7.10.0",
+    "prisma": "7.10.1",
     "typescript": "~5.9.3",
     "vitest": "^4.1.12"
   },
   "overrides": {
-    "mysql2": "^3.22.0"
+    "mysql2": "^3.22.0",
+    "effect": "^3.22.5"
   },
   "publishConfig": {
     "access": "public"

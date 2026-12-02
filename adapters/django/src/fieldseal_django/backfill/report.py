@@ -104,16 +104,19 @@ NOT_CLEARED = ("The scope is NOT cleared: this run recorded failures, and a "
 
 
 def start_lines(run: state.Run, resumed: bool, limits: Limits,
-                prefilter: str | None = None) -> list[str]:
+                prefilter: str | None = None, *,
+                sqlite: bool = False) -> list[str]:
     """§9 item 3; for `clear`, also whether the select is prefiltered and
-    how (§14.2)."""
+    how (§14.2). `sqlite_yield` is named only on SQLite, the one database
+    that takes it (§5.2 step 9)."""
+    yielding = f" sqlite_yield={limits.sqlite_yield:g}" if sqlite else ""
     lines = [
         f"run {run.run_id}: job {run.job}, "
         f"{'resumed' if resumed else 'new'}, table {run.table_name}",
         f"config: {run.config}",
         f"limits: batch_size={limits.batch_size} "
         f"rows_per_second={limits.rows_per_second:g} "
-        f"max_failures={limits.max_failures}",
+        f"max_failures={limits.max_failures}{yielding}",
         "replication-lag throttling: not active (this frontend does not "
         "implement it; throttle with --rows-per-second)",
     ]
@@ -325,5 +328,154 @@ def check_lines(result: Any) -> list[str]:
             "for the index values; a value that is not an envelope is "
             "plaintext or damage, and a key destruction does not erase it "
             "(PROCEDURE §14.5).")
+    lines.append(json.dumps(doc, sort_keys=True))
+    return lines
+
+
+#: §8: what the census and sample cannot see, said with every report.
+VERIFY_LIMITS = (
+    "verify is not a snapshot: it ran while the application could write, so "
+    "its counts are exact only for rows no one wrote during the pass, and a "
+    "write between the sample's two reads of a row can still show as a "
+    "mismatch (PROCEDURE §8). It reads this table only: retiring a key "
+    "version or a suite needs the census at zero in every table and column "
+    "that key or suite covers, and nothing here sees backups.")
+
+#: §8: the third input of the strict-switch row, said with every report.
+VERIFY_PLAINTEXT_READS = (
+    "The plaintext-read count is the strict switch's third input: the "
+    "adapter's count, summed over every process that reads these columns, "
+    "at zero over a window you choose. It is per process, and verify cannot "
+    "see it (PROCEDURE §8).")
+
+#: §8, where none of the state tables exists (after §14.6).
+VERIFY_NO_STATE_TABLES = (
+    "No backfill state table exists in this database, so no run was ever "
+    "recorded here and the shape was compared with none: verify refused "
+    "nothing and created no table (PROCEDURE §8). Tables it cannot see look "
+    "the same.")
+
+
+def verify_lines(result: Any) -> list[str]:
+    """§8's report: shape, census and sample, per column, counts only.
+
+    A `key_id` is the envelope header's key identifier, which §8 asks the
+    census to report by; it is not key material (§9 item 5).
+    """
+    lines = [f"verify of {result.table}: rows scanned {result.rows_scanned}"]
+    doc: dict[str, Any] = {
+        "table": result.table,
+        "rows_scanned": result.rows_scanned,
+        "state_tables": result.state_tables,
+        "sample": {"n": result.n, "method": result.method,
+                   "rows_sampled": result.rows_sampled,
+                   "rows_gone": result.rows_gone},
+        "sample_clean": result.sample_clean,
+        "strict_gate": result.strict_gate,
+        "columns": [],
+    }
+    if not result.state_tables:
+        lines.append(VERIFY_NO_STATE_TABLES)
+    lines.append("shape (per column):")
+    for c in result.columns:
+        if c.legacy is not None:
+            how = f"two columns, legacy column {c.legacy}"
+        elif c.stated:
+            how = "in place, as declared with --in-place"
+        else:
+            how = "in place, shape not stated"
+        lines.append(f"  column {c.column}: verified {how}")
+        if not c.stated:
+            lines.append(
+                f"The shape of column {c.column} was not stated, so it was "
+                "verified in place. In the two-column shape a row no run has "
+                "reached has a NULL target, which counts here as null, and "
+                "nothing verify reads tells the two apart: the strict switch "
+                f"is NOT DETERMINABLE for {c.column}. State the shape with "
+                f"--source {c.column}=LEGACY_FIELD or --in-place {c.column} "
+                "(PROCEDURE §8).")
+        if c.recorded_source is not None:
+            lines.append(
+                f"WARNING: column {c.column} was verified in place, and the "
+                "most recent encrypt run covering it on this table recorded "
+                f"the legacy column {c.recorded_source} for it. In the "
+                "two-column shape a row no run has reached has a NULL "
+                "target, which counts here as null: the strict switch is NOT "
+                f"DETERMINABLE for {c.column}. Run verify again naming the "
+                "legacy column with --source (PROCEDURE §8).")
+    lines.append("census (every row, from stored bytes, no decrypt; "
+                 "PROCEDURE §6.2's classes, as encrypt classifies):")
+    for c in result.columns:
+        lines.append(
+            f"  column {c.column} ({c.column_uuid}): current {c.current}, "
+            f"null {c.null}, pending {c.pending}, anomalous {c.anomalous}")
+        for (suite_id, key_id), n in sorted(c.by_key.items()):
+            lines.append(f"    current under suite_id {suite_id} key_id "
+                         f"{key_id}: {n}")
+    lines.append(
+        f"sample: N={result.n}, method: {result.method}; {result.rows_sampled}"
+        f" row(s) sampled of {result.rows_scanned}")
+    for c in result.columns:
+        failed = sum(c.failed.values())
+        line = (f"  column {c.column}: {c.sampled} value(s) sampled; null "
+                f"{c.sampled_null}, not current {c.sampled_not_current}, "
+                f"decrypted {c.decrypted}, failed {failed}")
+        if c.legacy is None:
+            line += "; not compared (no legacy column named)"
+        else:
+            line += (f"; compared with {c.legacy} {c.compared}, mismatched "
+                     f"{c.mismatched}")
+        lines.append(line)
+        for code, n in sorted(c.failed.items()):
+            lines.append(f"    failed with {code}: {n}")
+        doc["columns"].append({
+            "column": c.column, "column_uuid": c.column_uuid,
+            "shape": {"verified": c.shape, "legacy": c.legacy,
+                      "stated": c.stated,
+                      "recorded_source": c.recorded_source,
+                      "determinable": c.shape_known},
+            "census": {
+                "current": c.current, "null": c.null,
+                "pending": c.pending, "anomalous": c.anomalous,
+                "by_key": [{"suite_id": s, "key_id": k, "current": n}
+                           for (s, k), n in sorted(c.by_key.items())]},
+            "sample": {
+                "legacy": c.legacy, "sampled": c.sampled,
+                "null": c.sampled_null,
+                "not_current": c.sampled_not_current,
+                "decrypted": c.decrypted, "compared": c.compared,
+                "mismatched": c.mismatched, "failed_by_code": c.failed}})
+    if result.rows_gone:
+        lines.append(
+            f"{result.rows_gone} sampled row(s) were deleted before the "
+            "sample read them again; nothing was decrypted or compared for "
+            "them.")
+    if any(c.mismatched for c in result.columns):
+        lines.append(
+            "A mismatch is a value that decrypts to something other than its "
+            "row's legacy value as the write path converts it. The two were "
+            "read together, but in separate statements: run verify again "
+            "before acting on one.")
+    covered = ", ".join(c.column for c in result.columns)
+    if result.strict_gate:
+        lines.append(
+            f"The strict switch's requirements verify can see hold for "
+            f"{result.table} ({covered}): no pending or anomalous value in "
+            "the census, and no failure or mismatch in the sample (PROCEDURE "
+            "§8). Switching to strict (docs/04 §11 step 4) also needs the "
+            "same result for every encrypted column the client reads, in "
+            "every table, and the plaintext-read count at zero: the read "
+            "mode is the client's, not a table's or a column's.")
+    else:
+        unknown = [c.column for c in result.columns if not c.shape_known]
+        why = ("pending or anomalous values in the census, or failures or "
+               "mismatches in the sample")
+        if unknown:
+            why += f", or a shape not determinable ({', '.join(unknown)})"
+        lines.append(
+            f"NOT ready to switch to strict: {why}, in the columns above "
+            "(PROCEDURE §8).")
+    lines.append(VERIFY_PLAINTEXT_READS)
+    lines.append(VERIFY_LIMITS)
     lines.append(json.dumps(doc, sort_keys=True))
     return lines

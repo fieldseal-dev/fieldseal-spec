@@ -4,7 +4,7 @@ package dev.fieldseal.core.errors;
  * The base of the spec §9 error taxonomy (docs/09 §9; docs/27 §4): one final subclass per code,
  * each returning its exact code string from {@link #code()}.
  *
- * <p>Sealed, so the taxonomy is closed: the ten spec §9 codes, plus {@code INVALID_ARGUMENT}
+ * <p>Sealed, so the taxonomy is closed: the eleven spec §9 codes, plus {@code INVALID_ARGUMENT}
  * (docs/09 §7.1) and the implementation-local {@code CONFIGURATION_ERROR} (docs/09 §9). A caller
  * can switch over it exhaustively, and no one can add a code by subclassing.
  *
@@ -18,7 +18,7 @@ public abstract sealed class FieldsealError extends RuntimeException
         permits UnknownFormatVersionError, SuiteNotAllowedError, KeyUnavailableError,
                 AadMismatchError, TagInvalidError, CommitmentInvalidError, NotCiphertextError,
                 ModeViolationError, LengthExceededError, SuiteProvisionalError,
-                InvalidArgumentError, ConfigurationError {
+                ContextLengthExceededError, InvalidArgumentError, ConfigurationError {
 
     private static final long serialVersionUID = 1L;
 

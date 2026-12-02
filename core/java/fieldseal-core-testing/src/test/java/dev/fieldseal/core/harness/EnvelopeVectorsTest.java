@@ -32,7 +32,7 @@ import org.junit.jupiter.api.TestFactory;
  */
 class EnvelopeVectorsTest {
 
-    private static final Map<String, Integer> PINNED = Map.of("envelope/ff01.json", 9);
+    private static final Map<String, Integer> PINNED = Map.of("envelope/ff01.json", 10);
 
     /** Not a key the vectors use: spec §8 wants the index key to differ from the DEK. */
     private static final byte[] UNUSED_INDEX_KEY = new byte[] {0x49};

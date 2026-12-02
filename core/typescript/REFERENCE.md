@@ -54,8 +54,8 @@ What it returns is unauthenticated until a `decrypt` of the same bytes succeeds.
 the two Argon2id derivations: byte-identical output, the same §9 error for the
 same condition (as a rejection), and the synchronous forms are **not**
 implemented by blocking on them. The conformance report runs the entire vector
-suite a second time through them (`async_companions: true`, 199 `#async`
-results).
+suite a second time through them (`async_companions: true`, 214 `#async`
+results, 428 in all, under suite `0.12.0-provisional`).
 
 ## Error precedence
 

@@ -21,7 +21,7 @@
  * time instead (see `generator/`). Identity here is the message and the class.
  *
  * **On `code`, and a divergence worth naming.** The core's `ErrorCode` is a
- * closed union -- the ten spec §9 codes plus `CONFIGURATION_ERROR` and
+ * closed union -- the eleven spec §9 codes plus `CONFIGURATION_ERROR` and
  * `INVALID_ARGUMENT` -- and none of them means "the adapter refuses this
  * shape". The Python core has a generic `FIELDSEAL_ERROR` default that the
  * Django adapter inherits; this one does not, so the same refusal reports a
