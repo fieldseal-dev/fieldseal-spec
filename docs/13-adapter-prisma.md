@@ -449,7 +449,7 @@ The query-path row is the one that matters here, and it is the §10.2 rule this 
 
 ## 10. Backfill frontend (`tools/backfill/PROCEDURE.md` version 5): designed, not built
 
-**Status, 2026-12-02: a design, written before code, as §1–§9 were.** The four choices below are the maintainer's (2026-12-02). The facts they rest on were measured that day against this repository: Prisma 7.10.0 from the adapter's local install, whose transaction code, raw-query decoding and timeout defaults are identical in the pinned 7.10.1 (read, not run), with `@prisma/adapter-better-sqlite3` and `@prisma/adapter-pg`, on SQLite and on Postgres 17. Node 26 locally; CI runs Node 24. Nothing here changes what the adapter does for an application.
+**Status, 2026-12-02 ([#390](https://github.com/fieldseal-dev/fieldseal-spec/issues/390)): a design, written before code, as §1–§9 were.** The four choices below are the maintainer's (2026-12-02). The facts they rest on were measured that day against this repository: Prisma 7.10.0 from the adapter's local install, whose transaction code, raw-query decoding and timeout defaults are identical in the pinned 7.10.1 (read, not run), with `@prisma/adapter-better-sqlite3` and `@prisma/adapter-pg`, on SQLite and on Postgres 17. Node 26 locally; CI runs Node 24. Nothing here changes what the adapter does for an application.
 
 The frontend is the second implementation of `PROCEDURE.md`, after Django's (`docs/12` §7, `adapters/django/src/fieldseal_django/backfill/`), and the procedure is its specification: this section states only what Prisma makes particular. Where it is silent, `PROCEDURE.md` and Django's spelling of it apply.
 
