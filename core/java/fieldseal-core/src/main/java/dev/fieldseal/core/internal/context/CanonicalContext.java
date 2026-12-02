@@ -27,10 +27,13 @@ import java.nio.charset.StandardCharsets;
  * first byte. Reserved bits 2–7 are written as zero. {@code suite_id} is two bytes, big-endian,
  * as in the envelope (spec §3.1). {@code purpose} is ASCII by its grammar (spec §6.1).
  *
- * <p>Lengths are summed as {@code long}. {@code tenant_id} and {@code row_id} are unbounded
- * (spec §6.1, G14), so two large ones can sum past any Java array; that is refused as an
- * {@link OutOfMemoryError}, as the codec refuses an envelope past the array limit (docs/27 §6.1),
- * never by letting an {@code int} wrap.
+ * <p>Lengths are summed as {@code long}. Since G14 (#43, 2026-12-01) spec §6.1 bounds {@code
+ * tenant_id} and {@code row_id} at 4,096 bytes each, and the client refuses a longer one with
+ * {@code CONTEXT_LENGTH_EXCEEDED} before it builds any {@link ContextFields}, so the longest
+ * {@code canonical_context} the client can encode is 8,313 bytes. A total past any Java array is
+ * therefore unreachable through the client; the guard that refuses it as an {@link
+ * OutOfMemoryError}, as the codec refuses an envelope past the array limit (docs/27 §6.1), stays,
+ * because this class takes any {@link ContextFields} and must never let an {@code int} wrap.
  */
 public final class CanonicalContext {
 
@@ -110,8 +113,9 @@ public final class CanonicalContext {
          */
         Writer(long total, String what) {
             if (total > Integer.MAX_VALUE) {
+                // Unreachable through the client since G14 (spec §6.1's 4,096-byte bound).
                 throw new OutOfMemoryError("a " + what + " of " + total
-                        + " bytes is longer than any Java array (spec §6.1, G14; docs/27 §6.1)");
+                        + " bytes is longer than any Java array (docs/27 §6.1)");
             }
             out = new byte[(int) total];
         }

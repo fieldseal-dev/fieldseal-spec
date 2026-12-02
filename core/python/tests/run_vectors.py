@@ -14,6 +14,7 @@ its own manifest is not a suite this report can be about.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import mmap
@@ -117,7 +118,10 @@ PINNED_DECISIONS = {
         "test_decrypt_refuses_the_operand_before_reading_the_context, "
         "tests/test_parity.py::"
         "test_a_non_envelope_under_an_index_context_is_recognised_not_refused"
-        "). The report generator runs these eight tests and claims no level if "
+        "). CONTEXT_LENGTH_EXCEEDED (spec §6.1, G14) is outside this "
+        "ordering (spec §9); where this core makes it is stated under "
+        "api-boundary-order"
+        ". The report generator runs these eight tests and claims no level if "
         "one is missing or red (docs/14 §4, test-backed since 2026-11-30)  "
         "[docs/09 §3.2; D-02, D-11; #254, #279, #338]"),
     "aad-mismatch": (
@@ -131,12 +135,23 @@ PINNED_DECISIONS = {
         "that is not bytes (INVALID_ARGUMENT, non-§9) → LENGTH_EXCEEDED "
         "(encrypt; rotate's operand is an envelope, bounded on the decrypt "
         "side) → context validation: not a FieldContext (None included, "
-        "#338), then a purpose other than 'encrypt' (INVALID_ARGUMENT, "
-        "non-§9); all before "
-        "key acquisition. The operand step's answer, what bytes means, "
+        "#338), then a tenant_id or row_id over 4,096 bytes "
+        "(CONTEXT_LENGTH_EXCEEDED, spec §6.1, G14), then a purpose other "
+        "than 'encrypt' (INVALID_ARGUMENT, non-§9); all before "
+        "key acquisition. The spec leaves CONTEXT_LENGTH_EXCEEDED's place "
+        "among the boundary refusals free (§9); this core makes it at every "
+        "operation's first read of the context: on decrypt at its one "
+        "context step (decrypt-order), so the operand, recognition, the "
+        "pass-through, UNKNOWN_FORMAT_VERSION, the decrypt-side "
+        "LENGTH_EXCEEDED and SUITE_NOT_ALLOWED answer first; on blind_index "
+        "and unindexable_marker first, on the caller's context before §7.2 "
+        "drops row_id. FieldContext construction does not refuse it "
+        "(measured by tests/test_parity.py::"
+        "test_where_this_core_refuses_an_over_bound_context). The operand "
+        "step's answer, what bytes means, "
         "where blind_index refuses a wrong-typed operand, and the §11.1 "
         "rotate reading are stated under wrong-typed-operand (docs/14 §4)  "
-        "[D-04; #254, #338]"),
+        "[D-04; #254, #338, #43]"),
     "unimplemented-registered-suite": (
         "0xFF02 is registered (is_ciphertext → True) but refused at "
         "construction if allow-listed or set as write_suite "
@@ -535,7 +550,9 @@ def run_kdf(doc: dict, results: list[dict]) -> None:
             # drop (suite 0.9.0, #191).
             ctx = _ctx(v, sid)
             got = _index_key_from(H(v["tenant_index_key"]), ctx)
-            info = canonical_context(ctx.for_index(ctx.index_id))
+            # Spelled here rather than through the core's
+            # `index_derivation_context`, so the check stays independent.
+            info = canonical_context(dataclasses.replace(ctx, row_id=None))
             bad = [name for name, ok in (
                 ("index_key", got.hex() == v["expected"]["index_key"]),
                 ("info", info.hex() == v["expected"]["info"])) if not ok]
@@ -846,6 +863,9 @@ def run_errors(doc: dict, results: list[dict]) -> None:
                 got = fs.is_ciphertext(data)
             elif op == "blind_index":
                 d = v["index_declaration"]
+                # `for_index` retargets `purpose` and keeps `row_id`, so the
+                # G14 refusal of an over-bound `row_id` (spec §6.1) and the
+                # §7.2 drop after it are both the core's to make.
                 got = fs.blind_index(data, ctx.for_index(d["index_id"]))
             else:
                 raise ValueError(f"unknown operation {op!r}")
@@ -1235,7 +1255,12 @@ def run() -> dict:
             "errors/ vectors run each operation against a client built from "
             "the vector's config; a raised FieldsealError is matched by code, "
             "a non-Fieldseal exception is a failure. The blind_index cases "
-            "pass the preimage bytes and the vector's index_declaration.",
+            "pass the preimage bytes and the vector's index_declaration, "
+            "under ctx.for_index(index_id), which retargets purpose to "
+            "'index:<index_id>' and keeps row_id as the vector carries it, "
+            "so the core's own §7.2 drop, and the §6.1 (G14) "
+            "CONTEXT_LENGTH_EXCEEDED refusal of an over-bound row_id made "
+            "before it, are both the core's.",
             "blind-index/argon2id.json is pinned as of suite "
             "0.6.0-provisional (docs/07 §7) and is iterated like any other "
             "family; Argon2id now contributes to this report's summary. Each "

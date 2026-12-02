@@ -13,7 +13,7 @@
 
 export { Fieldseal, MAX_PLAINTEXT_LEN } from "./api.ts";
 export type { FieldContext } from "./context.ts";
-export { canonicalContext, aad, isValidIndexId, isValidPurpose } from "./context.ts";
+export { canonicalContext, aad, isValidIndexId, isValidPurpose, MAX_CONTEXT_FIELD_LEN } from "./context.ts";
 export type { ResolvedContext } from "./context.ts";
 export type { FieldsealConfig, ArmingOptions, ReadMode, Warning, WarningKind, Metrics } from "./config.ts";
 export { ARM_PROVISIONAL_ENV } from "./config.ts";
@@ -32,6 +32,7 @@ export {
   NotCiphertextError,
   ModeViolationError,
   LengthExceededError,
+  ContextLengthExceededError,
   SuiteProvisionalError,
   ConfigurationError,
   InvalidArgumentError,

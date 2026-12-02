@@ -3326,3 +3326,15 @@ def test_a_column_named_twice_is_refused_at_plan():
     assert isinstance(error, CommandError)
     assert "more than once" in str(error) and "already running" not in str(error)
     assert run_rows() == before == 0
+
+
+def test_context_length_exceeded_is_recorded_as_itself() -> None:
+    """PROCEDURE §7.4 (#43, G14): a row whose tenant or row identifier is
+    over the spec §6.1 bound is recorded under the core's own code, which
+    tells the operator to bind a surrogate, never as INTERNAL."""
+    from fieldseal.errors import ContextLengthExceeded
+
+    from fieldseal_django.backfill.encrypt import _error_code
+
+    e = ContextLengthExceeded("row_id is 4097 bytes; the bound is 4096")
+    assert _error_code(e) == "CONTEXT_LENGTH_EXCEEDED"

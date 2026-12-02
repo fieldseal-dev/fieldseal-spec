@@ -13,7 +13,7 @@ import {
   tenantScope,
 } from "../src/index.ts";
 import { fieldsealFieldMap } from "./fixture/generated/fieldseal-map.ts";
-import { InvalidArgumentError, normalize } from "@fieldseal/core";
+import { ContextLengthExceededError, InvalidArgumentError, normalize } from "@fieldseal/core";
 
 import { unindexableError } from "../src/unindexable.ts";
 import { clearDb, keyProvider, loose, makeClient, rawColumn, setColumn, SUITE } from "./helpers.ts";
@@ -589,6 +589,40 @@ describe("tenant binding (spec §10, L3)", () => {
       expect(found[0]!["id"]).toBe(id);
       expect(found[0]!["handle"]).toBe("ada@example.com");
     });
+  });
+
+  // Spec §6.1 (G14): a tenant_id over 4,096 bytes is the core's
+  // CONTEXT_LENGTH_EXCEEDED, raised before any key is acquired. The adapter
+  // adds no refusal of its own for it and re-dresses nothing: the core's error
+  // reaches the caller as it does for every other §9 code. (rowId is always
+  // null here, docs/13 §8, so only the tenant can be over the bound.)
+  it("passes the core's CONTEXT_LENGTH_EXCEEDED through untouched for a tenant over the spec §6.1 bound, on write, read and lookup", async () => {
+    const atBound = "t".repeat(4096);
+    const over = "t".repeat(4097);
+    const isOverBound = (e: unknown, field: string): boolean =>
+      e instanceof ContextLengthExceededError && e.code === "CONTEXT_LENGTH_EXCEEDED" && e.message.includes(field);
+
+    // 4,096 bytes is accepted on every path.
+    const id = await tenantScope(atBound, async () => {
+      const row = await lp["tenantDoc"]!["create"]!({ data: { body: "secret", handle: "ada@example.com" } });
+      expect((await prisma.tenantDoc.findUnique({ where: { id: row.id } }))?.body).toBe("secret");
+      expect(await lp["tenantDoc"]!["findMany"]!({ where: { handle: "ada@example.com" } })).toHaveLength(1);
+      return row.id as string;
+    });
+
+    await tenantScope(over, async () => {
+      // write (encrypt and the index sibling)
+      const w = await lp["tenantDoc"]!["create"]!({ data: { body: "secret" } }).catch((e: unknown) => e);
+      expect(isOverBound(w, "tenant_id"), String(w)).toBe(true);
+      // read of a stored envelope (decrypt)
+      const r = await prisma.tenantDoc.findUnique({ where: { id } }).catch((e: unknown) => e);
+      expect(isOverBound(r, "tenant_id"), String(r)).toBe(true);
+      // lookup by the tenant-bound index (blind_index)
+      const q = await lp["tenantDoc"]!["findMany"]!({ where: { handle: "ada@example.com" } }).catch((e: unknown) => e);
+      expect(isOverBound(q, "tenant_id"), String(q)).toBe(true);
+    });
+    // Nothing was written under the over-bound tenant.
+    expect(await base.tenantDoc.count()).toBe(1);
   });
 
   it("refuses a tenant-bound lookup when no tenant is resolvable", async () => {

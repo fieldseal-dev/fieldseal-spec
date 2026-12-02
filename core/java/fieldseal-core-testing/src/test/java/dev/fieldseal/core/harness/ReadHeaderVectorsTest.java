@@ -38,7 +38,9 @@ import org.junit.jupiter.api.TestFactory;
  *       passed through); a value where it expects an outcome that only a recognized envelope can
  *       reach ({@code SUITE_NOT_ALLOWED}, {@code KEY_UNAVAILABLE}, {@code TAG_INVALID}, {@code
  *       COMMITMENT_INVALID}, or a plaintext). Configuration refusals ({@code MODE_VIOLATION},
- *       {@code SUITE_PROVISIONAL}) say nothing about the bytes and are skipped.
+ *       {@code SUITE_PROVISIONAL}) say nothing about the bytes and are skipped, as is {@code
+ *       CONTEXT_LENGTH_EXCEEDED} (G14), a refusal of the caller's context whose place relative
+ *       to recognition spec §6.1 leaves open.
  * </ul>
  */
 class ReadHeaderVectorsTest {
@@ -106,13 +108,13 @@ class ReadHeaderVectorsTest {
     }
 
     /**
-     * Not vacuous: the envelope family's nine, and at least the 62 errors vectors that say
+     * Not vacuous: the envelope family's ten (since suite 0.12.0, G14), and at least the 62 errors vectors that say
      * something about their bytes at suite 0.11.0, both outcomes among them, are what the two
      * factories above run.
      */
     @Test
     void theFixturesAreNotEmpty() {
-        assertEquals(9, family("envelope").count());
+        assertEquals(10, family("envelope").count());
         long yes = family("errors").filter(v -> Boolean.TRUE.equals(recognized(v))).count();
         long no = family("errors").filter(v -> Boolean.FALSE.equals(recognized(v))).count();
         assertTrue(yes + no >= 62, "only " + (yes + no) + " errors vectors classified");

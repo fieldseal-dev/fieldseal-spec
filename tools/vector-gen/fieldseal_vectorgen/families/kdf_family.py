@@ -31,12 +31,18 @@ def generate_record_key() -> dict:
         ("tenant-absent", "record key with no tenant in context",
          _ctx(tenant_id=None), None),
         ("max-context",
-         "record key under the longest encrypt-path context: 2000-byte "
-         "tenant_id and row_id (HKDF info above node:crypto's 1024-byte cap; "
-         "the G14 case). Retires if G14 adopts a bound below it",
+         "record key at the 2000-byte tier: 2000-byte tenant_id and row_id "
+         "(HKDF info above node:crypto's 1024-byte cap; the G14 case). Below "
+         "G14's 4,096-byte bound, so every core MUST accept it",
          _ctx(tenant_id=I.TENANT_ID_2000B, row_id=I.ROW_ID_2000B), "G14"),
+        ("max-context-4096b",
+         "record key under the longest encrypt-path context: tenant_id and "
+         "row_id each at G14's 4,096-byte bound (HKDF info of 8,282 bytes)",
+         _ctx(tenant_id=I.TENANT_ID_4096B, row_id=I.ROW_ID_4096B), "G14"),
     ]
     for slug, description, ctx, provisional_on in cases:
+        if slug == "max-context-4096b":
+            assert len(canonical_context(ctx)) == 8282   # 8,313 - 31 (purpose)
         vid = f"kdf/record-key/{slug}"
         seed = I.msg_seed_for(vid)
         rk = record_key(I.TENANT_DEK, I.KEY_ID, seed, ctx, 32)
@@ -154,10 +160,19 @@ def generate_index_key() -> dict:
                       "for index derivation, so this equals email-eq",
                       _ctx(row_id=I.ROW_ID), "email-eq"),
         _index_vector("max-context",
-                      "index key under the longest index-path context: "
-                      "2000-byte tenant_id, index-id at the 32-char maximum "
-                      "(the G14 case). Retires if G14 adopts a bound below it",
+                      "index key at the 2000-byte tier: 2000-byte tenant_id, "
+                      "index-id at the 32-char maximum (the G14 case). Below "
+                      "G14's 4,096-byte bound, so every core MUST accept it",
                       _ctx(tenant_id=I.TENANT_ID_2000B), MAX_INDEX_ID, "G14"),
+        _index_vector("max-context-4096b",
+                      "index key under the longest caller context: tenant_id "
+                      "and row_id each at G14's 4,096-byte bound, index-id at "
+                      "the 32-char maximum. §7.2 drops the row_id, so "
+                      "expected.info is the longest index-path context (4,209 "
+                      "bytes); the caller's row_id is at the bound to pin "
+                      "that blind_index accepts it",
+                      _ctx(tenant_id=I.TENANT_ID_4096B,
+                           row_id=I.ROW_ID_4096B), MAX_INDEX_ID, "G14"),
         _index_vector("email-eq-suite-ff02",
                       "pins that the index context carries the index's "
                       "declared suite (spec §7.2, #213): the inputs of "
@@ -166,6 +181,11 @@ def generate_index_key() -> dict:
                       "canonical_context, and index_key differs with it",
                       _ctx(suite_id=SUITE_FF02), "email-eq"),
     ]
+    # G14: the longest index-path info is the 4,096-byte tenant_id with the
+    # row_id dropped: 8,313 - (8 + 4,096) bytes.
+    mx = next(v for v in vectors if v["id"] == "kdf/index-key/max-context-4096b")
+    assert len(bytes.fromhex(mx["expected"]["info"])) == 4209
+    assert len(bytes.fromhex(mx["context"]["row_id"])) == I.CONTEXT_FIELD_MAX
     # row-id-dropped is, by construction, the same derivation as email-eq.
     # Say so where a reader will see it rather than leaving two identical
     # expected values to be noticed.

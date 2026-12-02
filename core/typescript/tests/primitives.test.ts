@@ -76,7 +76,7 @@ describe("HKDF", () => {
     }
   });
 
-  it("hkdfSha512 accepts info longer than 1024 bytes (canonical_context is unbounded, spec §6.1)", () => {
+  it("hkdfSha512 accepts info longer than 1024 bytes (canonical_context reaches 8,313 bytes within spec §6.1's bound; the primitive itself imposes none)", () => {
     // hkdfSync refuses this input; the reference is an independently written
     // RFC 5869 expand over createHmac, so the two implementations share only
     // the primitive.
@@ -90,7 +90,7 @@ describe("HKDF", () => {
       }
       return new Uint8Array(Buffer.concat(out).subarray(0, len));
     };
-    for (const infoLen of [1025, 2082, 70_000]) {
+    for (const infoLen of [1025, 2082, 8313, 70_000]) {
       const ikm = new Uint8Array(32).fill(0x11);
       const salt = new Uint8Array(48).fill(0x22);
       const info = new Uint8Array(infoLen).map((_, i) => i & 0xff);

@@ -394,7 +394,7 @@ The probe uses public operations only and never touches the provider, which the 
 
 A failure is recorded in `fieldseal_backfill_failures` and counted; the value is left as it was; the run continues. The one exception is §7.3 step 2's key-id mismatch, which stops the process and records nothing, because it says the run cannot converge rather than that one value is bad. The cursor moves past a failed row, so a resumed run does not retry it and a new run does.
 
-`error_code` is the core's code when the core raised: a spec §9 code (`KEY_UNAVAILABLE`, `SUITE_NOT_ALLOWED`, `AAD_MISMATCH`, `TAG_INVALID`, `COMMITMENT_INVALID`, `UNKNOWN_FORMAT_VERSION`, `NOT_CIPHERTEXT`, `LENGTH_EXCEEDED`, `SUITE_PROVISIONAL`, `MODE_VIOLATION`), or `INVALID_ARGUMENT`, which the cores raise for a value a blind index refuses (`docs/09` §7.2). Otherwise it is one of:
+`error_code` is the core's code when the core raised: a spec §9 code (`KEY_UNAVAILABLE`, `SUITE_NOT_ALLOWED`, `AAD_MISMATCH`, `TAG_INVALID`, `COMMITMENT_INVALID`, `UNKNOWN_FORMAT_VERSION`, `NOT_CIPHERTEXT`, `LENGTH_EXCEEDED`, `SUITE_PROVISIONAL`, `MODE_VIOLATION`, `CONTEXT_LENGTH_EXCEEDED`), or `INVALID_ARGUMENT`, which the cores raise for a value a blind index refuses (`docs/09` §7.2). `CONTEXT_LENGTH_EXCEEDED` (spec §6.1, G14) is a row whose tenant or row identifier is over 4,096 bytes once encoded; it tells the operator to bind a surrogate, so a frontend MUST record it as itself and not as `INTERNAL`. Otherwise it is one of:
 
 | Code | Meaning |
 |---|---|
@@ -633,6 +633,8 @@ Recorded here so that a frontend is not built on an assumption.
 - **One version per database.** A version-4 frontend cannot compare a version-5 run, and refuses a new run on a table where one converted values (§4). Once a version-5 frontend has run against a database, every frontend that runs against it should be version 5.
 
 Version 5 also added §2 item 6, §9 items 8 and 9, D-7 (§11), and the scenarios BF-46 to BF-57, and changed BF-17 and BF-18.
+
+**A clarification, not a version ([#43](https://github.com/fieldseal-dev/fieldseal-spec/issues/43), 2026-12-01).** §7.4's list of core codes gains `CONTEXT_LENGTH_EXCEEDED`, the spec §9 code G14 added. The list always meant "a spec §9 code", the `error_code` column is unchanged, and no run before G14 could have recorded the code, so nothing stored or compared changes and resuming is unaffected. A frontend that recorded the refusal as `INTERNAL` was wrong under the list as it now reads.
 
 **Not a version ([#370](https://github.com/fieldseal-dev/fieldseal-spec/issues/370), 2026-12-01).** §1 and §5.2 step 4 said `batch_size` bounds what an application write waits for. On SQLite it does not unless a gap separates the batches: the measurement of [#366](https://github.com/fieldseal-dev/fieldseal-spec/pull/366) found a write waiting out the whole run. §5.2 gained step 9, a yield between batches on SQLite, and §5.3 the setting `sqlite_yield`, with a floor. No state table stores anything new, a run writes what it did, and `config` is built as before (batch size, rate and yield are not its inputs, §4), so `procedure_version` stays 5. Scenario BF-58 is new, and §1, §5.2 step 4, §5.3's flag and D-4 were corrected.
 

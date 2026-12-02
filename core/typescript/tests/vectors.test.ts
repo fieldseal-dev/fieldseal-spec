@@ -263,8 +263,46 @@ describe("report invariants (docs/14 §4)", () => {
     }
   });
 
+  it("runs the context-length vectors (suite 0.12.0, spec §6.1, §9; G14), each with its #async twin", () => {
+    // 4,096 bytes per field is accepted and derives (the 8,313-byte maximum
+    // canonical_context encoding among them); 4,097 is CONTEXT_LENGTH_EXCEEDED on every
+    // operation, the blind_index ones through blindIndexAsync on the second pass.
+    const accepted = [
+      "context/canonical/max-context-4096b",
+      "kdf/record-key/max-context-4096b",
+      "kdf/index-key/max-context-4096b",
+      "envelope/ff01/max-context-4096b",
+      "envelope/ff01/max-context-4096b#decrypt",
+    ];
+    const refused = ["encrypt", "decrypt", "rotate", "blind-index"].flatMap((op) =>
+      ["tenant-id", "row-id"].map((f) => `errors/policy/${op}-${f}-4097b`),
+    );
+    refused.push("errors/policy/decrypt-sealed-under-over-bound-context");
+    for (const base of [...accepted, ...refused]) {
+      for (const suffix of ["", "#async"]) {
+        const r = report.results.find((x) => x.id === `${base}${suffix}`);
+        expect(r, `${base}${suffix}`).toBeDefined();
+        expect(r?.status, `${base}${suffix}`).toBe("pass");
+        if (refused.includes(base)) expect(r?.details?.raised, `${base}${suffix}`).toBe("CONTEXT_LENGTH_EXCEEDED");
+      }
+    }
+    for (const f of ["tenant-id", "row-id"]) {
+      expect(report.results.find((x) => x.id === `errors/policy/blind-index-${f}-4097b#async`)?.details?.async_route).toBe("companion");
+    }
+    // Spec §6.1's one exception (suite 0.12.0, 180 vectors): non-envelope input
+    // under a 4,097-byte row_id is passed through by decrypt in permissive.
+    for (const suffix of ["", "#async"]) {
+      const id = `errors/policy/decrypt-pass-through-row-id-4097b-permissive${suffix}`;
+      const r = report.results.find((x) => x.id === id);
+      expect(r, id).toBeDefined();
+      expect(r?.status, id).toBe("pass");
+      expect(r?.details?.raised, id).toBeUndefined();
+    }
+  });
+
   it("verifies the lone-surrogate refusal on both paths out of band", () => {
-    // Every errors/ blind_index vector is a positive control. Until suite
+    // The errors/ blind_index vectors were all positive controls until suite
+    // 0.12.0 added the two CONTEXT_LENGTH_EXCEEDED ones (G14). Until suite
     // 0.8.0 that left the companion's *error* parity with no vector at all;
     // the blind-index/ refuse vectors now carry one condition of it (invalid
     // UTF-8), and this entry and tests/async-companions.test.ts hold the rest

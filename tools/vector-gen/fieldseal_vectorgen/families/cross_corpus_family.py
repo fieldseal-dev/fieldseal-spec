@@ -178,8 +178,12 @@ def generate() -> dict:
         ("shape-tenant-zero-length-row-present", a, _ctx(b"", r), ssn),
         # The G14 lengths, through the production path.
         ("shape-tenant-row-255b", a, _ctx(I.TENANT_ID_255B, I.ROW_ID_255B), ssn),
+        # The 2000-byte tier (above Node's 1024-byte HKDF info cap), and
+        # G14's 4,096-byte bound: the longest record-path context there is.
         ("shape-max-context", a,
          _ctx(I.TENANT_ID_2000B, I.ROW_ID_2000B), ssn),
+        ("shape-max-context-4096b", a,
+         _ctx(I.TENANT_ID_4096B, I.ROW_ID_4096B), ssn),
         # The second tenant, so cross-decryption exercises key resolution.
         ("key-tenant-b", b, _ctx(t, None), ssn),
         ("key-tenant-b-row-present", b, _ctx(t, r), ssn),

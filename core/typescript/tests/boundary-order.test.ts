@@ -26,6 +26,18 @@
  * context's refusals name `context`, the operand's say it "must be a
  * Uint8Array". Every refusal is also checked to come before key acquisition.
  *
+ *   context-length       spec §6.1 / §9 (G14): CONTEXT_LENGTH_EXCEEDED for a
+ *                        4,097-byte tenant_id or row_id, on every value
+ *                        operation and its async companion, before key
+ *                        acquisition; 4,096 accepted. Its position among the
+ *                        other boundary refusals is not pinned (§9), with one
+ *                        exception §6.1 makes: `decrypt` in permissive and
+ *                        readonly passes non-envelope input through whatever
+ *                        the context holds. So "before the KeyProvider" and
+ *                        that pass-through are what is asserted here; where
+ *                        this core puts the bound inside `decrypt` (after
+ *                        recognition) is measured under decrypt-order (e).
+ *
  * Nothing here exercises `isCiphertext`: its answer for a wrong-typed operand
  * (`false`, never a throw) is pinned in tests/wrong-typed-operand.test.ts, the
  * tests behind `pinned_decisions.wrong-typed-operand`.
@@ -38,7 +50,7 @@ import { StaticKeyProvider } from "../src/keyprovider.ts";
 import type { EnvelopeHeader } from "../src/envelope.ts";
 import type { ResolvedContext } from "../src/context.ts";
 import { codeOfError } from "./errcode.ts";
-import { bytes, CTX, DEK, INDEX_KEY, KEY_ID, makeClient, withEnv } from "./helpers.ts";
+import { bytes, codeOfAsync, CTX, DEK, INDEX_BASE, INDEX_KEY, KEY_ID, makeClient, withEnv } from "./helpers.ts";
 
 /** A provider that counts every call, so "before key acquisition" is measured, not assumed. */
 class CountingProvider {
@@ -291,5 +303,194 @@ describe("decrypt-order: where decrypt refuses a bad field context (#279, measur
       expect(step(() => fs.decrypt(oversizeEnvelope(), CTX)), mode).toBe("LENGTH_EXCEEDED");
       expect(provider.calls).toBe(0);
     }
+  });
+
+  it("(e) an over-bound tenant_id or row_id is refused after recognition, so non-envelope input is passed through or NOT_CIPHERTEXT, and before UNKNOWN_FORMAT_VERSION, the decrypt-side LENGTH_EXCEEDED and SUITE_NOT_ALLOWED", () => {
+    for (const mode of MODES) {
+      const { fs, provider } = client(mode);
+      for (const field of ["tenantId", "rowId"] as const) {
+        const over: FieldContext = { ...CTX, [field]: new Uint8Array(4097) };
+        // The shape and the operand still come first.
+        expect(step(() => fs.decrypt(ENVELOPE, { ...over, purpose: "Encrypt!" })), `${field}, ${mode}`).toBe("INVALID_ARGUMENT(context)");
+        expect(step(() => fs.decrypt(42 as unknown as Uint8Array, over)), `${field}, ${mode}`).toBe("INVALID_ARGUMENT(operand)");
+        // Recognition decides non-envelope input before the bound is looked at (spec §6.1).
+        expect(step(() => fs.decrypt(NON_ENVELOPE, over)), `non-envelope, ${field}, ${mode}`).toBe(mode === "strict" ? "NOT_CIPHERTEXT" : "NO_ERROR");
+        // Everything recognition does not pass through meets the bound first.
+        for (const [oname, op] of [
+          ["a valid envelope", ENVELOPE],
+          ["a reserved-version envelope", RESERVED_VERSION],
+          ["an envelope implying a 2^31-byte plaintext", oversizeEnvelope()],
+          ["a 0xFF02 envelope", NOT_ALLOWED],
+        ] as const) {
+          expect(step(() => fs.decrypt(op, over)), `${oname}, ${field}, ${mode}`).toBe("CONTEXT_LENGTH_EXCEEDED");
+        }
+      }
+      expect(provider.calls).toBe(0);
+    }
+  });
+});
+
+describe("context-length: CONTEXT_LENGTH_EXCEEDED before key acquisition (spec §6.1, §9; G14)", () => {
+  const BOUND = 4096;
+  const FIELDS = [
+    ["tenant_id", "tenantId"],
+    ["row_id", "rowId"],
+  ] as const;
+  const IDX = { ...INDEX_BASE, idf: "hmac-sha512" as const };
+  const ctxWith = (field: "tenantId" | "rowId", len: number, purpose = "encrypt"): FieldContext => ({
+    ...CTX,
+    [field]: new Uint8Array(len).fill(0x41),
+    purpose,
+  });
+
+  function indexedClient(readMode: ReadMode): Client {
+    const provider = new CountingProvider();
+    const fs = withEnv(ARM_PROVISIONAL_ENV, undefined, () =>
+      makeClient({ readMode, keyProvider: provider, indexes: [IDX] }, { armProvisionalSuites: true }),
+    );
+    return { fs, provider };
+  }
+
+  it("encrypt, decrypt, rotate and blindIndex refuse a 4,097-byte tenant_id or row_id before the KeyProvider is called", () => {
+    for (const mode of WRITE_MODES) {
+      for (const [name, field] of FIELDS) {
+        const { fs, provider } = indexedClient(mode);
+        const over = ctxWith(field, BOUND + 1);
+        // A valid envelope under a good context: the refusal does not depend on what is stored.
+        const env = makeClient().encrypt(PT, CTX);
+        expect(step(() => fs.encrypt(PT, over)), `encrypt ${name}, ${mode}`).toBe("CONTEXT_LENGTH_EXCEEDED");
+        expect(step(() => fs.decrypt(env, over)), `decrypt ${name}, ${mode}`).toBe("CONTEXT_LENGTH_EXCEEDED");
+        expect(step(() => fs.rotate(env, over)), `rotate ${name}, ${mode}`).toBe("CONTEXT_LENGTH_EXCEEDED");
+        // blind_index refuses an over-bound row_id too, though spec §7.2 drops row_id from the derivation.
+        expect(step(() => fs.blindIndex(PT, ctxWith(field, BOUND + 1, "index:exact"))), `blindIndex ${name}, ${mode}`).toBe("CONTEXT_LENGTH_EXCEEDED");
+        expect(step(() => fs.unindexableMarker(ctxWith(field, BOUND + 1, "index:exact"))), `unindexableMarker ${name}, ${mode}`).toBe("CONTEXT_LENGTH_EXCEEDED");
+        expect(provider.calls, `${name}, ${mode}`).toBe(0);
+      }
+    }
+  });
+
+  it("the async companions refuse the same inputs with the same code, as a rejection, before the KeyProvider is called", async () => {
+    for (const [name, field] of FIELDS) {
+      const { fs, provider } = indexedClient("strict");
+      const over = ctxWith(field, BOUND + 1, "index:exact");
+      const p = fs.blindIndexAsync(PT, over);
+      expect(p).toBeInstanceOf(Promise);
+      expect(await codeOfAsync(() => p), name).toBe("CONTEXT_LENGTH_EXCEEDED");
+      expect(await codeOfAsync(() => fs.unindexableMarkerAsync(over)), name).toBe("CONTEXT_LENGTH_EXCEEDED");
+      expect(provider.calls, name).toBe(0);
+    }
+  });
+
+  it("decrypt refuses an over-bound field for every envelope, in every read mode, and passes non-envelope input through in permissive and readonly (spec §6.1), never calling the KeyProvider", () => {
+    for (const mode of MODES) {
+      for (const [name, field] of FIELDS) {
+        const { fs, provider } = indexedClient(mode);
+        const atBound = ctxWith(field, BOUND);
+        const env = makeClient().encrypt(PT, atBound);
+        const over = ctxWith(field, BOUND + 1);
+        for (const [oname, op] of [
+          ["an envelope written under the 4,096-byte context", env],
+          ["a reserved-version envelope", RESERVED_VERSION],
+          ["a 0xFF02 envelope", NOT_ALLOWED],
+        ] as const) {
+          expect(step(() => fs.decrypt(op, over)), `${oname}, ${name}, ${mode}`).toBe("CONTEXT_LENGTH_EXCEEDED");
+        }
+        // Non-envelope input derives nothing, so the bound never turns a
+        // pass-through into a refusal (spec §6.1, §10.3; the vector
+        // errors/policy/decrypt-pass-through-row-id-4097b-permissive). strict
+        // refuses it for what it is, NOT_CIPHERTEXT.
+        if (mode === "strict") {
+          expect(step(() => fs.decrypt(NON_ENVELOPE, over)), `non-envelope, ${name}, ${mode}`).toBe("NOT_CIPHERTEXT");
+        } else {
+          const out = fs.decrypt(NON_ENVELOPE, over);
+          expect(Buffer.from(out).equals(Buffer.from(NON_ENVELOPE)), `non-envelope, ${name}, ${mode}`).toBe(true);
+          expect(out, `${name}, ${mode}`).not.toBe(NON_ENVELOPE); // a copy, never the caller's array
+        }
+        // A wrong-typed operand is the operand step's, which comes before recognition.
+        expect(step(() => fs.decrypt(42 as unknown as Uint8Array, over)), `a number, ${name}, ${mode}`).toBe("INVALID_ARGUMENT(operand)");
+        expect(provider.calls, `${name}, ${mode}`).toBe(0);
+        // readonly answers MODE_VIOLATION for rotate before anything else; blind_index is permitted in every mode.
+        expect(step(() => fs.rotate(env, over)), `rotate ${name}, ${mode}`).toBe(mode === "readonly" ? "MODE_VIOLATION" : "CONTEXT_LENGTH_EXCEEDED");
+        // rotate is ciphertext-to-ciphertext in every mode: non-envelope input is never passed through.
+        expect(step(() => fs.rotate(NON_ENVELOPE, over)), `rotate non-envelope ${name}, ${mode}`).toBe(mode === "readonly" ? "MODE_VIOLATION" : "NOT_CIPHERTEXT");
+        expect(step(() => fs.blindIndex(PT, ctxWith(field, BOUND + 1, "index:exact"))), `blindIndex ${name}, ${mode}`).toBe("CONTEXT_LENGTH_EXCEEDED");
+        expect(provider.calls, `${name}, ${mode}`).toBe(0);
+        // The control: the same client decrypts that envelope under the 4,096-byte context.
+        expect(Buffer.from(fs.decrypt(env, atBound)).equals(Buffer.from(PT)), `${name}, ${mode}`).toBe(true);
+        expect(provider.calls, `${name}, ${mode}`).toBe(1);
+      }
+    }
+  });
+
+  it("decrypt counts CONTEXT_LENGTH_EXCEEDED in metrics.decryptErrors like its other §9 codes; a pass-through counts as a plaintext read, not an error", () => {
+    for (const mode of MODES) {
+      const errors: string[] = [];
+      let plaintextReads = 0;
+      const fs = makeClient({
+        readMode: mode,
+        metrics: { decryptErrors: (code) => errors.push(code), plaintextReads: () => plaintextReads++ },
+      });
+      for (const [name, field] of FIELDS) {
+        const over = ctxWith(field, BOUND + 1);
+        errors.length = 0;
+        expect(step(() => fs.decrypt(ENVELOPE, over)), `${name}, ${mode}`).toBe("CONTEXT_LENGTH_EXCEEDED");
+        expect(errors, `${name}, ${mode}`).toEqual(["CONTEXT_LENGTH_EXCEEDED"]);
+        // Counted on the same terms as a neighbouring §9 code, with a good context.
+        errors.length = 0;
+        expect(step(() => fs.decrypt(RESERVED_VERSION, CTX)), `${name}, ${mode}`).toBe("UNKNOWN_FORMAT_VERSION");
+        expect(errors, `${name}, ${mode}`).toEqual(["UNKNOWN_FORMAT_VERSION"]);
+        // rotate's inner decrypt counts it too, where rotate is permitted.
+        if (mode !== "readonly") {
+          errors.length = 0;
+          expect(step(() => fs.rotate(ENVELOPE, over)), `rotate ${name}, ${mode}`).toBe("CONTEXT_LENGTH_EXCEEDED");
+          expect(errors, `rotate ${name}, ${mode}`).toEqual(["CONTEXT_LENGTH_EXCEEDED"]);
+        }
+        if (mode !== "strict") {
+          errors.length = 0;
+          const before = plaintextReads;
+          fs.decrypt(NON_ENVELOPE, over);
+          expect(errors, `pass-through ${name}, ${mode}`).toEqual([]);
+          expect(plaintextReads, `pass-through ${name}, ${mode}`).toBe(before + 1);
+        }
+      }
+    }
+  });
+
+  it("exactly 4,096 bytes is accepted on every operation and round-trips; the KeyProvider is reached", async () => {
+    for (const [name, field] of FIELDS) {
+      const { fs, provider } = indexedClient("strict");
+      const ctx = ctxWith(field, BOUND);
+      const env = fs.encrypt(PT, ctx);
+      expect(Buffer.from(fs.decrypt(env, ctx)).equals(Buffer.from(PT)), name).toBe(true);
+      const rotated = fs.rotate(env, ctx);
+      expect(Buffer.from(fs.decrypt(rotated, ctx)).equals(Buffer.from(PT)), name).toBe(true);
+      const idxCtx = ctxWith(field, BOUND, "index:exact");
+      const idx = fs.blindIndex(PT, idxCtx);
+      expect(Buffer.from(await fs.blindIndexAsync(PT, idxCtx)).equals(idx), name).toBe(true);
+      expect(Buffer.from(await fs.unindexableMarkerAsync(idxCtx)).equals(fs.unindexableMarker(idxCtx)), name).toBe(true);
+      expect(provider.calls, name).toBeGreaterThan(0);
+      // Both fields at the bound together: the largest record-path context, an 8,282-byte KDF info.
+      const both: FieldContext = { ...CTX, tenantId: new Uint8Array(BOUND).fill(1), rowId: new Uint8Array(BOUND).fill(2) };
+      expect(Buffer.from(fs.decrypt(fs.encrypt(PT, both), both)).equals(Buffer.from(PT)), name).toBe(true);
+    }
+  });
+
+  it("blind_index: row_id is dropped from the derivation (spec §7.2), so every row_id up to the bound gives the same index; one more is refused", () => {
+    const { fs } = indexedClient("strict");
+    const none = fs.blindIndex(PT, { ...CTX, rowId: null, purpose: "index:exact" });
+    for (const len of [0, 1, 2000, BOUND]) {
+      expect(Buffer.from(fs.blindIndex(PT, ctxWith("rowId", len, "index:exact"))).equals(none), `row_id ${len}`).toBe(true);
+    }
+    expect(step(() => fs.blindIndex(PT, ctxWith("rowId", BOUND + 1, "index:exact")))).toBe("CONTEXT_LENGTH_EXCEEDED");
+  });
+
+  it("a malformed context keeps its INVALID_ARGUMENT: the shape is checked before the bound", () => {
+    const { fs, provider } = indexedClient("strict");
+    for (const [cname, bad] of BAD_CONTEXTS.slice(0, 3)) {
+      const ctx = { ...bad, tenantId: new Uint8Array(BOUND + 1) };
+      expect(step(() => fs.encrypt(PT, ctx)), cname).toBe("INVALID_ARGUMENT(context)");
+      expect(step(() => fs.decrypt(ENVELOPE, ctx)), cname).toBe("INVALID_ARGUMENT(context)");
+    }
+    expect(provider.calls).toBe(0);
   });
 });

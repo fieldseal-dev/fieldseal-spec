@@ -50,7 +50,8 @@ MUTATIONS = [
      "byte[] macKey = salt.length == 0 ? new byte[HASH_LEN] : salt;", "byte[] macKey = salt;",
      [CORE + "*HkdfTest", VEC + "*CommitmentVectorsTest"], "red"),
     # Added at S8 (G14, #43; docs/27 §5.2): a platform-style cap on info. Round trips still pass,
-    # since the AAD carries the whole context, so only the last-byte tests can see it.
+    # since the AAD carries the whole context, so only the last-byte tests can see it. Since the
+    # G14 decision (2026-12-01) those tests run at the 4,096-byte bound, not at 70,000 bytes.
     ("s4a hkdf: info capped at 1,024 bytes, as Node's hkdfSync caps it", I / "kdf/Hkdf.java",
      "            mac.update(info);", "            mac.update(info, 0, Math.min(info.length, 1024));",
      [CORE + "*LargeContextTest"], "red"),
@@ -107,6 +108,28 @@ MUTATIONS = [
      "        FieldContext c = requireContext(ctx);\n",
      "        FieldContext c = requireContext(ctx);\n",
      [CORE + "*SeamWiringTest"], "red"),
+    # G14 (#43, decided 2026-12-01; spec §6.1, §9): CONTEXT_LENGTH_EXCEEDED over 4,096 bytes.
+    ("g14 client: the context-length refusal removed", M / "Fieldseal.java",
+     "        requireContextWithinBound(ctx);\n", "",
+     [CORE + "*LargeContextTest", CORE + "*ApiBoundaryOrderTest", VEC + "*ClientVectorsTest"],
+     "red"),
+    ("g14 client: the bound off by one (4,097 accepted)", M / "Fieldseal.java",
+     "if (c.rowIdLength() > ContextLengthExceededError.MAX_CONTEXT_FIELD_LEN) {",
+     "if (c.rowIdLength() > ContextLengthExceededError.MAX_CONTEXT_FIELD_LEN + 1) {",
+     [CORE + "*ApiBoundaryOrderTest"], "red"),
+    ("g14 client: the bound off by one (4,096 refused)", M / "Fieldseal.java",
+     "if (c.tenantIdLength() > ContextLengthExceededError.MAX_CONTEXT_FIELD_LEN) {",
+     "if (c.tenantIdLength() >= ContextLengthExceededError.MAX_CONTEXT_FIELD_LEN) {",
+     [CORE + "*LargeContextTest", CORE + "*ApiBoundaryOrderTest"], "red"),
+    # Spec §6.1, §10.3 (G14, owner's review of #382): in permissive and readonly, a non-envelope
+    # is passed through whatever the context holds. Checking the bound before recognition (the
+    # null guard keeps a null context's behaviour as it was) turns that pass-through into a
+    # refusal; the unit test and errors/policy/decrypt-pass-through-row-id-4097b-permissive see it.
+    ("g14 client: decrypt checks the bound before recognition", M / "Fieldseal.java",
+     "        return switch (EnvelopeCodec.frontOfDecrypt(envelope)) {\n",
+     "        if (ctx != null) {\n            requireContextWithinBound(ctx);\n        }\n"
+     "        return switch (EnvelopeCodec.frontOfDecrypt(envelope)) {\n",
+     [CORE + "*LargeContextTest", VEC + "*ClientVectorsTest"], "red"),
     ("s4b client: SUITE_PROVISIONAL before MODE_VIOLATION", M / "Fieldseal.java",
      "        refuseInReadonly(\"encrypt\");\n        requireArmed();\n",
      "        requireArmed();\n        refuseInReadonly(\"encrypt\");\n",

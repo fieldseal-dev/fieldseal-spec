@@ -91,7 +91,7 @@ The client checks each declaration when it is built, and refuses one that breaks
 
 ### Contexts
 
-A context (`FieldContext`) names where a value lives: a table UUID, a column UUID, an optional tenant id and an optional row id. The core adds the suite and the purpose itself. `ctx.forIndex(id)` names one of the column's blind indexes; `encrypt`, `decrypt` and `rotate` refuse a context that names one. The same context must be supplied to decrypt as to encrypt. A mismatch is refused, not silently tolerated.
+A context (`FieldContext`) names where a value lives: a table UUID, a column UUID, an optional tenant id and an optional row id. The core adds the suite and the purpose itself. `ctx.forIndex(id)` names one of the column's blind indexes; `encrypt`, `decrypt` and `rotate` refuse a context that names one. The same context must be supplied to decrypt as to encrypt. A mismatch is refused, not silently tolerated. A tenant id or row id may be at most 4,096 bytes each (spec §6.1); a longer one is refused by `encrypt`, `decrypt`, `rotate` and `blindIndex` with `ContextLengthExceededError` (`CONTEXT_LENGTH_EXCEEDED`) before any key is fetched. For a longer natural identifier, bind a fixed-length surrogate such as its SHA-256.
 
 ### Operations
 
@@ -131,7 +131,7 @@ Suite `0xFF01` is provisional until the specification's cryptographic review clo
 
 ### Errors
 
-Every failure is a subclass of `FieldsealError`, which is unchecked and sealed. Its `code()` returns one of the specification's codes: `UNKNOWN_FORMAT_VERSION`, `SUITE_NOT_ALLOWED`, `KEY_UNAVAILABLE`, `AAD_MISMATCH`, `TAG_INVALID`, `COMMITMENT_INVALID`, `NOT_CIPHERTEXT`, `MODE_VIOLATION`, `LENGTH_EXCEEDED` or `SUITE_PROVISIONAL`. There are two more: `INVALID_ARGUMENT` for a refused operand, and `CONFIGURATION_ERROR` for a client that fails validation. Messages never contain plaintext or key material. **These types exist today.**
+Every failure is a subclass of `FieldsealError`, which is unchecked and sealed. Its `code()` returns one of the specification's codes: `UNKNOWN_FORMAT_VERSION`, `SUITE_NOT_ALLOWED`, `KEY_UNAVAILABLE`, `AAD_MISMATCH`, `TAG_INVALID`, `COMMITMENT_INVALID`, `NOT_CIPHERTEXT`, `MODE_VIOLATION`, `LENGTH_EXCEEDED`, `SUITE_PROVISIONAL` or `CONTEXT_LENGTH_EXCEEDED`. There are two more: `INVALID_ARGUMENT` for a refused operand, and `CONFIGURATION_ERROR` for a client that fails validation. Messages never contain plaintext or key material. **These types exist today.**
 
 ## Limitations
 

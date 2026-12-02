@@ -22,7 +22,16 @@ import {
   type Warning,
 } from "./config.ts";
 import { computeCommitment, verifyCommitment } from "./commitment.ts";
-import { aad as buildAad, canonicalContext, indexIdOf, validateFieldContext, type FieldContext, type ResolvedContext } from "./context.ts";
+import {
+  aad as buildAad,
+  canonicalContext,
+  checkContextLength,
+  indexIdOf,
+  validateFieldContext,
+  validateFieldContextShape,
+  type FieldContext,
+  type ResolvedContext,
+} from "./context.ts";
 import { isBytes, isCiphertext as recognizeCiphertext, recognize, serialize, type EnvelopeHeader, type ParsedEnvelope } from "./envelope.ts";
 import {
   CommitmentInvalidError,
@@ -164,6 +173,9 @@ export class Fieldseal {
       throw new InvalidArgumentError("plaintext must be a Uint8Array (strings are never accepted; encoding is the adapter's job)");
     }
     if (plaintext.length > MAX_PLAINTEXT_LEN) throw new LengthExceededError("encrypt", plaintext.length, MAX_PLAINTEXT_LEN);
+    // The context: its shape (INVALID_ARGUMENT), then the spec §6.1 bound on
+    // tenant_id / row_id (CONTEXT_LENGTH_EXCEEDED, G14). Both before key
+    // acquisition below.
     validateFieldContext(ctx, "encrypt");
 
     const suite = getSuite(this.#cfg.writeSuite) as Suite;
@@ -238,7 +250,9 @@ export class Fieldseal {
   // decrypt (docs/09 §3.2; order pinned under G5, declared in the report)
 
   decrypt(input: Uint8Array, ctx: FieldContext): Buffer {
-    validateFieldContext(ctx, "encrypt");
+    // The context's shape first (INVALID_ARGUMENT, non-§9, in every read
+    // mode; #279). Its spec §6.1 length bound waits for recognition, below.
+    validateFieldContextShape(ctx, "encrypt");
     // docs/09 §3.2 step 1 (#254 to-do 3): the operand, before recognition and
     // in every read mode. A non-`Uint8Array` is not a value the column could
     // hold, so permissive and readonly never pass it through as "not
@@ -252,6 +266,20 @@ export class Fieldseal {
       this.#warn("plaintext-read", `non-envelope input returned as-is in read mode '${this.#cfg.readMode}' (${rec.detail})`);
       this.#cfg.metrics.plaintextReads?.();
       return copyOut(input);
+    }
+    // Spec §6.1 (G14): the 4,096-byte bound on tenant_id and row_id, once
+    // recognition has found an envelope (or reserved-version input) and still
+    // before key acquisition. decrypt recomputes canonical_context from the
+    // caller's context, so the refusal does not depend on which envelope is
+    // stored; but non-envelope input, which derives nothing, has already been
+    // passed through above in permissive and readonly whatever the context
+    // holds -- §6.1 pins that, and errors/policy/decrypt-pass-through-row-id-
+    // 4097b-permissive with it. Counted in metrics.decryptErrors, as the
+    // codes below are.
+    try {
+      checkContextLength(ctx);
+    } catch (e) {
+      throw e instanceof FieldsealError ? this.#count(e) : e;
     }
     if (rec.kind === "unknown-format-version") {
       throw this.#count(new UnknownFormatVersionError(rec.fmtVer));
@@ -377,7 +405,9 @@ export class Fieldseal {
 
   /**
    * The refusals the four index entry points share, in the order the report
-   * pins: value type, then context, then the fail-closed registry lookup.
+   * pins: value type, then context (its shape, then the spec §6.1 bound on
+   * tenant_id and row_id -- row_id included although §7.2 drops it from the
+   * derivation, G14), then the fail-closed registry lookup.
    * Factored out so a synchronous call and its companion cannot drift in
    * what they refuse or in which order (spec §11.1).
    *

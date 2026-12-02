@@ -46,22 +46,41 @@ CASES = [
      "tenant_id whose trailing bytes read as a u64be length prefix followed "
      "by an 8-byte value; under §6.2 the field boundary is unambiguous",
      _ctx(tenant_id=I.TENANT_ID_FORGERY, row_id=I.ROW_ID), None),
-    # G14: the proposed bound, and the length that split the cores.
+    # G14: the 255-byte bound its option A proposed (not adopted), the
+    # length that split the cores, and the 4,096-byte bound it adopted.
     ("tenant-row-255b",
-     "tenant_id and row_id each 255 bytes -- the bound G14 proposes "
-     "(expected.length gives the resulting canonical_context size)",
+     "tenant_id and row_id each 255 bytes -- the bound G14's option A "
+     "proposed, not adopted; an ordinary accepted length under the 4,096-byte "
+     "bound (expected.length gives the resulting canonical_context size)",
      _ctx(tenant_id=I.TENANT_ID_255B, row_id=I.ROW_ID_255B), "G14"),
     ("tenant-row-2000b",
      "tenant_id and row_id each 2000 bytes -- above the 1024-byte HKDF info "
      "cap of node:crypto and Web Crypto; the length that split the cores on "
-     "2026-08-22. Retires if G14 adopts a bound below it",
+     "2026-08-22. Below G14's 4,096-byte bound, so every core MUST accept it",
      _ctx(tenant_id=I.TENANT_ID_2000B, row_id=I.ROW_ID_2000B), "G14"),
     ("max-context-index",
-     "the longest index-path context: 2000-byte tenant_id, row_id absent "
-     "(spec §7.2), index-id at the 32-char maximum",
+     "an index-path context at the 2000-byte tier: 2000-byte tenant_id, "
+     "row_id absent (spec §7.2), index-id at the 32-char maximum",
      _ctx(tenant_id=I.TENANT_ID_2000B, purpose="index:" + MAX_INDEX_ID),
      "G14"),
+    ("max-context-4096b",
+     "the longest canonical_context encoding there is: tenant_id and row_id "
+     "each at G14's 4,096-byte bound and purpose index:<32-char index-id>, "
+     "121 + 4,096 + 4,096 = 8,313 bytes. Every core MUST encode it. It is "
+     "not a KDF info: no derivation sees an index purpose together with a "
+     "row_id. The largest info is 8,282 bytes on the record path (purpose "
+     "encrypt, row_id kept) and 4,209 on the index path (row_id dropped, "
+     "§7.2)",
+     _ctx(tenant_id=I.TENANT_ID_4096B, row_id=I.ROW_ID_4096B,
+          purpose="index:" + MAX_INDEX_ID), "G14"),
 ]
+
+#: G14: the longest canonical_context encoding, fixed by the 4,096-byte field
+#: bound and the 32-character index-id; asserted below, so a change to either
+#: shows up here rather than in a core. It is not a KDF info length: the
+#: record-path info is at most 8,282 bytes and the index-path one 4,209
+#: (kdf_family asserts both).
+MAX_CANONICAL_CONTEXT = 8313
 
 
 def generate() -> dict:
@@ -83,6 +102,11 @@ def generate() -> dict:
         if provisional_on:
             vec["provisional_on"] = [provisional_on]
         vectors.append(vec)
+    # G14: the maximum is exactly 8,313 bytes, and nothing here is longer.
+    by_id = {v["id"]: v for v in vectors}
+    assert (by_id["context/canonical/max-context-4096b"]["expected"]["length"]
+            == MAX_CANONICAL_CONTEXT)
+    assert max(v["expected"]["length"] for v in vectors) == MAX_CANONICAL_CONTEXT
 
     # The G4 aliasing case, asserted as a relation rather than a value: the
     # thing that must hold is that these two are different, and a reader should

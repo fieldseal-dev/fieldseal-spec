@@ -16,7 +16,7 @@ class ErrorTaxonomyTest {
     private static final List<String> SPEC_9 = List.of("UNKNOWN_FORMAT_VERSION",
             "SUITE_NOT_ALLOWED", "KEY_UNAVAILABLE", "AAD_MISMATCH", "TAG_INVALID",
             "COMMITMENT_INVALID", "NOT_CIPHERTEXT", "MODE_VIOLATION", "LENGTH_EXCEEDED",
-            "SUITE_PROVISIONAL");
+            "SUITE_PROVISIONAL", "CONTEXT_LENGTH_EXCEEDED");
 
     private static FieldsealError instance(Class<?> c) throws ReflectiveOperationException {
         if (c == ModeViolationError.class) {
@@ -27,6 +27,9 @@ class ErrorTaxonomyTest {
         }
         if (c == LengthExceededError.class) {
             return new LengthExceededError("plaintext", 1L << 31);
+        }
+        if (c == ContextLengthExceededError.class) {
+            return new ContextLengthExceededError("tenant_id", 4097);
         }
         return (FieldsealError) c.getConstructor(String.class).newInstance("m");
     }
@@ -43,6 +46,19 @@ class ErrorTaxonomyTest {
         expected.addAll(List.of("INVALID_ARGUMENT", "CONFIGURATION_ERROR"));
         assertEquals(expected, codes);
         assertEquals(expected.size(), permitted.length);
+    }
+
+    /**
+     * spec §9 (G14): the message names the field, its length and the bound, and carries no
+     * identifier bytes (it is built from a length alone).
+     */
+    @Test
+    void contextLengthExceededNamesTheFieldTheLengthAndTheBound() {
+        String m = new ContextLengthExceededError("row_id", 4097).getMessage();
+        for (String part : List.of("row_id", "4097", "4096")) {
+            assertTrue(m.contains(part), m);
+        }
+        assertEquals(4096, ContextLengthExceededError.MAX_CONTEXT_FIELD_LEN);
     }
 
     /** spec §9: the message names both the rejected operation and the active mode. */

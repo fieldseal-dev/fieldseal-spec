@@ -21,7 +21,7 @@ import org.junit.jupiter.api.TestFactory;
 class ContextVectorsTest {
 
     private static final Map<String, int[]> PINNED = Map.of("context/canonical.json",
-            new int[] {14, 1, 5});
+            new int[] {15, 1, 5});
 
     @TestFactory
     Stream<DynamicTest> canonicalContext() {

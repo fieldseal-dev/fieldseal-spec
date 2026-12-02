@@ -83,6 +83,19 @@ class LengthExceeded(FieldsealError):
     code = "LENGTH_EXCEEDED"
 
 
+class ContextLengthExceeded(FieldsealError):
+    """Spec §6.1, §9 (G14): a `tenant_id` or `row_id` over 4,096 bytes.
+
+    Raised at the API boundary of `encrypt`, `decrypt`, `rotate` and
+    `blind_index` (and `unindexable_marker`), before any key acquisition and
+    before any cryptographic work, on the same terms as `LengthExceeded`. Its
+    own code, not `LENGTH_EXCEEDED` widened: that one means the plaintext.
+    The message names the field, its length and the bound, never its bytes.
+    """
+
+    code = "CONTEXT_LENGTH_EXCEEDED"
+
+
 class SuiteProvisional(FieldsealError):
     """Spec §4.8. Raised at the API boundary before key acquisition."""
 

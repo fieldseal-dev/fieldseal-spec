@@ -2,7 +2,7 @@
  * The spec §9 error taxonomy as typed errors (docs/09 §9).
  *
  * Every failure the core can produce is a `FieldsealError` carrying a
- * machine-readable `code`. The ten codes below are exactly the §9 set. Two
+ * machine-readable `code`. The eleven codes below are exactly the §9 set. Two
  * additional codes are implementation-local, as docs/09 §9 permits:
  * `CONFIGURATION_ERROR` for construction-time refusals (which never reach the
  * crypto path or the vectors) and `INVALID_ARGUMENT` for a call whose
@@ -25,6 +25,7 @@ export const ERROR_CODES = [
   "NOT_CIPHERTEXT",
   "MODE_VIOLATION",
   "LENGTH_EXCEEDED",
+  "CONTEXT_LENGTH_EXCEEDED",
   "SUITE_PROVISIONAL",
 ] as const;
 
@@ -141,6 +142,27 @@ export class LengthExceededError extends FieldsealError {
         : `envelope implies a plaintext of ${length} bytes, which exceeds the spec §3.5 bound of ${bound} bytes; refused before allocation`,
     );
     this.name = "LengthExceededError";
+  }
+}
+
+/**
+ * Spec §6.1 bound on the optional context fields [PROVISIONAL -- G14]: a
+ * `tenant_id` or `row_id` over 4,096 bytes, refused at the API boundary
+ * before key acquisition (§9). A distinct code, not a widening of
+ * `LENGTH_EXCEEDED`, whose meaning is the plaintext bound. The message names
+ * the field, its length and the bound, and never the field's bytes (§9).
+ */
+export class ContextLengthExceededError extends FieldsealError {
+  readonly field: "tenant_id" | "row_id";
+  readonly length: number;
+  constructor(field: "tenant_id" | "row_id", length: number, bound: number) {
+    super(
+      "CONTEXT_LENGTH_EXCEEDED",
+      `context ${field} of ${length} bytes exceeds the spec §6.1 bound of ${bound} bytes; bind a stable surrogate (for example SHA-256 of the identifier) instead of a longer identifier`,
+    );
+    this.name = "ContextLengthExceededError";
+    this.field = field;
+    this.length = length;
   }
 }
 
