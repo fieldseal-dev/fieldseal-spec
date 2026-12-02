@@ -41,6 +41,7 @@ from fieldseal_django.backfill import BackfillError, encrypt, state
 from fieldseal_django.backfill.report import NOT_ROTATED, ROTATE_END
 from tests.models import LegacyInPlace, TenantInPlace
 
+from .backfill_cutoff import drive_cut_off
 from .test_backfill import (
     PROCEDURE,
     RAMP_KILL,
@@ -618,3 +619,26 @@ def test_resume_finds_the_model_by_its_table(keys):
     live = encrypt.plan_for(state.load_run(connection, run.run_id),
                             list(django_apps.get_models()))
     assert live.job == "rotate" and live.config_hash == p.config_hash
+
+
+# -- BF-64: a batch cut off at `batch_seconds` ---------------------------------
+
+def test_bf64_a_rotate_batch_cut_off_leaves_its_rest_for_the_next(
+        keys, monkeypatch):
+    stale = emails(40)
+    pks = seed(keys, stale)
+    keys.active = NEW
+    p, run = begin()
+
+    outcome, _ = drive_cut_off(monkeypatch, p, run)
+
+    done = outcome.run
+    assert done.status == "complete"
+    assert done.rows_scanned == 40
+    # One handling per value: `secret` of every row rotated, `memo` NULL.
+    assert (done.values_written, done.values_current, done.values_null,
+            done.values_anomalous, done.values_failed) == (40, 0, 40, 0, 0)
+    after = all_raw(LegacyInPlace, "secret")
+    for pk, value in zip(pks, stale, strict=True):
+        assert key_id_of(after[pk]) == NEW
+        assert LegacyInPlace.objects.get(pk=pk).secret == value

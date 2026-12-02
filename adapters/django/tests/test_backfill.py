@@ -14,6 +14,8 @@ and a test for each one this frontend can build cites its id in its name
   `test_backfill_pacing.py`; §5.3's sizing on a fake clock, with BF-64's
   rolled-back batch and its stretch with nothing pending, is in
   `test_backfill_sizing.py`.
+  The cutoff of a `reindex`, `rotate` and `clear` batch (`test_bf64_...`) is
+  in each job's file, on the clock harness of `backfill_cutoff.py`.
 
 "Bytes unchanged" means the column's stored bytes, read with a raw cursor,
 compare equal before and after. Every test runs outside a transaction
