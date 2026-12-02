@@ -46,6 +46,7 @@ from .test_backfill import (
     CLEAR_EXAMPLE,
     CLEAR_HASH,
     FAST,
+    RAMP_KILL,
     Kill,
     all_raw,
     assert_no_leak,
@@ -293,7 +294,7 @@ def test_bf48_killed_and_resumed_with_its_tenant_ends_as_a_whole_run():
     p, run = begin(scope="1")
 
     def die(seq):
-        if seq == 1:
+        if seq == RAMP_KILL:
             raise Kill
 
     with pytest.raises(Kill):
@@ -301,7 +302,8 @@ def test_bf48_killed_and_resumed_with_its_tenant_ends_as_a_whole_run():
                                             rows_per_second=100_000),
               hooks=encrypt.Hooks(between_batches=die))
     first = state.load_run(connection, run.run_id)
-    assert first.status == "running" and first.values_written == 5
+    # Batches of 1, 2 and 4 rows, all in the scope.
+    assert first.status == "running" and first.values_written == 7
 
     outcome = resume(run.run_id, scope="1",
                      limits=encrypt.Limits(batch_size=5,
