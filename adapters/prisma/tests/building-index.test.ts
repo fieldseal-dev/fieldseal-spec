@@ -202,6 +202,17 @@ describe("field map", () => {
     await b2.$disconnect();
   });
 
+  it("still reads a map generated before the physical names, which has none", async () => {
+    const before = {
+      ...fieldsealFieldMap,
+      models: fieldsealFieldMap.models.map(
+        ({ table: _t, columns: _c, primaryKey: _p, ...rest }) => rest,
+      ),
+    } as unknown as FieldMap;
+    const { base } = makeClient({ fieldMap: before });
+    await base.$disconnect();
+  });
+
   it("refuses a map version it does not know", () => {
     const v4 = { ...fieldsealFieldMap, version: 4 } as unknown as FieldMap;
     expect(() => makeClient({ fieldMap: v4 })).toThrow(

@@ -158,6 +158,59 @@ export interface ModelMap {
    * treated as multi-row -- the refusal's side, not plaintext's.
    */
   readonly uniqueKeys?: readonly (readonly string[])[];
+  /**
+   * The table's SQL name: `@@map` or the model name, and its database schema
+   * (`@@schema`, under multiSchema) or `null`. Absent from a map generated
+   * before 2026-12-02 (#390). Read through `physicalModel`.
+   */
+  readonly table?: TableName;
+  /**
+   * Every stored column, in DMMF order: each scalar field, and each enum field
+   * (an enum is a stored column), with its SQL name (`@map` or the field name)
+   * and its type. Relation fields are not columns. Absent as `table` is.
+   */
+  readonly columns?: readonly ColumnInfo[];
+  /**
+   * The primary key's field names: the one `@id` field, or `@@id`'s fields in
+   * the order it lists them. `null` for a model with neither. Apart from
+   * `uniqueKeys`, which still lists every unique key together. Absent as
+   * `table` is.
+   */
+  readonly primaryKey?: readonly string[] | null;
+}
+
+/** A table's SQL name, and the database schema it is in, if any. */
+export interface TableName {
+  readonly name: string;
+  readonly schema: string | null;
+}
+
+/** One stored column of a model. */
+export interface ColumnInfo {
+  /** The Prisma field name. */
+  readonly field: string;
+  /** The SQL column name: `@map`, or the field name. */
+  readonly column: string;
+  /** The DMMF type as given: `String`, `Int`, `BigInt`, `Bytes`, ..., or an enum's name. */
+  readonly type: string;
+  /** `"enum"` when `type` names an enum; `"scalar"` otherwise. */
+  readonly kind: "scalar" | "enum";
+}
+
+/**
+ * The physical description a map carries for a model, or `null` for one that
+ * does not (generated before the fields existed, or written by hand). The
+ * backfill refuses a `null`: it cannot name a table or a key without them.
+ */
+export function physicalModel(model: ModelMap): {
+  readonly table: TableName;
+  readonly columns: readonly ColumnInfo[];
+  readonly primaryKey: readonly string[] | null;
+} | null {
+  if (model.table === undefined || model.columns === undefined || model.primaryKey === undefined) {
+    return null;
+  }
+  return { table: model.table, columns: model.columns, primaryKey: model.primaryKey };
 }
 
 /**
@@ -186,6 +239,14 @@ export interface FieldMap {
 // hold the mark must be refused by the release before it, and this release
 // emits version 3. It still reads version 2: no version-2 map holds a building
 // index, and nothing else changed meaning.
+//
+// `table`, `columns` and `primaryKey` (docs/13 §10.3 item 1, #390) were added
+// without a bump, as `uniqueKeys` was: they change the meaning of nothing a
+// runtime already reads, so a runtime that predates them reads the map as
+// before, and the backfill, which needs them, tells a map that carries them
+// from one that does not with `physicalModel`. A bump would have made every
+// older runtime, and every tool that pins the version, refuse the new map for
+// no gain.
 export const FIELD_MAP_VERSION = 3 as const;
 /** The versions this release reads. */
 export const READABLE_FIELD_MAP_VERSIONS: readonly number[] = [2, 3];

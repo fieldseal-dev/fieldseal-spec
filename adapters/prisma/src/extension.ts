@@ -47,7 +47,8 @@ import type { FieldContext, Fieldseal, ReadMode, Warning } from "@fieldseal/core
 
 import { inCandidateScope } from "./candidates.ts";
 import { buildClient, type ClientOptions, type ScopedOverride } from "./client.ts";
-import type { ContextOptions, TenantResolver } from "./context.ts";
+import { buildContext, type ContextOptions, type TenantResolver } from "./context.ts";
+import { deriveIndex } from "./derive.ts";
 import { FieldsealConfigurationError, FieldsealNotSupported } from "./errors.ts";
 import {
   FIELD_MAP_VERSION,
@@ -55,6 +56,7 @@ import {
   READABLE_FIELD_MAP_VERSIONS,
   resolveMap,
 } from "./fieldmap.ts";
+import { recordInternals } from "./internals.ts";
 import { Journal } from "./journal.ts";
 import { analyzeOperation } from "./visitor/reject.ts";
 import { applyReads } from "./visitor/read.ts";
@@ -400,6 +402,13 @@ export function fieldsealExtension(opts: FieldsealExtensionOptions): QueryExtens
     },
   };
   hookFailures.set(extension, failures);
+  recordInternals(extension, {
+    client,
+    map,
+    buildContext,
+    contextOptions: { resolver: opts.tenant },
+    deriveIndex,
+  });
   return extension;
 }
 
