@@ -10,6 +10,10 @@ and a test for each one this frontend can build cites its id in its name
   `test_backfill_verify.py`, which shares these helpers.
 - BF-33 to BF-45, the `reindex` job and its sample check (#328), are in
   `test_backfill_reindex.py`, which shares these helpers.
+- BF-58 and BF-64, a waiting write and a batch's hold (#370), are in
+  `test_backfill_pacing.py`; §5.3's sizing on a fake clock, with BF-64's
+  rolled-back batch and its stretch with nothing pending, is in
+  `test_backfill_sizing.py`.
 
 "Bytes unchanged" means the column's stored bytes, read with a raw cursor,
 compare equal before and after. Every test runs outside a transaction
@@ -82,6 +86,25 @@ PROCEDURE = (pathlib.Path(__file__).resolve().parents[3]
 
 #: Small batches and a rate that never binds; BF-14 sets its own.
 FAST = encrypt.Limits(batch_size=10, rows_per_second=100_000)
+
+
+def batches_for(rows, cap=10):
+    """How many batches a process takes over `rows` rows when each batch
+    holds its locks for no time at all: PROCEDURE §5.3's sizing ramps 1, 2,
+    4, ... up to `cap`, and the batch that ends the run is the first to come
+    back short, which is empty when the rows end on a full one."""
+    n, seq = 1, 0
+    while True:
+        seq += 1
+        if rows < n:
+            return seq
+        rows -= n
+        n = min(cap, 2 * n)
+
+
+#: What `kill_after_batch(RAMP_KILL)` leaves converted with FAST's cap: the
+#: rows of the first three batches, 1 + 2 + 4.
+RAMP_KILL, RAMP_KILLED = 3, 7
 
 #: A reserved-version value: `fmt_ver` 0x02 and long enough to be one
 #: (PROCEDURE §6.3). Not an envelope to `is_ciphertext`; unreadable in
@@ -338,7 +361,7 @@ def test_bf01_encrypt_converts_a_fresh_table(shape):
     assert run.running_table_uuid is None
     assert (run.rows_scanned, run.values_written) == (25, 25)
     assert run.values_failed == run.values_anomalous == 0
-    assert run.batch_seq == 3  # 10 + 10 + 5
+    assert run.batch_seq == batches_for(25)  # 1 + 2 + 4 + 8 + 10, then none
     assert non_envelopes(shape.model, shape.field) == {
         "null": 0, "envelope": 25, "non_envelope": 0}
     for pk, value in zip(keys, values, strict=True):
@@ -401,7 +424,7 @@ def test_bf01_through_the_command(shape):
     assert error is None
     report = json.loads(out.splitlines()[-1])
     assert report["status"] == "complete" and report["fully_converted"]
-    assert report["values_written"] == 12 and report["batch_seq"] == 3
+    assert report["values_written"] == 12 and report["batch_seq"] == batches_for(12, 5)
     assert report["process"]["rows_scanned"] == 12
     # §9 item 3: the run id, the job, new or resumed, config, limits, lag.
     assert f"run {report['run_id']}: job encrypt, new" in out
@@ -417,25 +440,27 @@ def test_bf02_killed_between_batches_then_resumed(shape):
     p, run = begin(shape)
 
     with pytest.raises(Kill):
-        drive(p, run, hooks=kill_after_batch(1))
+        drive(p, run, hooks=kill_after_batch(RAMP_KILL))
 
     midway = state.load_run(connection, run.run_id)
-    assert midway.status == "running" and midway.batch_seq == 1
-    assert midway.cursor_value == json.dumps([str(keys[9])])
-    converted = {pk: raw(shape.model, pk, shape.field) for pk in keys[:10]}
+    assert midway.status == "running" and midway.batch_seq == RAMP_KILL
+    assert midway.cursor_value == json.dumps([str(keys[RAMP_KILLED - 1])])
+    converted = {pk: raw(shape.model, pk, shape.field)
+                 for pk in keys[:RAMP_KILLED]}
     assert all(get_client().is_ciphertext(b) for b in converted.values())
     assert not get_client().is_ciphertext(
-        raw(shape.model, keys[10], shape.field) or b"")
+        raw(shape.model, keys[RAMP_KILLED], shape.field) or b"")
 
     outcome = resume(run.run_id)
 
-    assert outcome.resumed and outcome.process_rows == 15
+    assert outcome.resumed and outcome.process_rows == 25 - RAMP_KILLED
     assert {pk: raw(shape.model, pk, shape.field)
-            for pk in keys[:10]} == converted
+            for pk in keys[:RAMP_KILLED]} == converted
     final = outcome.run
     assert final.status == "complete"
+    # The resume is a new process: its sizing starts again at one row.
     assert (final.rows_scanned, final.values_written,
-            final.batch_seq) == (25, 25, 3)
+            final.batch_seq) == (25, 25, RAMP_KILL + batches_for(18))
     assert non_envelopes(shape.model, shape.field)["non_envelope"] == 0
     for pk, value in zip(keys, values, strict=True):
         assert getattr(shape.model.objects.get(pk=pk), shape.field) == value
@@ -449,9 +474,9 @@ def test_bf03_killed_inside_a_batch_before_commit(shape):
     seen = {}
 
     def die_in_second(seq):
-        if seq == 2:
+        if seq == RAMP_KILL:
             # The data writes of this batch have been issued.
-            seen["written"] = raw(shape.model, keys[10], shape.field)
+            seen["written"] = raw(shape.model, keys[3], shape.field)
             raise Kill
 
     with pytest.raises(Kill):
@@ -459,10 +484,11 @@ def test_bf03_killed_inside_a_batch_before_commit(shape):
 
     assert get_client().is_ciphertext(seen["written"])
     after = state.load_run(connection, run.run_id)
-    assert after.batch_seq == 1
-    assert after.cursor_value == json.dumps([str(keys[9])])
-    assert (after.rows_scanned, after.values_written) == (10, 10)
-    for pk in keys[10:]:
+    # Batches 1 and 2 hold the first three rows; the third was not committed.
+    assert after.batch_seq == RAMP_KILL - 1
+    assert after.cursor_value == json.dumps([str(keys[2])])
+    assert (after.rows_scanned, after.values_written) == (3, 3)
+    for pk in keys[3:]:
         stored = raw(shape.model, pk, shape.field)
         assert not get_client().is_ciphertext(stored or b"")
         assert raw(shape.model, pk, shape.index) is None
@@ -491,7 +517,7 @@ def _killed_run(shape):
     shape.seed(emails(25))
     p, run = begin(shape)
     with pytest.raises(Kill):
-        drive(p, run, hooks=kill_after_batch(1))
+        drive(p, run, hooks=kill_after_batch(RAMP_KILL))
     return run.run_id
 
 
@@ -925,7 +951,7 @@ def test_bf06_a_second_process_resuming_mid_batch_exits_at_the_claim(shape):
     outcome = first_box["value"]
     assert outcome.run.status == "complete"
     assert (outcome.run.rows_scanned, outcome.run.values_written,
-            outcome.run.batch_seq) == (30, 30, 4)
+            outcome.run.batch_seq) == (30, 30, batches_for(30))
 
 
 def test_bf07_an_application_update_to_a_selected_row_is_not_lost(shape):
@@ -934,7 +960,9 @@ def test_bf07_an_application_update_to_a_selected_row_is_not_lost(shape):
     box: dict = {}
 
     def interleave(rows):
-        assert target in [row.key for row in rows]
+        # Batches of 1, 2 and 2 rows: the one that selects the target.
+        if target not in [row.key for row in rows]:
+            return
         box["thread"], box["result"] = in_thread(
             lambda: shape.app_write(target, "fresh@backfill.example"))
         box["thread"].join(0.75)
@@ -993,7 +1021,8 @@ def test_an_abandoned_run_releases_its_table(shape):
     assert abandoned.running_table_uuid is None
     _, _, again = command("resume", run_id)
     assert "`abandoned`" in str(again)
-    assert go(shape).run.values_written == 15  # the first ten stay converted
+    # The first seven stay converted.
+    assert go(shape).run.values_written == 25 - RAMP_KILLED
 
 
 # -- BF-08, BF-09: values the run leaves alone ---------------------------------
@@ -1027,7 +1056,7 @@ def test_bf09_a_reserved_version_value_fails_and_is_left_as_it_was(in_place):
         assert cur.fetchall() == [(
             outcome.run.run_id, json.dumps([str(keys[1])]),
             LegacyInPlace._meta.get_field("secret").column_uuid.hex(),
-            "UNKNOWN_FORMAT_VERSION", 1)]
+            "UNKNOWN_FORMAT_VERSION", 2)]
 
 
 def test_bf09_the_report_says_the_table_is_not_fully_converted(in_place):
@@ -1385,7 +1414,7 @@ def test_a_database_error_retries_the_same_batch(shape, monkeypatch):
     assert [s for s in t.sleeps if s >= 1] == [1, 2]
     assert outcome.run.status == "complete"
     assert (outcome.run.rows_scanned, outcome.run.values_written,
-            outcome.run.batch_seq) == (25, 25, 3)
+            outcome.run.batch_seq) == (25, 25, batches_for(25))
 
 
 # -- BF-17: the configuration hash --------------------------------------------
@@ -1580,12 +1609,14 @@ def test_bf20_max_failures_stops_after_the_batch_and_the_resume_moves_on(
 
     assert stopped.stopped_by_max_failures
     run = stopped.run
-    assert run.status == "running" and run.batch_seq == 1
-    # The failing batch is committed: all ten failures, and the cursor past
-    # every one of them, not only the five that reached the threshold.
-    assert run.values_failed == 10
-    assert run.cursor_value == json.dumps([str(keys[9])])
-    assert stopped.failures_by_code == {"UNKNOWN_FORMAT_VERSION": 10}
+    # Batches of 1, 2 and 4 rows: the third takes the failures from 3 to 7.
+    assert run.status == "running" and run.batch_seq == 3
+    # The failing batch is committed: all four of its failures, and the
+    # cursor past every one of them, not only the two that reached the
+    # threshold.
+    assert run.values_failed == 7
+    assert run.cursor_value == json.dumps([str(keys[6])])
+    assert stopped.failures_by_code == {"UNKNOWN_FORMAT_VERSION": 7}
 
     resumed = resume(run.run_id, limits=limits)
 
@@ -1905,7 +1936,7 @@ def killed_tenant_run(rows=None):
     seed_tenants(TenantInPlace, rows or tenant_rows())
     p, run = begin(TenantInPlace, **TENANT_RUN)
     with pytest.raises(Kill):
-        drive(p, run, hooks=kill_after_batch(1))
+        drive(p, run, hooks=kill_after_batch(RAMP_KILL))
     return run.run_id
 
 
@@ -2737,7 +2768,7 @@ def abandoned_unwritten_b_run(n=25):
     seed_mixed(n, tenant=None)
     p, run = begin(TenantMixed, **MIXED_BOTH)
     with pytest.raises(Kill):
-        drive(p, run, hooks=kill_after_batch(1))
+        drive(p, run, hooks=kill_after_batch(RAMP_KILL))
     _, _, error = command("abandon", run.run_id)
     assert error is None
     return run.run_id
@@ -2750,20 +2781,21 @@ def test_bf28_a_column_a_run_covered_and_never_wrote_is_not_held(permissive):
     abandoning the run releases `b`'s tenant column."""
     run_id = abandoned_unwritten_b_run()
     first = state.load_run(connection, run_id)
-    assert first.values_written == 10 and first.values_failed == 10
+    assert (first.values_written == RAMP_KILLED
+            and first.values_failed == RAMP_KILLED)
     assert written_by_column(run_id) == {
-        column_hex("a"): 10, column_hex("b"): 0}
+        column_hex("a"): RAMP_KILLED, column_hex("b"): 0}
     assert state.failures_by_code(connection, run_id) == {
-        "CONTEXT_UNAVAILABLE": 10}
+        "CONTEXT_UNAVAILABLE": RAMP_KILLED}
 
     # Both columns, under another tenant column for `b`.
     p, second = begin(TenantMixed, **{**MIXED_BOTH, "tenant": "region"})
     outcome = drive(p, second)
     assert outcome.run.status == "complete"
-    # `a`'s first ten values are `current` now; `b` was never converted.
+    # `a`'s first values are `current` now; `b` was never converted.
     assert written_by_column(second.run_id) == {
-        column_hex("a"): 15, column_hex("b"): 25}
-    assert outcome.run.values_current == 10
+        column_hex("a"): 25 - RAMP_KILLED, column_hex("b"): 25}
+    assert outcome.run.values_current == RAMP_KILLED
     assert_column_sums(second.run_id)
     for pk, region in TenantMixed.objects.values_list("pk", "region"):
         with tenant_scope(str(region).encode()):
@@ -2788,7 +2820,7 @@ def killed_mixed_run(n=25):
     seed_mixed(n)
     p, run = begin(TenantMixed, **MIXED_BOTH)
     with pytest.raises(Kill):
-        drive(p, run, hooks=kill_after_batch(1))
+        drive(p, run, hooks=kill_after_batch(RAMP_KILL))
     return run.run_id
 
 
@@ -2824,7 +2856,7 @@ BF29_VERSIONS = pytest.mark.parametrize("version", [3, 4, 5])
 def test_bf29_a_written_columns_tenant_is_still_refused(permissive, version):
     run_id = killed_mixed_run()
     assert written_by_column(run_id) == {
-        column_hex("a"): 10, column_hex("b"): 10}
+        column_hex("a"): RAMP_KILLED, column_hex("b"): RAMP_KILLED}
     assert state.abandon(connection, run_id)
     as_version(run_id, version)
     before = mixed_snapshot()
@@ -3090,7 +3122,7 @@ def test_a_version_3_run_whose_column_counts_do_not_add_up_is_compared_per_run(
     assert second.status == "running"
     (warning,) = warnings
     assert run_id in warning and "add up to 0" in warning
-    assert "recorded 10 values written" in warning
+    assert f"recorded {RAMP_KILLED} values written" in warning
     assert "compared per run" in warning
     # Per run: `b`'s tenant column is held again, by the run's total.
     state.abandon(connection, second.run_id)
@@ -3154,9 +3186,9 @@ def running_mixed_run():
         plant(TenantMixed, obj.pk, "b", f"b-value-{i:03d}".encode())
     p, run = begin(TenantMixed, **MIXED_BOTH)
     with pytest.raises(Kill):
-        drive(p, run, hooks=kill_after_batch(1))
+        drive(p, run, hooks=kill_after_batch(RAMP_KILL))
     assert written_by_column(run.run_id) == {
-        column_hex("a"): 10, column_hex("b"): 0}
+        column_hex("a"): RAMP_KILLED, column_hex("b"): 0}
     return run.run_id
 
 

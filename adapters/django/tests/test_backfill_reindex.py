@@ -35,6 +35,8 @@ from tests.models import ReindexDoc, ReindexRefuse, ReindexTenant
 
 from .test_backfill import (
     FAST,
+    RAMP_KILL,
+    RAMP_KILLED,
     Kill,
     all_raw,
     assert_no_leak,
@@ -256,16 +258,16 @@ def test_bf34_a_killed_run_resumes_and_a_new_run_writes_nothing():
     keys = seed(rows=rows)
     p, run = begin(ReindexDoc, EMAIL)
     with pytest.raises(Kill):
-        drive(p, run, hooks=kill_after_batch(1))
+        drive(p, run, hooks=kill_after_batch(RAMP_KILL))
     reached = {k: v for k, v in all_raw(ReindexDoc, "email_next").items()
                if v is not None}
-    assert len(reached) == 10
+    assert len(reached) == RAMP_KILLED
 
     outcome = resume(run.run_id)
 
     assert outcome.run.status == "complete"
     assert outcome.run.values_written == 25 and outcome.resumed
-    assert outcome.process_rows == 15
+    assert outcome.process_rows == 25 - RAMP_KILLED
     after = all_raw(ReindexDoc, "email_next")
     assert {k: after[k] for k in reached} == reached
     for value, pk in zip(rows, keys, strict=True):
@@ -535,7 +537,9 @@ def test_bf38_an_application_update_to_a_selected_row_is_not_lost():
     box: dict = {}
 
     def interleave(rows):
-        assert target in [row.key for row in rows]
+        # Batches of 1, 2 and 2 rows: the one that selects the target.
+        if target not in [row.key for row in rows]:
+            return
         box["thread"], box["result"] = in_thread(
             lambda: ReindexDoc.objects.filter(pk=target).update(email=fresh))
         box["thread"].join(0.75)

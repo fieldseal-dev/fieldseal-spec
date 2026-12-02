@@ -70,10 +70,19 @@ class Limits:
     #: Seconds between one batch's commit and the next batch's begin, on
     #: SQLite only (PROCEDURE §5.2 step 9, #370).
     sqlite_yield: float = 0.25
+    #: The hold target (PROCEDURE §5.3): the time a batch should hold its
+    #: locks. `batch_size` is the cap on a batch's rows.
+    batch_seconds: float = 1.0
 
     def __post_init__(self) -> None:
         if self.batch_size < 1:
             raise BackfillError("--batch-size must be at least 1")
+        if not (math.isfinite(self.batch_seconds)
+                and self.batch_seconds > 0):
+            raise BackfillError(
+                "--batch-seconds must be a finite number greater than 0: "
+                "it is the time a batch should hold its locks, and sizes "
+                "every batch (PROCEDURE §5.3).")
         if not (math.isfinite(self.sqlite_yield)
                 and self.sqlite_yield >= MIN_SQLITE_YIELD):
             raise BackfillError(
@@ -172,6 +181,12 @@ class Outcome:
     stopped_by_max_failures: bool
     process_rows: int
     process_seconds: float
+    #: This process's smallest and largest batch (rows asked for) and its
+    #: longest hold in seconds (PROCEDURE §5.3, §9 item 4). None: no batch
+    #: committed.
+    batch_rows_min: int | None = None
+    batch_rows_max: int | None = None
+    max_batch_seconds: float | None = None
     failures_by_code: dict[str, int] = field(default_factory=dict)
     #: The run's per-column counts (§3), by `column_uuid`.
     column_counts: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -1250,6 +1265,11 @@ class Runner:
                        else cursor.decode_key(p.key_type, run.cursor_value))
         self._failures = 0
         self._rows = 0
+        # §5.3: this process's sizing, which a resume starts over.
+        self._cost: float | None = None
+        self._active = 0
+        self._sizes: list[int] = []
+        self._max_hold = 0.0
         # §5.2 step 9. On SQLite the batch's lock is the whole database, and
         # a writer waiting in its busy handler gets it only in a gap between
         # batches. Other databases queue their waiters, and need none.
@@ -1269,10 +1289,11 @@ class Runner:
         started = self._clock()
         errors = 0
         stopped = False
+        n = 1
         while True:
-            bucket.take(self.limits.batch_size)
+            bucket.take(n)
             try:
-                done = self._batch()
+                done, hold, active = self._batch(n)
             except DatabaseError as e:
                 # §5.4. The rolled-back batch changed nothing, so the retry
                 # starts from the same cursor with the same `batch_seq`.
@@ -1285,6 +1306,9 @@ class Runner:
                 self._sleep(min(60.0, 2.0 ** (errors - 1)))
                 continue
             errors = 0
+            self._sizes.append(n)
+            self._max_hold = max(self._max_hold, hold)
+            n = self._next_size(n, hold, active)
             if done:
                 break
             # §7.4: tested once per batch, and the batch that reached it is
@@ -1307,6 +1331,9 @@ class Runner:
             stopped_by_max_failures=stopped,
             process_rows=self._rows,
             process_seconds=seconds,
+            batch_rows_min=min(self._sizes) if self._sizes else None,
+            batch_rows_max=max(self._sizes) if self._sizes else None,
+            max_batch_seconds=self._max_hold if self._sizes else None,
             failures_by_code=state.failures_by_code(
                 self._connection, self._run_id),
             column_counts=state.load_column_counts(
@@ -1315,9 +1342,21 @@ class Runner:
 
     # -- one batch (PROCEDURE §5.2 steps 2 to 8) ----------------------------
 
-    def _batch(self) -> bool:
+    def _next_size(self, n: int, hold: float, active: int) -> int:
+        """§5.3: the next batch's size, from the batch that committed."""
+        if active > 0:
+            self._cost = hold / active
+        cap = min(self.limits.batch_size, 2 * n)
+        if self._cost is None or self._cost <= 0:
+            return cap
+        return max(1, min(cap, int(self.limits.batch_seconds / self._cost)))
+
+    def _batch(self, n: int) -> tuple[bool, float, int]:
+        """One batch of at most `n` rows. Returns whether the run is done,
+        the batch's hold in seconds (§5.3) and how many of its rows held a
+        pending value."""
         p = self.plan
-        n = self.limits.batch_size
+        begun = self._clock()
         with transaction.atomic(using=p.alias):
             if not state.claim(self._connection, self._run_id,
                                self._batch_seq):
@@ -1344,6 +1383,7 @@ class Runner:
             )
             if self.hooks.before_commit is not None:
                 self.hooks.before_commit(seq)
+        hold = self._clock() - begun
         # Committed. Nothing above this line may be kept from a batch that
         # rolled back.
         self._batch_seq = seq
@@ -1351,13 +1391,14 @@ class Runner:
             self._after = last
         self._failures += len(failures)
         self._rows += len(rows)
-        return done
+        return done, hold, self._active
 
     def _process(
         self, rows: list[cursor.Row],
     ) -> tuple[dict[str, int], dict[str, dict[str, int]],
                list[tuple[str, str, str]]]:
         p = self.plan
+        self._active = 0
         counts = dict.fromkeys(state.COUNTS, 0)
         counts["rows_scanned"] = len(rows)
         # The same five counts per column (§3): every value counted below is
@@ -1387,6 +1428,7 @@ class Runner:
                     by_column[target.column_uuid.hex()][
                         f"values_{kind}"] += 1
 
+        self._active = len({row.key for row, _ in pending})
         legacy = self._legacy_values(pending)
         for row, i in pending:
             target, source = p.targets[i]
@@ -1474,12 +1516,14 @@ class Runner:
                  failures: list[tuple[str, str, str]]) -> None:
         p = self.plan
         for row in rows:
+            row_active = False
             for i, (target, _) in enumerate(p.targets):
                 kind = self._reindex_class(row, i, target)
                 code: str | None = None
                 if kind == "STALE_INDEX":
                     code = kind
                 elif kind == "pending":
+                    row_active = True
                     code = self._derive_and_write(row, i, target)
                     if code is None:
                         kind = "written"
@@ -1492,6 +1536,7 @@ class Runner:
                 else:
                     counts[f"values_{kind}"] += 1
                     column[f"values_{kind}"] += 1
+            self._active += row_active
 
     def _reindex_class(self, row: cursor.Row, i: int, target: Any) -> str:
         """§13.2, from the stored bytes alone: no decrypt and no key."""
@@ -1565,6 +1610,7 @@ class Runner:
             # §14.2: the prefilter is a speed-up; membership is this test.
             if not p.in_scope(row):
                 continue
+            row_active = False
             for i, (target, _) in enumerate(p.targets):
                 start, end = offsets[i]
                 held = [sibling for (sibling, _), value in zip(
@@ -1572,6 +1618,7 @@ class Runner:
                     strict=True) if value is not None]
                 column = by_column[target.column_uuid.hex()]
                 if held:
+                    row_active = True
                     code = self._null_indexes(row, held)
                     if code is not None:
                         counts["values_failed"] += 1
@@ -1587,6 +1634,7 @@ class Runner:
                     kind = "current"
                 counts[f"values_{kind}"] += 1
                 column[f"values_{kind}"] += 1
+            self._active += row_active
 
     def _null_indexes(self, row: cursor.Row, siblings: list[Any]) -> str | None:
         """That row's index columns, set to NULL in one statement in the
@@ -1610,10 +1658,12 @@ class Runner:
         # version activated during the run is picked up at the next batch.
         probes: dict[tuple[str, bytes | None], bytes | str] = {}
         for row in rows:
+            row_active = False
             for i, (target, _) in enumerate(p.targets):
                 code = None
                 kind = self._rotate_class(row, i, target)
                 if kind == "pending":
+                    row_active = True
                     result = self._rotate_value(row, i, target, probes)
                     if result in ("current", "written"):
                         kind = result
@@ -1628,6 +1678,7 @@ class Runner:
                 else:
                     counts[f"values_{kind}"] += 1
                     column[f"values_{kind}"] += 1
+            self._active += row_active
 
     def _rotate_class(self, row: cursor.Row, i: int, target: Any) -> str:
         """§7.1's first two rows, from the stored bytes alone: `null`,
