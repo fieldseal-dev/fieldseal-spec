@@ -33,6 +33,7 @@ from fieldseal_django.backfill import BackfillError, encrypt, sample, state
 from fieldseal_django.backfill.report import REINDEX_END
 from tests.models import ReindexDoc, ReindexRefuse, ReindexTenant
 
+from .backfill_cutoff import drive_cut_off
 from .test_backfill import (
     FAST,
     RAMP_KILL,
@@ -1177,3 +1178,23 @@ def test_bf16_a_reindex_run_prints_and_stores_no_value():
     assert_no_leak(text, ReindexDoc, rows + ["zebra-secret"],
                    ["email", "email_bidx", "email_next"])
 
+
+# -- BF-64: a batch cut off at `batch_seconds` ---------------------------------
+
+def test_bf64_a_reindex_batch_cut_off_leaves_its_rest_for_the_next(
+        monkeypatch):
+    rows = values(40)
+    keys = seed(rows=rows)
+    p, run = begin(ReindexDoc, EMAIL)
+
+    outcome, _ = drive_cut_off(monkeypatch, p, run)
+
+    done = outcome.run
+    assert done.status == "complete"
+    assert done.rows_scanned == 40
+    assert (done.values_written, done.values_current, done.values_null,
+            done.values_anomalous, done.values_failed) == (40, 0, 0, 0, 0)
+    # Every row has the index the current function gives, none skipped.
+    for value, pk in zip(rows, keys, strict=True):
+        assert raw(ReindexDoc, pk, "email_next") == reference(
+            ReindexDoc, "email", "exact2", value)

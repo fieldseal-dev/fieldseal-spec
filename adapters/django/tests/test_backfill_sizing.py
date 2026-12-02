@@ -21,6 +21,7 @@ from django.db.utils import OperationalError
 
 from fieldseal_django.backfill import BackfillError, cursor, encrypt, report, state
 
+from .backfill_cutoff import Cutoff, limits
 from .test_backfill import (
     FakeTime,
     Kill,
@@ -39,46 +40,17 @@ pytestmark = [
 ]
 
 
-class Sized:
+class Sized(Cutoff):
     """A run on a fake clock. Each row the batch takes costs `cost` if it
     holds a pending value and `cost_other` if not; `selected` is the rows each
     batch's select returned and `sizes` the rows it processed."""
 
     def __init__(self, monkeypatch, cost: float, cost_other: float = 0.0):
-        self.t = FakeTime()
-        self.cost = cost
+        super().__init__(monkeypatch, cost)
         self.cost_other = cost_other
-        self.sizes: list[int] = []
-        self.selected: list[list] = []
-        real = encrypt.Runner._each
-        sized = self
 
-        def each(runner, rows, begun):
-            for row in real(runner, rows, begun):
-                yield row
-                sized.t.now += (sized.cost_other if row.source_null[0]
-                                else sized.cost)
-            if runner._processed:
-                sized.sizes.append(runner._processed)
-
-        monkeypatch.setattr(encrypt.Runner, "_each", each)
-
-    def hooks(self, then=None, between=None) -> encrypt.Hooks:
-        def after_select(rows):
-            self.selected.append(list(rows))
-            if then is not None:
-                then(rows)
-        return encrypt.Hooks(after_select=after_select,
-                             between_batches=between)
-
-    def drive(self, p, run, limits, **kwargs):
-        return encrypt.Runner(
-            p, run, limits, clock=self.t.clock, sleep=self.t.sleep,
-            hooks=kwargs.pop("hooks", None) or self.hooks(), **kwargs).run()
-
-
-def limits(**kwargs) -> encrypt.Limits:
-    return encrypt.Limits(rows_per_second=1_000_000, **kwargs)
+    def cost_of(self, row):
+        return self.cost_other if row.source_null[0] else self.cost
 
 
 def seed(n_pending, n_null=0):

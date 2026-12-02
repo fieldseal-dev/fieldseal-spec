@@ -42,6 +42,7 @@ from tests.models import (
     TenantUuidInPlace,
 )
 
+from .backfill_cutoff import drive_cut_off
 from .test_backfill import (
     CLEAR_EXAMPLE,
     CLEAR_HASH,
@@ -958,3 +959,36 @@ def test_bf17_the_clear_worked_example():
 
     assert config.serialize(built) == CLEAR_EXAMPLE
     assert config.digest(config.serialize(built)) == CLEAR_HASH
+
+
+# -- BF-64: a batch cut off at `batch_seconds` ---------------------------------
+
+def test_bf64_a_clear_batch_cut_off_leaves_its_rest_for_the_next(
+        monkeypatch):
+    # Tenant 2's rows lie among tenant 1's, in the cut-off batch's range.
+    rows = [(1, f"one-{i:02d}@clear.example") for i in range(39)]
+    rows.insert(33, (1, None))
+    for at in (5, 20, 34, 38):
+        rows.insert(at, (2, f"two-{at:02d}@clear.example"))
+    keys = seed(rows)
+    before = table(ReindexTenant)
+    p, run = begin(scope="1")
+
+    outcome, _ = drive_cut_off(monkeypatch, p, run)
+
+    done = outcome.run
+    assert done.status == "complete"
+    scope = [k for k, (tenant, _) in zip(keys, rows, strict=True)
+             if tenant == 1]
+    others = [k for k, (tenant, _) in zip(keys, rows, strict=True)
+              if tenant == 2]
+    assert len(scope) == 40
+    # Every row of the scope is scanned once, and each value counted once.
+    assert done.rows_scanned == len(scope)
+    assert (done.values_written, done.values_null, done.values_current,
+            done.values_anomalous, done.values_failed) == (39, 1, 0, 0, 0)
+    after = table(ReindexTenant)
+    for column in INDEXES:
+        assert all(after[column][k] is None for k in scope)
+        assert all(after[column][k] == before[column][k] for k in others)
+    assert after["secret"] == before["secret"]
