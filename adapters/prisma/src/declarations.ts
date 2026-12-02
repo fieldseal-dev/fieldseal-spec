@@ -66,7 +66,7 @@ export interface ModelInput {
 }
 
 /**
- * The physical half of a model's entry (field map version 4, docs/13 §10.3
+ * The physical half of a model's entry (docs/13 §10.3
  * item 1): its table's SQL name and schema, its stored columns in DMMF order,
  * and its primary key. Every model gets it, declared or not.
  */

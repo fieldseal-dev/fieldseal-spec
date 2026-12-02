@@ -27,7 +27,12 @@ export interface ExtensionInternals {
   readonly map: ResolvedMap;
   /** The write path's context builder... */
   readonly buildContext: typeof buildContext;
-  /** ...and the options it is given: the tenant resolver, and no ledger. */
+  /**
+   * ...and the options it is given: the tenant resolver of the extension that
+   * built it, and no ledger. The backfill builds its own extension, with no
+   * `tenant` (docs/13 §10.2), and binds each row's tenant itself; it must not
+   * reuse the application's handle, whose resolver reads the request.
+   */
   readonly contextOptions: ContextOptions;
   /** The one blind-index derivation the write path calls (`derive.ts`). */
   readonly deriveIndex: typeof deriveIndex;

@@ -160,20 +160,21 @@ export interface ModelMap {
   readonly uniqueKeys?: readonly (readonly string[])[];
   /**
    * The table's SQL name: `@@map` or the model name, and its database schema
-   * (`@@schema`, under multiSchema) or `null`. Version 4; absent from a v2 or
-   * v3 map. Read through `physicalModel`.
+   * (`@@schema`, under multiSchema) or `null`. Absent from a map generated
+   * before 2026-12-02 (#390). Read through `physicalModel`.
    */
   readonly table?: TableName;
   /**
    * Every stored column, in DMMF order: each scalar field, and each enum field
    * (an enum is a stored column), with its SQL name (`@map` or the field name)
-   * and its type. Relation fields are not columns. Version 4.
+   * and its type. Relation fields are not columns. Absent as `table` is.
    */
   readonly columns?: readonly ColumnInfo[];
   /**
    * The primary key's field names: the one `@id` field, or `@@id`'s fields in
    * the order it lists them. `null` for a model with neither. Apart from
-   * `uniqueKeys`, which still lists every unique key together. Version 4.
+   * `uniqueKeys`, which still lists every unique key together. Absent as
+   * `table` is.
    */
   readonly primaryKey?: readonly string[] | null;
 }
@@ -197,8 +198,8 @@ export interface ColumnInfo {
 }
 
 /**
- * The physical description a v4 map carries for a model, or `null` for a map
- * that does not (v2, v3, or a model written by hand without them). The
+ * The physical description a map carries for a model, or `null` for one that
+ * does not (generated before the fields existed, or written by hand). The
  * backfill refuses a `null`: it cannot name a table or a key without them.
  */
 export function physicalModel(model: ModelMap): {
@@ -221,7 +222,7 @@ export function physicalModel(model: ModelMap): {
  * quietly treated as plaintext.
  */
 export interface FieldMap {
-  readonly version: 2 | 3 | 4;
+  readonly version: 2 | 3;
   readonly generator: string;
   readonly models: readonly ModelMap[];
 }
@@ -239,14 +240,16 @@ export interface FieldMap {
 // emits version 3. It still reads version 2: no version-2 map holds a building
 // index, and nothing else changed meaning.
 //
-// Version 4 (docs/13 §10.3 item 1): each model carries `table`, `columns` and
-// `primaryKey`, the physical names and the key the backfill frontend needs.
-// Nothing a version-3 runtime reads changes meaning: it ignores the three
-// fields. The bump lets the backfill tell a map that carries them from one that
-// does not, and this release still reads versions 2 and 3.
-export const FIELD_MAP_VERSION = 4 as const;
+// `table`, `columns` and `primaryKey` (docs/13 §10.3 item 1, #390) were added
+// without a bump, as `uniqueKeys` was: they change the meaning of nothing a
+// runtime already reads, so a runtime that predates them reads the map as
+// before, and the backfill, which needs them, tells a map that carries them
+// from one that does not with `physicalModel`. A bump would have made every
+// older runtime, and every tool that pins the version, refuse the new map for
+// no gain.
+export const FIELD_MAP_VERSION = 3 as const;
 /** The versions this release reads. */
-export const READABLE_FIELD_MAP_VERSIONS: readonly number[] = [2, 3, 4];
+export const READABLE_FIELD_MAP_VERSIONS: readonly number[] = [2, 3];
 
 /** Indexed view of the map, built once at extension construction. */
 export interface ResolvedMap {

@@ -424,17 +424,11 @@ function validateMap(fieldMap: FieldMap): ReturnType<typeof resolveMap> {
   if (!READABLE_FIELD_MAP_VERSIONS.includes(fieldMap.version)) {
     throw new FieldsealConfigurationError(
       `fieldseal: the field map is version ${String(fieldMap.version)} and this ` +
-        `release reads versions ${readableVersions()} ` +
+        `release reads versions ${READABLE_FIELD_MAP_VERSIONS.join(" and ")} ` +
         `(it writes ${String(FIELD_MAP_VERSION)}). Re-run \`prisma ` +
         `generate\`. A map is refused rather than read optimistically because a ` +
         `half-understood map means a column quietly treated as plaintext.`,
     );
   }
   return resolveMap(fieldMap);
-}
-
-/** "2, 3 and 4". */
-function readableVersions(): string {
-  const v = READABLE_FIELD_MAP_VERSIONS.map(String);
-  return v.length < 2 ? v.join("") : `${v.slice(0, -1).join(", ")} and ${v[v.length - 1]!}`;
 }

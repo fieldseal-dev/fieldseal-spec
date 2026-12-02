@@ -1,5 +1,5 @@
 /**
- * Field map version 4: the physical names, column types and primary key
+ * The field map's physical names, column types and primary key
  * (docs/13 §10.3 item 1), read from a real DMMF.
  */
 
@@ -55,16 +55,16 @@ model Loose {
 }
 `;
 
-describe("the v4 map", () => {
-  it("is version 4, and still reads 2 and 3", () => {
-    expect(FIELD_MAP_VERSION).toBe(4);
-    expect(READABLE_FIELD_MAP_VERSIONS).toEqual([2, 3, 4]);
+describe("the physical names in the map", () => {
+  it("come without a version bump: the map stays version 3", () => {
+    expect(FIELD_MAP_VERSION).toBe(3);
+    expect(READABLE_FIELD_MAP_VERSIONS).toEqual([2, 3]);
   });
 
   it("carries table, columns and primaryKey for every model, declared or not", async () => {
     const dmmf = await getDMMF({ datamodel: SCHEMA });
     const map = buildFieldMap(dmmf.datamodel, "t");
-    expect(map.version).toBe(4);
+    expect(map.version).toBe(3);
     const by = new Map(map.models.map((m) => [m.model, m]));
 
     const account = by.get("Account")!;
