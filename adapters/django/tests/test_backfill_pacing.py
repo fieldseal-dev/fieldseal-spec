@@ -124,13 +124,32 @@ def test_bf58_an_application_write_waits_about_one_batch():
     assert len(waits) > ROWS // BATCH
 
 
-# -- BF-64: a batch holds about `batch_seconds` ------------------------------
+# -- BF-64: a batch is cut off at `batch_seconds` ----------------------------
+
+def _spy_batches(monkeypatch):
+    asked: list[int] = []
+    sizes: list[int] = []
+    holds: list[float] = []
+    real_batch = encrypt.Runner._batch
+
+    def spy(self, n):
+        done, hold, processed = real_batch(self, n)
+        if processed:
+            asked.append(n)
+            sizes.append(processed)
+            holds.append(hold)
+        return done, hold, processed
+
+    monkeypatch.setattr(encrypt.Runner, "_batch", spy)
+    return asked, sizes, holds
+
 
 def test_bf64_a_batch_holds_its_locks_about_batch_seconds(monkeypatch):
     """#370 item 3: at the defaults a 200-row batch over an Argon2id column
-    held its locks for 6.3 s, past Django's 5 s busy timeout. The size is
-    now what the target allows: after the first few batches no hold is more
-    than about 1.5x the target plus the cost of one value."""
+    held its locks for 6.3 s, past Django's 5 s busy timeout. A batch now
+    stops once `batch_seconds` have passed, so no hold is more than the
+    target plus about the cost of one value, and the next batch is sized from
+    the cost per row this one processed."""
     rows = 80
     _seed_paced(rows)
     p, run = begin(PacedArgon, columns=["email"],
@@ -140,41 +159,75 @@ def test_bf64_a_batch_holds_its_locks_about_batch_seconds(monkeypatch):
     # the run short; the rate never binds.
     limits = encrypt.Limits(rows_per_second=100_000, batch_seconds=target)
     assert limits.batch_size == 200
-
-    sizes: list[int] = []
-    holds: list[float] = []
-    real_batch = encrypt.Runner._batch
-
-    def spy(self, n):
-        done, hold, active = real_batch(self, n)
-        sizes.append(n)
-        holds.append(hold)
-        return done, hold, active
-
-    monkeypatch.setattr(encrypt.Runner, "_batch", spy)
+    asked, sizes, holds = _spy_batches(monkeypatch)
 
     outcome = encrypt.Runner(p, run, limits).run()
 
     assert outcome.run.status == "complete"
     assert outcome.run.values_written == rows
     assert outcome.run.values_failed == 0
-    assert sizes[0] == 1
-    assert all(b <= 2 * a for a, b in zip(sizes, sizes[1:], strict=False))
+    assert outcome.run.rows_scanned == rows
+    assert sum(sizes) == rows
+    assert asked[0] == 1
+    assert all(b <= 2 * a for a, b in zip(asked, asked[1:], strict=False))
     # What a value costs: the first batch holds one row.
     one_value = holds[0]
     assert one_value > 0
-    # After the first few batches, a hold is within about 1.5x of the target
-    # and one value's cost, which is what a batch can run over its estimate.
-    for size, hold in list(zip(sizes, holds, strict=True))[4:]:
+    # No hold is more than the target and one value's cost, with room for the
+    # cost of a value varying and for a shared machine.
+    for size, hold in zip(sizes, holds, strict=True):
         assert hold <= 1.5 * (target + one_value), (size, hold, sizes, holds)
     # The sizing left one row, and the cap was never the bound.
     assert max(sizes) > 1
     assert max(sizes) < limits.batch_size
-    # The final report says so.
+    # The final report says so, in rows processed.
     doc = report.final(outcome)["process"]
-    assert doc["batch_rows_min"] == 1
+    assert doc["batch_rows_min"] == min(sizes)
     assert doc["batch_rows_max"] == max(sizes)
     assert doc["max_batch_seconds"] == pytest.approx(max(holds), abs=1e-3)
+
+
+def test_bf64_most_rows_already_encrypted_the_batches_grow(monkeypatch):
+    """Most rows hold no pending value (NULL, or already written through the
+    adapter), a few do. A batch's size comes from its cost per row, so it
+    grows past a handful of rows instead of following the dear rows."""
+    # What one value costs, through the adapter, before the table is seeded.
+    started = time.perf_counter()
+    PacedArgon.objects.create(email="probe@backfill.example")
+    one_value = time.perf_counter() - started
+    PacedArgon.objects.all().delete()
+    # Twenty rows written through the adapter, a hundred and sixty NULL ones,
+    # and every fortieth row left as legacy plaintext, still pending.
+    pending = list(range(40, 200, 40))
+    objs = []
+    for i in range(200):
+        if i in pending:
+            objs.append(PacedArgon(email_legacy=f"row-{i:03d}@backfill.example"))
+        elif i < 20:
+            objs.append(PacedArgon(email=f"done-{i:03d}@backfill.example"))
+        else:
+            objs.append(PacedArgon())
+    PacedArgon.objects.bulk_create(objs)
+    p, run = begin(PacedArgon, columns=["email"],
+                   sources={"email": "email_legacy"})
+    target = 0.2
+    limits = encrypt.Limits(rows_per_second=100_000, batch_seconds=target)
+    asked, sizes, holds = _spy_batches(monkeypatch)
+
+    outcome = encrypt.Runner(p, run, limits).run()
+
+    assert outcome.run.status == "complete"
+    assert outcome.run.values_written == len(pending)
+    assert outcome.run.values_failed == 0
+    assert outcome.run.values_current == 20
+    assert outcome.run.rows_scanned == 200
+    assert sum(sizes) == 200
+    assert asked[0] == 1
+    assert all(b <= 2 * a for a, b in zip(asked, asked[1:], strict=False))
+    assert max(sizes) > 8
+    # No hold is more than the target and about one value's cost.
+    for size, hold in zip(sizes, holds, strict=True):
+        assert hold <= 1.5 * (target + one_value), (size, hold, sizes, holds)
 
 
 # -- the yield itself ------------------------------------------------------

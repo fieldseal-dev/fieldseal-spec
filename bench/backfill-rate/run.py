@@ -482,6 +482,11 @@ def main() -> None:
                     help="SQLite: run the probe as a separate process on a "
                     "plain sqlite3 connection instead of a thread.")
     args = ap.parse_args()
+    if args.one and args.probe_process and not args.probe:
+        ap.error("--probe-process changes how the probe runs; it needs --probe")
+    if not args.one and args.probe_process and args.no_probe:
+        ap.error("--probe-process changes how the probe runs; it cannot go "
+                 "with --no-probe")
 
     if args.one:
         result = one(args)
@@ -528,7 +533,7 @@ def main() -> None:
             knobs += ["--sqlite-yield", str(args.sqlite_yield)]
         if args.batch_seconds is not None:
             knobs += ["--batch-seconds", str(args.batch_seconds)]
-        if args.probe_process:
+        if args.probe_process and probe:
             knobs.append("--probe-process")
         r = _child(db, idf, rows, size, probe, args.pg_database, knobs)
         print("  " + json.dumps(r), file=sys.stderr, flush=True)

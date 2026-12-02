@@ -190,6 +190,20 @@ of 1,000 rows took 46–50 batches, and its yields about a fifth of its time.
 `batch_rows_min`, `batch_rows_max` and `max_batch_seconds` are the
 command's own report (PROCEDURE §9 item 4).
 
+**With the cutoff** (PROCEDURE §5.2 step 6, added in the review of #389: a
+batch stops processing rows once it has held its locks `batch_seconds`, and
+its select is sized from the cost per processed row), the same three
+invocations again, on AC power, the primitive at a median of 40–44 ms:
+
+| Index | Probe | Batch rows | Longest hold (s) | Longest write wait (s) | Rate (rows/s) |
+|---|---|---|---|---|---|
+| argon2id | separate process, 5 s timeout | 1–23 | 1.03 | 1.06 | 17.7 |
+| argon2id | thread, 5 s timeout | 1–23 | 1.01 | 1.07 | 17.7 |
+| argon2id | none (two runs) | 1–23 | 1.01 | | 18.0 |
+| hmac-sha512 | none (two runs) | 1–200 | 0.10 | | 467–471 |
+
+No write failed. "Batch rows" counts rows processed.
+
 ## Reproducing it
 
 From the repository root, with Python ≥ 3.12, the core and the adapter from
@@ -223,8 +237,8 @@ keeps the runs before it. The results also record RAM and the git commit.
 CI runs it as a smoke run in the Django job, both legs, with 20 and 40
 rows: not a measurement (`docs/14` §7), a check that the script still drives
 the command it measures.
-`results-2026-12-02.json` is the raw output behind the two 2026-12-02
-tables, the six invocations named in its `note`.
+`results-2026-12-02.json` is the raw output behind the three 2026-12-02
+tables, the nine invocations named in its `note`.
 `results-2026-12-01.json` is the raw output behind the first table: every
 run, the machine and package versions, and the primitive timings.
 
