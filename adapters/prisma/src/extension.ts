@@ -47,7 +47,8 @@ import type { FieldContext, Fieldseal, ReadMode, Warning } from "@fieldseal/core
 
 import { inCandidateScope } from "./candidates.ts";
 import { buildClient, type ClientOptions, type ScopedOverride } from "./client.ts";
-import type { ContextOptions, TenantResolver } from "./context.ts";
+import { buildContext, type ContextOptions, type TenantResolver } from "./context.ts";
+import { deriveIndex } from "./derive.ts";
 import { FieldsealConfigurationError, FieldsealNotSupported } from "./errors.ts";
 import {
   FIELD_MAP_VERSION,
@@ -55,6 +56,7 @@ import {
   READABLE_FIELD_MAP_VERSIONS,
   resolveMap,
 } from "./fieldmap.ts";
+import { recordInternals } from "./internals.ts";
 import { Journal } from "./journal.ts";
 import { analyzeOperation } from "./visitor/reject.ts";
 import { applyReads } from "./visitor/read.ts";
@@ -400,6 +402,13 @@ export function fieldsealExtension(opts: FieldsealExtensionOptions): QueryExtens
     },
   };
   hookFailures.set(extension, failures);
+  recordInternals(extension, {
+    client,
+    map,
+    buildContext,
+    contextOptions: { resolver: opts.tenant },
+    deriveIndex,
+  });
   return extension;
 }
 
@@ -415,11 +424,17 @@ function validateMap(fieldMap: FieldMap): ReturnType<typeof resolveMap> {
   if (!READABLE_FIELD_MAP_VERSIONS.includes(fieldMap.version)) {
     throw new FieldsealConfigurationError(
       `fieldseal: the field map is version ${String(fieldMap.version)} and this ` +
-        `release reads versions ${READABLE_FIELD_MAP_VERSIONS.join(" and ")} ` +
+        `release reads versions ${readableVersions()} ` +
         `(it writes ${String(FIELD_MAP_VERSION)}). Re-run \`prisma ` +
         `generate\`. A map is refused rather than read optimistically because a ` +
         `half-understood map means a column quietly treated as plaintext.`,
     );
   }
   return resolveMap(fieldMap);
+}
+
+/** "2, 3 and 4". */
+function readableVersions(): string {
+  const v = READABLE_FIELD_MAP_VERSIONS.map(String);
+  return v.length < 2 ? v.join("") : `${v.slice(0, -1).join(", ")} and ${v[v.length - 1]!}`;
 }

@@ -177,9 +177,9 @@ describe("field map", () => {
     ],
   };
 
-  it("emits version 3", () => {
-    expect(FIELD_MAP_VERSION).toBe(3);
-    expect(buildFieldMap(datamodel, "t").version).toBe(3);
+  it("emits version 4", () => {
+    expect(FIELD_MAP_VERSION).toBe(4);
+    expect(buildFieldMap(datamodel, "t").version).toBe(4);
   });
 
   it("serves lookups through the serving index only, and writes every index, serving first", () => {
@@ -202,10 +202,22 @@ describe("field map", () => {
     await b2.$disconnect();
   });
 
+  it("still reads a version-3 map, which lacks the physical names", async () => {
+    const v3 = {
+      ...fieldsealFieldMap,
+      version: 3,
+      models: fieldsealFieldMap.models.map(
+        ({ table: _t, columns: _c, primaryKey: _p, ...rest }) => rest,
+      ),
+    } as unknown as FieldMap;
+    const { base: b3 } = makeClient({ fieldMap: v3 });
+    await b3.$disconnect();
+  });
+
   it("refuses a map version it does not know", () => {
-    const v4 = { ...fieldsealFieldMap, version: 4 } as unknown as FieldMap;
-    expect(() => makeClient({ fieldMap: v4 })).toThrow(
-      /version 4 and this release reads versions 2 and 3/,
+    const v5 = { ...fieldsealFieldMap, version: 5 } as unknown as FieldMap;
+    expect(() => makeClient({ fieldMap: v5 })).toThrow(
+      /version 5 and this release reads versions 2, 3 and 4/,
     );
   });
 });

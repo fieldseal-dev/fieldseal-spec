@@ -511,13 +511,32 @@ jobs:
       # Confirmed to fire on that line and to stay silent on the real tree.
       # Still a tripwire, not a proof -- a dynamic `import()` built from a
       # variable would pass it.
+      #
+      # One file is excluded by name: backfill/confighash.ts takes the SHA-256
+      # of the backfill's configuration document and mints its run id, and
+      # tools/backfill/PROCEDURE.md §4 says the hash is a change detector over
+      # public configuration, not cryptographic code in AD-1's sense (docs/13
+      # §10.3). The lines after the grep keep that file to one import and two
+      # functions, so the exclusion cannot grow into a place to put anything
+      # else. The same exclusion, and the same shape check, as Django's.
       - name: No cryptographic code in the adapter
         working-directory: adapters/prisma
         run: |
-          if grep -rnE "(from|import|require)[[:space:]]*\(?[[:space:]]*['\"](node:)?(crypto|argon2|bcrypt|libsodium[^'\"]*|tweetnacl|sodium-native)['\"]" src/; then
+          if grep -rnE --exclude=confighash.ts "(from|import|require)[[:space:]]*\(?[[:space:]]*['\"](node:)?(crypto|argon2|bcrypt|libsodium[^'\"]*|tweetnacl|sodium-native)['\"]" src/; then
             echo "AD-1 violation: an adapter must contain no cryptographic code (spec §11.3)."
             exit 1
           fi
+          excluded=src/backfill/confighash.ts
+          test "$(find src -name confighash.ts | wc -l)" -eq 1
+          test -f "$excluded"
+          test "$(grep -cE '^[[:space:]]*import[[:space:]]' "$excluded")" -eq 1
+          grep -qxF 'import { createHash, randomUUID } from "node:crypto";' "$excluded"
+          test "$(grep -cE '^[[:space:]]*export[[:space:]]+(async[[:space:]]+)?(function|class|const|let|var|default)\b' "$excluded")" -eq 2
+          test "$(grep -cE '^export function ' "$excluded")" -eq 2
+          test "$(grep -cE '\bfunction\b|=>' "$excluded")" -eq 2
+          if grep -nE '(require|import)[[:space:]]*\(' "$excluded"; then exit 1; fi
+          grep -qxF 'export function sha256Hex(data: Uint8Array): string {' "$excluded"
+          grep -qxF 'export function newRunId(): string {' "$excluded"
           echo "AD-1 holds: no cryptographic imports in adapters/prisma/src."
 
       # GHSA-7589-6fvf-x4pw: @prisma/config (7.10.0, 7.10.1) pins effect

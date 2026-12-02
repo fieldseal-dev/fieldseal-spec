@@ -158,6 +158,58 @@ export interface ModelMap {
    * treated as multi-row -- the refusal's side, not plaintext's.
    */
   readonly uniqueKeys?: readonly (readonly string[])[];
+  /**
+   * The table's SQL name: `@@map` or the model name, and its database schema
+   * (`@@schema`, under multiSchema) or `null`. Version 4; absent from a v2 or
+   * v3 map. Read through `physicalModel`.
+   */
+  readonly table?: TableName;
+  /**
+   * Every stored column, in DMMF order: each scalar field, and each enum field
+   * (an enum is a stored column), with its SQL name (`@map` or the field name)
+   * and its type. Relation fields are not columns. Version 4.
+   */
+  readonly columns?: readonly ColumnInfo[];
+  /**
+   * The primary key's field names: the one `@id` field, or `@@id`'s fields in
+   * the order it lists them. `null` for a model with neither. Apart from
+   * `uniqueKeys`, which still lists every unique key together. Version 4.
+   */
+  readonly primaryKey?: readonly string[] | null;
+}
+
+/** A table's SQL name, and the database schema it is in, if any. */
+export interface TableName {
+  readonly name: string;
+  readonly schema: string | null;
+}
+
+/** One stored column of a model. */
+export interface ColumnInfo {
+  /** The Prisma field name. */
+  readonly field: string;
+  /** The SQL column name: `@map`, or the field name. */
+  readonly column: string;
+  /** The DMMF type as given: `String`, `Int`, `BigInt`, `Bytes`, ..., or an enum's name. */
+  readonly type: string;
+  /** `"enum"` when `type` names an enum; `"scalar"` otherwise. */
+  readonly kind: "scalar" | "enum";
+}
+
+/**
+ * The physical description a v4 map carries for a model, or `null` for a map
+ * that does not (v2, v3, or a model written by hand without them). The
+ * backfill refuses a `null`: it cannot name a table or a key without them.
+ */
+export function physicalModel(model: ModelMap): {
+  readonly table: TableName;
+  readonly columns: readonly ColumnInfo[];
+  readonly primaryKey: readonly string[] | null;
+} | null {
+  if (model.table === undefined || model.columns === undefined || model.primaryKey === undefined) {
+    return null;
+  }
+  return { table: model.table, columns: model.columns, primaryKey: model.primaryKey };
 }
 
 /**
@@ -169,7 +221,7 @@ export interface ModelMap {
  * quietly treated as plaintext.
  */
 export interface FieldMap {
-  readonly version: 2 | 3;
+  readonly version: 2 | 3 | 4;
   readonly generator: string;
   readonly models: readonly ModelMap[];
 }
@@ -186,9 +238,15 @@ export interface FieldMap {
 // hold the mark must be refused by the release before it, and this release
 // emits version 3. It still reads version 2: no version-2 map holds a building
 // index, and nothing else changed meaning.
-export const FIELD_MAP_VERSION = 3 as const;
+//
+// Version 4 (docs/13 §10.3 item 1): each model carries `table`, `columns` and
+// `primaryKey`, the physical names and the key the backfill frontend needs.
+// Nothing a version-3 runtime reads changes meaning: it ignores the three
+// fields. The bump lets the backfill tell a map that carries them from one that
+// does not, and this release still reads versions 2 and 3.
+export const FIELD_MAP_VERSION = 4 as const;
 /** The versions this release reads. */
-export const READABLE_FIELD_MAP_VERSIONS: readonly number[] = [2, 3];
+export const READABLE_FIELD_MAP_VERSIONS: readonly number[] = [2, 3, 4];
 
 /** Indexed view of the map, built once at extension construction. */
 export interface ResolvedMap {

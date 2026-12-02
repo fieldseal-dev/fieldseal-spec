@@ -28,17 +28,15 @@ import type { Fieldseal } from "@fieldseal/core";
 
 import { toBytes, toColumn } from "../codec.ts";
 import { inSharedEnvelopeScope } from "../multiwrite.ts";
-import { buildContext, type ContextOptions, indexContext } from "../context.ts";
+import { buildContext, type ContextOptions } from "../context.ts";
 import { FieldsealNotSupported } from "../errors.ts";
 import type { Journal } from "../journal.ts";
 import {
-  type EncryptedFieldDecl,
-  type IndexFieldDecl,
   relationTarget,
   type ResolvedMap,
   type ResolvedModel,
 } from "../fieldmap.ts";
-import { unindexableError } from "../unindexable.ts";
+import { deriveIndex } from "../derive.ts";
 
 export interface WriteCtx {
   readonly client: Fieldseal;
@@ -266,32 +264,6 @@ function encryptRow(
           `how plaintext reaches a column: it needs a visitor case and a test.`,
       );
     }
-  }
-}
-
-function deriveIndex(
-  client: Fieldseal,
-  idx: IndexFieldDecl,
-  encDecl: EncryptedFieldDecl,
-  written: unknown,
-  fieldCtx: ReturnType<typeof buildContext>,
-  label: string,
-  opts: ContextOptions,
-): Uint8Array {
-  // §7.1/G16 part A: pass the *string*, never its encoding. TextEncoder
-  // substitutes U+FFFD for an unpaired surrogate, so a caller who encodes
-  // first has already collapsed two distinct values into one before the core
-  // is entered -- the exact false match the refusal exists to prevent.
-  // `as: "string"` only: a decimal arrives as a JS string too, and its index
-  // operand is its canonical §3.6 bytes, as in rewrite.ts's operandOf.
-  const operand =
-    encDecl.valueType === "string" && typeof written === "string"
-      ? written
-      : toBytes(written, encDecl, label);
-  try {
-    return client.blindIndex(operand, indexContext(fieldCtx, idx.indexId, opts));
-  } catch (e) {
-    throw unindexableError(e, label, encDecl.noun, operand, idx.normalize);
   }
 }
 
