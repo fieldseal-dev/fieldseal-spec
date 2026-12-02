@@ -83,7 +83,8 @@ def _fresh_pg(database: str) -> None:
         conn.execute(f'CREATE DATABASE "{database}"')
 
 
-def _configure(db: str, pg_database: str) -> str | None:
+def _configure(db: str, pg_database: str,
+               sqlite_timeout: float = 300.0) -> str | None:
     import warnings
 
     import django
@@ -112,9 +113,13 @@ def _configure(db: str, pg_database: str) -> str | None:
             "ENGINE": "django.db.backends.sqlite3",
             "NAME": sqlite_path,
             # PROCEDURE §5.2 step 2: the frontend refuses SQLite without it.
-            # The timeout is the busy handler's, for the probe's writes,
-            # which wait out a whole batch.
-            "OPTIONS": {"transaction_mode": "IMMEDIATE", "timeout": 300},
+            # The timeout is the busy handler's (`--sqlite-timeout`), for
+            # every connection, the probe's included. The default, 300 s,
+            # lets a probe write wait out a whole batch; Django's own
+            # default is 5 s, which is what an application gets unless it
+            # sets one.
+            "OPTIONS": {"transaction_mode": "IMMEDIATE",
+                        "timeout": sqlite_timeout},
         }}
 
     settings.configure(
@@ -156,6 +161,31 @@ def _probe(model: Any, pk: int, stop: threading.Event,
         connection.close()
 
 
+def _probe_process(path: str, pk: int, timeout: float, stop_path: str,
+                   out_path: str) -> subprocess.Popen[bytes]:
+    """The probe as a separate process: a plain `sqlite3` connection with
+    the same busy timeout, so the writer is not a thread of the process
+    that runs the job (#370 listed that case as not tested)."""
+    code = (
+        "import json, os, sqlite3, sys, time\n"
+        "path, pk, timeout, stop, out = sys.argv[1], int(sys.argv[2]), "
+        "float(sys.argv[3]), sys.argv[4], sys.argv[5]\n"
+        "c = sqlite3.connect(path, timeout=timeout, isolation_level=None)\n"
+        "waits, errors = [], []\n"
+        "try:\n"
+        "    while not os.path.exists(stop):\n"
+        "        t0 = time.perf_counter()\n"
+        "        c.execute('UPDATE benchapp_argondoc SET touched = touched + 1 "
+        "WHERE id = ?', (pk,))\n"
+        "        waits.append(time.perf_counter() - t0)\n"
+        "        time.sleep(0.02)\n"
+        "except Exception as e:\n"
+        "    errors.append(f'{type(e).__name__}: {e}')\n"
+        "json.dump({'waits': waits, 'errors': errors}, open(out, 'w'))\n")
+    return subprocess.Popen([sys.executable, "-c", code, path, str(pk),
+                             str(timeout), stop_path, out_path])
+
+
 def _db_version(connection: Any, db: str) -> str:
     with connection.cursor() as c:
         c.execute("SHOW server_version" if db == "postgres"
@@ -165,7 +195,7 @@ def _db_version(connection: Any, db: str) -> str:
 
 def one(args: argparse.Namespace) -> dict[str, Any]:
     sys.path.insert(0, HERE)
-    sqlite_path = _configure(args.db, args.pg_database)
+    sqlite_path = _configure(args.db, args.pg_database, args.sqlite_timeout)
     try:
         import importlib
 
@@ -185,12 +215,27 @@ def one(args: argparse.Namespace) -> dict[str, Any]:
         pks = list(model.objects.order_by("pk").values_list("pk", flat=True))
 
         stop, waits, errors = threading.Event(), [], []
-        probe = None
-        if args.probe:
+        probe = proc_probe = None
+        probe_pk = pks[len(pks) // 2]
+        if args.probe and args.probe_process:
+            if args.db != "sqlite" or args.idf != "argon2id":
+                raise SystemExit("--probe-process: SQLite, argon2id only")
+            stop_path = sqlite_path + ".stop"
+            probe_out = sqlite_path + ".probe.json"
+            proc_probe = _probe_process(sqlite_path, probe_pk,
+                                        args.sqlite_timeout, stop_path,
+                                        probe_out)
+            time.sleep(0.5)  # let it connect and start writing
+        elif args.probe:
             probe = threading.Thread(
-                target=_probe, args=(model, pks[len(pks) // 2], stop, waits,
-                                     errors))
+                target=_probe, args=(model, probe_pk, stop, waits, errors))
             probe.start()
+
+        extra = []
+        if args.sqlite_yield is not None:
+            extra = ["--sqlite-yield", str(args.sqlite_yield)]
+        if args.batch_seconds is not None:
+            extra += ["--batch-seconds", str(args.batch_seconds)]
 
         out, err = StringIO(), StringIO()
         t0 = time.perf_counter()
@@ -199,12 +244,20 @@ def one(args: argparse.Namespace) -> dict[str, Any]:
             "--source", "email=email_legacy",
             "--batch-size", str(args.batch_size),
             "--rows-per-second", UNBOUND_RATE,
-            "--acknowledge-preexisting-backups",
+            "--acknowledge-preexisting-backups", *extra,
             stdout=out, stderr=err)
         wall = time.perf_counter() - t0
         stop.set()
         if probe is not None:
             probe.join()
+        if proc_probe is not None:
+            open(stop_path, "w").close()
+            proc_probe.wait(timeout=600)
+            with open(probe_out) as f:
+                got = json.load(f)
+            waits, errors = got["waits"], got["errors"]
+            for extra_file in (stop_path, probe_out):
+                os.remove(extra_file)
         report = json.loads(out.getvalue().splitlines()[-1])
 
         # The run has to have done the work, or its rate means nothing.
@@ -229,19 +282,36 @@ def one(args: argparse.Namespace) -> dict[str, Any]:
             "batches": batches,
             "process_seconds": proc["seconds"],
             "rows_per_second": proc["rows_per_second"],
-            # Over the batches that held rows: the last `batch_seq` is the
-            # empty select that finds the end of the table (PROCEDURE §5.2).
-            "mean_batch_seconds": round(
-                proc["seconds"] / -(-args.rows // args.batch_size), 4),
+            # The frontend sizes each batch to `--batch-seconds`, with
+            # `--batch-size` as the cap (PROCEDURE §5.3), and reports the
+            # sizes it ran and its longest hold (§9 item 4). A mean over
+            # the batches would mix the ramp from one row with the rest, and
+            # on SQLite include the yields.
+            "batch_rows_min": proc.get("batch_rows_min"),
+            "batch_rows_max": proc.get("batch_rows_max"),
+            "max_batch_seconds": proc.get("max_batch_seconds"),
             "wall_seconds": round(wall, 3),
             "db_version": _db_version(connection, args.db),
         }
+        if args.db == "sqlite":
+            result["sqlite_timeout"] = args.sqlite_timeout
+            result["batch_seconds"] = (args.batch_seconds
+                                       if args.batch_seconds is not None
+                                       else "default")
+            result["sqlite_yield"] = (args.sqlite_yield
+                                      if args.sqlite_yield is not None
+                                      else "default")
         if args.probe:
             result["probe_writes"] = len(waits)
             result["probe_max_wait_seconds"] = round(max(waits), 4) if waits else None
             result["probe_median_wait_seconds"] = (
                 round(statistics.median(waits), 4) if waits else None)
             result["probe_errors"] = errors
+            result["probe_process"] = bool(args.probe_process)
+            result["probe_waits_over_1s"] = sum(1 for w in waits if w > 1)
+            result["probe_p99_wait_seconds"] = (
+                round(sorted(waits)[int(len(waits) * 0.99)], 4)
+                if waits else None)
         return result
     finally:
         if sqlite_path:
@@ -324,12 +394,12 @@ def _machine() -> dict[str, Any]:
 
 
 def _child(db: str, idf: str, rows: int, batch: int, probe: bool,
-           pg_database: str) -> dict[str, Any]:
+           pg_database: str, knobs: list[str]) -> dict[str, Any]:
     """Run one measurement. A failure is recorded, not raised: the runs
     already finished are worth keeping, and the matrix goes on."""
     cmd = [sys.executable, os.path.abspath(__file__), "--one", "--db", db,
            "--idf", idf, "--rows", str(rows), "--batch-size", str(batch),
-           "--pg-database", pg_database]
+           "--pg-database", pg_database, *knobs]
     if probe:
         cmd.append("--probe")
     done = subprocess.run(cmd, check=False, capture_output=True, text=True,
@@ -356,18 +426,20 @@ def _child(db: str, idf: str, rows: int, batch: int, probe: bool,
 
 def _table(results: list[dict[str, Any]]) -> str:
     head = ("| Database | Index | Rows | batch_size | Probe | Rate (rows/s) "
-            "| Mean per batch (s) | Probe max wait (s) | Checked |")
-    lines = [head, "|" + "---|" * 9]
+            "| Batch rows | Longest hold (s) | Probe max wait (s) | Checked |")
+    lines = [head, "|" + "---|" * 10]
     for r in results:
         # An unchecked run's rate is not a measurement of the job, so it is
         # not printed beside the ones that are.
         ok = r["checked"]
         rate = r.get("rows_per_second") if ok else "FAILED"
-        batch = r.get("mean_batch_seconds") if ok else ""
+        sizes = (f"{r.get('batch_rows_min')}–{r.get('batch_rows_max')}"
+                 if ok else "")
+        hold = r.get("max_batch_seconds") if ok else ""
         wait = r.get("probe_max_wait_seconds", "") if ok else ""
         lines.append(
             f"| {r['db']} | {r['idf']} | {r['rows']} | {r['batch_size']} "
-            f"| {'yes' if r['probe'] else 'no'} | {rate} | {batch} "
+            f"| {'yes' if r['probe'] else 'no'} | {rate} | {sizes} | {hold} "
             f"| {wait} | {ok} |")
     return "\n".join(lines)
 
@@ -396,7 +468,25 @@ def main() -> None:
     ap.add_argument("--primitive-samples", type=int, default=50)
     ap.add_argument("--pg-database", default="fieldseal_bench")
     ap.add_argument("--out", help="Write the results as JSON to this file.")
+    ap.add_argument("--sqlite-timeout", type=float, default=300.0,
+                    help="SQLite busy timeout in seconds, every connection "
+                    "(default 300; Django's own default is 5).")
+    ap.add_argument("--sqlite-yield", type=float, default=None,
+                    help="Passed to the command as --sqlite-yield "
+                    "(default: the command's own).")
+    ap.add_argument("--batch-seconds", type=float, default=None,
+                    help="Passed to the command as --batch-seconds, the hold "
+                    "target that sizes each batch (default: the command's "
+                    "own). --batch-size(s) is then the cap.")
+    ap.add_argument("--probe-process", action="store_true",
+                    help="SQLite: run the probe as a separate process on a "
+                    "plain sqlite3 connection instead of a thread.")
     args = ap.parse_args()
+    if args.one and args.probe_process and not args.probe:
+        ap.error("--probe-process changes how the probe runs; it needs --probe")
+    if not args.one and args.probe_process and args.no_probe:
+        ap.error("--probe-process changes how the probe runs; it cannot go "
+                 "with --no-probe")
 
     if args.one:
         result = one(args)
@@ -438,7 +528,14 @@ def main() -> None:
     for i, (db, idf, rows, size, probe) in enumerate(plan, 1):
         print(f"[{i}/{len(plan)}] {db} {idf} rows={rows} batch_size={size}"
               f"{' probe' if probe else ''}", file=sys.stderr, flush=True)
-        r = _child(db, idf, rows, size, probe, args.pg_database)
+        knobs = ["--sqlite-timeout", str(args.sqlite_timeout)]
+        if args.sqlite_yield is not None:
+            knobs += ["--sqlite-yield", str(args.sqlite_yield)]
+        if args.batch_seconds is not None:
+            knobs += ["--batch-seconds", str(args.batch_seconds)]
+        if args.probe_process and probe:
+            knobs.append("--probe-process")
+        r = _child(db, idf, rows, size, probe, args.pg_database, knobs)
         print("  " + json.dumps(r), file=sys.stderr, flush=True)
         doc["runs"].append(r)
         save()

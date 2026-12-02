@@ -32,7 +32,8 @@ median 68.6 ms before the runs and 69.1 ms after (50 samples each, range
 PROCEDURE §9 item 4) divided by the batches that held rows: a **mean**, and
 the mean lock hold, since a batch holds its rows from the select to the
 commit (§5.2 step 4). The slowest batch holds longer than the mean, and the
-script does not record per-batch times. "Longest blocked write" is the
+script did not then record per-batch times; since batches are sized by time
+(PROCEDURE §5.3) it records the command's own longest hold instead. "Longest blocked write" is the
 direct reading: a second connection
 updating a plaintext column of one row in the middle of the table every
 20 ms during the run, timed. Those two probe runs per database are separate
@@ -121,6 +122,88 @@ Argon2id primitive took a median of 37–40 ms there.
 
 The rates differ with the machine; each conclusion above holds on both.
 
+## With the yield, against a 5 s busy timeout, 2026-12-02
+
+After [#370](https://github.com/fieldseal-dev/fieldseal-spec/issues/370)
+items 1 and 2 gave the frontend a yield between batches on SQLite
+(PROCEDURE §5.2 step 9, default 0.25 s), the question left was item 3's:
+what batch fits inside the busy timeout an application has. This run used
+Django's default timeout, 5 s, on every connection (`--sqlite-timeout 5`),
+the command's default yield, and the probe both as a thread (as above) and
+as a separate process on a plain `sqlite3` connection (`--probe-process`),
+the case #370 listed as not tested. One probe run per row; rates from two
+runs each with no probe and the 300 s timeout.
+
+Apple M4 (10 cores, 16 GB), macOS on AC power, Python 3.12.16, Django 6.1.4,
+`argon2-cffi` 25.1.0, SQLite 3.53.1, at `6a496d5` with this script's new
+knobs. The Argon2id primitive took a median of 30–38 ms across the session.
+
+| `batch_size` | Hold per batch (s) | Longest write wait, separate process (s) | Longest write wait, thread (s) | Rate, Argon2id (rows/s) | Rate, HMAC (rows/s) |
+|---|---|---|---|---|---|
+| 200 | about 6.3 | **failed**: `database is locked` | **failed**: `database is locked` | 29.1–30.6 | 565–569 |
+| 100 | about 3.2–3.3 | 3.40 | 3.60 | 28.0–29.1 | not run |
+| 50 | about 1.6–1.7 | 1.73 | 1.73 | 25.4–26.6 | 168–169 |
+| 25 | about 0.85 | 0.90 | 0.99 | 22.2–23.2 | 90.4–90.8 |
+| 10 | about 0.36 | 0.48 | 0.68 | 16.1–16.4 | not run |
+
+"Hold per batch" is the mean per batch less the yield: the script's
+`mean_batch_seconds`, as it then was, divided the process time by the
+batches, and with the yield in force that time includes one yield per batch. Every run passed its
+check (status `complete`, every row written and indexed, the lookup found).
+
+What it says:
+
+1. **With the yield, a write waits about one batch, in another process as
+   in a thread.** The longest wait was within 0.35 s of the mean hold at
+   every size that fit inside the timeout.
+2. **The 200-row default does not fit a 5 s timeout over Argon2id**, even on
+   the fastest machine measured so far: the probe's write failed with
+   `database is locked` in both modes, on its first wait.
+3. **Small batches cost throughput on SQLite**, through the yield each batch
+   pays: Argon2id lost 26% at 25 rows and 47% at 10, and an HMAC-indexed
+   column, whose 200-row batch held about 0.1 s, fell from about 567 rows/s
+   to 168 at 50 and 90 at 25.
+
+So no single `batch_size` serves both an Argon2id-indexed and an
+HMAC-indexed column, nor an Argon2id column at a raised cost or on a slower
+machine (the hold is rows times a per-value cost that ranged 31–69 ms over
+the machines measured). The maintainer took a hold target instead: PROCEDURE
+§5.3's `batch_seconds`, 1 s by default, which sizes each batch from what the
+batches before it cost, with `batch_size` as the cap (#370 item 3, D-4,
+BF-64). These runs used fixed batches, before that change; with it,
+`--batch-size` is the cap and the frontend sizes each batch itself.
+
+**With the sizing, at its defaults** (`batch_seconds` 1 s, `batch_size`
+200 as the cap), the same machine later the same day, on battery power: the
+Argon2id primitive took a median of 39–41 ms, so these rates are not
+comparable with the table's.
+
+| Index | Probe | Batch rows | Longest hold (s) | Longest write wait (s) | Rate (rows/s) |
+|---|---|---|---|---|---|
+| argon2id | separate process, 5 s timeout | 1–24 | 1.01 | 1.10 | 18.9 |
+| argon2id | thread, 5 s timeout | 1–24 | 1.03 | 1.13 | 18.3 |
+| argon2id | none (two runs) | 1–24 | 1.09–1.10 | | 17.4–17.7 |
+| hmac-sha512 | none (two runs) | 1–200 | 0.09 | | 474–489 |
+
+No write failed; the longest wait was about one batch's hold. An Argon2id run
+of 1,000 rows took 46–50 batches, and its yields about a fifth of its time.
+`batch_rows_min`, `batch_rows_max` and `max_batch_seconds` are the
+command's own report (PROCEDURE §9 item 4).
+
+**With the cutoff** (PROCEDURE §5.2 step 6, added in the review of #389: a
+batch stops processing rows once it has held its locks `batch_seconds`, and
+its select is sized from the cost per processed row), the same three
+invocations again, on AC power, the primitive at a median of 40–44 ms:
+
+| Index | Probe | Batch rows | Longest hold (s) | Longest write wait (s) | Rate (rows/s) |
+|---|---|---|---|---|---|
+| argon2id | separate process, 5 s timeout | 1–23 | 1.03 | 1.06 | 17.7 |
+| argon2id | thread, 5 s timeout | 1–23 | 1.01 | 1.07 | 17.7 |
+| argon2id | none (two runs) | 1–23 | 1.01 | | 18.0 |
+| hmac-sha512 | none (two runs) | 1–200 | 0.10 | | 467–471 |
+
+No write failed. "Batch rows" counts rows processed.
+
 ## Reproducing it
 
 From the repository root, with Python ≥ 3.12, the core and the adapter from
@@ -135,7 +218,10 @@ PGUSER=postgres PGPASSWORD=postgres python run.py --out results.json
 
 `run.py --help` lists the knobs: databases, row counts, batch sizes (for
 the Argon2id runs and, with `--hmac-batch-sizes`, for the control),
-repeats, `--no-probe`. Postgres is reached at `PGHOST` (default
+repeats, `--no-probe`, and for SQLite the busy timeout of every
+connection (`--sqlite-timeout`, default 300 s; Django's own default is 5),
+the command's `--sqlite-yield`, and `--probe-process`, which runs the probe
+as a separate process on a plain `sqlite3` connection. Postgres is reached at `PGHOST` (default
 `127.0.0.1`). It drops and recreates `--pg-database` (default
 `fieldseal_bench`) for every run, so do not point it at one you keep. It
 takes about 20 minutes at the defaults, almost all of it Argon2id.
@@ -151,7 +237,9 @@ keeps the runs before it. The results also record RAM and the git commit.
 CI runs it as a smoke run in the Django job, both legs, with 20 and 40
 rows: not a measurement (`docs/14` §7), a check that the script still drives
 the command it measures.
-`results-2026-12-01.json` is the raw output behind the table above: every
+`results-2026-12-02.json` is the raw output behind the three 2026-12-02
+tables, the nine invocations named in its `note`.
+`results-2026-12-01.json` is the raw output behind the first table: every
 run, the machine and package versions, and the primitive timings.
 
 Versions in this run: Python 3.13.18, Django 6.1.3, `fieldseal` and

@@ -521,9 +521,17 @@ def _add_scope(parser: Any, for_resume: bool = False) -> None:
 def _add_limits(parser: Any, run: bool = True) -> None:
     parser.add_argument(
         "--batch-size", type=int, default=200,
-        help=("Rows per batch. Also the bound on how long a batch holds its "
-              "locks; the setting to lower first." if run else
+        help=("The cap on rows per batch. Each batch is sized to hold its "
+              "locks about --batch-seconds, up to this many rows "
+              "(PROCEDURE §5.3)." if run else
               "Rows per select. Nothing is locked."))
+    if run:
+        parser.add_argument(
+            "--batch-seconds", type=float, default=1.0, metavar="SECONDS",
+            help="The hold target: the time a batch should hold its locks. "
+                 "Sizes each batch, from 1 row up to --batch-size, from the "
+                 "time earlier batches took (PROCEDURE §5.3). Greater than "
+                 "0.")
     parser.add_argument(
         "--rows-per-second", type=float, default=200.0,
         help="The rate limit. There is no unlimited setting.")
@@ -549,4 +557,5 @@ def _limits(options: dict[str, Any]) -> Any:
     return Limits(batch_size=options["batch_size"],
                   rows_per_second=options["rows_per_second"],
                   max_failures=options.get("max_failures", 100),
-                  sqlite_yield=options.get("sqlite_yield", 0.25))
+                  sqlite_yield=options.get("sqlite_yield", 0.25),
+                  batch_seconds=options.get("batch_seconds", 1.0))
