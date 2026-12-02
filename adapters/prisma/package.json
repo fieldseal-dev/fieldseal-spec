@@ -68,9 +68,10 @@
     "@fieldseal/prisma, although release staging copies it into the",
     "published package.json, where it is inert.",
     "The floor stays on effect 3.x, the major @prisma/config is built",
-    "against. effect is exercised: every `prisma generate`",
-    "loads prisma.config.ts through @prisma/config, and this package's suite",
-    "and the patient-directory demo ran green on 3.22.5. Drop it when",
+    "against. The override is exercised, not only a floor: every",
+    "`prisma generate` loads prisma.config.ts through @prisma/config, and",
+    "this package's suite and the patient-directory demo ran green on",
+    "3.22.5. Drop it when",
     "@prisma/config pins effect 3.22.1 or later. CI asserts the floor in both",
     "lockfiles (conformance.yml, prisma-adapter job)."
   ],
