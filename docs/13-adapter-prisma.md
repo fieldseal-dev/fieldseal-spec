@@ -119,7 +119,7 @@ emailBidxV2 Bytes?
 - **The switch** is a declaration change: drop `building` from the new sibling, and delete the old one or mark it `building`. It changes no stored value. For an index repointed at another source, the new index is declared over the new source and the old one is not its sibling: it stays the old source's own for as long as that source needs equality, and its declaration and column go once it does not, which is what the refusal says for a repoint (§1, [#342](https://github.com/fieldseal-dev/fieldseal-spec/issues/342)). The lockfile (§1, #317) records each index column's declaration and not its role, so it accepts the switch, and refuses a building declaration changed under its column as it refuses any other. When the two indexes normalize differently, the switch changes what an equality lookup matches. The switch waits for all four conditions of `tools/backfill/PROCEDURE.md` §13.4, each for that column and that index: (1) a `reindex` run targeting the index completed with the column's `values_failed` at zero; (2) every application process derived the index before that run started; (3) a second such run, started after the first completed, completed with the column's `values_written` and `values_failed` both zero, which finds a row written behind the first run's cursor without the index; and (4), a SHOULD, §13.5's sample check reports no mismatch and no failure. An operator who switches after one clean run misses, with nothing raised, every row a process still on the old field map wrote without the index; conditions 2 and 3 are what catch it. The refusal for a building-only column names §13.4 the same way.
 - **The field map is version 3**, which adds `building` to an index. The extension still reads a version-2 map, which holds no building index, and refuses any other version at construction.
 
-**What a Prisma deployment cannot do yet: fill the building index.** Rows written before the building sibling was declared hold NULL there, and only a `reindex` run (`tools/backfill/PROCEDURE.md` §13) fills them. This package ships **no backfill frontend**; the planned one is a Node CLI over the extended client. Until it exists, a Prisma deployment can declare a building index and have every new write fill it, but the existing rows must be filled from another frontend run against the same database, such as the Django adapter's `manage.py fieldseal_backfill reindex` ([#328](https://github.com/fieldseal-dev/fieldseal-spec/issues/328), `docs/12` §7), or by other means, and the switch must wait for that. A frontend reading this adapter's declarations learns which index serves from the field map: `building` marks the ones that do not.
+**What a Prisma deployment cannot do yet: fill the building index.** Rows written before the building sibling was declared hold NULL there, and only a `reindex` run (`tools/backfill/PROCEDURE.md` §13) fills them. This package ships **no backfill frontend**; the planned one, inside this package, is designed in §10 (2026-12-02), and `reindex` is its fourth step (§10.6). Until it exists, a Prisma deployment can declare a building index and have every new write fill it, but the existing rows must be filled from another frontend run against the same database, such as the Django adapter's `manage.py fieldseal_backfill reindex` ([#328](https://github.com/fieldseal-dev/fieldseal-spec/issues/328), `docs/12` §7), or by other means, and the switch must wait for that. A frontend reading this adapter's declarations learns which index serves from the field map: `building` marks the ones that do not.
 
 ## 2. Extension architecture
 
@@ -446,3 +446,110 @@ The query-path row is the one that matters here, and it is the §10.2 rule this 
 **The message.** The extension throws; it does not render. But the thrown error MUST carry what a UI needs to build the message in `docs/12` §10.2 — the offending code point and its offset — because an error that says only "invalid input" forces the application to either show that to a person or guess. The three rules are the same: name the character and its position, put the fault on the system, and offer a route that ends with the real value stored.
 
 **`bucket` requires the ceremony and carries the cost.** `unindexableOverride: { reason, approvedBy, date }` is required at extension construction, refused otherwise — the same shape spec §7.6 requires for a cardinality override. The bucket is an equivalence class distinguishable by frequency and growable by any writer; both are documented in the adapter README, not only here. See `docs/12` §10.4, which states the cost in full and applies verbatim.
+
+## 10. Backfill frontend (`tools/backfill/PROCEDURE.md` version 5): designed, not built
+
+**Status, 2026-12-02 ([#390](https://github.com/fieldseal-dev/fieldseal-spec/issues/390)): a design, written before code, as §1–§9 were.** It assumes `PROCEDURE.md` as [#389](https://github.com/fieldseal-dev/fieldseal-spec/pull/389) leaves it: the setting `batch_seconds`, a batch cut off once it has held its locks that long (§5.2 step 6), its select sized from the cost per processed row (§5.3), and a retry that halves the batch (§5.4). The four choices below are the maintainer's (2026-12-02). The facts they rest on were measured that day against this repository: Prisma 7.10.0 from the adapter's local install, whose transaction code, raw-query decoding and timeout defaults are identical in the pinned 7.10.1 (read, not run), with `@prisma/adapter-better-sqlite3` and `@prisma/adapter-pg`, on SQLite and on Postgres 17. Node 26 locally; CI runs Node 24. Nothing here changes what the adapter does for an application.
+
+The frontend is the second implementation of `PROCEDURE.md`, after Django's (`docs/12` §7, `adapters/django/src/fieldseal_django/backfill/`), and the procedure is its specification: this section states only what Prisma makes particular. Where it is silent, `PROCEDURE.md` and Django's spelling of it apply.
+
+### 10.1 Where it lives
+
+**Inside `@fieldseal/prisma`, not a separate package** (maintainer, 2026-12-02). Source under `src/backfill/`, a subpath export `@fieldseal/prisma/backfill`, and a bin, `fieldseal-prisma-backfill`. The frontend needs two things the adapter keeps private, the core client its extension builds and the adapter's own index derivation (§10.3), and inside the package it reaches them as internal modules of the same version, so neither becomes a public API. Django's frontend is inside its adapter for the same reason. A separate package would need a stable accessor across versions and a fifth package in the release pipeline.
+
+The subcommands are Django's: `init`, `encrypt`, `rotate`, `reindex`, `clear`, `verify`, `resume`, `abandon`. Flags keep Django's spelling where the meaning is the same (`--batch-size`, `--batch-seconds`, `--rows-per-second`, `--sqlite-yield`, `--max-failures`, `--source FIELD=LEGACY_FIELD`, `--in-place FIELD`, `--tenant FIELD`, `--acknowledge-preexisting-backups`, `--acknowledge-in-place-conversion`, `--acknowledge-lookups-end`, `--gate strict`). Fields are named by their Prisma names; the frontend maps them to SQL names (§10.3 item 1). The `frontend` column holds `prisma/<version>`.
+
+**AD-1.** `config_hash` is a SHA-256 (`PROCEDURE.md` §4) and a run id a random UUID, both from `node:crypto`, and **both are made in one file**, `src/backfill/confighash.ts`. `PROCEDURE.md` §4 says computing the hash is not cryptographic code in AD-1's sense. The CI step "No cryptographic code in the adapter" gains an exclusion for that one file, as Django's has for `confighash.py`; every other file stays under the grep, so a run id minted anywhere else fails it.
+
+### 10.2 What the user gives it
+
+**A module that builds the configuration, not a client** (maintainer, 2026-12-02). The user writes `fieldseal.backfill.ts` (or names another with `--config`), whose default export is `defineBackfill(({ job }) => ({ prisma, extension }))`: their base `PrismaClient`, with its driver adapter, and the options they pass to `fieldsealExtension`, `fieldMap` among them. It is a function of the job so that `verify` can be given `readMode: "readonly"` (`PROCEDURE.md` §2 item 4) without a second file. The frontend builds its own extension from those options and its own extended client from that base client. It never holds the application's client.
+
+It overrides two options, and prints both at start with the limits (§9 item 3):
+
+- **`tenant` is removed.** The adapter consults a `tenant` callback before `tenantScope` (§5): measured, a callback returning a constant made a write under `tenantScope("t-row")` store under the callback's tenant, and the read under `t-row` failed with `COMMITMENT_INVALID`. Nothing was raised at the write. That is the guessed context `PROCEDURE.md` §6.3 forbids. The frontend binds each row's tenant from its tenant column (§5.5) with `tenantScope`, around the awaited operation: `await tenantScope(t, async () => { await tx.m.update(…) })`. Measured, `await tenantScope(t, () => tx.m.update(…))` runs the lazy Prisma promise outside the scope and fails.
+- **`strictRaw` is set to `false`**, for the frontend's own client only. With `strictRaw: true`, `$queryRaw` and `$executeRaw` throw on the extended client and on the transaction client alike (measured), and the procedure's reads of stored bytes and its state tables are raw SQL. The guard is there for application code; the frontend's raw statements are its own.
+
+**Loading the module.** The bin `import()`s it, and a `.ts` module loads through Node's type stripping, with no flag from Node 24.7, the adapter's `engines` floor. **That works only if every relative import the module reaches names its `.ts` file, the generated client's included**, measured 2026-12-02 on Prisma 7.10.1 under Node 24.7.0, 24.22.2, 24.23.0 and 26.13.1:
+
+- The `prisma-client` generator takes its import extension from the nearest `tsconfig.json`. It writes `.ts` only where there is none, or where it sets `allowImportingTsExtensions` or `rewriteRelativeImportExtensions`, which is why this package's own fixture loads. Under `moduleResolution: "bundler"` it writes extensionless imports, under `module: "commonjs"` too, and under `NodeNext` `.js` ones, and each fails to load with `ERR_MODULE_NOT_FOUND`.
+- Setting `importFileExtension = "ts"` on the application's own client fixes the load and breaks an application tsc compiles without `rewriteRelativeImportExtensions`: the emitted `.js` still imports `.ts` files, and tsc reports `TS5097` (measured).
+- So the documented route is **a second client, for the backfill only**, beside the application's, which stays as it is:
+
+  ```prisma
+  generator backfillClient {
+    provider            = "prisma-client"
+    output              = "./generated/prisma-backfill"
+    importFileExtension = "ts"
+    moduleFormat        = "esm"
+  }
+  ```
+
+  `fieldseal.backfill.ts` imports its `PrismaClient` from there (measured to load and run while the application's client kept `.js` imports). A project whose client already writes `.ts` imports needs no second one.
+- The module itself uses erasable syntax only: an `enum` fails with `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`. Nothing it loads may sit under `node_modules`, where Node refuses to strip types.
+
+Otherwise the user compiles the module to `.js`. The subpath also exports the library entry the bin calls, so a user who cannot load a module either way runs the frontend from a script of their own. When the import fails with `ERR_MODULE_NOT_FOUND` inside a generated client's directory, the bin prints the second-client recipe.
+
+### 10.3 Adapter groundwork, before any job
+
+1. **The field map gains SQL names and the primary key** (maintainer, 2026-12-02). Today it records Prisma names only: no `@map`/`@@map` name, and `uniqueKeys` lists `@id`, `@unique`, `@@id` and `@@unique` together, without types. The lockfile has physical names, but for encrypted columns only, not for a key, a tenant or a legacy column. The generator already reads Prisma's DMMF, so the map's next version (`FIELD_MAP_VERSION`) records, for each declared model, its table's SQL name (with its schema, if any), the SQL name and scalar type of every scalar field, and the primary key's fields in key order, apart from the unique keys. At start the frontend checks the key against the database catalog (`PRAGMA table_info` on SQLite, `information_schema` on Postgres) and refuses a mismatch, naming both; a table with no primary key is refused (`PROCEDURE.md` §5.1).
+2. **An internal handle on the extension.** `fieldsealExtension` records, in a module-private `WeakMap` keyed on the extension object it returns (the shape `plaintextReadHookFailures` already uses), the core `Fieldseal` it built, the validated field map, the adapter's context builder and the derivation in item 3. Only `src/backfill/` imports the accessor; the package entry does not export it. Through the core client the frontend reads `readMode`, `writeSuite` and the validated registry (`indexes`, keyed by `indexRegistryKey`), as Django's frontend reads them through `get_client()`, and calls `rotate`, `encrypt` (§7.2's empty-plaintext probe) and, from the core package, `readHeader`.
+3. **One derivation, shared.** `PROCEDURE.md` §13.3 step 2 requires the adapter's own derivation for a `reindex` value: the write path's operand rendering (a `string` as itself, any other type through its `as:` codec), its context (`indexContext(buildContext(…), indexId)`) and its handling of an unindexable value. Today that is `deriveIndex` in `visitor/write.ts`, unexported. It moves to a function the write path and the frontend both call, so there is one derivation, not a copy.
+4. **The core-call list** in this document's preamble gains `rotate` and `readHeader`, called by the frontend only.
+
+### 10.4 The procedure on Prisma
+
+**Transactions.** One batch is one interactive `$transaction` on the frontend's extended client, every statement on the transaction client the callback receives. On Postgres it is opened with `isolationLevel: "ReadCommitted"`: measured, the adapter then sends `BEGIN` and `SET TRANSACTION ISOLATION LEVEL READ COMMITTED`. **Prisma's defaults, `maxWait` 2 s and `timeout` 5 s, are passed explicitly.** Past `timeout` the transaction is rolled back and the next statement or the commit fails with `P2028`, measured even with the event loop blocked: the derivations run synchronously in the write path, so a batch blocks the event loop for its whole hold. `timeout` is the larger of 30 s and ten times `batch_seconds`, which a batch stays well under, since `PROCEDURE.md` §5.2 step 6 cuts it off at `batch_seconds` and one row's cost. A `P2028` is a database error (§5.4): the batch rolled back, and is retried with `n` halved, so a batch too long for the timeout shrinks until it fits.
+
+**The SQLite write lock.** `PROCEDURE.md` §5.2 step 2 requires the write lock at the start of a batch, `BEGIN IMMEDIATE`. The better-sqlite3 adapter begins every transaction with a plain `BEGIN`, which is deferred, and nothing a caller passes changes it: `isolationLevel` accepts only `Serializable`, which still sends `BEGIN`, and the adapter's options reach `new Database()`, which has no begin mode. Measured in two processes, in both rollback-journal and WAL modes:
+
+- a transaction whose first statement is an `UPDATE` holds the write lock from that statement on, and a writer in another process waits in its busy handler and then succeeds;
+- one whose first statement is a `SELECT` fails at its first write, at once and without waiting, with `SQLITE_BUSY` (`SQLITE_BUSY_SNAPSHOT` under WAL), Prisma `P2010`, once another writer got in between;
+- the reverse: a transaction whose first statement is a write (`UPDATE` or `INSERT`, raw or through the model API, on the base or the extended client), begun while another process holds the write lock, waits in its busy handler and proceeds within about 0.1 s of that process's commit (24 runs, all committed). Past its busy timeout it fails at that first statement, having written nothing, with `SQLITE_BUSY`: Prisma `P2010` for a raw statement and `P1008` ("Operation has timed out") for a model operation, both carrying `meta.driverAdapterError.cause.originalCode` `SQLITE_BUSY`. The client works afterwards.
+
+So **every transaction the frontend opens begins with a write**: a batch with step 3's claim, a start with the run row's insert (§4 already orders it first). That gives what `BEGIN IMMEDIATE` gives, and `PROCEDURE.md` §5.2 step 2 is to say so: a clarification that a frontend whose driver cannot issue `BEGIN IMMEDIATE` may begin deferred if its first statement is a write. Not a version: nothing stored, written or hashed changes. The busy timeout the frontend's own statements wait in is better-sqlite3's `timeout` option, which the user sets on their driver adapter (5 s by default). A failed wait is a database error (§5.4), recognized by `originalCode` starting `SQLITE_BUSY`, not by the Prisma code, which differs by statement. The wait runs inside better-sqlite3's synchronous call and blocks the event loop (measured), and it runs inside the transaction, so the busy timeout must stay well under the transaction's `timeout`. It also counts toward the cutoff, whose clock starts when the transaction begins, not at the claim (`PROCEDURE.md` §5.2 step 6): a batch that waited `batch_seconds` for the lock processes one row.
+
+**One SQLite connection.** The better-sqlite3 adapter holds one connection; a query issued outside an open interactive transaction, on any client of it, runs on that connection, inside the transaction (measured: such a write was rolled back with it). The frontend issues nothing outside the batch's transaction while one is open.
+
+**Raw SQL, with SQL names, quoted.** The select of §5.2 step 4, the census, the state tables and the direct writes of `rotate`, `reindex` and `clear` are `$queryRawUnsafe`/`$executeRawUnsafe` on the transaction client, with SQL names from the field map, quoted for the database, and every value a bound parameter. On Postgres the select ends `FOR UPDATE`; measured, a second connection's `UPDATE` of a selected row waited until the commit.
+
+**Reading stored bytes on SQLite: never through the driver's typing.** The adapter types a raw result by the column's declared type, not by the value's storage class, and measured that day:
+
+| Stored | Read back | |
+|---|---|---|
+| A TEXT value in a BLOB column | A `Uint8Array` of its base64 *decoding* | Silently wrong bytes |
+| An INTEGER or REAL in a BLOB column | The whole query fails | |
+| A BLOB in a TEXT column | A `Buffer` | |
+| An INTEGER key above 2^53 | Rounded (9007199254740993 read as 9007199254740992) | Silently the wrong row |
+
+So on SQLite the select reads `typeof(col)` and `hex(col)` for every target, index and tenant column, and `CAST(col AS TEXT)` for an integer key column. A key goes back into SQL, in the cursor's `key > ?` and in a write's `WHERE key = ?`, as a string or a `BigInt`, never a `number`. A value whose storage class is not its column's is handled as `PROCEDURE.md` says for it ([#251](https://github.com/fieldseal-dev/fieldseal-spec/issues/251): not an envelope; as a tenant, NULL). On Postgres a `bytea` reads as a `Uint8Array` and a `text` as a string, both exact, and an integer key is read as text.
+
+**`encrypt` (§6.3).** Step 1, two columns: the batch's legacy values are read with one `findMany` on the transaction client, filtered by the batch's keys and selecting the key and the legacy fields only, which are plain columns, so no tenant is needed. Prisma types them, and the adapter's write path converts them as an application's write would. In place: the adapter's `permissive` read of that row and column, a per-row `findUnique` under the row's tenant. Step 2: a per-row `update` on the transaction client, under the row's tenant, with `select` naming the key only. Measured: an `update` whose result read fails throws after its `UPDATE` ran (strict mode, another encrypted column of the row holding legacy text), and the envelope and its index were committed. Without the narrow `select`, the frontend would count a written value as failed. The same `update` writes every declared index sibling, building ones included (`tests/bulk-index.test.ts`, measured again on both databases).
+
+**`reindex` (§13.3), `rotate` (§7), `clear` (§14).** The extension refuses a write to an index sibling through the model API (`src/visitor/write.ts`), and these three write without it, as their sections require: `reindex` reads the value through the adapter under the row's tenant, derives it with §10.3 item 3's derivation and writes the target index column alone; `rotate` calls the core's `rotate` under the adapter's context and writes the envelope in the column's storage form; `clear` sets the index columns to NULL. Each is one raw `UPDATE` of that row and column, keyed by the primary key.
+
+**`config` (§4).** `write_suite`, the read mode and every index element come from the core client through §10.3 item 2, from the **validated** registry. `logical_type`, `storage` and whether a column is tenant-bound come from the field map. An index's `storage` is always `"binary"`: §4.1 refuses a sibling that is not `Bytes`. Its `index_key_version` is always `1`, because a Prisma declaration cannot name one (§1). **[flag: rotating the tenant index key (`PROCEDURE.md` §13, `reindex` under a new `index_id` naming a new version) is therefore not reachable from a Prisma declaration until §1 can name a version.]**
+
+**Rate, sizing, cutoff, yield.** As `PROCEDURE.md` §5.2 and §5.3: the token bucket, the cutoff at `batch_seconds`, the select sized from the cost per processed row, and, on SQLite, the yield between batches with no transaction open.
+
+### 10.5 Tests
+
+Vitest, on the adapter's two legs, SQLite and Postgres, in the `prisma-adapter` CI job. Each shared scenario a job brings is a test that cites its id (`PROCEDURE.md` §10), BF-17's three worked examples included. BF-58 and BF-64 run with the probe writer in a separate process on SQLite, the case `bench/backfill-rate` measured on 2026-12-02. The SQLite traps of §10.4 each get a test that plants the value (a TEXT value in a BLOB column, a key above 2^53) and checks the frontend's reading of it. The deferred begin gets one in each direction, in both journal modes: a batch claimed while another process holds the write lock waits and commits, and a writer in another process waits for a batch. A test loads a configuration module that imports a `prisma-client` client generated with `importFileExtension = "ts"`, the route §10.2 documents, through the bin.
+
+### 10.6 Order of work
+
+Each step is one PR into `dev` (maintainer, 2026-12-02, for the order of the jobs):
+
+1. This design, and the `PROCEDURE.md` §5.2 step 2 clarification, from an issue.
+2. The groundwork of §10.3: the field map's next version, the internal handle, the shared derivation, the AD-1 exclusion.
+3. The machinery and `encrypt`: `init`, the state tables, `config` and its hash, the cursor, sized batches, the yield, the report, `resume` and `abandon`, both shapes, and `encrypt`'s scenarios.
+4. `reindex` and its sample check (§13.5). The building-index gap of §1.1 closes here: a Prisma deployment can then fill a building index itself.
+5. `verify`: census, sample and the strict gate.
+6. `rotate` and `clear`.
+
+### 10.7 Not in this design
+
+- **MySQL**: out of scope for `PROCEDURE.md` version 5 (§3).
+- **Replication-lag throttling** (§5.3, optional): not implemented, as in Django's frontend; the start text says so.
+- **A tenant outside the row** (§5.5): not in this version of the procedure.
+- **Prisma 8**: the adapter's peer range is `>=7.10.0 <8`, and §10.4's facts are 7.10's.
