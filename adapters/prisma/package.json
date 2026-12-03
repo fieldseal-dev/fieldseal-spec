@@ -26,10 +26,15 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./backfill": {
+      "types": "./dist/backfill/index.d.ts",
+      "default": "./dist/backfill/index.js"
     }
   },
   "bin": {
-    "fieldseal-prisma-generator": "./dist/generator/bin.js"
+    "fieldseal-prisma-generator": "./dist/generator/bin.js",
+    "fieldseal-prisma-backfill": "./dist/backfill/bin.js"
   },
   "files": [
     "dist",

@@ -289,10 +289,10 @@ index only. A column whose only index is building refuses equality, saying the
 index is still building, rather than return no rows.
 
 Rows written before the building index existed have NULL in it until a reindex
-run fills them (`tools/backfill/PROCEDURE.md` §13). **This package has no
-backfill frontend yet**, so a Prisma deployment fills the new column from
-another frontend over the same database, such as Django's `manage.py
-fieldseal_backfill reindex`
+run fills them (`tools/backfill/PROCEDURE.md` §13). **This package's backfill
+frontend has no `reindex` yet** (see *Backfill*, below), so a Prisma deployment
+fills the new column from another frontend over the same database, such as
+Django's `manage.py fieldseal_backfill reindex`
 ([#328](https://github.com/fieldseal-dev/fieldseal-spec/issues/328)), or by
 other means. `prisma generate` names this route when it refuses a changed
 index declaration. Switch only once all four conditions of §13.4 hold for
@@ -314,6 +314,88 @@ differently, the switch changes what counts as a match.
 milliseconds, and this adapter still derives synchronously, so it blocks the
 Node event loop, and every other request in the process, for that time. See
 *Limitations*.
+
+## Backfill
+
+`fieldseal-prisma-backfill` encrypts the rows a column held before it was
+declared, in batches, in a state you can stop and resume
+(`tools/backfill/PROCEDURE.md`, version 5). It is the second implementation of
+that procedure, after Django's, and it ships inside this package: the bin
+`fieldseal-prisma-backfill` and the library entry `@fieldseal/prisma/backfill`.
+
+You give it a module, `fieldseal.backfill.ts` (or name another with
+`--config`), whose default export builds your **base** `PrismaClient`, with its
+driver adapter, and the options you pass to `fieldsealExtension`. It builds its
+own extended client from them; it never touches the application's.
+
+```ts
+// fieldseal.backfill.ts
+import { PrismaPg } from "@prisma/adapter-pg";
+import { defineBackfill } from "@fieldseal/prisma/backfill";
+import { PrismaClient } from "./generated/prisma-backfill/client.ts";
+import { fieldsealFieldMap } from "./generated/fieldseal-map.ts";
+import { keyProvider } from "./keys.ts"; // the same key provider the application uses
+
+export default defineBackfill(({ job }) => ({
+  prisma: new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) }),
+  extension: {
+    fieldMap: fieldsealFieldMap,
+    keyProvider,
+    allowedSuites: [0xff01],
+    writeSuite: 0xff01,
+    armProvisionalSuites: true,
+    // `encrypt` in place reads the plaintext the column holds, so `permissive`.
+    readMode: "permissive",
+  },
+}));
+```
+
+```console
+$ fieldseal-prisma-backfill init
+$ fieldseal-prisma-backfill encrypt Patient --source email=legacyEmail --acknowledge-preexisting-backups
+$ fieldseal-prisma-backfill encrypt Account --in-place note,body --tenant orgId
+$ fieldseal-prisma-backfill resume <run-id>
+$ fieldseal-prisma-backfill abandon <run-id>
+```
+
+Built so far: `init`, `encrypt` (two columns with `--source FIELD=LEGACY_FIELD`,
+or in place with `--in-place`), `resume` and `abandon`. `reindex`, `verify`,
+`rotate` and `clear` are refused by name until they are built. The limits are
+`--batch-size`, `--batch-seconds`, `--rows-per-second`, `--max-failures` and,
+on SQLite, `--sqlite-yield`. A tenant-bound column needs `--tenant FIELD`, the
+model field that holds each row's tenant.
+
+**Loading the module.** The bin `import()`s it, and a `.ts` module loads through
+Node's type stripping (Node 24.7 or later), which works only if every relative
+import it reaches names its `.ts` file, the generated client's included. The
+`prisma-client` generator takes its import extension from your `tsconfig.json`,
+and under `moduleResolution: "bundler"` it writes none, which fails with
+`ERR_MODULE_NOT_FOUND`; the bin prints this recipe then. Setting
+`importFileExtension = "ts"` on your application's own client would break the
+`tsc` build of an application that does not allow `.ts` imports, so generate a
+**second client, for the backfill only**, beside it:
+
+```prisma
+generator backfillClient {
+  provider            = "prisma-client"
+  output              = "./generated/prisma-backfill"
+  importFileExtension = "ts"
+  moduleFormat        = "esm"
+}
+```
+
+Run `prisma generate` and import `PrismaClient` from there in
+`fieldseal.backfill.ts`. The module itself uses erasable TypeScript only (no
+`enum`), and nothing it loads may sit under `node_modules`. Or compile the
+module to `.js`.
+
+The frontend removes a `tenant` callback from your options and sets
+`strictRaw: false` for its own client, and says so at start. It supports
+SQLite and Postgres, and a table with a single-column primary key (`int`,
+`uuid` or text). On SQLite the batch's write lock is the whole database: set
+the busy timeout of your driver adapter (`timeout`, 5 s by default) above one
+batch. The design, and what differs from it, is `docs/13` §10 in the
+specification repository.
 
 ## Extension options
 
@@ -491,9 +573,10 @@ The specification requires every implementation to state these.
 - **Writes to `Bytes` columns need a cast**, because Prisma types them by
   storage. For text, `String` with `storage: "base64"` avoids it, at a third
   more space.
-- **No backfill frontend.** A building index can be declared and is written
-  on every write, but filling it for existing rows needs another frontend or
-  other means (*Rebuilding an index*).
+- **The backfill frontend has `init` and `encrypt` only.** A building index can
+  be declared and is written on every write, but filling it for existing rows
+  needs another frontend or other means until `reindex` is built (*Backfill*,
+  *Rebuilding an index*). `verify`, `rotate` and `clear` are not built either.
 - **Every index derives under index-key version 1.** The core lets an index
   declaration name the version of the tenant index key it derives under
   (spec §5.6). The schema annotation has no option for it yet, so the index

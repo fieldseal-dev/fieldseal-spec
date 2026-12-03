@@ -168,9 +168,15 @@ function main(): number {
       // evidence, which is worse than an honest ❌.
       status = "unverified";
       problems.push(`row "${path}" claims ${behaviour} behaviour but names no test`);
-    } else if (matched.some((a) => a.status !== "passed")) {
+    } else if (matched.some((a) => a.status === "failed")) {
       status = "fail";
+    } else if (!matched.some((a) => a.status === "passed")) {
+      // Every test the row names was skipped or did not run: nothing verified it on this leg.
+      status = "unverified";
+      problems.push(`row "${path}" names tests, none of which ran and passed on this leg`);
     } else {
+      // A test that a backend's leg skips by design (`describe.skipIf(BACKEND !== "sqlite")`: a second process on
+      // SQLite, a row lock on Postgres) does not fail a row that names it, so long as one the row names passed.
       status = "pass";
     }
     return { path, behaviour, claim, tests: patterns, status };
