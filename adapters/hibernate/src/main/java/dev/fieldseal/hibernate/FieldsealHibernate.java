@@ -63,7 +63,13 @@ public final class FieldsealHibernate {
         }
     }
 
-    private static FieldsealRuntime runtime(SessionFactory sessionFactory) {
+    /**
+     * What the integrator resolved for {@code sessionFactory}. Package-private, for the backfill
+     * frontend in this package (docs/29 §11.2, §11.5 item 3): it reads each entity's columns and
+     * indexes, which index serves, and the core client through it, and none of that becomes
+     * public API.
+     */
+    static FieldsealRuntime runtime(SessionFactory sessionFactory) {
         SessionFactoryImplementor sf = sessionFactory.unwrap(SessionFactoryImplementor.class);
         if (sf.getSessionFactoryOptions().getCustomSqmTranslatorFactory()
                 instanceof FieldsealSqmTranslatorFactory f) {

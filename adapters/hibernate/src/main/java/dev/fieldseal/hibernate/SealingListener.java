@@ -1,6 +1,9 @@
 package dev.fieldseal.hibernate;
 
 import dev.fieldseal.core.Fieldseal;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.hibernate.engine.spi.SharedSessionContractImplementor;
@@ -27,7 +30,11 @@ final class SealingListener
     /** Property positions per entity, resolved from the persister on first use. */
     private final transient Map<String, Slots> slots = new ConcurrentHashMap<>();
 
-    private record Slots(int[] columns, int[] indexes, int[] sources) {}
+    /**
+     * Property positions per entity: each encrypted column's, and for each column the indexes
+     * declared on it with theirs.
+     */
+    private record Slots(int[] columns, List<List<IndexSpec>> indexes, int[][] indexSlots) {}
 
     SealingListener(FieldsealRuntime runtime) {
         this.runtime = runtime;
@@ -62,63 +69,76 @@ final class SealingListener
         Slots s = slots.computeIfAbsent(plan.entityName(), n -> resolve(plan, persister));
         Fieldseal client = runtime.client;
 
-        // Every index first, from the plaintext still in the state array: the index and the
-        // envelope are derived from the same rendering, and sealing replaces that plaintext.
-        for (int i = 0; i < plan.indexes().size(); i++) {
-            IndexSpec ix = plan.indexes().get(i);
-            int src = s.sources[i];
-            Object value = plain(state[src]);
-            byte[] index;
+        // Seal every column before touching the state array, so that a value an index refuses
+        // leaves the state as Hibernate gave it. Each column's envelope and indexes come from one
+        // rendering, by the function the backfill frontend shares (docs/29 §11.5 item 1).
+        Sealing.Column[] sealed = new Sealing.Column[plan.columns().size()];
+        for (int c = 0; c < sealed.length; c++) {
+            ColumnSpec col = plan.columns().get(c);
+            Object value = state[s.columns[c]];
             if (value == null) {
-                index = null; // spec §10.2: the sibling is NULL exactly when its source is
-            } else if (old != null && old[s.indexes[i]] != null
-                    && sameValue(ix.source, value, plain(old[src]))) {
-                // Unchanged source: keep the stored index rather than pay Argon2id again. This
-                // also undoes an assignment the application made to the sibling itself.
-                index = ((byte[]) old[s.indexes[i]]).clone();
-            } else {
-                index = Indexing.derive(client, ix, ix.source.codec.render(value),
-                        ix.context(session));
+                continue; // spec §10.2: the sibling is NULL exactly when its source is
             }
-            state[s.indexes[i]] = index;
-            persister.setValue(entity, s.indexes[i], index == null ? null : index.clone());
+            sealed[c] = Sealing.seal(client, col, s.indexes.get(c), value, col.context(session),
+                    reuse(old, s.indexes.get(c), s.indexSlots[c], s.columns[c], col));
         }
 
-        for (int i = 0; i < plan.columns().size(); i++) {
-            ColumnSpec col = plan.columns().get(i);
-            int slot = s.columns[i];
-            Object value = state[slot];
-            if (value == null || value instanceof Sealed) {
-                continue;
+        for (int c = 0; c < sealed.length; c++) {
+            int[] ixSlots = s.indexSlots[c];
+            Sealing.Column r = sealed[c];
+            for (int i = 0; i < ixSlots.length; i++) {
+                byte[] index = r == null ? null : r.indexes().get(i);
+                state[ixSlots[i]] = index;
+                persister.setValue(entity, ixSlots[i], index == null ? null : index.clone());
             }
-            byte[] envelope = client.encrypt(col.codec.render(value), col.context(session));
-            state[slot] = new Sealed(col, value, envelope);
+            if (r != null) {
+                state[s.columns[c]] = r.sealed();
+            }
         }
+    }
+
+    /**
+     * The listener's reuse rule (docs/29 §2.1): on an update, an index whose stored bytes are
+     * non-null and whose source renders as it did when loaded keeps those bytes, rather than pay
+     * Argon2id again. This also undoes an assignment the application made to the sibling itself.
+     */
+    private static Sealing.Reuse reuse(Object[] old, List<IndexSpec> indexes, int[] ixSlots,
+            int sourceSlot, ColumnSpec col) {
+        if (old == null) {
+            return Sealing.Reuse.NONE;
+        }
+        Object before = plain(old[sourceSlot]);
+        return (ix, rendered) -> {
+            Object stored = old[ixSlots[indexes.indexOf(ix)]];
+            if (stored == null || before == null
+                    || !Arrays.equals(rendered, col.codec.render(before))) {
+                return null;
+            }
+            return (byte[]) stored;
+        };
     }
 
     private static Object plain(Object v) {
         return v instanceof Sealed s ? s.plaintext : v;
     }
 
-    /** Equal as spec §3.6 renders them: the index is a function of the rendering. */
-    private static boolean sameValue(ColumnSpec col, Object a, Object b) {
-        return b != null && java.util.Arrays.equals(col.codec.render(a), col.codec.render(b));
-    }
-
     private static Slots resolve(FieldsealRuntime.EntityPlan plan, EntityPersister persister) {
         String[] names = persister.getPropertyNames();
-        int[] columns = new int[plan.columns().size()];
-        for (int i = 0; i < columns.length; i++) {
-            columns[i] = position(names, plan.columns().get(i).attribute, plan.entityName());
+        int n = plan.columns().size();
+        int[] columns = new int[n];
+        List<List<IndexSpec>> indexes = new ArrayList<>(n);
+        int[][] indexSlots = new int[n][];
+        for (int c = 0; c < n; c++) {
+            ColumnSpec col = plan.columns().get(c);
+            columns[c] = position(names, col.attribute, plan.entityName());
+            List<IndexSpec> on = plan.indexesOn(col);
+            indexes.add(on);
+            indexSlots[c] = new int[on.size()];
+            for (int i = 0; i < on.size(); i++) {
+                indexSlots[c][i] = position(names, on.get(i).attribute, plan.entityName());
+            }
         }
-        int[] indexes = new int[plan.indexes().size()];
-        int[] sources = new int[indexes.length];
-        for (int i = 0; i < indexes.length; i++) {
-            IndexSpec ix = plan.indexes().get(i);
-            indexes[i] = position(names, ix.attribute, plan.entityName());
-            sources[i] = position(names, ix.source.attribute, plan.entityName());
-        }
-        return new Slots(columns, indexes, sources);
+        return new Slots(columns, List.copyOf(indexes), indexSlots);
     }
 
     private static int position(String[] names, String attribute, String entity) {

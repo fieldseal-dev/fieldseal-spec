@@ -107,8 +107,7 @@ public final class EncryptedType implements UserType<Object> {
             return null;
         }
         Binding b = bound();
-        byte[] plaintext = b.client.decrypt(stored, b.spec.context(options.getSession()));
-        return b.spec.codec.parse(plaintext);
+        return b.spec.read(b.client, stored, b.spec.context(options.getSession()));
     }
 
     @Override
