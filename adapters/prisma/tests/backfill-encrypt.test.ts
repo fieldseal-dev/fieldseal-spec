@@ -777,3 +777,104 @@ describe("sizing, cutoff and retry (PROCEDURE §5.2 step 6, §5.3, §5.4)", () =
     expect(report.process.seconds).toBeGreaterThanOrEqual(2);
   });
 });
+
+describe("BF-65: a run leaves every value it does not write as it was (PROCEDURE §6.2, §6.3 step 2)", () => {
+  const SOURCES = ["--source", "memo=legacyMemo", "--source", "tag=legacyTag", "--tenant", "orgId"];
+
+  /** The named stored columns of one row, as the database holds them. */
+  async function stored(seq: bigint, columns: readonly string[]): Promise<Record<string, unknown>> {
+    const row = (await rawLedger(admin)).get(String(seq))!;
+    return Object.fromEntries(columns.map((c) => [c, row[c]]));
+  }
+
+  async function run(args: readonly string[]): Promise<Record<string, any>> {
+    const o = capture();
+    const code = await runBackfill(["encrypt", "Ledger", ...args, ...FAST, ...ACK], { definition: definition(), ...o });
+    expect(o.err).toEqual([]);
+    expect(code).toBe(0);
+    return reportOf(o.out);
+  }
+
+  async function findsByMemo(orgId: number, memo: string): Promise<number> {
+    let n = 0;
+    await tenantScope(String(orgId), async () => {
+      n = ((await app["ledger"]!["findMany"]!({ where: { memo } })) as unknown[]).length;
+    });
+    return n;
+  }
+
+  it("BF-65 two columns: a column outside the run keeps its envelope and its index", async () => {
+    await init();
+    await plantLedger(admin, [{ seq: 1n, orgId: 100, legacyMemo: "a@bf65.example", legacyTag: "tag-a" }]);
+    expect(await run(["--source", "memo=legacyMemo", "--tenant", "orgId"])).toMatchObject({ values_written: 1 });
+    const memoBefore = await stored(1n, ["memo", "memoBidx"]);
+
+    expect(await run(["--source", "tag=legacyTag"])).toMatchObject({ values_written: 1 });
+    expect(sameStored(memoBefore, await stored(1n, ["memo", "memoBidx"]))).toBe(true);
+    expect(await read(1n, 100)).toMatchObject({ memo: "a@bf65.example", tag: "tag-a" });
+    expect(await findsByMemo(100, "a@bf65.example")).toBe(1);
+  });
+
+  it("BF-65 two columns: a `current` column in the run keeps its envelope, and the pending one is written with its index", async () => {
+    await init();
+    await plantLedger(admin, [
+      { seq: 1n, orgId: 100, legacyMemo: "one@bf65.example" },
+      { seq: 2n, orgId: 101, legacyTag: "tag-two" },
+    ]);
+    // Row one's memo and row two's tag become `current`; then each row gains the other legacy value.
+    await run(["--source", "memo=legacyMemo", "--tenant", "orgId"]);
+    await run(["--source", "tag=legacyTag"]);
+    await admin.$executeRawUnsafe(`UPDATE "ledger_rows" SET "legacy_tag" = ${ph(1)} WHERE "seq" = ${ph(2)}`, "tag-one", 1n);
+    await admin.$executeRawUnsafe(`UPDATE "ledger_rows" SET "legacy_memo" = ${ph(1)} WHERE "seq" = ${ph(2)}`, "two@bf65.example", 2n);
+    const oneBefore = await stored(1n, ["memo", "memoBidx"]);
+    const twoBefore = await stored(2n, ["tag"]);
+
+    expect(await run(SOURCES)).toMatchObject({ values_written: 2, values_current: 2, values_failed: 0 });
+    expect(sameStored(oneBefore, await stored(1n, ["memo", "memoBidx"]))).toBe(true);
+    expect(sameStored(twoBefore, await stored(2n, ["tag"]))).toBe(true);
+    expect(await read(1n, 100)).toMatchObject({ memo: "one@bf65.example", tag: "tag-one" });
+    expect(await read(2n, 101)).toMatchObject({ memo: "two@bf65.example", tag: "tag-two" });
+    expect(await findsByMemo(101, "two@bf65.example")).toBe(1);
+  });
+
+  it("BF-65 in place: a column outside the run keeps its envelope and its index", async () => {
+    await init();
+    await plantLedger(admin, [{ seq: 1n, orgId: 100, memo: "a@bf65.example", tag: "tag-a" }]);
+    expect(await run(["--in-place", "memo", "--tenant", "orgId"])).toMatchObject({ values_written: 1 });
+    const memoBefore = await stored(1n, ["memo", "memoBidx"]);
+
+    expect(await run(["--in-place", "tag"])).toMatchObject({ values_written: 1 });
+    expect(sameStored(memoBefore, await stored(1n, ["memo", "memoBidx"]))).toBe(true);
+    expect(await read(1n, 100)).toMatchObject({ memo: "a@bf65.example", tag: "tag-a" });
+    expect(await findsByMemo(100, "a@bf65.example")).toBe(1);
+  });
+
+  it("BF-65 in place: a `current` column in the run keeps its envelope, and the pending one is written with its index", async () => {
+    await init();
+    await plantLedger(admin, [
+      { seq: 1n, orgId: 100, memo: "one@bf65.example" },
+      { seq: 2n, orgId: 101, tag: "tag-two" },
+    ]);
+    await run(["--in-place", "memo,tag", "--tenant", "orgId"]);
+    // Each row gains a plaintext value in the column it lacked.
+    await admin.$executeRawUnsafe(`UPDATE "ledger_rows" SET "tag" = ${ph(1)} WHERE "seq" = ${ph(2)}`, "tag-one", 1n);
+    await admin.$executeRawUnsafe(
+      `UPDATE "ledger_rows" SET "memo" = ${ph(1)} WHERE "seq" = ${ph(2)}`,
+      Buffer.from("two@bf65.example", "utf8"),
+      2n,
+    );
+    const oneBefore = await stored(1n, ["memo", "memoBidx"]);
+    const twoBefore = await stored(2n, ["tag"]);
+
+    expect(await run(["--in-place", "memo,tag", "--tenant", "orgId"])).toMatchObject({
+      values_written: 2,
+      values_current: 2,
+      values_failed: 0,
+    });
+    expect(sameStored(oneBefore, await stored(1n, ["memo", "memoBidx"]))).toBe(true);
+    expect(sameStored(twoBefore, await stored(2n, ["tag"]))).toBe(true);
+    expect(await read(1n, 100)).toMatchObject({ memo: "one@bf65.example", tag: "tag-one" });
+    expect(await read(2n, 101)).toMatchObject({ memo: "two@bf65.example", tag: "tag-two" });
+    expect(await findsByMemo(101, "two@bf65.example")).toBe(1);
+  });
+});
