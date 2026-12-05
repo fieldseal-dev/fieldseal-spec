@@ -1,0 +1,746 @@
+package dev.fieldseal.hibernate;
+
+import dev.fieldseal.core.Fieldseal;
+import dev.fieldseal.core.ReadMode;
+import dev.fieldseal.core.ValidatedIndex;
+import dev.fieldseal.hibernate.BackfillConfig.TenantMember;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Types;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.UUID;
+import java.util.regex.Pattern;
+import org.hibernate.engine.spi.SessionFactoryImplementor;
+import org.hibernate.metamodel.mapping.AttributeMapping;
+import org.hibernate.metamodel.mapping.BasicValuedModelPart;
+import org.hibernate.metamodel.mapping.EntityVersionMapping;
+import org.hibernate.metamodel.mapping.JdbcMapping;
+import org.hibernate.metamodel.mapping.SelectableMapping;
+import org.hibernate.persister.entity.EntityPersister;
+import org.hibernate.type.SqlTypes;
+
+/**
+ * A table, its key, its target columns and the {@code config} they make (PROCEDURE.md §4, §5.1,
+ * §5.5), read from the mapping model (docs/29 §11.1) and checked against the database's catalog.
+ * Writes nothing.
+ */
+final class BackfillPlan {
+
+    /** §5.1's key types. */
+    enum KeyKind {
+        INT("int"), UUID("uuid"), TEXT("text");
+
+        final String id;
+
+        KeyKind(String id) {
+            this.id = id;
+        }
+    }
+
+    /** §5.5's tenant types. */
+    enum TenantKind {
+        TEXT("text"), BINARY("binary"), INT("int"), UUID("uuid");
+
+        final String id;
+
+        TenantKind(String id) {
+            this.id = id;
+        }
+    }
+
+    /** One key column: the attribute (for messages), its SQL name and its §5.1 type. */
+    record KeyColumn(String attribute, String column, KeyKind kind) {}
+
+    /** The legacy attribute of a two-column target: read through its own mapping (§11.4 item 1). */
+    record Source(String attribute, String column, JdbcMapping mapping) {}
+
+    /** The run's tenant column (§5.5). */
+    record TenantColumn(String attribute, String column, TenantKind kind) {}
+
+    /** The entity's {@code @Version}, which the write advances (docs/29 §11.4 item 3). */
+    record Version(String column, EntityVersionMapping mapping) {}
+
+    /** One column of the run. */
+    record Target(ColumnSpec spec, String columnUuid, String column, Source source,
+            List<IndexSpec> indexes, List<String> indexColumns, TenantMember tenant) {}
+
+    /** What {@link #build} takes. */
+    record Input(String entity, List<String> columns, Map<String, String> sources,
+            List<String> inPlace, String tenant, Map<String, TenantMember> members) {}
+
+    /** What a plan is built from: the factory the frontend built, and its settings. */
+    record Context(SessionFactoryImplementor factory, FieldsealRuntime runtime, BackfillDb db,
+            Map<String, Object> settings) {}
+
+    final String job;
+    final String entityName;
+    final FieldsealRuntime.EntityPlan runtimePlan;
+    final Fieldseal client;
+    /** The table's SQL name, as the mapping gives it. */
+    final String table;
+    final String tableUuid;
+    final List<KeyColumn> key;
+    final List<Target> targets;
+    final TenantColumn tenant;
+    final Version version;
+    final Map<String, Object> config;
+    final String configText;
+    final String configHash;
+    /** The {@code @TenantId} attribute, for the start text (docs/29 §11.6), or null. */
+    final String tenantIdAttribute;
+
+    private BackfillPlan(String job, String entityName, FieldsealRuntime.EntityPlan runtimePlan,
+            Fieldseal client, String table, String tableUuid, List<KeyColumn> key,
+            List<Target> targets, TenantColumn tenant, Version version, Map<String, Object> config,
+            String tenantIdAttribute) {
+        this.job = job;
+        this.entityName = entityName;
+        this.runtimePlan = runtimePlan;
+        this.client = client;
+        this.table = table;
+        this.tableUuid = tableUuid;
+        this.key = List.copyOf(key);
+        this.targets = List.copyOf(targets);
+        this.tenant = tenant;
+        this.version = version;
+        this.config = config;
+        this.configText = BackfillConfig.serialize(config);
+        this.configHash = BackfillConfig.digest(configText);
+        this.tenantIdAttribute = tenantIdAttribute;
+    }
+
+    static final HexFormat HEX = HexFormat.of();
+
+    /** An unquoted SQL identifier, optionally schema-qualified: what the frontend's SQL can name as it is. */
+    private static final Pattern PLAIN = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
+
+    private static String simpleName(EntityPersister p) {
+        return p.getJpaEntityName();
+    }
+
+    /** The entity named {@code name}: its entity name or its JPA name. */
+    static EntityPersister persister(SessionFactoryImplementor f, FieldsealRuntime runtime,
+            String name) {
+        EntityPersister found = f.getMappingMetamodel().findEntityDescriptor(name);
+        List<String> declared = new ArrayList<>();
+        List<EntityPersister> byJpa = new ArrayList<>();
+        f.getMappingMetamodel().forEachEntityDescriptor(p -> {
+            FieldsealRuntime.EntityPlan plan = runtime.plan(p.getEntityName());
+            if (plan != null && !plan.columns().isEmpty()) {
+                declared.add(simpleName(p));
+            }
+            if (name.equals(p.getJpaEntityName())) {
+                byJpa.add(p);
+            }
+        });
+        if (found == null && byJpa.size() == 1) {
+            found = byJpa.get(0);
+        }
+        if (found == null) {
+            declared.sort(null);
+            throw new BackfillError(name + " is not an entity of this session factory. Entities "
+                    + "with encrypted attributes: " + (declared.isEmpty() ? "none"
+                    : String.join(", ", declared)) + ".");
+        }
+        return found;
+    }
+
+    static BasicValuedModelPart basic(EntityPersister p, String attribute) {
+        AttributeMapping a = p.findAttributeMapping(attribute);
+        return a instanceof BasicValuedModelPart b ? b : null;
+    }
+
+    static Class<?> box(Class<?> c) {
+        if (!c.isPrimitive()) {
+            return c;
+        }
+        return switch (c.getName()) {
+            case "int" -> Integer.class;
+            case "long" -> Long.class;
+            case "short" -> Short.class;
+            case "double" -> Double.class;
+            case "boolean" -> Boolean.class;
+            case "byte" -> Byte.class;
+            case "char" -> Character.class;
+            case "float" -> Float.class;
+            default -> c;
+        };
+    }
+
+    static Class<?> javaType(JdbcMapping m) {
+        return box(m.getJavaTypeDescriptor().getJavaTypeClass());
+    }
+
+    /** Refuses a column the frontend's native SQL could not write as Hibernate does (§11.6). */
+    private static String checkedColumn(String entity, String table, String attribute,
+            SelectableMapping s) {
+        if (s.isFormula()) {
+            throw new BackfillError(entity + "." + attribute + " is a formula, not a column.");
+        }
+        if (!sameName(s.getContainingTableExpression(), table)) {
+            throw new BackfillError(entity + "." + attribute + " is in the table "
+                    + s.getContainingTableExpression() + ", not the entity's table " + table
+                    + " (a @SecondaryTable). The backfill reads and writes one table (docs/29 §11.6).");
+        }
+        String write = s.getCustomWriteExpression();
+        String read = s.getCustomReadExpression();
+        // Hibernate's own read expression for a plain column is the template "{@}.<column>".
+        if ((read != null && !sameName(read, s.getSelectionExpression())
+                && !sameName(read, "{@}." + s.getSelectionExpression()))
+                || (write != null && !write.equals("?"))) {
+            throw new BackfillError(entity + "." + attribute + " has a custom read or write "
+                    + "expression (@ColumnTransformer), which the backfill's SQL would bypass "
+                    + "(docs/29 §11.6).");
+        }
+        String name = s.getSelectionExpression();
+        if (!PLAIN.matcher(name).matches()) {
+            throw new BackfillError(entity + "." + attribute + " maps to the column " + name
+                    + ", which is not a plain unquoted identifier. This frontend names columns "
+                    + "unquoted, as ASCII letters, digits and underscores (PROCEDURE §4).");
+        }
+        return name;
+    }
+
+    private static boolean sameName(String a, String b) {
+        return a.equalsIgnoreCase(b);
+    }
+
+    private static TenantKind tenantKindOf(String entity, String attribute, JdbcMapping m) {
+        Class<?> t = javaType(m);
+        int code = m.getJdbcType().getDefaultSqlTypeCode();
+        if (t == String.class) {
+            return code == SqlTypes.UUID ? TenantKind.UUID : TenantKind.TEXT;
+        }
+        if (t == UUID.class && code == SqlTypes.UUID) {
+            return TenantKind.UUID;
+        }
+        if (t == Long.class || t == Integer.class || t == Short.class) {
+            return TenantKind.INT;
+        }
+        if (t == byte[].class) {
+            return TenantKind.BINARY;
+        }
+        throw new BackfillError(entity + "." + attribute + " is a " + t.getSimpleName()
+                + ". PROCEDURE §5.5 takes a tenant column of type text, binary, int or uuid.");
+    }
+
+    /** Builds a plan for a new run (PROCEDURE.md §4, §5.1, §5.5, §6.1). */
+    static BackfillPlan build(Context ctx, Input input) {
+        SessionFactoryImplementor f = ctx.factory();
+        EntityPersister p = persister(f, ctx.runtime(), input.entity());
+        String name = simpleName(p);
+        FieldsealRuntime.EntityPlan rp = ctx.runtime().plan(p.getEntityName());
+        if (rp == null || rp.columns().isEmpty()) {
+            throw new BackfillError(name + " declares no encrypted attribute.");
+        }
+        Fieldseal client = ctx.runtime().client;
+
+        List<String> sourceNames = new ArrayList<>(input.sources().keySet());
+        List<String> both = input.inPlace().stream().filter(sourceNames::contains).toList();
+        if (!both.isEmpty()) {
+            throw new BackfillError(String.join(", ", both) + ": named both with --source and "
+                    + "with --in-place. A column is in one shape or the other (PROCEDURE §6.1).");
+        }
+        List<String> names;
+        if (input.columns() != null) {
+            names = new ArrayList<>(input.columns());
+        } else if (!sourceNames.isEmpty() || !input.inPlace().isEmpty()) {
+            names = new ArrayList<>(new LinkedHashSet<>(concat(sourceNames, input.inPlace())));
+        } else {
+            names = rp.columns().stream().map(c -> c.attribute).toList();
+        }
+        if (names.isEmpty()) {
+            throw new BackfillError(name + " declares no encrypted attribute.");
+        }
+        Set<String> unknown = new TreeSet<>();
+        for (String n : names) {
+            if (rp.column(n) == null) {
+                unknown.add(n);
+            }
+        }
+        if (!unknown.isEmpty()) {
+            throw new BackfillError(String.join(", ", unknown) + ": not an encrypted attribute of "
+                    + name + ".");
+        }
+        Set<String> repeated = new TreeSet<>();
+        for (int i = 0; i < names.size(); i++) {
+            if (names.indexOf(names.get(i)) != i) {
+                repeated.add(names.get(i));
+            }
+        }
+        if (!repeated.isEmpty()) {
+            throw new BackfillError(String.join(", ", repeated) + ": named more than once in the "
+                    + "columns of this run. A column is converted once per run (PROCEDURE §3 keys "
+                    + "its counts by column).");
+        }
+        Set<String> stray = new TreeSet<>(concat(sourceNames, input.inPlace()));
+        stray.removeAll(names);
+        if (!stray.isEmpty()) {
+            throw new BackfillError("--source or --in-place names " + String.join(", ", stray)
+                    + ", which this run does not cover.");
+        }
+
+        // §2 item 4: the read mode fits the job.
+        ReadMode mode = client.readMode();
+        if (mode == ReadMode.READONLY) {
+            throw new BackfillError("the client is `readonly`, and `encrypt` writes (PROCEDURE §2 "
+                    + "item 4). Configure the client with ReadMode.STRICT or ReadMode.PERMISSIVE in "
+                    + "the setup's Bootstrap for the ENCRYPT job.");
+        }
+        List<String> inPlace = names.stream().filter(n -> !input.sources().containsKey(n)).toList();
+        if (!inPlace.isEmpty() && mode != ReadMode.PERMISSIVE) {
+            throw new BackfillError(String.join(", ", inPlace) + ": encrypting in place reads "
+                    + "the legacy value through the adapter, and in `strict` that read raises "
+                    + "NOT_CIPHERTEXT. Configure the client with ReadMode.PERMISSIVE for the "
+                    + "ENCRYPT job, or name a legacy attribute with --source (PROCEDURE §2 item 4).");
+        }
+        for (String n : inPlace) {
+            Codec.LogicalType lt = rp.column(n).codec.type;
+            if (lt != Codec.LogicalType.STRING && lt != Codec.LogicalType.BYTES) {
+                throw new BackfillError(name + "." + n + " is a " + lt.id + " column. In place, "
+                        + "this adapter takes string and bytes columns only: the column is "
+                        + "VARBINARY (bytea on Postgres) whatever the Java type, and the stored "
+                        + "legacy bytes must be the value's rendering (docs/29 §11.6). Migrate it "
+                        + "in the two-column shape: --source " + n + "=LEGACY_ATTRIBUTE.");
+            }
+        }
+
+        String table = p.getMappedTableDetails().getTableName();
+        String bare = table.contains(".") ? table.substring(table.lastIndexOf('.') + 1) : table;
+        for (String part : table.split("\\.", -1)) {
+            if (!PLAIN.matcher(part).matches()) {
+                throw new BackfillError(name + " maps to the table " + table + ", which is not a "
+                        + "plain unquoted identifier. This frontend names tables unquoted, as "
+                        + "ASCII letters, digits and underscores (PROCEDURE §4).");
+            }
+        }
+
+        // The attributes the adapter owns: never a legacy source or a tenant.
+        Set<String> reserved = new LinkedHashSet<>();
+        rp.columns().forEach(c -> reserved.add(c.attribute));
+        rp.indexes().forEach(i -> reserved.add(i.attribute));
+
+        Map<String, Source> sourceOf = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : input.sources().entrySet()) {
+            String legacy = e.getValue();
+            BasicValuedModelPart b = basic(p, legacy);
+            if (b == null || reserved.contains(legacy)) {
+                throw new BackfillError("--source " + e.getKey() + "=" + legacy + ": " + legacy
+                        + " is not a plaintext attribute of " + name + ".");
+            }
+            String column = checkedColumn(name, bare, legacy, b);
+            Class<?> want = rp.column(e.getKey()).codec.javaType;
+            Class<?> have = javaType(b.getJdbcMapping());
+            if (want != have) {
+                throw new BackfillError("--source " + e.getKey() + "=" + legacy + ": " + name + "."
+                        + legacy + " is a " + have.getSimpleName() + " and " + name + "."
+                        + e.getKey() + " is a " + want.getSimpleName() + ". The legacy attribute "
+                        + "must have the encrypted attribute's Java type, so that the value is the "
+                        + "one the application would hold (docs/29 §11.6).");
+            }
+            int code = b.getJdbcMapping().getJdbcType().getDefaultSqlTypeCode();
+            if ((have == Instant.class || have == OffsetDateTime.class) && code == Types.TIMESTAMP
+                    && !ctx.settings().containsKey("hibernate.jdbc.time_zone")) {
+                throw new BackfillError("--source " + e.getKey() + "=" + legacy + ": " + name + "."
+                        + legacy + " is a " + have.getSimpleName() + " stored as a plain TIMESTAMP, "
+                        + "which is read through a time zone, and the settings do not name "
+                        + "hibernate.jdbc.time_zone, so the value read would depend on this JVM's "
+                        + "default zone (" + java.time.ZoneId.systemDefault() + "). Set "
+                        + "hibernate.jdbc.time_zone in the setup to the application's own (docs/29 "
+                        + "§11.3).");
+            }
+            sourceOf.put(e.getKey(), new Source(legacy, column, b.getJdbcMapping()));
+        }
+
+        // The key (§5.1), in its declared order.
+        List<KeyColumn> key = new ArrayList<>();
+        List<String> keyProblems = new ArrayList<>();
+        p.getIdentifierMapping().forEachSelectable((i, s) -> {
+            String attr = s.getSelectableName();
+            Class<?> t = javaType(s.getJdbcMapping());
+            int code = s.getJdbcMapping().getJdbcType().getDefaultSqlTypeCode();
+            KeyKind kind = null;
+            if (t == Long.class || t == Integer.class || t == Short.class) {
+                kind = KeyKind.INT;
+            } else if (t == UUID.class && code == SqlTypes.UUID) {
+                kind = KeyKind.UUID;
+            } else if (t == String.class) {
+                kind = KeyKind.TEXT;
+            }
+            if (kind == null) {
+                keyProblems.add(attr + " is a " + t.getSimpleName()
+                        + (t == UUID.class ? " not mapped to the database's own uuid type" : ""));
+                return;
+            }
+            key.add(new KeyColumn(attr, checkedColumn(name, bare, attr, s), kind));
+        });
+        if (!keyProblems.isEmpty() || key.isEmpty()) {
+            throw new BackfillError(name + "'s primary key: " + String.join(", ", keyProblems)
+                    + ". PROCEDURE §5.1 supports int (Long, Integer, Short), uuid (a UUID mapped to "
+                    + "the database's uuid type) and text (String) key columns.");
+        }
+
+        // §5.5: the tenant column.
+        TenantColumn tenantColumn = null;
+        if (input.tenant() != null) {
+            String t = input.tenant();
+            BasicValuedModelPart b = basic(p, t);
+            if (b == null) {
+                throw new BackfillError("--tenant " + t + ": " + t + " is not an attribute of "
+                        + name + ".");
+            }
+            if (reserved.contains(t)) {
+                throw new BackfillError("--tenant " + t + ": " + name + "." + t + " is an "
+                        + "attribute the adapter encrypts, so it stores an envelope or an index "
+                        + "value and not a tenant (PROCEDURE §5.5).");
+            }
+            tenantColumn = new TenantColumn(t, checkedColumn(name, bare, t, b),
+                    tenantKindOf(name, t, b.getJdbcMapping()));
+        }
+        List<String> bound = names.stream().filter(n -> rp.column(n).tenantBound).toList();
+        Map<String, TenantMember> members;
+        if (input.members() == null) {
+            if (!bound.isEmpty() && tenantColumn == null) {
+                throw new BackfillError(String.join(", ", bound) + " of " + name + " is "
+                        + "tenant-bound, and this run names no tenant column for it. A tenant-bound "
+                        + "column is written under each row's own tenant, which the procedure takes "
+                        + "from a column of the row: name it with --tenant ATTRIBUTE (PROCEDURE §5.5).");
+            }
+            if (tenantColumn != null && bound.isEmpty()) {
+                throw new BackfillError("--tenant " + input.tenant() + ": no column of this run is "
+                        + "tenant-bound, and a column that is not tenant-bound has no tenant column "
+                        + "(PROCEDURE §5.5).");
+            }
+            TenantMember recorded = tenantColumn == null ? null
+                    : new TenantMember(tenantColumn.column(), tenantColumn.kind().id);
+            members = new LinkedHashMap<>();
+            for (String n : names) {
+                members.put(hex(rp.column(n).columnUuid()), rp.column(n).tenantBound ? recorded : null);
+            }
+        } else {
+            members = input.members();
+        }
+        boolean anyTenant = members.values().stream().anyMatch(m -> m != null);
+
+        String tableUuid = hex(rp.columns().get(0).tableUuid());
+        List<Target> targets = new ArrayList<>();
+        List<BackfillConfig.Target> configTargets = new ArrayList<>();
+        for (String n : names) {
+            ColumnSpec spec = rp.column(n);
+            String uuid = hex(spec.columnUuid());
+            BasicValuedModelPart b = basic(p, n);
+            String column = checkedColumn(name, bare, n, b);
+            List<IndexSpec> indexes = rp.indexesOn(spec);
+            List<String> indexColumns = new ArrayList<>();
+            List<ValidatedIndex> validated = new ArrayList<>();
+            for (IndexSpec i : indexes) {
+                indexColumns.add(checkedColumn(name, bare, i.attribute, basic(p, i.attribute)));
+                ValidatedIndex v = client.indexes()
+                        .get(Fieldseal.validateIndexDeclaration(i.declaration).registryKey());
+                if (v == null) {
+                    throw new BackfillError(name + "." + n + ": index " + i.label + " is declared "
+                            + "but not in the client's validated registry.");
+                }
+                validated.add(v);
+            }
+            Source source = sourceOf.get(n);
+            TenantMember member = members.get(uuid);
+            targets.add(new Target(spec, uuid, column, source, indexes, indexColumns, member));
+            configTargets.add(new BackfillConfig.Target(uuid, spec.codec.type.id, "binary",
+                    source == null ? null : source.column(), member, validated));
+        }
+
+        Version version = null;
+        EntityVersionMapping vm = p.getVersionMapping();
+        if (vm != null) {
+            version = new Version(checkedColumn(name, bare, vm.getVersionAttribute()
+                    .getAttributeName(), vm), vm);
+        }
+
+        // The database's own view of the table.
+        List<String[]> needed = new ArrayList<>();
+        for (Target t : targets) {
+            needed.add(new String[] {t.spec().attribute, t.column()});
+            if (t.source() != null) {
+                needed.add(new String[] {t.source().attribute(), t.source().column()});
+            }
+            for (int i = 0; i < t.indexes().size(); i++) {
+                needed.add(new String[] {t.indexes().get(i).attribute, t.indexColumns().get(i)});
+            }
+        }
+        if (tenantColumn != null) {
+            needed.add(new String[] {tenantColumn.attribute(), tenantColumn.column()});
+        }
+        if (version != null) {
+            needed.add(new String[] {vm.getVersionAttribute().getAttributeName(), version.column()});
+        }
+        checkCatalog(ctx.db(), name, table, key, needed);
+
+        List<BackfillConfig.CursorColumn> cursor = key.stream()
+                .map(k -> new BackfillConfig.CursorColumn(k.column(), k.kind().id)).toList();
+        Map<String, Object> config = BackfillConfig.build("encrypt", tableUuid,
+                client.writeSuite(), cursor, configTargets);
+        TenantColumn runTenant = anyTenant ? tenantColumn : null;
+        String tenantId = null;
+        for (AttributeMapping a : attributes(p)) {
+            java.lang.reflect.Member m = a.getPropertyAccess().getGetter().getMember();
+            if (m instanceof java.lang.reflect.AnnotatedElement el
+                    && el.isAnnotationPresent(org.hibernate.annotations.TenantId.class)) {
+                tenantId = a.getAttributeName();
+            }
+        }
+        return new BackfillPlan("encrypt", name, rp, client, table, tableUuid, key, targets,
+                runTenant, version, config, tenantId);
+    }
+
+    static String hex(byte[] b) {
+        return HEX.formatHex(b);
+    }
+
+    private static List<String> concat(List<String> a, List<String> b) {
+        List<String> out = new ArrayList<>(a);
+        out.addAll(b);
+        return out;
+    }
+
+    /**
+     * Refuses a table whose primary key is not the mapping's, naming both sides, and one that
+     * lacks a column the run reads or writes (docs/29 §11.3), from {@link DatabaseMetaData}.
+     */
+    private static void checkCatalog(BackfillDb db, String entity, String table,
+            List<KeyColumn> key, List<String[]> needed) {
+        String refusal = db.inTransaction((c, s) -> catalogRefusal(c, entity, table, key, needed));
+        if (refusal != null) {
+            throw new BackfillError(refusal);
+        }
+    }
+
+    private static String catalogRefusal(Connection c, String entity, String table,
+            List<KeyColumn> key, List<String[]> needed) throws SQLException {
+        DatabaseMetaData md = c.getMetaData();
+        String schema = table.contains(".") ? table.substring(0, table.lastIndexOf('.'))
+                : BackfillState.schema(c);
+        if (table.contains(".")) {
+            schema = BackfillState.folded(md, schema);
+        }
+        String bare = BackfillState.folded(md, table.contains(".")
+                ? table.substring(table.lastIndexOf('.') + 1) : table);
+        String source = "the database catalog (DatabaseMetaData)";
+        Set<String> columns = new TreeSet<>();
+        try (ResultSet rs = md.getColumns(c.getCatalog(), schema, bare, null)) {
+            while (rs.next()) {
+                columns.add(rs.getString("COLUMN_NAME"));
+            }
+        }
+        if (columns.isEmpty()) {
+            return entity + ": the mapping names the table " + table + ", and " + source
+                    + " has no such table. Migrate the database so that the two agree.";
+        }
+        Map<Integer, String> pk = new TreeMap<>();
+        try (ResultSet rs = md.getPrimaryKeys(c.getCatalog(), schema, bare)) {
+            while (rs.next()) {
+                pk.put(rs.getInt("KEY_SEQ"), rs.getString("COLUMN_NAME"));
+            }
+        }
+        List<String> mapped = new ArrayList<>();
+        List<String> mappedFolded = new ArrayList<>();
+        for (KeyColumn k : key) {
+            mapped.add(k.column());
+            mappedFolded.add(BackfillState.folded(md, k.column()));
+        }
+        List<String> actual = new ArrayList<>(pk.values());
+        if (actual.isEmpty()) {
+            return entity + ": the mapping says the primary key is (" + String.join(", ", mapped)
+                    + "), and the database's table " + table + " has no primary key (" + source
+                    + "). The cursor is the primary key (PROCEDURE §5.1), and a table without one "
+                    + "is refused.";
+        }
+        if (!actual.equals(mappedFolded)) {
+            return entity + ": the mapping says the primary key is (" + String.join(", ", mapped)
+                    + "), but the database's table " + table + " has (" + String.join(", ", actual)
+                    + ") (" + source + "). A cursor over the wrong key would skip or repeat rows: "
+                    + "migrate the database or change the mapping so that the two agree.";
+        }
+        List<String> missing = new ArrayList<>();
+        for (String[] n : needed) {
+            if (!columns.contains(BackfillState.folded(md, n[1]))) {
+                missing.add(n[0] + " (column " + n[1] + ")");
+            }
+        }
+        if (!missing.isEmpty()) {
+            return entity + ": the mapping names " + String.join(", ", missing) + ", which the "
+                    + "database's table " + table + " does not have (" + source + "). Migrate the "
+                    + "database so that the two agree.";
+        }
+        return null;
+    }
+
+    // --- resume ------------------------------------------------------------------------------
+
+    static String resumeRefusal(String runId, List<String> members) {
+        return "run " + runId + " cannot be resumed: the configuration it was started with differs "
+                + "from the live one, so the rest of the table would be written differently from "
+                + "the part already done (PROCEDURE §4). Differs: " + String.join(", ", members)
+                + "." + BackfillConfig.unrecordedNote(members);
+    }
+
+    /**
+     * The plan a stored run resumes under, rebuilt from the live mapping. The column set, each
+     * column's legacy source and its tenant column are the run's own, read from its stored
+     * {@code config}; everything else is rebuilt and compared (PROCEDURE.md §4, On resume).
+     */
+    @SuppressWarnings("unchecked")
+    static BackfillPlan forRun(Context ctx, BackfillState.Run run) {
+        if (run.procedureVersion() != BackfillConfig.PROCEDURE_VERSION) {
+            throw new BackfillError("run " + run.runId() + " was written under procedure version "
+                    + run.procedureVersion() + ". This frontend implements version "
+                    + BackfillConfig.PROCEDURE_VERSION + " and will not resume it.");
+        }
+        if (!run.job().equals("encrypt")) {
+            throw new BackfillError("run " + run.runId() + " is a `" + run.job() + "` job, which "
+                    + "this frontend has not built yet.");
+        }
+        Map<String, Object> stored;
+        try {
+            stored = (Map<String, Object>) BackfillJson.parse(run.config());
+        } catch (RuntimeException e) {
+            throw new BackfillError("run " + run.runId() + "'s recorded configuration cannot be "
+                    + "read, so it cannot be compared with the live one (PROCEDURE §4).");
+        }
+        FieldsealRuntime.EntityPlan rp = null;
+        for (FieldsealRuntime.EntityPlan candidate : ctx.runtime().plans()) {
+            if (!candidate.columns().isEmpty()
+                    && hex(candidate.columns().get(0).tableUuid()).equals(run.tableUuid())) {
+                rp = candidate;
+            }
+        }
+        if (rp == null) {
+            throw new BackfillError(resumeRefusal(run.runId(), List.of("table_uuid")));
+        }
+        EntityPersister p = ctx.factory().getMappingMetamodel()
+                .getEntityDescriptor(rp.entityName());
+        Map<String, ColumnSpec> byUuid = new LinkedHashMap<>();
+        rp.columns().forEach(c -> byUuid.put(hex(c.columnUuid()), c));
+        Map<String, String> attributeOfColumn = new LinkedHashMap<>();
+        for (AttributeMapping a : attributes(p)) {
+            if (a instanceof BasicValuedModelPart b && !b.isFormula()) {
+                attributeOfColumn.put(b.getSelectionExpression().toLowerCase(Locale.ROOT),
+                        a.getAttributeName());
+            }
+        }
+        List<String> columns = new ArrayList<>();
+        Map<String, String> sources = new LinkedHashMap<>();
+        List<String> gone = new ArrayList<>();
+        List<Object[]> entries = new ArrayList<>(); // {ColumnSpec, TenantMember own}
+        String tenantName = null;
+        for (Object o : (List<Object>) stored.getOrDefault("columns", List.of())) {
+            Map<String, Object> entry = (Map<String, Object>) o;
+            String uuid = String.valueOf(entry.get("column_uuid"));
+            ColumnSpec spec = byUuid.get(uuid);
+            if (spec == null) {
+                gone.add("columns[" + uuid + "]");
+                continue;
+            }
+            columns.add(spec.attribute);
+            Object src = entry.get("source");
+            if (src != null) {
+                String attr = attributeOfColumn.get(String.valueOf(src).toLowerCase(Locale.ROOT));
+                if (attr == null) {
+                    gone.add("columns[" + uuid + "].source");
+                    continue;
+                }
+                sources.put(spec.attribute, attr);
+            }
+            Object recorded = entry.get("tenant");
+            if (!(recorded instanceof Map<?, ?> rec)) {
+                entries.add(new Object[] {spec, null});
+                continue;
+            }
+            // The tenant column is the run's own, as source is: never the operator's (§5.5).
+            String attr = attributeOfColumn.get(String.valueOf(rec.get("column"))
+                    .toLowerCase(Locale.ROOT));
+            if (attr == null || basic(p, attr) == null) {
+                gone.add("columns[" + uuid + "].tenant");
+                continue;
+            }
+            if (tenantName == null) {
+                tenantName = attr;
+            }
+            entries.add(new Object[] {spec, new TenantMember(String.valueOf(rec.get("column")),
+                    String.valueOf(rec.get("type")))});
+        }
+        if (!gone.isEmpty()) {
+            throw new BackfillError(resumeRefusal(run.runId(), gone));
+        }
+        TenantMember shared = null;
+        for (Object[] e : entries) {
+            if (e[1] != null) {
+                shared = (TenantMember) e[1];
+                break;
+            }
+        }
+        List<String> split = new ArrayList<>();
+        for (Object[] e : entries) {
+            TenantMember own = (TenantMember) e[1];
+            if (own != null && !own.column().equalsIgnoreCase(shared.column())) {
+                split.add("columns[" + hex(((ColumnSpec) e[0]).columnUuid()) + "].tenant");
+            }
+        }
+        if (!split.isEmpty()) {
+            split.sort(null);
+            throw new BackfillError("run " + run.runId() + " cannot be resumed: its columns record "
+                    + "more than one tenant column, and this frontend binds one tenant column per "
+                    + "run (PROCEDURE §5.5). Differs: " + String.join(", ", split) + ".");
+        }
+        String liveType = null;
+        String liveColumn = null;
+        if (tenantName != null) {
+            BasicValuedModelPart b = basic(p, tenantName);
+            liveType = tenantKindOf(simpleName(p), tenantName, b.getJdbcMapping()).id;
+            liveColumn = b.getSelectionExpression();
+        }
+        Map<String, TenantMember> members = new LinkedHashMap<>();
+        List<String> unplaced = new ArrayList<>();
+        for (Object[] e : entries) {
+            ColumnSpec spec = (ColumnSpec) e[0];
+            TenantMember own = (TenantMember) e[1];
+            String uuid = hex(spec.columnUuid());
+            if (!spec.tenantBound) {
+                members.put(uuid, null);
+            } else if (own != null || shared != null) {
+                members.put(uuid, new TenantMember(liveColumn, liveType));
+            } else {
+                members.put(uuid, null);
+                unplaced.add("columns[" + uuid + "].tenant");
+            }
+        }
+        BackfillPlan live = build(ctx, new Input(rp.entityName(), columns, sources, List.of(),
+                tenantName, members));
+        List<String> differing = BackfillConfig.union(
+                BackfillConfig.differences(stored, live.config, ""), unplaced);
+        if (!differing.isEmpty() || !live.configHash.equals(run.configHash())) {
+            throw new BackfillError(resumeRefusal(run.runId(),
+                    differing.isEmpty() ? List.of("config") : differing));
+        }
+        return live;
+    }
+
+    static List<AttributeMapping> attributes(EntityPersister p) {
+        List<AttributeMapping> out = new ArrayList<>();
+        p.getAttributeMappings().forEach(out::add);
+        return out;
+    }
+}
