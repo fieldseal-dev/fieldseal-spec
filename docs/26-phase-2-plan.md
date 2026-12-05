@@ -112,7 +112,7 @@ A vector-suite version bump during Phase 2 — a new G-issue's vectors, or a Gat
 - Every OS the binding doc names as supported has a CI leg.
 - **Java and .NET:** the `docs/09` §4 length-bound seam (G26) is part of the core, not an option. `byte[]` lengths are `int` on both platforms, so the seam is their only route to a `pass` on `spec/3.5/length-bound` and `#decrypt`, and the `docs/09` obligation is unexercised until they exist.
 
-And for an **adapter**: a binding doc written before the code, the coverage matrix and refusal tests (PRD AD-2, AD-3), a backfill frontend that implements `PROCEDURE.md` unchanged through the adapter's encrypting write path (`docs/15` §1.1, *Safe writes*), zero cryptographic imports under `src/` asserted by the existing CI grep, and a cross-job producer leg.
+And for an **adapter**: a binding doc written before the code, the coverage matrix and refusal tests (PRD AD-2, AD-3), a backfill frontend that implements `PROCEDURE.md` unchanged, zero cryptographic imports under `src/` asserted by the existing CI grep, and a cross-job producer leg. The frontend's `encrypt` job writes the values the adapter's encrypting write path makes (`docs/15` §1.1, *Safe writes*), through that path or, where the ORM's path cannot write one column of a row alone, with the frontend's own statement as `PROCEDURE.md` §6.3 step 2 allows ([#398](https://github.com/fieldseal-dev/fieldseal-spec/issues/398), 2026-12-05). Its `rotate`, `reindex` and `clear` jobs write as `PROCEDURE.md` §7.3, §13.3 and §14.3 define.
 
 ## 5. Decisions
 
