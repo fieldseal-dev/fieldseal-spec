@@ -57,12 +57,6 @@ class BuildingIndexTest {
         sf.close();
     }
 
-    static FieldsealRuntime runtime(SessionFactory factory) {
-        return ((FieldsealSqmTranslatorFactory) factory.unwrap(
-                org.hibernate.engine.spi.SessionFactoryImplementor.class)
-                .getSessionFactoryOptions().getCustomSqmTranslatorFactory()).runtime();
-    }
-
     static byte[] raw(Session s, String column, UUID id) {
         return ValuePathTest.raw(s, "fs_rebuild", column, id);
     }
@@ -173,7 +167,8 @@ class BuildingIndexTest {
         TestSupport.sessionFactory(TwoBuilding.class).close();
         var keys = FieldsealHibernate.client(sf).indexes().keySet();
         assertEquals(3, keys.size(), keys.toString());
-        FieldsealRuntime.EntityPlan plan = runtime(sf).plan(Rebuild.class.getName());
+        FieldsealRuntime.EntityPlan plan =
+                FieldsealHibernate.runtime(sf).plan(Rebuild.class.getName());
         assertFalse(plan.index("emailIndex").building);
         assertTrue(plan.index("emailIndexV2").building);
         assertTrue(plan.index("codeIndex").building);

@@ -3372,3 +3372,103 @@ def test_context_length_exceeded_is_recorded_as_itself() -> None:
 
     e = ContextLengthExceeded("row_id is 4097 bytes; the bound is 4096")
     assert _error_code(e) == "CONTEXT_LENGTH_EXCEEDED"
+
+
+# -- BF-65: a run leaves every value it does not write as it was -------------
+#
+# PROCEDURE §6.2 and §6.3 step 2 (#398, #408): an `encrypt` run writes the
+# pending value and its indexes, and nothing else of the row. Another
+# encrypted column of the row, outside the run or `current` in it, keeps its
+# envelope and its index bytes.
+
+def _row_bytes(model, pk, columns):
+    return {c: raw(model, pk, c) for c in columns}
+
+
+def test_bf65_a_column_outside_the_run_keeps_its_envelope_two_columns():
+    # `age` holds an envelope; the run covers `email` only.
+    a = LegacyTwoColumn.objects.create(email_legacy="a@bf65.example", age=42)
+    # `email` and its index hold an envelope; the run covers `age` only.
+    b = LegacyTwoColumn.objects.create(
+        email="b@bf65.example", age_legacy="7")
+    before_a = _row_bytes(LegacyTwoColumn, a.pk, ["age"])
+    before_b = _row_bytes(LegacyTwoColumn, b.pk, ["email", "email_bidx"])
+    assert before_a["age"] is not None and before_b["email_bidx"] is not None
+
+    out = go(LegacyTwoColumn, columns=["email"],
+             sources={"email": "email_legacy"})
+    assert out.run.status == "complete"
+    out = go(LegacyTwoColumn, columns=["age"], sources={"age": "age_legacy"})
+    assert out.run.status == "complete"
+
+    assert _row_bytes(LegacyTwoColumn, a.pk, ["age"]) == before_a
+    assert _row_bytes(LegacyTwoColumn, b.pk, ["email", "email_bidx"]) == before_b
+    found = LegacyTwoColumn.objects.filter(email="a@bf65.example")
+    assert [o.pk for o in found] == [a.pk]
+    assert LegacyTwoColumn.objects.get(pk=b.pk).age == 7
+
+
+def test_bf65_a_current_column_in_the_run_keeps_its_envelope_two_columns():
+    # Row 1: `email` current, `age` pending. Row 2: the other way round.
+    one = LegacyTwoColumn.objects.create(
+        email="one@bf65.example", email_legacy="one@bf65.example",
+        age_legacy="7")
+    two = LegacyTwoColumn.objects.create(
+        email_legacy="two@bf65.example", age=9, age_legacy="9")
+    before_one = _row_bytes(LegacyTwoColumn, one.pk, ["email", "email_bidx"])
+    before_two = _row_bytes(LegacyTwoColumn, two.pk, ["age"])
+
+    out = go(LegacyTwoColumn, columns=["email", "age"],
+             sources={"email": "email_legacy", "age": "age_legacy"})
+
+    assert out.run.status == "complete"
+    assert (out.run.values_written, out.run.values_current) == (2, 2)
+    assert _row_bytes(LegacyTwoColumn, one.pk,
+                      ["email", "email_bidx"]) == before_one
+    assert _row_bytes(LegacyTwoColumn, two.pk, ["age"]) == before_two
+    assert LegacyTwoColumn.objects.get(pk=one.pk).age == 7
+    found = LegacyTwoColumn.objects.filter(email="two@bf65.example")
+    assert [o.pk for o in found] == [two.pk]
+
+
+def test_bf65_a_column_outside_the_run_keeps_its_envelope_in_place(permissive):
+    # `memo` holds an envelope; the run covers `secret` only.
+    a = LegacyInPlace.objects.create(memo="a memo")
+    plant(LegacyInPlace, a.pk, "secret", b"a@bf65.example")
+    # `secret` and its index hold an envelope; the run covers `memo` only.
+    b = LegacyInPlace.objects.create(secret="b@bf65.example")
+    plant(LegacyInPlace, b.pk, "memo", b"b memo")
+    before_a = _row_bytes(LegacyInPlace, a.pk, ["memo"])
+    before_b = _row_bytes(LegacyInPlace, b.pk, ["secret", "secret_bidx"])
+    assert before_a["memo"] is not None and before_b["secret_bidx"] is not None
+
+    assert go(LegacyInPlace, columns=["secret"]).run.status == "complete"
+    assert go(LegacyInPlace, columns=["memo"]).run.status == "complete"
+
+    assert _row_bytes(LegacyInPlace, a.pk, ["memo"]) == before_a
+    assert _row_bytes(LegacyInPlace, b.pk, ["secret", "secret_bidx"]) == before_b
+    found = LegacyInPlace.objects.filter(secret="a@bf65.example")
+    assert [o.pk for o in found] == [a.pk]
+    assert LegacyInPlace.objects.get(pk=b.pk).memo == "b memo"
+
+
+def test_bf65_a_current_column_in_the_run_keeps_its_envelope_in_place(
+        permissive):
+    # Row 1: `secret` current, `memo` pending. Row 2: the other way round.
+    one = LegacyInPlace.objects.create(secret="one@bf65.example")
+    plant(LegacyInPlace, one.pk, "memo", b"one memo")
+    two = LegacyInPlace.objects.create(memo="two memo")
+    plant(LegacyInPlace, two.pk, "secret", b"two@bf65.example")
+    before_one = _row_bytes(LegacyInPlace, one.pk, ["secret", "secret_bidx"])
+    before_two = _row_bytes(LegacyInPlace, two.pk, ["memo"])
+
+    out = go(LegacyInPlace, columns=["secret", "memo"])
+
+    assert out.run.status == "complete"
+    assert (out.run.values_written, out.run.values_current) == (2, 2)
+    assert _row_bytes(LegacyInPlace, one.pk,
+                      ["secret", "secret_bidx"]) == before_one
+    assert _row_bytes(LegacyInPlace, two.pk, ["memo"]) == before_two
+    assert LegacyInPlace.objects.get(pk=one.pk).memo == "one memo"
+    found = LegacyInPlace.objects.filter(secret="two@bf65.example")
+    assert [o.pk for o in found] == [two.pk]

@@ -13,6 +13,8 @@ on:
       - "tools/conformance/**"
       - "examples/**"
       - "bench/backfill-rate/**"
+      - "bench/tools/**"
+      - "bench/adapter-overhead/**"
       - ".github/workflows/conformance.yml"
   pull_request:
     paths:
@@ -25,6 +27,8 @@ on:
       - "tools/conformance/**"
       - "examples/**"
       - "bench/backfill-rate/**"
+      - "bench/tools/**"
+      - "bench/adapter-overhead/**"
       - ".github/workflows/conformance.yml"
   workflow_dispatch:
   schedule:
@@ -369,6 +373,32 @@ jobs:
           python run.py --dbs ${{ matrix.db }} --argon-rows 20 --hmac-rows 40
           --batch-sizes 10 --repeat 1 --primitive-samples 1
 
+      # The shared bench tools' own tests (bench/tools/): the summariser's
+      # percentile and spread rules, the data set's golden values, the
+      # orchestrator's order. Stdlib and pytest.
+      - name: Bench tools and W4 harness, unit tests
+        run: python -m pytest bench/tools bench/adapter-overhead/django -q
+
+      # A smoke run of W4 (bench/adapter-overhead/, docs/30 §3.2), not a
+      # benchmark: 200 rows, 20 lookups a configuration, one run each,
+      # nothing compared against a number (docs/14 §7, docs/30 §1). It runs
+      # the whole chain (plan, template load, orchestrator, every
+      # configuration through the adapter's queryset, summariser) and fails
+      # when a lookup returns a wrong answer or a script breaks.
+      - name: W4 adapter-overhead bench, smoke run
+        env:
+          PGHOST: localhost
+          PGUSER: postgres
+          PGPASSWORD: postgres
+        run: |
+          python bench/adapter-overhead/django/w4.py plan --db ${{ matrix.db }} \
+            --rows 200 --lookups 20 --warmup 2 --load-workers 2 \
+            --state-dir "$RUNNER_TEMP/w4" > "$RUNNER_TEMP/w4-plan.json"
+          python bench/tools/orchestrate.py "$RUNNER_TEMP/w4-plan.json" \
+            --runs 1 --machine-class shared --smoke --settle 0 \
+            --control-argon-samples 2 --out "$RUNNER_TEMP/w4.json"
+          python bench/tools/summarise.py "$RUNNER_TEMP/w4.json"
+
       # AD-1 (spec §11.3): zero cryptography in an adapter. Asserted rather
       # than asked for in review, because it is the kind of rule that decays
       # one convenient import at a time.
@@ -655,14 +685,30 @@ jobs:
       # lives in javax.crypto and java.security, BouncyCastle and Tink are the
       # third-party routes, and the core's internal packages are not exported
       # but are reachable on the class path. Any mention, not only an import,
-      # so a fully qualified call is caught too.
+      # so a fully qualified call is caught too. UUID.randomUUID is a
+      # SecureRandom draw under another name, so it is matched as well, by
+      # the bare word, which also catches a method reference
+      # (UUID::randomUUID), a static import, and a call split across lines.
+      #
+      # One file is excluded by name: BackfillConfigHash.java takes the
+      # SHA-256 of the backfill's configuration document and mints its run id,
+      # and tools/backfill/PROCEDURE.md §4 says the hash is a change detector
+      # over public configuration, not cryptographic code in AD-1's sense
+      # (docs/29 §11.2). The file is meant never to change, so its exact
+      # bytes are pinned by their SHA-256 below: any edit to it, however
+      # small, fails this step until the hash here is changed with it, in the
+      # same reviewed diff. The same exclusion as Django's and Prisma's, with
+      # an exact pin in place of their shape checks.
       - name: No cryptographic code in the adapter
         run: |
-          if grep -rnE "(javax\.crypto|java\.security|org\.bouncycastle|com\.google\.crypto|dev\.fieldseal\.core\.internal)" src/main; then
+          if grep -rnE --exclude=BackfillConfigHash.java "(javax\.crypto|java\.security|org\.bouncycastle|com\.google\.crypto|dev\.fieldseal\.core\.internal|randomUUID)" src/main; then
             echo "AD-1 violation: an adapter must contain no cryptographic code (spec §11.3)."
             exit 1
           fi
-          echo "AD-1 holds: no cryptographic references in adapters/hibernate/src/main."
+          excluded=src/main/java/dev/fieldseal/hibernate/BackfillConfigHash.java
+          test "$(find src/main -name BackfillConfigHash.java | wc -l)" -eq 1
+          echo "653795c03ada52768fe89e169de6533af23f5f24bad4a7909d5acfa81c602c23  $excluded" | sha256sum -c -
+          echo "AD-1 holds: no cryptographic references in adapters/hibernate/src/main but BackfillConfigHash.java, whose exact contents are pinned."
 
   demo:
     name: "M5 demo: two stacks, one Postgres"

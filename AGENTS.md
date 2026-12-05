@@ -78,8 +78,10 @@ tools/
                           every frontend implements (version 5); the Django frontend is in
                           adapters/django (`encrypt`, `rotate`, `reindex` and `clear` jobs),
                           the Prisma frontend in adapters/prisma (`encrypt` so far, #390)
-bench/                    the benchmark programme (PRD DO-4; methodology in docs/30); so far
-                          only backfill-rate/, and no result published under docs/30 yet
+bench/                    the benchmark programme (PRD DO-4; methodology in docs/30): tools/
+                          (orchestrator, summariser, control, data set), adapter-overhead/
+                          (W4 through Django so far) and backfill-rate/; no result
+                          published under docs/30 yet
 docs/
   00-research-memo.md     prior art and gap analysis
   01-prd.md               requirements, goals, phasing, open questions, risks
@@ -271,7 +273,7 @@ When starting on this codebase:
 
 ## Code and the Split Gate (Phase 0 → Phase 1)
 
-This repository contains the specification, its documentation, the vector generator, two Phase 1 cores (`core/python`, `core/typescript`), the first Phase 2 core (`core/java`), two Phase 1 adapters (`adapters/django`, `adapters/prisma`), the first Phase 2 adapter (`adapters/hibernate`), the backfill procedure (`tools/backfill/PROCEDURE.md`) with two frontends, the Django adapter's and the Prisma adapter's (its `encrypt` job so far), one demonstration application (`examples/patient-directory`) and the fieldseal.dev site; the remaining adapters, the other backfill frontends, `tools/leakage-estimator` and the benchmark programme's measurements are not started (its methodology, `docs/30`, is written). The Phase 0 exit gate is split (`docs/01-prd.md` §8): **Gate 0a** authorizes implementation and is closed; **Gate 0b** — independent cryptographic review — authorizes freezing and remains open. Phase 1 work may start. When implementations are written:
+This repository contains the specification, its documentation, the vector generator, two Phase 1 cores (`core/python`, `core/typescript`), the first Phase 2 core (`core/java`), two Phase 1 adapters (`adapters/django`, `adapters/prisma`), the first Phase 2 adapter (`adapters/hibernate`), the backfill procedure (`tools/backfill/PROCEDURE.md`) with two frontends, the Django adapter's and the Prisma adapter's (its `encrypt` job so far), one demonstration application (`examples/patient-directory`) and the fieldseal.dev site; the remaining adapters, the other backfill frontends, `tools/leakage-estimator` and the benchmark programme's measurements are not started (its methodology, `docs/30`, is written, and its first harness, W4 through the Django adapter under `bench/adapter-overhead/`, is built with no result published). The Phase 0 exit gate is split (`docs/01-prd.md` §8): **Gate 0a** authorizes implementation and is closed; **Gate 0b** — independent cryptographic review — authorizes freezing and remains open. Phase 1 work may start. When implementations are written:
 
 - Core libraries will be in `core/{python,typescript,java,dotnet,go}` and MUST pass the shared test vectors in CI.
 - ORM adapters will be in `adapters/{django,sqlalchemy,...}` and MUST contain zero cryptographic code.
@@ -298,7 +300,7 @@ The test-vector suite is the single source of truth for interoperability. If a v
 
 **Patient-directory demo** (`examples/patient-directory`, Postgres only): both adapters installed from this checkout, then `DATABASE_URL=… ` and, from the demo directory, `(cd prisma && npm ci && npx prisma generate)`, `(cd django && python manage.py migrate)`, `python check_declarations.py`, `python run_scenario.py --check`, `python check_transcript.py transcript/`, `python check_schema_shape.py`. Django owns the DDL and Prisma only ever generates — never `prisma db push` here. Design: `docs/20-demo-patient-directory.md`.
 
-**AD-1 (spec §11.3):** an adapter contains no cryptographic code. CI greps `src/` for crypto imports in both adapters and fails the build on a hit. This is a conformance rule, not a style preference. It deliberately does **not** extend to `examples/`: an application is not an adapter, and widening a normative rule to a new class of thing gets an issue first.
+**AD-1 (spec §11.3):** an adapter contains no cryptographic code. CI greps each adapter's source (Django's and Prisma's `src/`, Hibernate's `src/main`) for crypto references and fails the build on a hit; the one exclusion in each is its backfill configuration-hash file, by name (`tools/backfill/PROCEDURE.md` §4). This is a conformance rule, not a style preference. It deliberately does **not** extend to `examples/`: an application is not an adapter, and widening a normative rule to a new class of thing gets an issue first.
 
 **Site** (`www/`): `python www/scripts/sync-docs.py` then `hugo server --source www`; before pushing, `hugo --source www --minify --gc` and `python www/scripts/check-links.py www/public`.
 

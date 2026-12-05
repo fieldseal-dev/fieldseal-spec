@@ -13,6 +13,7 @@ import { buildPlan, planFor, type Plan } from "./plan.ts";
 import { tableHasRows } from "./cursor.ts";
 import {
   type BackfillDefinition,
+  type BackfillJob,
   buildClient,
   type FrontendClient,
   isDefinition,
@@ -22,13 +23,14 @@ import { BackfillError } from "./procedure.ts";
 import type { Clock, Sleep } from "./ratelimit.ts";
 import * as report from "./report.ts";
 import { Runner } from "./runner.ts";
+import { DEFAULT_N, runSample, sampleLines, sampleVerdict } from "./sample.ts";
 import { newRun } from "./start.ts";
 import * as state from "./state.ts";
 
 export const DEFAULT_CONFIG = "./fieldseal.backfill.ts";
 
-const NOT_BUILT = ["rotate", "reindex", "clear", "verify"] as const;
-const COMMANDS = ["init", "encrypt", "resume", "abandon", ...NOT_BUILT] as const;
+const NOT_BUILT = ["rotate", "clear", "verify"] as const;
+const COMMANDS = ["init", "encrypt", "reindex", "resume", "abandon", ...NOT_BUILT] as const;
 type Command = (typeof COMMANDS)[number];
 
 const LIMIT_OPTIONS = {
@@ -50,6 +52,13 @@ const OPTIONS = {
     "acknowledge-in-place-conversion": { type: "boolean" },
     ...LIMIT_OPTIONS,
   },
+  reindex: {
+    target: { type: "string", multiple: true },
+    tenant: { type: "string" },
+    check: { type: "boolean" },
+    sample: { type: "string" },
+    ...LIMIT_OPTIONS,
+  },
   resume: { ...LIMIT_OPTIONS },
   abandon: {},
 } as const;
@@ -61,15 +70,18 @@ usage: fieldseal-prisma-backfill [--config PATH] SUBCOMMAND ...
   encrypt MODEL                start a new encrypt run over one model
       [--columns FIELD[,FIELD...]] [--source FIELD=LEGACY_FIELD]... [--in-place FIELD[,FIELD...]]...
       [--tenant FIELD] [--acknowledge-preexisting-backups] [--acknowledge-in-place-conversion]
+  reindex MODEL                start a new reindex run: fill a building index over envelopes (PROCEDURE §13)
+      --target FIELD=INDEX_ID... [--tenant FIELD]
+      [--check [--sample N]]   instead, the sample check (§13.5): writes nothing, not even a run row
   resume RUN_ID                continue a run from its stored cursor
   abandon RUN_ID               mark a running run abandoned, releasing its table
 
-  limits (encrypt, resume): [--batch-size N] [--batch-seconds S] [--rows-per-second R]
+  limits (encrypt, reindex, resume): [--batch-size N] [--batch-seconds S] [--rows-per-second R]
       [--max-failures N] [--sqlite-yield S]
 
   --config PATH                the configuration module (default ${DEFAULT_CONFIG})
 
-rotate, reindex, clear and verify are not built yet.`;
+rotate, clear and verify are not built yet.`;
 
 /** What a caller of `runBackfill` can replace: for a test, or for a user who cannot load a module. */
 export interface RunEnv {
@@ -83,6 +95,10 @@ export interface RunEnv {
   readonly clock?: Clock;
   readonly sleep?: Sleep;
   readonly hooks?: Hooks;
+  /** The sample check's random source (§13.5), for a test. */
+  readonly rng?: () => number;
+  /** Called between the sample check's pass and its second reads (§13.5), for a test that changes rows there (BF-66). */
+  readonly afterSamplePass?: () => Promise<void>;
 }
 
 /** A refusal that is the operator's to act on, and not a bug: printed without a stack. */
@@ -158,9 +174,14 @@ function parseCommandLine(argv: readonly string[]): Parsed | "help" {
   };
   const { values, positionals } = parseArgs({ args: args.slice(1), options, allowPositionals: true, strict: true });
   if (values["help"] === true) return "help";
-  const wanted = command === "encrypt" || command === "resume" || command === "abandon" ? 1 : command === "init" ? 0 : null;
+  const wanted =
+    command === "encrypt" || command === "reindex" || command === "resume" || command === "abandon"
+      ? 1
+      : command === "init"
+        ? 0
+        : null;
   if (wanted !== null && positionals.length !== wanted) {
-    const what = command === "encrypt" ? "a MODEL" : "a RUN_ID";
+    const what = command === "encrypt" || command === "reindex" ? "a MODEL" : "a RUN_ID";
     throw new Error(wanted === 0 ? `${command} takes no argument` : `${command} takes ${what}`);
   }
   return { command, config, positionals, values };
@@ -194,6 +215,16 @@ function commaList(value: unknown): string[] {
   return list(value).flatMap((v) => v.split(",")).filter((v) => v !== "");
 }
 
+function targetsOf(items: readonly string[]): [string, string][] {
+  return items.map((item) => {
+    const at = item.indexOf("=");
+    const field = at < 0 ? "" : item.slice(0, at);
+    const indexId = at < 0 ? "" : item.slice(at + 1);
+    if (field === "" || indexId === "") throw new BackfillError(`--target takes FIELD=INDEX_ID, not ${JSON.stringify(item)}.`);
+    return [field, indexId];
+  });
+}
+
 function sourcesOf(items: readonly string[]): Record<string, string> {
   const out: Record<string, string> = {};
   for (const item of items) {
@@ -210,13 +241,13 @@ async function dispatch(parsed: Parsed, env: RunEnv, out: (line: string) => void
   if ((NOT_BUILT as readonly string[]).includes(parsed.command)) {
     throw new BackfillError(
       `\`${parsed.command}\` is not built yet in the Prisma frontend (docs/13 §10.6): this release has init, ` +
-        "encrypt, resume and abandon.",
+        "encrypt, reindex, resume and abandon.",
     );
   }
   const definition = env.definition ?? (await loadDefinition(parsed.config, env.cwd));
-  // Every subcommand of this release serves the `encrypt` job: `init` and `abandon` need a client and no more, and
-  // `resume` of any other job is refused when its plan is rebuilt.
-  const config = await definition.build({ job: "encrypt" });
+  // `init` and `abandon` need a client and no more, and serve as `encrypt`; `resume` starts from that client and
+  // builds the run's own job's when it differs (docs/13 §10.8).
+  const config = await definition.build({ job: parsed.command === "reindex" ? "reindex" : "encrypt" });
   const client = await buildClient(config);
   try {
     switch (parsed.command) {
@@ -226,8 +257,10 @@ async function dispatch(parsed: Parsed, env: RunEnv, out: (line: string) => void
         return await abandon(client, parsed.positionals[0]!, out);
       case "encrypt":
         return await encrypt(client, parsed, env, out);
+      case "reindex":
+        return await reindex(client, parsed, env, out);
       case "resume":
-        return await resume(client, parsed, env, out);
+        return await resume(client, definition, parsed, env, out);
       default:
         throw new BackfillError(`\`${parsed.command}\` is not built yet.`);
     }
@@ -310,8 +343,62 @@ async function encrypt(
   return await drive(client, plan, run, limits, false, env, out);
 }
 
+async function reindex(
+  client: FrontendClient,
+  parsed: Parsed,
+  env: RunEnv,
+  out: (line: string) => void,
+): Promise<number> {
+  const v = parsed.values;
+  const targets = targetsOf(list(v["target"]));
+  const check = v["check"] === true;
+  if (v["sample"] !== undefined && !check) {
+    // Without --check this is a writing run: refuse rather than ignore the option and write.
+    throw new BackfillError(
+      "--sample is an option of the sample check: add --check to run it, or drop --sample to run reindex. Nothing " +
+        "was written.",
+    );
+  }
+  const limits = limitsOf(v);
+  const plan = await buildPlan(client.internals, client.db, {
+    model: parsed.positionals[0]!,
+    columns: null,
+    sources: {},
+    inPlace: [],
+    tenant: typeof v["tenant"] === "string" ? v["tenant"] : null,
+    job: "reindex",
+    targets,
+    check,
+  });
+  if (check) {
+    // Decimal digits only: `Number` alone would take "1e3", " 7" and "0x10".
+    const given = typeof v["sample"] === "string" ? v["sample"] : null;
+    if (given !== null && !/^[0-9]+$/.test(given)) {
+      throw new BackfillError(`--sample must be a whole number of rows, at least 1 (PROCEDURE §13.5); got '${given}'.`);
+    }
+    const n = given === null ? DEFAULT_N : Number(given);
+    const result = await runSample(client, plan, n, limits, {
+      ...(env.rng === undefined ? {} : { rng: env.rng }),
+      ...(env.clock === undefined ? {} : { clock: env.clock }),
+      ...(env.sleep === undefined ? {} : { sleep: env.sleep }),
+      ...(env.afterSamplePass === undefined ? {} : { afterPass: env.afterSamplePass }),
+    });
+    for (const line of sampleLines(result)) out(line);
+    // A non-zero exit, so a script gating the switch on this check stops (PROCEDURE §13.4's SHOULD, §13.5).
+    const verdict = sampleVerdict(result);
+    if (verdict !== null) throw new BackfillError(verdict);
+    return 0;
+  }
+  await state.requireTables(client.db);
+  const run = await newRun(client, plan, out, env.hooks);
+  return await drive(client, plan, run, limits, false, env, out);
+}
+
+const JOBS: readonly BackfillJob[] = ["encrypt", "rotate", "reindex", "clear", "verify"];
+
 async function resume(
   client: FrontendClient,
+  definition: BackfillDefinition,
   parsed: Parsed,
   env: RunEnv,
   out: (line: string) => void,
@@ -324,8 +411,20 @@ async function resume(
   if (run.status !== "running") {
     throw new BackfillError(`run ${run.run_id} is \`${run.status}\`, not \`running\`. Start a new run instead.`);
   }
-  const plan = await planFor(client.internals, client.db, run);
-  return await drive(client, plan, run, limits, true, env, out);
+  // The client the configuration builds for the run's own job (docs/13 §10.2): a run is resumed under the client
+  // its job is given, which the comparison then checks against the run's stored `config`.
+  const job = JOBS.find((j) => j === run.job);
+  if (job === undefined || job === "encrypt") {
+    const plan = await planFor(client.internals, client.db, run);
+    return await drive(client, plan, run, limits, true, env, out);
+  }
+  const own = await buildClient(await definition.build({ job }));
+  try {
+    const plan = await planFor(own.internals, own.db, run);
+    return await drive(own, plan, run, limits, true, env, out);
+  } finally {
+    await own.close();
+  }
 }
 
 async function drive(

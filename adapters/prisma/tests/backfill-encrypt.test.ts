@@ -271,6 +271,25 @@ describe("values the run cannot convert are failures, and are left as they were"
       expect(await app["ledger"]!["findMany"]!({ where: { memo: "ok@example.com" } })).toHaveLength(0);
     });
   });
+
+  it("§7.4: a value the serving index refuses (docs/09 §7.2) fails with INVALID_ARGUMENT, not RENDERING_REFUSED, bytes unchanged, and the run goes on", async () => {
+    await init();
+    // U+0378 is unassigned, and `exact`'s nfc-casefold-v1 refuses it (on_unindexable defaults to refuse).
+    await plantLedger(admin, [
+      { seq: 1n, orgId: 100, memo: "bad\u0378@example.com" },
+      { seq: 2n, orgId: 100, memo: "ok@example.com" },
+    ]);
+    const before = await rawLedger(admin);
+    const o = capture();
+    expect(await runBackfill(["encrypt", "Ledger", "--in-place", "memo", "--tenant", "orgId", ...FAST, ...ACK], { definition: definition(), ...o })).toBe(0);
+    const report = reportOf(o.out);
+    expect(report).toMatchObject({ values_written: 1, values_failed: 1, fully_converted: false });
+    expect(report.failures_by_code).toEqual({ INVALID_ARGUMENT: 1 });
+    const after = await rawLedger(admin);
+    expect(sameStored(after.get("1"), before.get("1"))).toBe(true);
+    expect(after.get("1")!["memoBidx"]).toBeNull();
+    expect(await read(2n, 100)).toMatchObject({ memo: "ok@example.com" });
+  });
 });
 
 describe("start refusals", () => {
@@ -308,7 +327,7 @@ describe("start refusals", () => {
   });
 
   it("refuses the jobs it has not built, naming them", async () => {
-    for (const job of ["rotate", "reindex", "clear", "verify"]) {
+    for (const job of ["rotate", "clear", "verify"]) {
       const o = capture();
       expect(await runBackfill([job, "Ledger"], { definition: definition(), ...o })).toBe(1);
       expect(o.err.join("\n")).toContain(`\`${job}\` is not built yet`);
@@ -605,32 +624,75 @@ describe("sizing, cutoff and retry (PROCEDURE §5.2 step 6, §5.3, §5.4)", () =
 
   it("BF-64 a batch is cut off at batch_seconds, records the last row processed, and the next batch selects the rest", async () => {
     let cost = 0.015625;
-    const seen: { seq: number; rows: number }[] = [];
-    let checked = false;
-    const { selected, report, code } = await drive(70, () => cost, ["--batch-size", "200", "--batch-seconds", "1"], {
-      afterSelect: (r: readonly unknown[]) => {
-        seen.push({ seq: seen.length, rows: r.length });
+    const keys: string[][] = [];
+    const seen: { seq: number; status: string; rowsScanned: number; cursor: string[] }[] = [];
+    const { report, code } = await drive(70, () => cost, ["--batch-size", "200", "--batch-seconds", "1"], {
+      afterSelect: (r: readonly { key: string }[]) => {
+        keys.push(r.map((row) => row.key));
         // From the sixth select (which asks for 32), a row costs half a second.
-        if (seen.length === 6) cost = 0.5;
+        if (keys.length === 6) cost = 0.5;
       },
       betweenBatches: async (seq: number) => {
-        if (seq === 6) {
-          checked = true;
-          const runs = await admin.$queryRawUnsafe<Record<string, unknown>[]>(`SELECT cursor_value, rows_scanned FROM fieldseal_backfill_runs`);
-          // 1+2+4+8+16 rows, then two of the 32 selected: the cutoff after the second 0.5 s row.
-          expect(Number(runs[0]!["rows_scanned"])).toBe(31 + 2);
-          expect(JSON.parse(String(runs[0]!["cursor_value"]))).toEqual(["33"]);
-        }
+        const runs = await admin.$queryRawUnsafe<Record<string, unknown>[]>(
+          `SELECT status, cursor_value, rows_scanned FROM fieldseal_backfill_runs`,
+        );
+        seen.push({
+          seq,
+          status: String(runs[0]!["status"]),
+          rowsScanned: Number(runs[0]!["rows_scanned"]),
+          cursor: JSON.parse(String(runs[0]!["cursor_value"])) as string[],
+        });
       },
     });
     expect(code).toBe(0);
-    expect(checked).toBe(true);
-    void selected;
-    expect(seen.slice(0, 6).map((s) => s.rows)).toEqual([1, 2, 4, 8, 16, 32]);
-    // The seventh batch selects again from the row after the cutoff, and the run converts every row once.
+    expect(keys.slice(0, 6).map((k) => k.length)).toEqual([1, 2, 4, 8, 16, 32]);
+    // The sixth batch: 1+2+4+8+16 rows before it, then two of the 32 it selected, cut off after the second 0.5 s row.
+    const cut = seen.find((s) => s.seq === 6)!;
+    expect(cut).toBeDefined();
+    // The cursor is the last row processed, not the last selected, and the count covers processed rows only.
+    expect(cut.cursor).toEqual([keys[5]![1]]);
+    expect(cut.cursor).toEqual(["33"]);
+    expect(cut.rowsScanned).toBe(31 + 2);
+    // A select that returned rows the batch did not reach does not make the run complete.
+    expect(seen.every((s) => s.status === "running")).toBe(true);
+    // The next batch selects again from the first row the cut-off batch did not reach.
+    expect(keys[6]![0]).toBe(keys[5]![2]);
+    expect(keys[6]![0]).toBe("34");
+    // Every row was processed exactly once: each batch processed the first (its rows_scanned step) of the rows it
+    // selected, and those runs of keys cover the table with no gap and no repeat.
+    expect(keys.length).toBe(seen.length + 1);
+    const scanned = [0, ...seen.map((s) => s.rowsScanned), 70];
+    const processed = keys.flatMap((k, i) => k.slice(0, scanned[i + 1]! - scanned[i]!));
+    expect(processed).toEqual(Array.from({ length: 70 }, (_, i) => String(i + 1)));
     expect(report).toMatchObject({ status: "complete", rows_scanned: 70, values_written: 70 });
     expect(report.process.batch_rows_min).toBe(1);
     expect(report.process.max_batch_seconds).toBeLessThanOrEqual(1.5);
+  });
+
+  it("BF-64 a batch cut off is not the end of the run, though its select returned fewer rows than it asked for", async () => {
+    let cost = 0.001;
+    const returned: number[] = [];
+    const statuses: string[] = [];
+    const { report, code } = await drive(5, () => cost, ["--batch-size", "200", "--batch-seconds", "1"], {
+      afterSelect: (r: readonly unknown[]) => {
+        returned.push(r.length);
+        // Batches of 1 and 2 rows, then a select of the last 2 rows asked as 4: each row now takes 1.5 s, so the
+        // batch stops after one, with the select short of n but a row left unprocessed.
+        if (returned.length === 3) cost = 1.5;
+      },
+      betweenBatches: async () => {
+        const runs = await admin.$queryRawUnsafe<Record<string, unknown>[]>(`SELECT status FROM fieldseal_backfill_runs`);
+        statuses.push(String(runs[0]!["status"]));
+      },
+    });
+    expect(code).toBe(0);
+    // The hook sees the rows a select returned, not the n it asked for. That the third select asked for 4, and so
+    // ran short at 2, rests on the doubling from 1 that "the first batch has one row…" above pins: were the third
+    // batch sized at 2, this sequence would be the same and the short-select case would go untested.
+    expect(returned).toEqual([1, 2, 2, 1, 0]);
+    // After the third batch, 4 of 5 rows are done and the run is still running; so it is after the fourth.
+    expect(statuses).toEqual(["running", "running", "running", "running"]);
+    expect(report).toMatchObject({ status: "complete", rows_scanned: 5, values_written: 5 });
   });
 
   it("BF-64 a batch rolled back on a database error is retried with half the rows, after the back-off (PROCEDURE §5.4)", async () => {
@@ -713,5 +775,106 @@ describe("sizing, cutoff and retry (PROCEDURE §5.2 step 6, §5.3, §5.4)", () =
     expect(report.rows_scanned).toBe(30);
     // The fake clock advances only by the limiter's sleeps: 30 rows at 10 per second, with a first batch of burst.
     expect(report.process.seconds).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe("BF-65: a run leaves every value it does not write as it was (PROCEDURE §6.2, §6.3 step 2)", () => {
+  const SOURCES = ["--source", "memo=legacyMemo", "--source", "tag=legacyTag", "--tenant", "orgId"];
+
+  /** The named stored columns of one row, as the database holds them. */
+  async function stored(seq: bigint, columns: readonly string[]): Promise<Record<string, unknown>> {
+    const row = (await rawLedger(admin)).get(String(seq))!;
+    return Object.fromEntries(columns.map((c) => [c, row[c]]));
+  }
+
+  async function run(args: readonly string[]): Promise<Record<string, any>> {
+    const o = capture();
+    const code = await runBackfill(["encrypt", "Ledger", ...args, ...FAST, ...ACK], { definition: definition(), ...o });
+    expect(o.err).toEqual([]);
+    expect(code).toBe(0);
+    return reportOf(o.out);
+  }
+
+  async function findsByMemo(orgId: number, memo: string): Promise<number> {
+    let n = 0;
+    await tenantScope(String(orgId), async () => {
+      n = ((await app["ledger"]!["findMany"]!({ where: { memo } })) as unknown[]).length;
+    });
+    return n;
+  }
+
+  it("BF-65 two columns: a column outside the run keeps its envelope and its index", async () => {
+    await init();
+    await plantLedger(admin, [{ seq: 1n, orgId: 100, legacyMemo: "a@bf65.example", legacyTag: "tag-a" }]);
+    expect(await run(["--source", "memo=legacyMemo", "--tenant", "orgId"])).toMatchObject({ values_written: 1 });
+    const memoBefore = await stored(1n, ["memo", "memoBidx"]);
+
+    expect(await run(["--source", "tag=legacyTag"])).toMatchObject({ values_written: 1 });
+    expect(sameStored(memoBefore, await stored(1n, ["memo", "memoBidx"]))).toBe(true);
+    expect(await read(1n, 100)).toMatchObject({ memo: "a@bf65.example", tag: "tag-a" });
+    expect(await findsByMemo(100, "a@bf65.example")).toBe(1);
+  });
+
+  it("BF-65 two columns: a `current` column in the run keeps its envelope, and the pending one is written with its index", async () => {
+    await init();
+    await plantLedger(admin, [
+      { seq: 1n, orgId: 100, legacyMemo: "one@bf65.example" },
+      { seq: 2n, orgId: 101, legacyTag: "tag-two" },
+    ]);
+    // Row one's memo and row two's tag become `current`; then each row gains the other legacy value.
+    await run(["--source", "memo=legacyMemo", "--tenant", "orgId"]);
+    await run(["--source", "tag=legacyTag"]);
+    await admin.$executeRawUnsafe(`UPDATE "ledger_rows" SET "legacy_tag" = ${ph(1)} WHERE "seq" = ${ph(2)}`, "tag-one", 1n);
+    await admin.$executeRawUnsafe(`UPDATE "ledger_rows" SET "legacy_memo" = ${ph(1)} WHERE "seq" = ${ph(2)}`, "two@bf65.example", 2n);
+    const oneBefore = await stored(1n, ["memo", "memoBidx"]);
+    const twoBefore = await stored(2n, ["tag"]);
+
+    expect(await run(SOURCES)).toMatchObject({ values_written: 2, values_current: 2, values_failed: 0 });
+    expect(sameStored(oneBefore, await stored(1n, ["memo", "memoBidx"]))).toBe(true);
+    expect(sameStored(twoBefore, await stored(2n, ["tag"]))).toBe(true);
+    expect(await read(1n, 100)).toMatchObject({ memo: "one@bf65.example", tag: "tag-one" });
+    expect(await read(2n, 101)).toMatchObject({ memo: "two@bf65.example", tag: "tag-two" });
+    expect(await findsByMemo(101, "two@bf65.example")).toBe(1);
+  });
+
+  it("BF-65 in place: a column outside the run keeps its envelope and its index", async () => {
+    await init();
+    await plantLedger(admin, [{ seq: 1n, orgId: 100, memo: "a@bf65.example", tag: "tag-a" }]);
+    expect(await run(["--in-place", "memo", "--tenant", "orgId"])).toMatchObject({ values_written: 1 });
+    const memoBefore = await stored(1n, ["memo", "memoBidx"]);
+
+    expect(await run(["--in-place", "tag"])).toMatchObject({ values_written: 1 });
+    expect(sameStored(memoBefore, await stored(1n, ["memo", "memoBidx"]))).toBe(true);
+    expect(await read(1n, 100)).toMatchObject({ memo: "a@bf65.example", tag: "tag-a" });
+    expect(await findsByMemo(100, "a@bf65.example")).toBe(1);
+  });
+
+  it("BF-65 in place: a `current` column in the run keeps its envelope, and the pending one is written with its index", async () => {
+    await init();
+    await plantLedger(admin, [
+      { seq: 1n, orgId: 100, memo: "one@bf65.example" },
+      { seq: 2n, orgId: 101, tag: "tag-two" },
+    ]);
+    await run(["--in-place", "memo,tag", "--tenant", "orgId"]);
+    // Each row gains a plaintext value in the column it lacked.
+    await admin.$executeRawUnsafe(`UPDATE "ledger_rows" SET "tag" = ${ph(1)} WHERE "seq" = ${ph(2)}`, "tag-one", 1n);
+    await admin.$executeRawUnsafe(
+      `UPDATE "ledger_rows" SET "memo" = ${ph(1)} WHERE "seq" = ${ph(2)}`,
+      Buffer.from("two@bf65.example", "utf8"),
+      2n,
+    );
+    const oneBefore = await stored(1n, ["memo", "memoBidx"]);
+    const twoBefore = await stored(2n, ["tag"]);
+
+    expect(await run(["--in-place", "memo,tag", "--tenant", "orgId"])).toMatchObject({
+      values_written: 2,
+      values_current: 2,
+      values_failed: 0,
+    });
+    expect(sameStored(oneBefore, await stored(1n, ["memo", "memoBidx"]))).toBe(true);
+    expect(sameStored(twoBefore, await stored(2n, ["tag"]))).toBe(true);
+    expect(await read(1n, 100)).toMatchObject({ memo: "one@bf65.example", tag: "tag-one" });
+    expect(await read(2n, 101)).toMatchObject({ memo: "two@bf65.example", tag: "tag-two" });
+    expect(await findsByMemo(101, "two@bf65.example")).toBe(1);
   });
 });
