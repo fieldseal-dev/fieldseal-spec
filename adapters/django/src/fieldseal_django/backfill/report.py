@@ -278,10 +278,16 @@ def sample_lines(result: Any) -> list[str]:
                 f"    no row has a value in {t.index_id} over an envelope, "
                 "so nothing was sampled: this proves nothing about the "
                 "index. Run reindex first.")
+        elif t.compared_nothing:
+            lines.append(
+                "    every sampled row changed or was deleted after the "
+                "pass, so nothing was compared: this proves nothing about "
+                "the index. Run the check again.")
         doc["targets"].append({
             "column": t.column, "index_id": t.index_id, "eligible": t.eligible,
             "sampled": t.sampled, "matched": t.matched,
-            "mismatched": t.mismatched, "failed_by_code": t.failed})
+            "mismatched": t.mismatched, "failed_by_code": t.failed,
+            "gone": t.gone})
     if any(t.mismatched for t in result.targets):
         lines.append(
             "A mismatch is a row whose stored index value is not what the "

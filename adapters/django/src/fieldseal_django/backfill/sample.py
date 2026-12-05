@@ -47,6 +47,15 @@ class TargetResult:
     matched: int = 0
     mismatched: int = 0
     failed: dict[str, int] = field(default_factory=dict)
+    #: Sampled rows changed or deleted before their comparison. Always 0
+    #: here: the comparison derives from the `T` bytes the pass selected
+    #: beside `I`, one read (§13.5), and reads no row again.
+    gone: int = 0
+
+    @property
+    def compared_nothing(self) -> bool:
+        """Eligible rows, none compared: the check proves nothing (§13.5)."""
+        return self.eligible > 0 and self.sampled == 0
 
 
 @dataclass

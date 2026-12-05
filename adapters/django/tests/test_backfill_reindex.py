@@ -1042,7 +1042,7 @@ def test_bf45_the_sample_check_finds_a_planted_index_value():
     document = report_of(out)
     (target,) = document["targets"]
     assert (target["sampled"], target["matched"], target["mismatched"],
-            target["failed_by_code"]) == (12, 11, 1, {})
+            target["failed_by_code"], target["gone"]) == (12, 11, 1, {}, 0)
     assert document["n"] == 1000 and "reservoir" in document["method"]
     assert (table(), runs(), state_dump()) == before
     assert_no_leak(out, ReindexDoc, rows + ["zebra-secret"],
@@ -1055,7 +1055,26 @@ def test_bf45_a_clean_check_exits_zero():
                                     "--sample", "3")
     assert error is None
     (target,) = report_of(out)["targets"]
-    assert (target["sampled"], target["matched"]) == (3, 3)
+    assert (target["sampled"], target["matched"], target["gone"]) == (3, 3, 0)
+
+
+def test_bf45_a_check_that_compared_nothing_proves_nothing():
+    # This frontend reads no row again, so it never has a gone row; the
+    # report and the exit still follow §13.5 for a result that has them.
+    from fieldseal_django.backfill.report import sample_lines
+
+    gone = sample.TargetResult(column="email", index_id="exact2",
+                               eligible=3, gone=3)
+    text = "\n".join(sample_lines(sample.SampleResult(
+        n=3, method="m", rows_scanned=5, targets=[gone])))
+    assert gone.compared_nothing
+    assert "so nothing was compared: this proves nothing" in text
+    assert json.loads(text.splitlines()[-1])["targets"][0]["gone"] == 3
+    empty = sample.TargetResult(column="email", index_id="exact2")
+    assert not empty.compared_nothing
+    compared = sample.TargetResult(column="email", index_id="exact2",
+                                   eligible=3, sampled=2, matched=2, gone=1)
+    assert not compared.compared_nothing
 
 
 def test_bf45_a_sample_of_zero_is_refused_by_the_command():

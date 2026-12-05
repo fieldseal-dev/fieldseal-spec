@@ -12,10 +12,10 @@
  * counts leave this module: never a value, an envelope or an index value (§9
  * item 5).
  *
- * The second read is this frontend's departure from Django's, which derives
- * from the bytes the pass selected (docs/13 §10.8): the adapter's read path is
- * a query, so the value and the stored index value are read again together,
- * under one snapshot, rather than the value now beside an index value read
+ * The second read is the way §13.5 allows a frontend that cannot derive from
+ * the bytes its pass selected (#411): the adapter's read path is a query, so
+ * the value, the stored index value and the tenant are read again together,
+ * by key, in one snapshot, never the value now beside an index value read
  * earlier. A sampled row that changed in between so that it is no longer
  * eligible, or that was deleted, is counted as `gone` and not compared.
  *
@@ -222,6 +222,28 @@ async function deriveAndCompare(
 }
 
 /** §13.5's report: per target, counts only, with the method and N. */
+/** Whether a target had eligible rows and compared none of them: every sampled row was gone (§13.5). */
+export function comparedNothing(t: TargetResult): boolean {
+  return t.eligible > 0 && t.sampled === 0;
+}
+
+/**
+ * §13.5's exit status: the refusal a script gating §13.4's switch stops on, or
+ * null for a pass. A mismatch, a failure, or a target that had eligible rows
+ * and compared none, is not a pass; a target with no eligible row is one.
+ */
+export function sampleVerdict(result: SampleResult): string | null {
+  const mismatched = result.targets.reduce((a, t) => a + t.mismatched, 0);
+  const failed = result.targets.reduce((a, t) => a + Object.values(t.failed).reduce((x, y) => x + y, 0), 0);
+  if (mismatched > 0 || failed > 0) {
+    return `the sample check found ${String(mismatched)} mismatch(es) and ${String(failed)} failure(s); do not switch to the index.`;
+  }
+  if (result.targets.some(comparedNothing)) {
+    return "the sample check compared no row of a target that has eligible rows, so it proves nothing; do not switch to the index on it.";
+  }
+  return null;
+}
+
 export function sampleLines(result: SampleResult): string[] {
   const lines = [`sample check: N=${String(result.n)}, method: ${result.method}`, `rows scanned ${String(result.rows_scanned)}`];
   const targets: Record<string, unknown>[] = [];
@@ -242,7 +264,7 @@ export function sampleLines(result: SampleResult): string[] {
         `    no row has a value in ${t.index_id} over an envelope, so nothing was sampled: this proves nothing ` +
           "about the index. Run reindex first.",
       );
-    } else if (t.sampled === 0) {
+    } else if (comparedNothing(t)) {
       lines.push(
         `    every sampled row changed or was deleted after the pass, so nothing was compared: this proves nothing ` +
           "about the index. Run the check again.",

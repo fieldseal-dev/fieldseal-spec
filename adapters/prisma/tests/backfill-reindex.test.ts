@@ -21,7 +21,7 @@ import { join } from "node:path";
 
 import { defineBackfill, runBackfill } from "../src/backfill/index.ts";
 import { NOT_INDEXED, REINDEX_END } from "../src/backfill/report.ts";
-import { Reservoir, sampleLines } from "../src/backfill/sample.ts";
+import { Reservoir, sampleLines, sampleVerdict } from "../src/backfill/sample.ts";
 import * as state from "../src/backfill/state.ts";
 import type { Db } from "../src/backfill/db.ts";
 import { tenantScope } from "../src/index.ts";
@@ -793,6 +793,18 @@ describe("the sample check (§13.5)", () => {
     expect(lines(0, 0)).not.toContain("nothing was compared");
     const compared = sampleLines({ n: 3, method: "m", rows_scanned: 5, targets: [{ ...target, eligible: 3, sampled: 2, matched: 2, gone: 1 }] });
     expect(compared.join("\n")).not.toContain("proves nothing");
+  });
+
+  it("a check that compared nothing exits non-zero; one with no eligible row, or a clean one, exits zero (§13.5, #411)", () => {
+    const target = { column: "email", index_id: "exact-v2", matched: 0, mismatched: 0, failed: {} as Record<string, number> };
+    const verdict = (...targets: (typeof target & { eligible: number; sampled: number; gone: number })[]) =>
+      sampleVerdict({ n: 3, method: "m", rows_scanned: 5, targets });
+    expect(verdict({ ...target, eligible: 3, sampled: 0, gone: 3 })).toMatch(/compared no row of a target that has eligible rows/);
+    expect(verdict({ ...target, eligible: 0, sampled: 0, gone: 0 })).toBeNull();
+    expect(verdict({ ...target, eligible: 3, sampled: 2, matched: 2, gone: 1 })).toBeNull();
+    // One target that compared nothing fails the check, beside one that passed.
+    expect(verdict({ ...target, eligible: 3, sampled: 3, matched: 3, gone: 0 }, { ...target, eligible: 2, sampled: 0, gone: 2 })).not.toBeNull();
+    expect(verdict({ ...target, eligible: 3, sampled: 3, matched: 2, mismatched: 1, gone: 0 })).toMatch(/1 mismatch\(es\) and 0 failure\(s\)/);
   });
 
   it("BF-45: the check draws from the whole pass: the first row and the last are both reachable", async () => {

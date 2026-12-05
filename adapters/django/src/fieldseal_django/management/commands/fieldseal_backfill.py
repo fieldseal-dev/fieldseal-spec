@@ -334,6 +334,12 @@ class Command(BaseCommand):  # type: ignore[misc]
                 raise CommandError(
                     f"the sample check found {mismatched} mismatch(es) and "
                     f"{failed} failure(s); do not switch to the index.")
+            if any(t.compared_nothing for t in result.targets):
+                # §13.5: eligible rows and none compared is not a pass.
+                raise CommandError(
+                    "the sample check compared no row of a target that has "
+                    "eligible rows, so it proves nothing; do not switch to "
+                    "the index on it.")
             return
         connection = connections[plan.alias]
         encrypt.check_connection(connection)
