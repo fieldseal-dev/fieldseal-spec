@@ -635,7 +635,6 @@ describe("sizing, cutoff and retry (PROCEDURE §5.2 step 6, §5.3, §5.4)", () =
     expect(cut.cursor).toEqual(["33"]);
     expect(cut.rowsScanned).toBe(31 + 2);
     // A select that returned rows the batch did not reach does not make the run complete.
-    expect(seen.slice(0, 6).map((s) => s.status)).toEqual(Array(6).fill("running"));
     expect(seen.every((s) => s.status === "running")).toBe(true);
     // The next batch selects again from the first row the cut-off batch did not reach.
     expect(keys[6]![0]).toBe(keys[5]![2]);
@@ -653,14 +652,14 @@ describe("sizing, cutoff and retry (PROCEDURE §5.2 step 6, §5.3, §5.4)", () =
 
   it("BF-64 a batch cut off is not the end of the run, though its select returned fewer rows than it asked for", async () => {
     let cost = 0.001;
-    const asked: number[] = [];
+    const returned: number[] = [];
     const statuses: string[] = [];
     const { report, code } = await drive(5, () => cost, ["--batch-size", "200", "--batch-seconds", "1"], {
       afterSelect: (r: readonly unknown[]) => {
-        asked.push(r.length);
+        returned.push(r.length);
         // Batches of 1 and 2 rows, then a select of the last 2 rows asked as 4: each row now takes 1.5 s, so the
         // batch stops after one, with the select short of n but a row left unprocessed.
-        if (asked.length === 3) cost = 1.5;
+        if (returned.length === 3) cost = 1.5;
       },
       betweenBatches: async () => {
         const runs = await admin.$queryRawUnsafe<Record<string, unknown>[]>(`SELECT status FROM fieldseal_backfill_runs`);
@@ -668,7 +667,10 @@ describe("sizing, cutoff and retry (PROCEDURE §5.2 step 6, §5.3, §5.4)", () =
       },
     });
     expect(code).toBe(0);
-    expect(asked).toEqual([1, 2, 2, 1, 0]);
+    // The hook sees the rows a select returned, not the n it asked for. That the third select asked for 4, and so
+    // ran short at 2, rests on the doubling from 1 that "the first batch has one row…" above pins: were the third
+    // batch sized at 2, this sequence would be the same and the short-select case would go untested.
+    expect(returned).toEqual([1, 2, 2, 1, 0]);
     // After the third batch, 4 of 5 rows are done and the run is still running; so it is after the fourth.
     expect(statuses).toEqual(["running", "running", "running", "running"]);
     expect(report).toMatchObject({ status: "complete", rows_scanned: 5, values_written: 5 });
