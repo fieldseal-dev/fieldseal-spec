@@ -196,7 +196,7 @@ bench/
   backfill-rate/          §3.4 (exists)
 ```
 
-A harness that must live inside its package to build (a JMH source set under `core/java`, a TypeScript harness under `core/typescript`) stays there, and its family's `README.md` under `bench/` points to it. The family directory still holds the results, so `bench/` is the one place they are found. None of these directories exists yet except `backfill-rate/`; each arrives with its first script.
+A harness that must live inside its package to build (a JMH source set under `core/java`, a TypeScript harness under `core/typescript`) stays there, and its family's `README.md` under `bench/` points to it. The family directory still holds the results, so `bench/` is the one place they are found. Each directory arrives with its first script: `backfill-rate/` came first, then `tools/` and `adapter-overhead/` (W4 through the Django adapter); the rest do not exist yet.
 
 ## 10. The earlier measurements
 

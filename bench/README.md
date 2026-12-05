@@ -8,6 +8,14 @@ what hardware, how the numbers are summarised, and what every result here
 must disclose. Read it before adding a script or a number to this directory.
 No result has been published under it yet.
 
+Built under it so far:
+
+- **[`tools/`](tools/)**: the orchestrator, the summariser, the calibration
+  control, the machine-info collector and the seeded data set that every
+  family shares (`docs/30` §5.1, §7, §9).
+- **[`adapter-overhead/`](adapter-overhead/)**: `docs/30` §3.2. Workload W4,
+  the blind-index lookup, through the Django adapter; no result yet.
+
 One measurement exists ahead of that, deliberately outside this directory,
 because it is decision evidence for a single open question rather than the
 start of the programme:
