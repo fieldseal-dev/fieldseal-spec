@@ -269,19 +269,31 @@ def sample_lines(result: Any) -> list[str]:
     for t in result.targets:
         lines.append(
             f"  {t.column} -> {t.index_id}: sampled {t.sampled} of "
-            f"{t.eligible} eligible; matched {t.matched}, mismatched "
-            f"{t.mismatched}, failed {sum(t.failed.values())}")
+            f"{t.eligible} eligible, over {t.envelopes} envelope(s); "
+            f"matched {t.matched}, mismatched {t.mismatched}, failed "
+            f"{sum(t.failed.values())}, gone {t.gone}")
         for code, n in sorted(t.failed.items()):
             lines.append(f"    failed with {code}: {n}")
-        if not t.eligible:
+        if not t.envelopes:
             lines.append(
-                f"    no row has a value in {t.index_id} over an envelope, "
-                "so nothing was sampled: this proves nothing about the "
-                "index. Run reindex first.")
+                "    the column holds no envelope, so there is nothing to "
+                "compare: switching it to the index loses no lookup.")
+        elif not t.eligible:
+            lines.append(
+                f"    the column holds envelopes and none has a value in "
+                f"{t.index_id}, so nothing was sampled: this proves nothing "
+                "about the index. Run reindex first.")
+        elif t.compared_nothing:
+            lines.append(
+                "    every sampled row changed or was deleted after the "
+                "pass, so nothing was compared: this proves nothing about "
+                "the index. Run the check again.")
         doc["targets"].append({
-            "column": t.column, "index_id": t.index_id, "eligible": t.eligible,
+            "column": t.column, "index_id": t.index_id,
+            "envelopes": t.envelopes, "eligible": t.eligible,
             "sampled": t.sampled, "matched": t.matched,
-            "mismatched": t.mismatched, "failed_by_code": t.failed})
+            "mismatched": t.mismatched, "failed_by_code": t.failed,
+            "gone": t.gone})
     if any(t.mismatched for t in result.targets):
         lines.append(
             "A mismatch is a row whose stored index value is not what the "

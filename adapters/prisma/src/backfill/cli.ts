@@ -23,7 +23,7 @@ import { BackfillError } from "./procedure.ts";
 import type { Clock, Sleep } from "./ratelimit.ts";
 import * as report from "./report.ts";
 import { Runner } from "./runner.ts";
-import { DEFAULT_N, runSample, sampleLines } from "./sample.ts";
+import { DEFAULT_N, runSample, sampleLines, sampleVerdict } from "./sample.ts";
 import { newRun } from "./start.ts";
 import * as state from "./state.ts";
 
@@ -97,6 +97,8 @@ export interface RunEnv {
   readonly hooks?: Hooks;
   /** The sample check's random source (§13.5), for a test. */
   readonly rng?: () => number;
+  /** Called between the sample check's pass and its second reads (§13.5), for a test that changes rows there (BF-66). */
+  readonly afterSamplePass?: () => Promise<void>;
 }
 
 /** A refusal that is the operator's to act on, and not a bug: printed without a stack. */
@@ -379,17 +381,12 @@ async function reindex(
       ...(env.rng === undefined ? {} : { rng: env.rng }),
       ...(env.clock === undefined ? {} : { clock: env.clock }),
       ...(env.sleep === undefined ? {} : { sleep: env.sleep }),
+      ...(env.afterSamplePass === undefined ? {} : { afterPass: env.afterSamplePass }),
     });
     for (const line of sampleLines(result)) out(line);
-    const mismatched = result.targets.reduce((a, t) => a + t.mismatched, 0);
-    const failed = result.targets.reduce((a, t) => a + Object.values(t.failed).reduce((x, y) => x + y, 0), 0);
-    if (mismatched > 0 || failed > 0) {
-      // A non-zero exit, so a script gating the switch on this check stops (PROCEDURE §13.4's SHOULD).
-      throw new BackfillError(
-        `the sample check found ${String(mismatched)} mismatch(es) and ${String(failed)} failure(s); do not switch ` +
-          "to the index.",
-      );
-    }
+    // A non-zero exit, so a script gating the switch on this check stops (PROCEDURE §13.4's SHOULD, §13.5).
+    const verdict = sampleVerdict(result);
+    if (verdict !== null) throw new BackfillError(verdict);
     return 0;
   }
   await state.requireTables(client.db);

@@ -334,6 +334,21 @@ class Command(BaseCommand):  # type: ignore[misc]
                 raise CommandError(
                     f"the sample check found {mismatched} mismatch(es) and "
                     f"{failed} failure(s); do not switch to the index.")
+            nothing = [t for t in result.targets if t.compared_nothing]
+            if any(not t.eligible for t in nothing):
+                # §13.5: envelopes, none with a value in the target index.
+                raise CommandError(
+                    "the sample check found envelopes with no value in the "
+                    "target index, so it compared nothing and proves "
+                    "nothing; run reindex first, and do not switch to the "
+                    "index on it.")
+            if nothing:
+                # §13.5: every sampled row gone by its comparison.
+                raise CommandError(
+                    "the sample check compared no row of a target that has "
+                    "eligible rows, every sampled row being gone, so it "
+                    "proves nothing; run the check again, and do not switch "
+                    "to the index on it.")
             return
         connection = connections[plan.alias]
         encrypt.check_connection(connection)
