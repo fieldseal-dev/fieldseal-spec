@@ -53,6 +53,14 @@ The baseline is the same query on a plaintext column with a B-tree.
 - **Checks**: one known row found before timing; every lookup's answer
   compared, outside the timed region, with the row the data set says it
   must be; candidates decrypted per lookup counted after timing.
+- **Index column**: declared `Encrypted.index_column("email", db_index=True)`.
+  The adapter's index column carries no database index by default
+  (`docs/12` §1.2), and without one W4 would time a table scan rather than
+  the lookup an application with an index pays.
+- **Throughput**: lookups divided by the timed loop's wall time. The loop
+  includes each answer's check, a comparison of two values that is cheap
+  beside a lookup, so the figure reads slightly low; the per-lookup latencies
+  exclude it.
 
 ### Reproducing it
 
