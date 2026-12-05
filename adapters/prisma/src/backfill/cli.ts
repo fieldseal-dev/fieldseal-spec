@@ -25,12 +25,13 @@ import * as report from "./report.ts";
 import { Runner } from "./runner.ts";
 import { DEFAULT_N, runSample, sampleLines, sampleVerdict } from "./sample.ts";
 import { newRun } from "./start.ts";
+import { DEFAULT_N as VERIFY_N, runVerify, verifyLines, verifyVerdict } from "./verify.ts";
 import * as state from "./state.ts";
 
 export const DEFAULT_CONFIG = "./fieldseal.backfill.ts";
 
-const NOT_BUILT = ["rotate", "clear", "verify"] as const;
-const COMMANDS = ["init", "encrypt", "reindex", "resume", "abandon", ...NOT_BUILT] as const;
+const NOT_BUILT = ["rotate", "clear"] as const;
+const COMMANDS = ["init", "encrypt", "reindex", "verify", "resume", "abandon", ...NOT_BUILT] as const;
 type Command = (typeof COMMANDS)[number];
 
 const LIMIT_OPTIONS = {
@@ -59,6 +60,19 @@ const OPTIONS = {
     sample: { type: "string" },
     ...LIMIT_OPTIONS,
   },
+  verify: {
+    columns: { type: "string" },
+    source: { type: "string", multiple: true },
+    "in-place": { type: "string", multiple: true },
+    tenant: { type: "string" },
+    sample: { type: "string" },
+    gate: { type: "string" },
+    // `verify` records nothing, never stops on a value and holds no lock between its reads (PROCEDURE §8): it has
+    // neither --max-failures nor --sqlite-yield, as Django's has not.
+    "batch-size": { type: "string" },
+    "batch-seconds": { type: "string" },
+    "rows-per-second": { type: "string" },
+  },
   resume: { ...LIMIT_OPTIONS },
   abandon: {},
 } as const;
@@ -73,15 +87,20 @@ usage: fieldseal-prisma-backfill [--config PATH] SUBCOMMAND ...
   reindex MODEL                start a new reindex run: fill a building index over envelopes (PROCEDURE §13)
       --target FIELD=INDEX_ID... [--tenant FIELD]
       [--check [--sample N]]   instead, the sample check (§13.5): writes nothing, not even a run row
+  verify MODEL                 count every value by class and by key, and decrypt a sample (PROCEDURE §8); reads
+                               only, under a readonly client, and writes nothing, not even a run row
+      [--columns FIELD[,FIELD...]] [--source FIELD=LEGACY_FIELD]... [--in-place FIELD[,FIELD...]]...
+      [--tenant FIELD] [--sample N] [--gate strict]
   resume RUN_ID                continue a run from its stored cursor
   abandon RUN_ID               mark a running run abandoned, releasing its table
 
   limits (encrypt, reindex, resume): [--batch-size N] [--batch-seconds S] [--rows-per-second R]
       [--max-failures N] [--sqlite-yield S]
+  limits (verify): [--batch-size N] [--batch-seconds S] [--rows-per-second R]
 
   --config PATH                the configuration module (default ${DEFAULT_CONFIG})
 
-rotate, clear and verify are not built yet.`;
+rotate and clear are not built yet.`;
 
 /** What a caller of `runBackfill` can replace: for a test, or for a user who cannot load a module. */
 export interface RunEnv {
@@ -99,6 +118,8 @@ export interface RunEnv {
   readonly rng?: () => number;
   /** Called between the sample check's pass and its second reads (§13.5), for a test that changes rows there (BF-66). */
   readonly afterSamplePass?: () => Promise<void>;
+  /** Called between `verify`'s pass and its sample (§8), for a test that writes rows there (BF-61). */
+  readonly afterVerifyPass?: () => Promise<void>;
 }
 
 /** A refusal that is the operator's to act on, and not a bug: printed without a stack. */
@@ -175,13 +196,13 @@ function parseCommandLine(argv: readonly string[]): Parsed | "help" {
   const { values, positionals } = parseArgs({ args: args.slice(1), options, allowPositionals: true, strict: true });
   if (values["help"] === true) return "help";
   const wanted =
-    command === "encrypt" || command === "reindex" || command === "resume" || command === "abandon"
+    command === "encrypt" || command === "reindex" || command === "verify" || command === "resume" || command === "abandon"
       ? 1
       : command === "init"
         ? 0
         : null;
   if (wanted !== null && positionals.length !== wanted) {
-    const what = command === "encrypt" || command === "reindex" ? "a MODEL" : "a RUN_ID";
+    const what = command === "encrypt" || command === "reindex" || command === "verify" ? "a MODEL" : "a RUN_ID";
     throw new Error(wanted === 0 ? `${command} takes no argument` : `${command} takes ${what}`);
   }
   return { command, config, positionals, values };
@@ -241,13 +262,16 @@ async function dispatch(parsed: Parsed, env: RunEnv, out: (line: string) => void
   if ((NOT_BUILT as readonly string[]).includes(parsed.command)) {
     throw new BackfillError(
       `\`${parsed.command}\` is not built yet in the Prisma frontend (docs/13 §10.6): this release has init, ` +
-        "encrypt, reindex, resume and abandon.",
+        "encrypt, reindex, verify, resume and abandon.",
     );
   }
   const definition = env.definition ?? (await loadDefinition(parsed.config, env.cwd));
   // `init` and `abandon` need a client and no more, and serve as `encrypt`; `resume` starts from that client and
-  // builds the run's own job's when it differs (docs/13 §10.8).
-  const config = await definition.build({ job: parsed.command === "reindex" ? "reindex" : "encrypt" });
+  // builds the run's own job's when it differs (docs/13 §10.8). `verify` is given its own, so that the configuration
+  // can return `readMode: "readonly"` for it (PROCEDURE §2 item 4).
+  const job: BackfillJob =
+    parsed.command === "reindex" ? "reindex" : parsed.command === "verify" ? "verify" : "encrypt";
+  const config = await definition.build({ job });
   const client = await buildClient(config);
   try {
     switch (parsed.command) {
@@ -259,6 +283,8 @@ async function dispatch(parsed: Parsed, env: RunEnv, out: (line: string) => void
         return await encrypt(client, parsed, env, out);
       case "reindex":
         return await reindex(client, parsed, env, out);
+      case "verify":
+        return await verify(client, parsed, env, out);
       case "resume":
         return await resume(client, definition, parsed, env, out);
       default:
@@ -392,6 +418,50 @@ async function reindex(
   await state.requireTables(client.db);
   const run = await newRun(client, plan, out, env.hooks);
   return await drive(client, plan, run, limits, false, env, out);
+}
+
+async function verify(
+  client: FrontendClient,
+  parsed: Parsed,
+  env: RunEnv,
+  out: (line: string) => void,
+): Promise<number> {
+  const v = parsed.values;
+  const gate = typeof v["gate"] === "string" ? v["gate"] : null;
+  if (gate !== null && gate !== "strict") {
+    throw new BackfillError(`--gate takes \`strict\`, not '${gate}' (PROCEDURE §8). Nothing was read.`);
+  }
+  // Decimal digits only: `Number` alone would take "1e3", " 7" and "0x10". An explicit 0 is refused, never replaced
+  // with the default (§8).
+  const given = typeof v["sample"] === "string" ? v["sample"] : null;
+  if (given !== null && !/^[0-9]+$/.test(given)) {
+    throw new BackfillError(`--sample must be a whole number of rows, at least 1 (PROCEDURE §8); got '${given}'.`);
+  }
+  const n = given === null ? VERIFY_N : Number(given);
+  if (n < 1) throw new BackfillError("--sample must be at least 1 (PROCEDURE §8).");
+  const limits = limitsOf(v);
+  const inPlace = commaList(v["in-place"]);
+  const plan = await buildPlan(client.internals, client.db, {
+    model: parsed.positionals[0]!,
+    columns: typeof v["columns"] === "string" ? commaList(v["columns"]) : null,
+    sources: sourcesOf(list(v["source"])),
+    inPlace,
+    tenant: typeof v["tenant"] === "string" ? v["tenant"] : null,
+    job: "verify",
+  });
+  const result = await runVerify(client, plan, {
+    inPlace,
+    n,
+    limits,
+    ...(env.rng === undefined ? {} : { rng: env.rng }),
+    ...(env.clock === undefined ? {} : { clock: env.clock }),
+    ...(env.sleep === undefined ? {} : { sleep: env.sleep }),
+    ...(env.afterVerifyPass === undefined ? {} : { afterPass: env.afterVerifyPass }),
+  });
+  for (const line of verifyLines(result)) out(line);
+  const verdict = verifyVerdict(result, gate === "strict" ? "strict" : null);
+  if (verdict !== null) throw new BackfillError(verdict);
+  return 0;
 }
 
 const JOBS: readonly BackfillJob[] = ["encrypt", "rotate", "reindex", "clear", "verify"];

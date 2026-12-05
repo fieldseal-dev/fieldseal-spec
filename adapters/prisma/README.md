@@ -343,8 +343,9 @@ export default defineBackfill(({ job }) => ({
     allowedSuites: [0xff01],
     writeSuite: 0xff01,
     armProvisionalSuites: true,
-    // `encrypt` in place reads the plaintext the column holds, so `permissive`.
-    readMode: "permissive",
+    // `encrypt` in place reads the plaintext the column holds, so `permissive`;
+    // `verify` runs under `readonly`, which cannot write, and refuses any other.
+    readMode: job === "verify" ? "readonly" : "permissive",
   },
 }));
 ```
@@ -355,6 +356,7 @@ $ fieldseal-prisma-backfill encrypt Patient --source email=legacyEmail --acknowl
 $ fieldseal-prisma-backfill encrypt Account --in-place note,body --tenant orgId
 $ fieldseal-prisma-backfill reindex Patient --target email=exact-v2 --tenant orgId
 $ fieldseal-prisma-backfill reindex Patient --target email=exact-v2 --tenant orgId --check --sample 500
+$ fieldseal-prisma-backfill verify Patient --source email=legacyEmail --tenant orgId --gate strict
 $ fieldseal-prisma-backfill resume <run-id>
 $ fieldseal-prisma-backfill abandon <run-id>
 ```
@@ -362,9 +364,10 @@ $ fieldseal-prisma-backfill abandon <run-id>
 Built so far: `init`, `encrypt` (two columns with `--source FIELD=LEGACY_FIELD`,
 or in place with `--in-place`), `reindex` (fills a `building` index over the
 envelopes a column holds, `--target FIELD=INDEX_ID` once per column, and with
-`--check` the §13.5 sample check, which writes nothing), `resume` and
-`abandon`. `verify`, `rotate` and `clear` are refused by name until they are
-built. The limits are
+`--check` the §13.5 sample check, which writes nothing), `verify` (a census of
+every row and a sampled decrypt, under a `readonly` client, with `--sample N`
+and `--gate strict`), `resume` and `abandon`. `rotate` and `clear` are refused
+by name until they are built. The limits are
 `--batch-size`, `--batch-seconds`, `--rows-per-second`, `--max-failures` and,
 on SQLite, `--sqlite-yield`. A tenant-bound column needs `--tenant FIELD`, the
 model field that holds each row's tenant.
@@ -595,7 +598,7 @@ The specification requires every implementation to state these.
 - **Writes to `Bytes` columns need a cast**, because Prisma types them by
   storage. For text, `String` with `storage: "base64"` avoids it, at a third
   more space.
-- **The backfill frontend has `init`, `encrypt` and `reindex` only.** `verify`,
+- **The backfill frontend has `init`, `encrypt`, `reindex` and `verify` only.**
   `rotate` and `clear` are not built (*Backfill*).
 - **Every index derives under index-key version 1.** The core lets an index
   declaration name the version of the tenant index key it derives under

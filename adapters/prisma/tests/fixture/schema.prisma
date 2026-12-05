@@ -278,3 +278,21 @@ model Reindexed {
   @@index([labelNext])
   @@map("reindex_rows")
 }
+
+// The `verify` job's fixture (PROCEDURE §8, BF-60): two-column targets whose
+// legacy columns hold the value in another type than the target's. The write
+// path converts a BigInt to an int's rendering, and refuses a DateTime that is
+// not exactly UTC midnight for a date (spec §3.6, docs/13 §2), so a legacy value
+// can be one that converts cleanly or one the conversion refuses.
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-000000000105")
+model Verified {
+  id          Int       @id
+  /// @fieldseal(encrypted, as: "int", column_uuid: "018f3c2e-0000-7000-8000-000000000019")
+  count       Bytes?
+  legacyCount BigInt?   @map("legacy_count")
+  /// @fieldseal(encrypted, as: "date", column_uuid: "018f3c2e-0000-7000-8000-00000000001a")
+  day         Bytes?
+  legacyDay   DateTime? @map("legacy_day")
+
+  @@map("verified_rows")
+}
