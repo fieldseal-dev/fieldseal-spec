@@ -298,7 +298,7 @@ The test-vector suite is the single source of truth for interoperability. If a v
 
 **Patient-directory demo** (`examples/patient-directory`, Postgres only): both adapters installed from this checkout, then `DATABASE_URL=… ` and, from the demo directory, `(cd prisma && npm ci && npx prisma generate)`, `(cd django && python manage.py migrate)`, `python check_declarations.py`, `python run_scenario.py --check`, `python check_transcript.py transcript/`, `python check_schema_shape.py`. Django owns the DDL and Prisma only ever generates — never `prisma db push` here. Design: `docs/20-demo-patient-directory.md`.
 
-**AD-1 (spec §11.3):** an adapter contains no cryptographic code. CI greps `src/` for crypto imports in both adapters and fails the build on a hit. This is a conformance rule, not a style preference. It deliberately does **not** extend to `examples/`: an application is not an adapter, and widening a normative rule to a new class of thing gets an issue first.
+**AD-1 (spec §11.3):** an adapter contains no cryptographic code. CI greps each adapter's source (Django's and Prisma's `src/`, Hibernate's `src/main`) for crypto references and fails the build on a hit; the one exclusion in each is its backfill configuration-hash file, by name (`tools/backfill/PROCEDURE.md` §4). This is a conformance rule, not a style preference. It deliberately does **not** extend to `examples/`: an application is not an adapter, and widening a normative rule to a new class of thing gets an issue first.
 
 **Site** (`www/`): `python www/scripts/sync-docs.py` then `hugo server --source www`; before pushing, `hugo --source www --minify --gc` and `python www/scripts/check-links.py www/public`.
 

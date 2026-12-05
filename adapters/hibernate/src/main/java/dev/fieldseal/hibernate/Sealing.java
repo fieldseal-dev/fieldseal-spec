@@ -33,7 +33,7 @@ final class Sealing {
      * One column's sealed value and its indexes.
      *
      * @param sealed the plaintext with its envelope
-     * @param indexes the index bytes, in the order of the {@code indexes} argument
+     * @param indexes the index bytes, in {@code EntityPlan.indexesOn(column)}'s order
      */
     record Column(Sealed sealed, List<byte[]> indexes) {
         Column {
@@ -43,18 +43,27 @@ final class Sealing {
 
     /**
      * Seals {@code value}, a non-null value of {@code column}'s Java type or a value the listener
-     * already sealed, under {@code context}, the column's context with the row's tenant. Each of
-     * {@code indexes} must be declared on {@code column}, building ones included (spec §7.8:
-     * derived on every write); each is derived under {@code context.forIndex(indexId)}, which is
-     * what {@link IndexSpec#context} builds.
+     * already sealed, for a row of {@code plan}'s entity whose tenant is {@code tenant} (null when
+     * there is none). The caller names the entity, the column and the tenant, and nothing else:
+     * which indexes are derived ({@link FieldsealRuntime.EntityPlan#indexesOn}, every index on the
+     * column, building ones included, spec §7.8) and under which context ({@link
+     * ColumnSpec#context(Object)}, each index under {@code forIndex(indexId)}) are this function's,
+     * so no caller can pass a subset or another column's context and drift from the write path
+     * (docs/29 §11.5 item 1).
      *
      * <p>Every index is derived before anything is encrypted, so a value an index refuses ({@link
      * FieldsealUnindexableException}) costs no encryption and produces nothing. A value already
      * {@link Sealed} keeps its envelope: the listener may meet one in a state array it sealed
      * before.
+     *
+     * @return the sealed value and its indexes, in {@code plan.indexesOn(column)}'s order
      */
-    static Column seal(Fieldseal client, ColumnSpec column, List<IndexSpec> indexes,
-            Object value, FieldContext context, Reuse reuse) {
+    static Column seal(Fieldseal client, FieldsealRuntime.EntityPlan plan, ColumnSpec column,
+            Object value, Object tenant, Reuse reuse) {
+        if (!plan.columns().contains(column)) {
+            throw new IllegalArgumentException(column.label + " is not an encrypted column of "
+                    + plan.entityName());
+        }
         if (value == null) {
             throw new IllegalArgumentException(column.label + ": a NULL value is not sealed; its "
                     + "column and every index on it are NULL (spec §10.2)");
@@ -64,16 +73,14 @@ final class Sealing {
             throw new IllegalArgumentException(already.spec.label + "'s sealed value was given "
                     + "to " + column.label);
         }
+        FieldContext context = column.context(tenant);
+        List<IndexSpec> indexes = plan.indexesOn(column);
         Object plain = already != null ? already.plaintext : value;
         byte[] rendered = column.codec.render(plain);
 
         byte[][] derived = new byte[indexes.size()][];
         for (int i = 0; i < derived.length; i++) {
             IndexSpec ix = indexes.get(i);
-            if (ix.source != column) {
-                throw new IllegalArgumentException(ix.label + " is declared on "
-                        + ix.source.label + ", not on " + column.label);
-            }
             byte[] kept = reuse.stored(ix, rendered);
             derived[i] = kept != null ? kept.clone()
                     : Indexing.derive(client, ix, rendered, context.forIndex(ix.indexId));

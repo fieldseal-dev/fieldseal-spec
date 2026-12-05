@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -85,7 +86,7 @@ class BackfillGroundworkTest {
             ColumnSpec col = plan.column(attribute);
             List<IndexSpec> on = plan.indexesOn(col);
             Object value = attribute.equals("email") ? r.email : r.code;
-            Sealing.Column sealed = Sealing.seal(client, col, on, value, col.context((Object) null),
+            Sealing.Column sealed = Sealing.seal(client, plan, col, value, null,
                     Sealing.Reuse.NONE);
             sf.inTransaction(s -> {
                 for (int i = 0; i < on.size(); i++) {
@@ -115,16 +116,15 @@ class BackfillGroundworkTest {
         Fieldseal client = FieldsealHibernate.runtime(sf).client;
         ColumnSpec handle = plan.column("handle");
         FieldContext ctx = handle.context((Object) "tenant-0007");
-        Sealing.Column sealed = Sealing.seal(client, handle, plan.indexesOn(handle), d.handle,
-                ctx, Sealing.Reuse.NONE);
+        Sealing.Column sealed = Sealing.seal(client, plan, handle, d.handle, "tenant-0007",
+                Sealing.Reuse.NONE);
         sf.inTransaction(s -> {
             assertArrayEquals(raw(s, "TenantDoc", "handleIndex", d.id), sealed.indexes().get(0));
             assertEquals(d.handle, handle.read(client, raw(s, "TenantDoc", "handle", d.id), ctx));
         });
         assertNotEquals(java.util.Arrays.toString(sealed.indexes().get(0)),
-                java.util.Arrays.toString(Sealing.seal(client, handle, plan.indexesOn(handle),
-                        d.handle, handle.context((Object) "tenant-0008"), Sealing.Reuse.NONE)
-                        .indexes().get(0)),
+                java.util.Arrays.toString(Sealing.seal(client, plan, handle, d.handle,
+                        "tenant-0008", Sealing.Reuse.NONE).indexes().get(0)),
                 "another tenant, another index key");
     }
 
@@ -134,28 +134,57 @@ class BackfillGroundworkTest {
         Fieldseal client = FieldsealHibernate.runtime(sf).client;
         ColumnSpec email = plan.column("email");
         byte[] kept = {1, 2};
-        Sealing.Column first = Sealing.seal(client, email, plan.indexesOn(email), "a@example.com",
-                email.context((Object) null), (ix, rendered) -> {
+        Sealing.Column first = Sealing.seal(client, plan, email, "a@example.com", null,
+                (ix, rendered) -> {
                     assertArrayEquals("a@example.com".getBytes(StandardCharsets.UTF_8), rendered);
                     return kept;
                 });
         assertArrayEquals(kept, first.indexes().get(0));
-        Sealing.Column again = Sealing.seal(client, email, plan.indexesOn(email), first.sealed(),
-                email.context((Object) null), Sealing.Reuse.NONE);
+        Sealing.Column again = Sealing.seal(client, plan, email, first.sealed(), null,
+                Sealing.Reuse.NONE);
         assertSame(first.sealed(), again.sealed(), "an envelope already sealed is kept");
         assertEquals(1, again.indexes().size());
     }
 
     @Test
-    void sealingRefusesANullValueAndAnIndexOfAnotherColumn() {
+    void sealingRefusesANullValueAnotherEntitysColumnAndAnotherColumnsEnvelope() {
         FieldsealRuntime.EntityPlan plan = plan(sf, Rebuild.class);
         Fieldseal client = FieldsealHibernate.runtime(sf).client;
         ColumnSpec email = plan.column("email");
         ColumnSpec code = plan.column("code");
-        assertThrows(IllegalArgumentException.class, () -> Sealing.seal(client, email,
-                plan.indexesOn(email), null, email.context((Object) null), Sealing.Reuse.NONE));
-        assertThrows(IllegalArgumentException.class, () -> Sealing.seal(client, email,
-                plan.indexesOn(code), "x", email.context((Object) null), Sealing.Reuse.NONE));
+        assertThrows(IllegalArgumentException.class, () -> Sealing.seal(client, plan, email,
+                null, null, Sealing.Reuse.NONE));
+        assertThrows(IllegalArgumentException.class, () -> Sealing.seal(client, plan,
+                plan(sf, Patient.class).column("email"), "x", null, Sealing.Reuse.NONE));
+        Sealing.Column sealedCode = Sealing.seal(client, plan, code, "c", null,
+                Sealing.Reuse.NONE);
+        assertThrows(IllegalArgumentException.class, () -> Sealing.seal(client, plan, email,
+                sealedCode.sealed(), null, Sealing.Reuse.NONE));
+    }
+
+    /**
+     * Every column is sealed before the listener writes anything, so a value an index refuses
+     * leaves the entity as the application gave it: no sibling of an earlier column is filled
+     * (docs/29 §11.5 item 1).
+     */
+    @Test
+    void aValueAnIndexRefusesLeavesTheEntityUntouched() {
+        FieldsealRuntime.EntityPlan plan = plan(sf, Rebuild.class);
+        assertEquals(List.of("code", "email"),
+                plan.columns().stream().map(c -> c.attribute).toList(),
+                "Hibernate orders the columns by name, so code is sealed before email");
+        Rebuild r = new Rebuild("x\u0378@example.com", "Code-7");
+        RuntimeException e = assertThrows(RuntimeException.class,
+                () -> sf.inTransaction(s -> s.persist(r)));
+        Throwable c = e;
+        while (c != null && !(c instanceof FieldsealUnindexableException)) {
+            c = c.getCause();
+        }
+        assertNotNull(c, e.toString());
+        assertNull(r.codeIndex, "code's index, sealed before email's refused, was not written");
+        assertNull(r.emailIndex);
+        assertNull(r.emailIndexV2);
+        assertEquals("Code-7", r.code);
     }
 
     // --- §11.5 item 2: one read, shared -----------------------------------------------------

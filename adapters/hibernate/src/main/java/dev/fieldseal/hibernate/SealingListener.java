@@ -72,6 +72,7 @@ final class SealingListener
         // Seal every column before touching the state array, so that a value an index refuses
         // leaves the state as Hibernate gave it. Each column's envelope and indexes come from one
         // rendering, by the function the backfill frontend shares (docs/29 §11.5 item 1).
+        Object tenant = session == null ? null : session.getTenantIdentifierValue();
         Sealing.Column[] sealed = new Sealing.Column[plan.columns().size()];
         for (int c = 0; c < sealed.length; c++) {
             ColumnSpec col = plan.columns().get(c);
@@ -79,7 +80,7 @@ final class SealingListener
             if (value == null) {
                 continue; // spec §10.2: the sibling is NULL exactly when its source is
             }
-            sealed[c] = Sealing.seal(client, col, s.indexes.get(c), value, col.context(session),
+            sealed[c] = Sealing.seal(client, plan, col, value, tenant,
                     reuse(old, s.indexes.get(c), s.indexSlots[c], s.columns[c], col));
         }
 

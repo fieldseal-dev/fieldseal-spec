@@ -60,7 +60,7 @@ final class ColumnSpec {
                 : session.getTenantIdentifierValue()));
     }
 
-    /** The context with an explicit tenant, for {@code warm}. */
+    /** The context with an explicit tenant, for {@code warm} and {@link Sealing#seal}. */
     FieldContext context(Object tenant) {
         FieldContext ctx = FieldContext.of(tableUuid, columnUuid);
         return tenantBound ? ctx.withTenant(tenantBytes(tenant)) : ctx;

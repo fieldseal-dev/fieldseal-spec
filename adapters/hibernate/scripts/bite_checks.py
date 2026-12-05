@@ -53,6 +53,28 @@ MUTATIONS = [
      "                    : Indexing.derive(client, ix, rendered, context.forIndex(ix.indexId));",
      "                    : Indexing.derive(client, ix, rendered, context);",
      [T + "*ValuePathTest", T + "*BackfillGroundworkTest"], "red"),
+    ("sealing: only the column's first index is derived",
+     M / "Sealing.java",
+     "        List<IndexSpec> indexes = plan.indexesOn(column);",
+     "        List<IndexSpec> indexes = plan.indexesOn(column).stream().limit(1).toList();",
+     [T + "*BackfillGroundworkTest", T + "*BuildingIndexTest"], "red"),
+    ("sealing: a tenant-bound column seals without the row's tenant", M / "ColumnSpec.java",
+     "        return tenantBound ? ctx.withTenant(tenantBytes(tenant)) : ctx;",
+     "        return ctx;",
+     [T + "*ValuePathTest", T + "*BackfillGroundworkTest"], "red"),
+    ("listener: the reuse rule reads every index's stored bytes from the first index's slot",
+     M / "SealingListener.java",
+     "            Object stored = old[ixSlots[indexes.indexOf(ix)]];",
+     "            Object stored = old[ixSlots[0]];",
+     [T + "*BuildingIndexTest"], "red"),
+    ("listener: each column's indexes reach the entity as it is sealed, before a later one refuses",
+     M / "SealingListener.java",
+     "                    reuse(old, s.indexes.get(c), s.indexSlots[c], s.columns[c], col));",
+     "                    reuse(old, s.indexes.get(c), s.indexSlots[c], s.columns[c], col));\n"
+     "            for (int i = 0; i < s.indexSlots[c].length; i++) {\n"
+     "                persister.setValue(entity, s.indexSlots[c][i], sealed[c].indexes().get(i));\n"
+     "            }",
+     [T + "*BackfillGroundworkTest"], "red"),
     ("read: the shared read skips the codec's parse", M / "ColumnSpec.java",
      "        return codec.parse(client.decrypt(stored, context));",
      "        return new String(client.decrypt(stored, context), "

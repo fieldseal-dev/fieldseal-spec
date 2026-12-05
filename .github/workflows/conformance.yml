@@ -656,42 +656,29 @@ jobs:
       # third-party routes, and the core's internal packages are not exported
       # but are reachable on the class path. Any mention, not only an import,
       # so a fully qualified call is caught too. UUID.randomUUID is a
-      # SecureRandom draw under another name, so it is matched as well.
+      # SecureRandom draw under another name, so it is matched as well, by
+      # the bare word, which also catches a method reference
+      # (UUID::randomUUID), a static import, and a call split across lines.
       #
       # One file is excluded by name: BackfillConfigHash.java takes the
       # SHA-256 of the backfill's configuration document and mints its run id,
       # and tools/backfill/PROCEDURE.md §4 says the hash is a change detector
       # over public configuration, not cryptographic code in AD-1's sense
-      # (docs/29 §11.2). The lines after the grep keep that file to one
-      # java.security import, of MessageDigest, and two methods, so the
-      # exclusion cannot grow into a place to put anything else. The same
-      # exclusion, and the same shape check, as Django's and Prisma's.
+      # (docs/29 §11.2). The file is meant never to change, so its exact
+      # bytes are pinned by their SHA-256 below: any edit to it, however
+      # small, fails this step until the hash here is changed with it, in the
+      # same reviewed diff. The same exclusion as Django's and Prisma's, with
+      # an exact pin in place of their shape checks.
       - name: No cryptographic code in the adapter
         run: |
-          if grep -rnE --exclude=BackfillConfigHash.java "(javax\.crypto|java\.security|org\.bouncycastle|com\.google\.crypto|dev\.fieldseal\.core\.internal|UUID\.randomUUID)" src/main; then
+          if grep -rnE --exclude=BackfillConfigHash.java "(javax\.crypto|java\.security|org\.bouncycastle|com\.google\.crypto|dev\.fieldseal\.core\.internal|randomUUID)" src/main; then
             echo "AD-1 violation: an adapter must contain no cryptographic code (spec §11.3)."
             exit 1
           fi
           excluded=src/main/java/dev/fieldseal/hibernate/BackfillConfigHash.java
           test "$(find src/main -name BackfillConfigHash.java | wc -l)" -eq 1
-          test -f "$excluded"
-          if grep -nE "(javax\.crypto|org\.bouncycastle|com\.google\.crypto|dev\.fieldseal\.core\.internal)" "$excluded"; then exit 1; fi
-          test "$(grep -o 'java\.security' "$excluded" | wc -l)" -eq 1
-          grep -qxF 'import java.security.MessageDigest;' "$excluded"
-          test "$(grep -o 'UUID\.randomUUID' "$excluded" | wc -l)" -eq 1
-          test "$(grep -cE '^import ' "$excluded")" -eq 3
-          grep -qxF 'import java.util.HexFormat;' "$excluded"
-          grep -qxF 'import java.util.UUID;' "$excluded"
-          # Members at the class's own indent: the private constructor and the
-          # two methods, and nothing else (no field, nested type or initializer).
-          test "$(grep -cE '^    [^ /*}]' "$excluded")" -eq 3
-          grep -qxF '    private BackfillConfigHash() {}' "$excluded"
-          grep -qxF '    static String sha256Hex(byte[] data) {' "$excluded"
-          grep -qxF '    static String newRunId() {' "$excluded"
-          test "$(grep -cE '(^|[[:space:]])(class|interface|enum|record)[[:space:]]+[A-Za-z_]' "$excluded")" -eq 1
-          grep -qxF 'final class BackfillConfigHash {' "$excluded"
-          if grep -nE -- '->|::' "$excluded"; then exit 1; fi
-          echo "AD-1 holds: no cryptographic references in adapters/hibernate/src/main but BackfillConfigHash.java, whose shape is pinned."
+          echo "653795c03ada52768fe89e169de6533af23f5f24bad4a7909d5acfa81c602c23  $excluded" | sha256sum -c -
+          echo "AD-1 holds: no cryptographic references in adapters/hibernate/src/main but BackfillConfigHash.java, whose exact contents are pinned."
 
   demo:
     name: "M5 demo: two stacks, one Postgres"
