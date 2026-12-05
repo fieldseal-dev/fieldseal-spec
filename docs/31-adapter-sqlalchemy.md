@@ -1,6 +1,6 @@
 # SQLAlchemy Adapter Technical Specification
 
-**Date:** 2026-12-05 · **Status:** Draft 1, written before the code (`docs/26` §2.1, WS-M). Nothing below is built. Every behaviour of SQLAlchemy this design leans on is marked *measured* (on the spike described in §1) or *design* (to be pinned by a test when the adapter is built) · **Purpose:** the engineering design for `adapters/sqlalchemy` (package `fieldseal-sqlalchemy`, module `fieldseal_sqlalchemy`), targeting **SQLAlchemy 2.1** (2.1.10, the latest release on 2026-12-05; the latest 2.0 is 2.0.59, see §11 decision 1) on the Python core of `docs/10`. It follows Hibernate (`docs/29`) in `docs/26`'s order, and it starts before Hibernate's backfill frontend exists, on the owner's decision of 2026-12-05. `docs/04` §2 is checked against SQLAlchemy's own source and behaviour in §1 before any level is claimed here, as `docs/26` §6 requires.
+**Date:** 2026-12-05 · **Status:** Draft 1, written before the code (`docs/26` §2.1, WS-M). Nothing below is built. Every behaviour of SQLAlchemy this design leans on is marked *measured* (on the spike described in §1) or *design* (to be pinned by a test when the adapter is built) · **Purpose:** the engineering design for `adapters/sqlalchemy` (package `fieldseal-sqlalchemy`, module `fieldseal_sqlalchemy`), targeting **SQLAlchemy 2.1 only** (2.1.10, the latest release on 2026-12-05; 2.0, at 2.0.59, is out of v0 by §11 decision 1) on the Python core of `docs/10`. It follows Hibernate (`docs/29`) in `docs/26`'s order, and it starts before Hibernate's backfill frontend exists, on the owner's decision of 2026-12-05. `docs/04` §2 is checked against SQLAlchemy's own source and behaviour in §1 before any level is claimed here, as `docs/26` §6 requires.
 
 **Conformance target (spec §10.1):** L0 (the core's) · L1 ✅ · L2 (a) ✅ and (b) ✅, both with mandatory re-verification · L3 ⚠️ tenant through a contextvar, spec §10's documented side channel · L3-row ❌ not in v0 (§4) · L4 ❌ (§7: not for the reason spec §10 gives).
 
@@ -22,7 +22,7 @@ Read from the installed `sqlalchemy` 2.1.10 package, and where a claim is about 
 | `text()` converts only with a typed bind parameter; `conn.exec_driver_sql()` bypasses everything | **Confirmed by measurement.** An untyped `text()` insert and `exec_driver_sql` both stored the plaintext: SQLite kept it as TEXT in the `BLOB` column |
 | Query rewriting through `hybrid_property` with `@x.inplace.comparator` | **Incomplete.** The type itself carries a comparator: `TypeDecorator.comparator_factory`. Measured, it receives `==`, `!=`, `in_`, `is_`, `== None` (as `eq`), `between`, `.desc()`, `.distinct()`, a reflected operand (`"x" == P.email`), and works the same for an ORM attribute, an `aliased()` entity and `table.c.email`. A rewrite of `==` onto the sibling index column worked on all three. It does **not** receive a bare `order_by(P.email)`, `group_by(P.email)`, or the column as a function argument (`func.lower`, `func.count`, `func.min`). §3 uses the type's comparator, not a hybrid, so that the entity and Core spellings share one rewrite, and closes what it cannot see with a statement check |
 | `cache_ok`: the type's attributes enter the statement cache key; a type that holds a key id or a tenant gets the wrong cache entry | **Confirmed in source**: the cache key is built from the attributes named by `__init__`'s parameters. §4 keeps the tenant out of the type and reads it at bind and result time, and §8 tests that one cached statement serves two tenants correctly |
-| Async: "Awaiting a KMS client [inside a type processor] raises `MissingGreenlet`"; `await_only` is an unsupported escape hatch, not verified from inside a type processor | **Corrected.** The helper is `sqlalchemy.util.await_` in 2.1 (`await_only` is a deprecated alias, to be removed in 2.2). Measured from inside `process_bind_param`: under a **sync** `Session` it raises `MissingGreenlet`; under **`AsyncSession`** with aiosqlite it **works**, because the type processor runs inside the greenlet the async session spawned. L4 stays ❌ for other reasons (§7). Spec §10's L4 paragraph carries the same wording (§11 decision 5) |
+| Async: "Awaiting a KMS client [inside a type processor] raises `MissingGreenlet`"; `await_only` is an unsupported escape hatch, not verified from inside a type processor | **Corrected.** The helper is `sqlalchemy.util.await_` in 2.1 (`await_only` is a deprecated alias, to be removed in 2.2). Measured from inside `process_bind_param`: under a **sync** `Session` it raises `MissingGreenlet`; under **`AsyncSession`** with aiosqlite it **works**, because the type processor runs inside the greenlet the async session spawned. L4 stays ❌ for other reasons (§7). Spec §10's L4 paragraph and `AGENTS.md`'s ORM list carry the same wording; an issue to correct both is drafted (§11 decision 5) |
 | (setup, not a `docs/04` claim) | In 2.1 greenlet is installed only with the `sqlalchemy[asyncio]` extra; a plain `pip install sqlalchemy==2.1.10` gave no greenlet. The adapter's test extra names `sqlalchemy[asyncio]` |
 | In-place mutations are not detected | **Not checked.** No logical type in §2.2 is mutable in place (`bytes`, not `bytearray`), so it does not arise |
 | The identity map holds plaintext; `expire_on_commit=False` extends that | **Not checked**; true by construction of a decrypting type, and documented as spec §10.2's cache carve-out (§6) |
@@ -102,7 +102,7 @@ Measured, and pinned by `SQLAlchemyBehaviourTest` so an upgrade that changes it 
 
 Refused at declaration: every other type, including `uuid.UUID`, `datetime.time`, `timedelta`, enums, `dict`, `list` and JSON. An application that needs one stores a `str` it renders itself (spec §3.6).
 
-The table is the Django adapter's mapping (`docs/12` §2), written for Python types rather than Django fields, and the codec must produce the same bytes. Whether it is a copy of `fieldseal_django`'s codec or one module both adapters import is §11 decision 2. Either way, the whole `codec/` vector family runs through it (§8).
+The table is the Django adapter's mapping (`docs/12` §2), written for Python types rather than Django fields, and the codec must produce the same bytes. **It is a copy** of `fieldseal_django`'s framework-free rendering and parsing, in this package (§11 decision 2): no change to the Python core's surface and no shared package. **The guard against the two copies drifting is the vectors:** each adapter's test suite runs the whole `codec/` family (`MANIFEST.adapter_files`) through its own codec, hash- and status-checked, with the skip count asserted (§8), so a rendering that changes in one copy goes red there. Extraction is revisited when a third Python adapter arrives.
 
 **Binary storage only in v0.** The Django adapter's `storage="base64"` text option is not offered: every database SQLAlchemy targets has a binary type, and a text column brings collation hazards to the index sibling (spec §7.11).
 
@@ -124,8 +124,31 @@ email_bidx_v2: Mapped[bytes | None] = mapped_column(
 - `building=True` makes an index building; a source has at most one serving index and any number of building ones, each under its own `index_id`. Only building indexes over a source is allowed (a first index being filled). FS-S003 refuses two serving indexes over one source and one `index_id` twice over one source, building or not.
 - **Every write of the source derives every index** (§2.1, with its consequence for unwritten rows).
 - **Lookups use the serving index only.** The comparator (§3) rewrites onto the serving sibling; a source with no serving index refuses equality, saying the index is still building and naming `PROCEDURE.md` §13.4. An L2 (a) predicate on a building sibling is refused, and `fieldseal_candidates` does not lift it: a bucket drawn from a column the reindex has not filled is short, not wide.
-- **The switch** is a declaration change (remove `building=True` from the new index; delete the old one or mark it building), and waits for `PROCEDURE.md` §13.4's four conditions. Nothing in this adapter checks them (§9).
+- **The switch** is a declaration change (remove `building=True` from the new index; delete the old one or mark it building), and waits for `PROCEDURE.md` §13.4's four conditions. Nothing in this adapter checks them. The lockfile (§2.4) records each index column's declaration and not its role, so it accepts the switch, and refuses a building declaration changed under its column as it refuses any other.
 - A building index refuses unindexable values as any index does (§10), with `docs/29` §2.3's consequence.
+
+### 2.4 A changed declaration: the committed lockfile ([#317](https://github.com/fieldseal-dev/fieldseal-spec/issues/317)'s design)
+
+Changing an `Encrypted` or `BlindIndex` declaration produces no migration. A changed column UUID, table UUID or `tenant_bound` leaves every stored value undecryptable (spec §6.1, §6); a changed Python type leaves envelopes in the old type's rendering (§3.6); a changed index declaration makes equality lookups silently return no rows (spec §7.8, §10.2). Two mappings of one physical table can each declare a serving index over the same column under different ids, and each misses the rows the other wrote (`docs/29` §9, measured on Hibernate). The guard is the Prisma adapter's committed lockfile (`docs/13` §1), adopted with its format and its comparison rules, keyed by physical table and column so that it covers Core-only users and users without Alembic (§11 decision 4). An Alembic check may later be added on top of it; it would read the same lock.
+
+**Where it runs.** SQLAlchemy has no generate step, so the lock is written by a command and compared at startup:
+
+- **`fieldseal-sqlalchemy lock <module>:<attribute> --lockfile <path>`** imports the named `MetaData` (or declarative base, whose `metadata` it takes), compares its declarations with the lockfile, and on no refusal rewrites the lock: entries added, removed entries dropped, the file byte-identical when nothing changed. It is how a declaration enters the lock, and the lock is committed. `--check` compares and writes nothing, for CI.
+- **`install(..., lockfile=<path>)`** (§4.1) compares the installed metadata with the lockfile as part of the startup checks (FS-S010, §5) and **writes nothing**: a production process does not edit files in its deployment. `lockfile=` is required; there is no default path, because the process's working directory is not a place to look for one.
+
+Both run one comparison. The command refuses exactly what `install()` refuses, so running it is never a way past the guard: the only ways past are those below, each visible in a diff.
+
+**The file.** `docs/13` §1's format, field for field (`version: 1`, `tables`, per column `kind`, `columnUuid`, `valueType`, `storage`, `tenantBound`, and per index the source's `sourceColumnUuid` and `sourceTenantBound`, `indexId`, `suiteId`, `idf`, `normalize`, `truncateBits` and the Argon2id cost as derived), with one difference: `schema` is replaced by `metadata`, the `<module>:<attribute>` the lock belongs to, so that two `MetaData` objects in one project cannot share a lock and erase each other's baseline. `valueType` is the §3.6 logical type the Python type maps to (§2.2). `storage` is always `binary` in v0. The file holds only what is compared, with stable key order and a trailing newline, and is compared as parsed.
+
+**Keyed by physical names.** A table is keyed by `Table.fullname` (its schema and name, `auth.users`), a column by `Column.name`, never by the mapped attribute or `Column.key`. Renaming a mapped attribute while keeping its column name is no change. Two `Table` objects for one physical table in the installed metadata are refused (FS-S010), since the lock could not tell them apart; two processes that map one table differently are caught because each is compared with the same committed lock.
+
+**Compared, refused, let through.** As `docs/13` §1, rule for rule: compared are a table's UUID (from one value to another), an encrypted column's UUID, logical type, storage and `tenant_bound`, an index's source identity, `index_id`, `suite_id`, `idf`, `normalize`, `truncate_bits` and Argon2id cost, and a column that changes kind; refused as well is an encrypted declaration removed from a column still in the metadata. Let through: a column or table removed from the metadata, an index declaration removed, and any attribute not listed, such as `projected_population` and `on_unindexable`. The index records its source's identity, not its name, so a changed source identity is refused on the column and on each index over it, and the repoint and identity-change notes of [#342](https://github.com/fieldseal-dev/fieldseal-spec/issues/342) carry over unchanged. Every refused change is reported at once, naming the table and column (and the mapped class and attribute where there is one), the attribute's old and new value, and why, with `docs/13` §1's routes: a changed index is a new index under a new `index_id`, declared building (§2.3); an identity change needs the values re-encrypted by other means.
+
+**Added entries.** The command adds them. `install()` refuses an encrypted or index column the lock does not hold, saying to run the command and commit the lock: a column that is not in the committed lock is unprotected, and at startup that is the one moment it can still be said. This is stricter than the Prisma generator, which adds at generate; here nothing else would.
+
+**The escape hatch.** Delete the entry from the lockfile (the message names its path, e.g. `tables["patient"].columns["email_bidx"]`) and run the command again. That is the operator's reviewable statement, in a diff, that the stored values were rebuilt or re-encrypted by other means. A changed table UUID is accepted by deleting the table's entry.
+
+**What this does not cover.** As `docs/13` §1: a column renamed physically in the same edit as a change to its identity reads as one removed and another added, and passes unless an index is over it; removing a column and later adding it back differently passes; deleting the whole lockfile resets the baseline, and shows in review as a deleted file. A deployment that ships an old lock with new code is refused at startup, which is the intended failure. `install()` cannot see a declaration it was not given: a `Table` with encrypted columns that is not in the installed metadata is neither checked nor sealed, and its first write is refused by the guard (§2.1).
 
 ## 3. Query path
 
@@ -203,11 +226,12 @@ from fieldseal_sqlalchemy import install
 install(
     engine,                         # or an AsyncEngine; the hooks go on its sync_engine
     metadata=Base.metadata,         # every Table with encrypted columns
+    lockfile="fieldseal.lock.json",  # committed; compared, never written (§2.4)
     client=dict(key_provider=keys, allowed_suites={0xFF01}, write_suite=0xFF01, read_mode="strict"),
 )
 ```
 
-`install()` runs the startup checks (§5), builds the client with the declared indexes, and registers the engine hook and the session listener. A prebuilt `Fieldseal` is accepted as `client=` for a deployment that must own its wiring, and its `indexes` must then equal the declared set **exactly**, each index's declared suite included (FS-S004): `docs/12` §5's E006 argument, that only one direction of a mismatch is loud.
+`install()` runs the startup checks (§5), the lockfile comparison among them, builds the client with the declared indexes, and registers the engine hook and the session listener. A prebuilt `Fieldseal` is accepted as `client=` for a deployment that must own its wiring, and its `indexes` must then equal the declared set **exactly**, each index's declared suite included (FS-S004): `docs/12` §5's E006 argument, that only one direction of a mismatch is loud.
 
 **Forgetting `install()` fails loudly**: with no hook, no value is ever sealed, so the first write of an encrypted column is refused by the guard; with no client, the first read raises. *Design*, pinned by a test.
 
@@ -226,6 +250,7 @@ Run by `install()`, after `configure_mappers()` where an ORM registry is present
 | FS-S007 | A `relationship(order_by=...)` or a mapper's default ordering naming an encrypted column: applied inside SQLAlchemy's loader, where the statement check sees the statement but not which declaration put the column there, so it is named at startup |
 | FS-S008 | An encrypted or index column in a `composite()`, or on a mapped class in an inheritance hierarchy (§9) |
 | FS-S009 | A `column_property` or `query_expression` whose expression reads an encrypted column other than as a bare column |
+| FS-S010 | The lockfile (§2.4): missing, unparseable, of an unknown version or shape, naming another `metadata`; a compared declaration changed or an encrypted declaration removed from a column still present; an encrypted or index column the lock does not hold; or two `Table` objects for one physical table. Every finding is reported at once |
 
 ## 6. Coverage matrix (AD-2)
 
@@ -249,6 +274,7 @@ Published in the package README, each row citing the tests that prove it; `scrip
 | `E == None`, `E.is_(None)`, `E.is_not(None)` | ✅ served exactly |
 | a building index | ✅ derived when its source is written; 🛑 refused in any predicate |
 | an index's declared suite | ✅ derived under it; 🛑 unregistered or mismatched, refused at startup |
+| a changed declaration, or one the committed lock does not hold | 🛑 refused at startup and by the lock command (§2.4) |
 | `exec_driver_sql`, untyped `text()`, `literal_column` | 🛑 **cannot intercept**: documented hazard |
 | identity map, `expire_on_commit=False`, any result cache the application adds (dogpile recipes) | ⚠️ hold plaintext (spec §10.2), documented |
 | SQL echo and logging | ✅ parameters logged after processing: envelopes (§1) |
@@ -271,15 +297,15 @@ The types and the hook call the core synchronously, inside the statement's execu
 - **Re-verification:** two plaintexts that collide at a small `b`, found by brute force; the default drops the collision, `fieldseal_candidates` returns it, and the Core path refuses.
 - **Codec:** the whole `codec/` family through the adapter's codec, hash- and status-checked, with the skip count asserted.
 - **Cross-language:** a producer that writes rows through the real session path and emits a `fieldseal-vectors/cross/v3` document; CI adds `sqlalchemy` to `CROSS_PRODUCERS`.
+- **Lockfile (#317's cases):** every compared attribute changed alone, refused at `install()` and by the command, each naming its path; the let-through cases accepted; an unrecorded column refused at `install()` and added by the command; the escape hatch; two tables mapped to one physical table; an unchanged metadata rewriting the lock byte-identical. The Prisma adapter's lockfile tests are the list to port.
 - **Coverage report and bite checks**, as `docs/29` §8.
 
 ## 9. Deliberate non-goals (v0)
 
-No L3-row binding (§4); no `OR`, negation or pagination over an index term; no streaming of a verified result; no encrypted columns in composites or inheritance hierarchies; no base64 storage; no inline `.values()` on an encrypted column; SQLAlchemy 2.1 only, pending §11 decision 1. Alembic is not integrated: an `Encrypted` column autogenerates as `LargeBinary`, and nothing below compares declarations across migrations.
+No L3-row binding (§4); no `OR`, negation or pagination over an index term; no streaming of a verified result; no encrypted columns in composites or inheritance hierarchies; no base64 storage; no inline `.values()` on an encrypted column; SQLAlchemy 2.1 only (§11 decision 1). Alembic is not integrated: an `Encrypted` column autogenerates as `LargeBinary`, and declarations are compared by the lockfile (§2.4), not across migrations.
 
 **The backfill frontend is not designed here.** It implements `tools/backfill/PROCEDURE.md` (its §6.1 says each binding doc states which shapes it supports, which this document leaves to that design step), and `docs/26` §5 item 4 makes it part of WS-M's definition of done. Until it exists, a migration writes through the hook with `session.execute(update(P), [dicts])` in batches, which encrypts and indexes (§1, §2.1); a bulk `update` by criteria is refused (§3.2). With no frontend there is no `reindex` job, so a building index is filled from another frontend over the same database, such as the Django adapter's `manage.py fieldseal_backfill reindex`.
 
-**Not yet designed: a guard against a changed declaration**, with `docs/29` §9's consequences (stored values undecryptable, an index silently empty, two mappings of one table disagreeing). The Prisma adapter's committed lockfile ([#317](https://github.com/fieldseal-dev/fieldseal-spec/issues/317), `docs/13` §1) and the Django adapter's `migrate` walk (#288, #303) are the two existing answers; §11 decision 4.
 
 ## 10. Unindexable values (`docs/09` §7.2, normative for this adapter)
 
@@ -292,12 +318,12 @@ As `docs/12` §10 and `docs/29` §10:
 
 `"bucket"` requires an override with a reason, an approver and a date, refused through the core's declaration validation (FS-S003) if absent; its cost is `docs/12` §10.4's.
 
-## 11. Decisions for the owner
+## 11. Decisions (owner, 2026-12-05)
 
-Open, each with the option this draft assumes:
+Decided on PR #399:
 
-1. **SQLAlchemy versions.** 2.1 only (assumed), or 2.0 as well. Everything in §1 was measured on 2.1.10; 2.0 lacks `await_` under that name and the `OperatorClass` checks, and would need its own behaviour pins and a CI leg.
-2. **The codec.** Copy `fieldseal_django`'s mapping into this package, or move the framework-free part into one module both import (in the Python core, which would be a `docs/09`/`docs/10` surface change, or in a small shared package). Two copies of the `float` and `decimal` renderings are two places for spec §3.6 to drift, the same argument that made `normalize` public.
-3. **Where encryption happens.** Seal in the engine hook with the types as guards (assumed, §2.1), or encrypt in the type and rewrite every query parameter. The second is what `docs/04` describes and what §1 measured failing silently on a WHERE parameter; the first costs a statement walk per execution and leans on two undocumented attributes for the inline-values refusal.
-4. **A declaration-change guard.** A lockfile like Prisma's (#317), keyed by physical table and column, which also works for Core-only users; or an Alembic hook, which fits SQLAlchemy users who use Alembic and misses those who do not. This draft leans to the lockfile and does not design it.
-5. **Spec prose.** Spec §10's L4 paragraph says awaiting inside a type processor raises `MissingGreenlet`; §1 measured that true only under a sync session. The level is unchanged (§7), but the stated reason is incomplete. An issue to correct the sentence, and the same line in `AGENTS.md`'s ORM list, would be drafted for the owner to open.
+1. **SQLAlchemy versions: 2.1 only for v0.** Every measurement in §1 is on 2.1.10, and 2.0 would need its own behaviour pins and CI leg. Revisited if users ask for 2.0.
+2. **The codec: a copy of `fieldseal_django`'s mapping in this package.** No change to the Python core's surface (`docs/09`, `docs/10`) and no shared package. Drift is caught by running the whole `codec/` family through each adapter's codec (§2.2, §8). Extraction is revisited when a third Python adapter arrives.
+3. **Where encryption happens: sealed in the engine hook, with the types as guards** (§2.1). Encrypting in the type gives the silent 0-row `where(P.email == v)` that §1 measured, which spec §10.2 forbids. The undocumented `_values` and `_multi_values` stay pinned by `SQLAlchemyBehaviourTest`.
+4. **Declaration-change guard: a committed lockfile like Prisma's (#317)**, keyed by physical table and column, so that it covers Core-only users and those without Alembic. Designed in §2.4, before the code. An Alembic check may come later on top of it.
+5. **Spec prose: an issue** correcting spec §10's L4 sentence on `MissingGreenlet` (true under a sync `Session` only) and the matching line in `AGENTS.md`'s ORM list. The level stays ❌ for §7's reasons.
