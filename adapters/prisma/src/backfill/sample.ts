@@ -242,6 +242,11 @@ export function sampleLines(result: SampleResult): string[] {
         `    no row has a value in ${t.index_id} over an envelope, so nothing was sampled: this proves nothing ` +
           "about the index. Run reindex first.",
       );
+    } else if (t.sampled === 0) {
+      lines.push(
+        `    every sampled row changed or was deleted after the pass, so nothing was compared: this proves nothing ` +
+          "about the index. Run the check again.",
+      );
     }
     targets.push({
       column: t.column,

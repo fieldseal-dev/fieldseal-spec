@@ -19,13 +19,16 @@ import type { Doc } from "../src/backfill/config.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { runBackfill } from "../src/backfill/index.ts";
+import { defineBackfill, runBackfill } from "../src/backfill/index.ts";
 import { NOT_INDEXED, REINDEX_END } from "../src/backfill/report.ts";
-import { Reservoir } from "../src/backfill/sample.ts";
+import { Reservoir, sampleLines } from "../src/backfill/sample.ts";
+import * as state from "../src/backfill/state.ts";
+import type { Db } from "../src/backfill/db.ts";
 import { tenantScope } from "../src/index.ts";
 import {
   baseClient,
   capture,
+  extensionOptions,
   columnHex,
   databaseError,
   definition,
@@ -442,8 +445,15 @@ describe("reindex", () => {
     expect(o.out.join("\n")).toContain(NOT_INDEXED);
   });
 
-  it("BF-44: two columns, killed between batches and before a commit, then resumed: the sums agree throughout", async () => {
+  it("BF-44: two columns with written, current, null and failed values, killed between batches and before a commit, then resumed: the sums agree inside every batch's transaction and after every commit", async () => {
     await pairRows(9);
+    // Rows 10 and 11 written by the live deployment: both B columns already hold their value (`current`).
+    const l = loose(live.prisma);
+    for (const id of [10, 11]) {
+      await tenantScope(String(100 + (id % 2)), async () => {
+        await l["reindexed"]!["create"]!({ data: { id, orgId: 100 + (id % 2), secret: `Secret-${String(id)}`, label: `Label ${String(id)}` } });
+      });
+    }
     await setRaw("reindex_rows", "secret", null, 2);
     await setRaw("reindex_rows", "secret_bidx", null, 2);
     await setRaw("reindex_rows", "label", null, 3);
@@ -456,10 +466,19 @@ describe("reindex", () => {
         `SELECT * FROM fieldseal_backfill_columns WHERE run_id = ${ph(1)}`,
         runId,
       );
-      for (const k of ["values_written", "values_current", "values_null", "values_anomalous", "values_failed"]) {
+      for (const k of state.VALUE_COUNTS) {
         expect(cols.reduce((a, c) => a + Number(c[k]), 0)).toBe(Number(runRow[k]));
       }
       return runRow;
+    };
+    /** The same sums, read through the batch's own transaction before its commit (BF-30's check). */
+    const inside: number[] = [];
+    const checkInside = async (seq: number, d: Db): Promise<void> => {
+      const runRow = (await d.query(`SELECT * FROM fieldseal_backfill_runs`, []))[0]!;
+      const cols = await d.query(`SELECT * FROM fieldseal_backfill_columns WHERE run_id = ?`, [String(runRow["run_id"])]);
+      expect(cols).toHaveLength(2);
+      for (const k of state.VALUE_COUNTS) expect(cols.reduce((a, c) => a + Number(c[k]), 0)).toBe(Number(runRow[k]));
+      inside.push(seq);
     };
 
     const o = capture();
@@ -468,6 +487,7 @@ describe("reindex", () => {
       runBackfill([...PAIR, "--batch-size", "2"], {
         definition: definition(),
         hooks: {
+          beforeCommit: checkInside,
           betweenBatches: async (seq) => {
             runId = runIdOf(o.out);
             await sums(runId);
@@ -478,32 +498,64 @@ describe("reindex", () => {
       }),
     ).rejects.toBeInstanceOf(Kill);
     const atKill = await sums(runId);
+    expect(inside).toEqual([1, 2]);
 
     const k = capture();
     await expect(
       runBackfill(["resume", runId, ...FAST], {
         definition: definition(),
-        hooks: { beforeCommit: () => { throw new Kill(); } },
+        hooks: { beforeCommit: async (seq, d) => { await checkInside(seq, d); throw new Kill(); } },
         ...k,
       }),
     ).rejects.toBeInstanceOf(Kill);
     const afterKilledBatch = await sums(runId);
     expect(afterKilledBatch).toEqual(atKill);
 
-    const done = await run(["resume", runId, ...FAST]);
-    expect(done.code).toBe(0);
+    inside.length = 0;
+    const done = capture();
+    expect(
+      await runBackfill(["resume", runId, "--batch-size", "2", ...FAST], {
+        definition: definition(),
+        hooks: { beforeCommit: checkInside, betweenBatches: async () => { await sums(runId); } },
+        ...done,
+      }),
+    ).toBe(0);
+    expect(inside.length).toBeGreaterThanOrEqual(4);
     const final = await sums(runId);
-    expect(reportOf(done.o.out)).toMatchObject({
+    expect(reportOf(done.out)).toMatchObject({
       status: "complete",
-      rows_scanned: 9,
+      rows_scanned: 11,
+      values_current: 4, // rows 10 and 11, both columns
       values_null: 1,
       values_failed: 2, // label's STALE_INDEX on row 3, secret's CONTEXT_UNAVAILABLE on row 7
       index_complete: false,
     });
-    expect(Number(final["values_written"])).toBe(15); // 8 secrets + 8 labels, less row 7's secret and row 3's label
-    const report = reportOf(done.o.out);
-    expect(report.columns[SECRET]).toMatchObject({ values_written: 7, values_null: 1, values_failed: 1 });
-    expect(report.columns[LABEL]).toMatchObject({ values_written: 8, values_failed: 1 });
+    expect(Number(final["values_written"])).toBe(15); // 8 secrets + 8 labels of rows 1-9, less row 7's secret and row 3's label
+    const report = reportOf(done.out);
+    expect(report.columns[SECRET]).toMatchObject({ values_written: 7, values_current: 2, values_null: 1, values_failed: 1 });
+    expect(report.columns[LABEL]).toMatchObject({ values_written: 8, values_current: 2, values_failed: 1 });
+  });
+
+  it("a resume builds the client for the run's own job: the configuration's export is called with { job: \"reindex\" }", async () => {
+    await rebuildRows(3);
+    const o = capture();
+    let runId = "";
+    await expect(
+      runBackfill([...REBUILD, "--batch-size", "1"], {
+        definition: definition(),
+        hooks: { betweenBatches: () => { runId = runIdOf(o.out); throw new Kill(); } },
+        ...o,
+      }),
+    ).rejects.toBeInstanceOf(Kill);
+    const jobs: string[] = [];
+    const recording = defineBackfill((context) => {
+      jobs.push(context.job);
+      return { prisma: baseClient(), extension: extensionOptions() };
+    });
+    const done = capture();
+    expect(await runBackfill(["resume", runId, ...FAST], { definition: recording, ...done })).toBe(0);
+    expect(jobs.at(-1)).toBe("reindex");
+    expect(reportOf(done.out)).toMatchObject({ status: "complete", index_complete: true });
   });
 
   it("BF-16: no plaintext, envelope or index value appears in the output or the state tables", async () => {
@@ -587,20 +639,46 @@ describe("the reindex config and the runs before it", () => {
     expect([await table("reindex_rows"), await stateCounts(admin)]).toEqual(before);
   });
 
-  it("BF-40: an encrypt run that adds a serving index after a complete reindex run of it starts", async () => {
-    // The earlier encrypt run wrote email without exact-v2; a reindex run filled it; now exact-v2 serves.
+  /**
+   * BF-40's deployment: an encrypt run wrote email under A alone; B is then
+   * declared, and the switch makes B the only serving index of email.
+   */
+  const switchedEncrypt = async () => {
+    const legacy = async () =>
+      await admin.$executeRawUnsafe(
+        `INSERT INTO "Rebuild" ("id", "email") VALUES (${ph(1)}, ${ph(2)})`,
+        "legacy-0",
+        Buffer.from("legacy@x.example"),
+      );
+    const encrypt = async () =>
+      await run(
+        ["encrypt", "Rebuild", "--columns", "email", "--in-place", "email", ...FAST, "--acknowledge-preexisting-backups"],
+        switchedMap(),
+      );
+    return { legacy, encrypt };
+  };
+
+  it("BF-40: an encrypt run that adds a serving index with no reindex run of it is refused, naming the index", async () => {
+    const earlier = await plantRun(admin, await encryptConfig(withoutIndex(MAP, "Rebuild", "emailBidxV2")), { [EMAIL]: 2 }, { at: "2026-01-01T00:00:00Z" });
+    await rebuildRows(2);
+    const { legacy, encrypt } = await switchedEncrypt();
+    await legacy();
+    const before = [await table("Rebuild"), await stateCounts(admin)];
+    const { code, o } = await encrypt();
+    expect(code).toBe(1);
+    expect(o.err.join("\n")).toContain(earlier);
+    expect(o.err.join("\n")).toContain("indexes[exact-v2] (added since the recorded run, and it serves lookups)");
+    expect([await table("Rebuild"), await stateCounts(admin)]).toEqual(before);
+  });
+
+  it("BF-40: the same encrypt run starts after a complete reindex run of that index", async () => {
+    // The earlier encrypt run wrote email without exact-v2; a reindex run fills it; then the switch, and exact-v2 alone serves.
     await plantRun(admin, await encryptConfig(withoutIndex(MAP, "Rebuild", "emailBidxV2")), { [EMAIL]: 2 }, { at: "2026-01-01T00:00:00Z" });
     await rebuildRows(2);
     expect((await run(REBUILD)).code).toBe(0);
-    await admin.$executeRawUnsafe(
-      `INSERT INTO "Rebuild" ("id", "email") VALUES (${ph(1)}, ${ph(2)})`,
-      "legacy-0",
-      Buffer.from("legacy@x.example"),
-    );
-    const { code, o } = await run(
-      ["encrypt", "Rebuild", "--columns", "email", "--in-place", "email", ...FAST, "--acknowledge-preexisting-backups"],
-      patchMap(MAP, "Rebuild", (m) => ({ ...m, indexes: m.indexes.map(({ building: _b, ...rest }) => rest) })),
-    );
+    const { legacy, encrypt } = await switchedEncrypt();
+    await legacy();
+    const { code, o } = await encrypt();
     expect(o.err).toEqual([]);
     expect(code).toBe(0);
     expect(reportOf(o.out)).toMatchObject({ values_written: 1, values_current: 2 });
@@ -706,6 +784,17 @@ describe("the sample check (§13.5)", () => {
     expect(small.items).toEqual([1, 2]);
   });
 
+  it("says a check proves nothing when every sampled row was gone, as when none was eligible", () => {
+    const target = { column: "email", index_id: "exact-v2", sampled: 0, matched: 0, mismatched: 0, failed: {} };
+    const lines = (eligible: number, gone: number) =>
+      sampleLines({ n: 3, method: "m", rows_scanned: 5, targets: [{ ...target, eligible, gone }] }).join("\n");
+    expect(lines(3, 3)).toContain("every sampled row changed or was deleted after the pass, so nothing was compared");
+    expect(lines(0, 0)).toContain("so nothing was sampled: this proves nothing");
+    expect(lines(0, 0)).not.toContain("nothing was compared");
+    const compared = sampleLines({ n: 3, method: "m", rows_scanned: 5, targets: [{ ...target, eligible: 3, sampled: 2, matched: 2, gone: 1 }] });
+    expect(compared.join("\n")).not.toContain("proves nothing");
+  });
+
   it("BF-45: the check draws from the whole pass: the first row and the last are both reachable", async () => {
     await rebuildRows(4);
     expect((await run(REBUILD)).code).toBe(0);
@@ -745,7 +834,7 @@ describe("the sample check (§13.5)", () => {
     expect(Object.values(t0.failed_by_code as Record<string, number>).reduce((a, b) => a + b, 0)).toBe(1);
   });
 
-  it("refuses --sample without --check, and a sample below 1, writing nothing", async () => {
+  it("refuses --sample without --check, a sample below 1, and one that is not decimal digits, writing nothing", async () => {
     await rebuildRows(2);
     const before = await table("Rebuild");
     const a = await run([...REBUILD, "--sample", "5"]);
@@ -753,7 +842,12 @@ describe("the sample check (§13.5)", () => {
     expect(a.o.err.join("\n")).toContain("--sample is an option of the sample check");
     const b = await run([...CHECK, "--sample", "0"]);
     expect(b.code).toBe(1);
-    expect(b.o.err.join("\n")).toContain("--sample must be at least 1");
+    expect(b.o.err.join("\n")).toContain("--sample must be");
+    for (const bad of ["1e3", " 7", "0x10", "2.5"]) {
+      const c = await run([...CHECK, "--sample", bad]);
+      expect(c.code).toBe(1);
+      expect(c.o.err.join("\n")).toContain("--sample must be a whole number of rows");
+    }
     expect(await table("Rebuild")).toEqual(before);
     expect(await stateCounts(admin)).toEqual({ runs: 0, columns: 0 });
   });

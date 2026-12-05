@@ -369,7 +369,12 @@ async function reindex(
     check,
   });
   if (check) {
-    const n = typeof v["sample"] === "string" ? Number(v["sample"]) : DEFAULT_N;
+    // Decimal digits only: `Number` alone would take "1e3", " 7" and "0x10".
+    const given = typeof v["sample"] === "string" ? v["sample"] : null;
+    if (given !== null && !/^[0-9]+$/.test(given)) {
+      throw new BackfillError(`--sample must be a whole number of rows, at least 1 (PROCEDURE §13.5); got '${given}'.`);
+    }
+    const n = given === null ? DEFAULT_N : Number(given);
     const result = await runSample(client, plan, n, limits, {
       ...(env.rng === undefined ? {} : { rng: env.rng }),
       ...(env.clock === undefined ? {} : { clock: env.clock }),

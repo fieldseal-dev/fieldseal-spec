@@ -39,7 +39,8 @@ records no failure. A sample check should find no mismatch first. Until the
 switch the old index serves every lookup; remove it only after the switch.`;
 
 export const NOT_INDEXED =
-  "The index is NOT complete: this run recorded failures, and a row it failed has no value in the target index.";
+  "The index is NOT complete: this run recorded failures. A row it failed has no value in the target index, " +
+  "or, under STALE_INDEX, has one where its column is NULL.";
 
 export const NOT_CONVERTED =
   "The table is NOT fully converted: this run left values it did not encrypt.";
