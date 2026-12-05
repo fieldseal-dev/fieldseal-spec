@@ -44,6 +44,12 @@ The baseline is the same query on a plaintext column with a B-tree.
 - **Samples**: 1,000 timed lookups a run for Argon2id, so each run reaches
   p99 alone (D-5); 10,000 for the baseline and HMAC, which reach p99.9.
   Warm-up 20 and 200 lookups, discarded.
+- **Order**: the orchestrator runs each round in the order of one row of a
+  balanced Latin square (Williams' design). With W4's five configurations,
+  an odd number, the square has 10 rows, so the default 5 rounds cover half
+  of it: each configuration is then followed only by the one 2 or 4 places
+  after it, counting round from the last to the first. `--runs 10` covers the whole square, where each configuration
+  follows every other one equally often.
 - **State**: each run starts from a fresh copy of a loaded template (a
   Postgres `CREATE DATABASE … TEMPLATE`, a copied SQLite file). Templates are
   built once by `prepare` and reused while their fingerprint matches.
