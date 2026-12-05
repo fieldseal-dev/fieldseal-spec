@@ -365,6 +365,24 @@ or in place with `--in-place`), `resume` and `abandon`. `reindex`, `verify`,
 on SQLite, `--sqlite-yield`. A tenant-bound column needs `--tenant FIELD`, the
 model field that holds each row's tenant.
 
+**Changing a `String` field to `Bytes` for `--in-place`: edit the migration.**
+The migration Prisma generates does not keep the values in a form the backfill
+can convert:
+
+- **SQLite.** Prisma rebuilds the table and copies the rows without a cast, and
+  SQLite keeps each copied value as TEXT inside the new BLOB column. Prisma
+  cannot read a TEXT value in a `Bytes` field, so `encrypt --in-place` records
+  every row as `RENDERING_REFUSED`, leaves it untouched and converts nothing.
+  In the generated `INSERT INTO "new_…" … SELECT …`, change the column to
+  `CAST("email" AS BLOB)`, which stores the text's UTF-8 bytes.
+- **Postgres.** Prisma drops the column and adds it back, which deletes the
+  values. Replace that with
+  `ALTER TABLE "…" ALTER COLUMN "email" TYPE bytea USING convert_to("email", 'UTF8')`.
+
+Either edit gives an `as: "string"` field UTF-8 bytes it can read. For any
+other value type, or if you would rather not edit migrations, keep the old
+column and use the two-column shape (`--source`).
+
 **Loading the module.** The bin `import()`s it, and a `.ts` module loads through
 Node's type stripping (Node 24.7 or later), which works only if every relative
 import it reaches names its `.ts` file, the generated client's included. The

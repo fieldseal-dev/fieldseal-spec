@@ -55,6 +55,8 @@ interface MatrixRow {
   claim: string;
   tests: string[];
   status: RowStatus;
+  /** The tests this row names that did not run on this leg (vitest's `skipped`, `pending`, `todo`). */
+  skipped: string[];
 }
 
 interface Assertion {
@@ -146,6 +148,7 @@ function main(): number {
   const assertions = run.testResults.flatMap((f) => f.assertionResults);
 
   const problems: string[] = [];
+  const notes: string[] = [];
   const rows: MatrixRow[] = readMatrix().map(({ path, claim, testCell }) => {
     const behaviour = behaviourOf(claim);
     const patterns = testPatterns(testCell);
@@ -177,9 +180,17 @@ function main(): number {
     } else {
       // A test that a backend's leg skips by design (`describe.skipIf(BACKEND !== "sqlite")`: a second process on
       // SQLite, a row lock on Postgres) does not fail a row that names it, so long as one the row names passed.
+      // The report cannot tell a skip by design from one by mistake, so it lists every skip (`skipped`, and a
+      // note on stderr) rather than letting one pass unseen (#394 review).
       status = "pass";
     }
-    return { path, behaviour, claim, tests: patterns, status };
+    const skipped = [
+      ...new Set(matched.filter((a) => a.status !== "passed" && a.status !== "failed").map((a) => a.fullName)),
+    ];
+    if (status === "pass" && skipped.length > 0) {
+      notes.push(`row "${path}" passed with ${String(skipped.length)} named test(s) not run on this leg: ${skipped.join("; ")}`);
+    }
+    return { path, behaviour, claim, tests: patterns, status, skipped };
   });
 
   const counts = (s: RowStatus): number => rows.filter((r) => r.status === s).length;
@@ -301,6 +312,7 @@ function main(): number {
         not_implemented: counts("not-implemented"),
         unverified: counts("unverified"),
         tests_named: rows.reduce((n, r) => n + r.tests.length, 0),
+        tests_skipped: rows.reduce((n, r) => n + r.skipped.length, 0),
       },
     },
     suite: {
@@ -318,6 +330,7 @@ function main(): number {
   };
 
   process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+  for (const n of notes) console.error(`coverage matrix (note): ${n}`);
   for (const p of problems) console.error(`coverage matrix: ${p}`);
   return failed ? 1 : 0;
 }
