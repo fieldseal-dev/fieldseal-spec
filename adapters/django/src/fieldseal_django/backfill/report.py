@@ -116,7 +116,8 @@ def start_lines(run: state.Run, resumed: bool, limits: Limits,
         f"config: {run.config}",
         f"limits: batch_size={limits.batch_size} "
         f"rows_per_second={limits.rows_per_second:g} "
-        f"max_failures={limits.max_failures}{yielding}",
+        f"max_failures={limits.max_failures} "
+        f"batch_seconds={limits.batch_seconds:g}{yielding}",
         "replication-lag throttling: not active (this frontend does not "
         "implement it; throttle with --rows-per-second)",
     ]
@@ -150,6 +151,12 @@ def final(outcome: Outcome) -> dict[str, Any]:
             "seconds": round(outcome.process_seconds, 3),
             "rows_per_second": _rate(outcome.process_rows,
                                      outcome.process_seconds),
+            # §5.3, §9 item 4: the sizing this process used.
+            "batch_rows_min": outcome.batch_rows_min,
+            "batch_rows_max": outcome.batch_rows_max,
+            "max_batch_seconds": (
+                None if outcome.max_batch_seconds is None
+                else round(outcome.max_batch_seconds, 3)),
         },
         "run": {
             "seconds": run_seconds,
@@ -216,6 +223,12 @@ def final_lines(outcome: Outcome) -> list[str]:
         lines.append(
             f"{label}: {part['seconds']} s, "
             f"{'n/a' if rate is None else rate} rows/s measured")
+    process = doc["process"]
+    if process["batch_rows_min"] is not None:
+        lines.append(
+            f"batches this process: {process['batch_rows_min']} to "
+            f"{process['batch_rows_max']} rows, longest hold "
+            f"{process['max_batch_seconds']} s")
     if doc["status"] == "complete":
         lines.append(
             "`complete` means the cursor reached the end of the table, not "

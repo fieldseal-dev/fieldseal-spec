@@ -22,6 +22,7 @@ import { NORMALIZER_IDS, type IdfId, type NormalizerId, type OnUnindexable } fro
 import { type Annotation, type Site, siteLabel } from "./annotations.ts";
 import { FieldsealConfigurationError } from "./errors.ts";
 import type {
+  ColumnInfo,
   EncryptedFieldDecl,
   IndexFieldDecl,
   ModelMap,
@@ -65,6 +66,36 @@ export interface ModelInput {
 }
 
 /**
+ * The physical half of a model's entry (docs/13 §10.3
+ * item 1): its table's SQL name and schema, its stored columns in DMMF order,
+ * and its primary key. Every model gets it, declared or not.
+ */
+function physicalOf(
+  model: ModelInput,
+): Pick<ModelMap, "table" | "columns" | "primaryKey"> {
+  const columns: ColumnInfo[] = model.fields
+    .filter((f) => f.kind === "scalar" || f.kind === "enum")
+    .map((f) => ({
+      field: f.name,
+      column: f.dbName ?? f.name,
+      type: f.type,
+      kind: f.kind === "enum" ? ("enum" as const) : ("scalar" as const),
+    }));
+  const idFields = model.fields.filter((f) => f.isId === true).map((f) => f.name);
+  const primaryKey =
+    model.primaryKey != null && model.primaryKey.fields.length > 0
+      ? [...model.primaryKey.fields]
+      : idFields.length > 0
+        ? idFields
+        : null;
+  return {
+    table: { name: model.dbName ?? model.name, schema: model.schema ?? null },
+    columns,
+    primaryKey,
+  };
+}
+
+/**
  * Resolve one model. Collects *every* problem before throwing, so a schema
  * with four mistakes reports four -- the property that makes Django's check
  * framework worth having, and the reason this returns a list rather than
@@ -104,6 +135,7 @@ export function resolveModel(model: ModelInput, parse: ParseFn): ModelMap {
   // whose declarations all fail to parse looks like a model with none -- so it
   // exits before the model-level checks run and under-reports its own errors.
   let sawDeclaration = false;
+  const physical = physicalOf(model);
 
   for (const f of model.fields) {
     if (f.kind === "object" && f.relationName !== undefined) {
@@ -143,6 +175,7 @@ export function resolveModel(model: ModelInput, parse: ParseFn): ModelMap {
       indexes: [],
       relations,
       uniqueKeys,
+      ...physical,
     };
   }
 
@@ -224,7 +257,15 @@ export function resolveModel(model: ModelInput, parse: ParseFn): ModelMap {
   }
 
   if (problems.length > 0) throw new FieldsealConfigurationError(problems.join("\n"));
-  return { model: model.name, tableUuid: tableUuid!, encrypted, indexes, relations, uniqueKeys };
+  return {
+    model: model.name,
+    tableUuid: tableUuid!,
+    encrypted,
+    indexes,
+    relations,
+    uniqueKeys,
+    ...physical,
+  };
 }
 
 type ParseFn = (doc: string | null | undefined, site: Site) => Annotation[];

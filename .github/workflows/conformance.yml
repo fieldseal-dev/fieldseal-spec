@@ -511,36 +511,52 @@ jobs:
       # Confirmed to fire on that line and to stay silent on the real tree.
       # Still a tripwire, not a proof -- a dynamic `import()` built from a
       # variable would pass it.
+      #
+      # One file is excluded by name: backfill/confighash.ts takes the SHA-256
+      # of the backfill's configuration document and mints its run id, and
+      # tools/backfill/PROCEDURE.md §4 says the hash is a change detector over
+      # public configuration, not cryptographic code in AD-1's sense (docs/13
+      # §10.3). The lines after the grep keep that file to one import and two
+      # functions, so the exclusion cannot grow into a place to put anything
+      # else. The same exclusion, and the same shape check, as Django's.
       - name: No cryptographic code in the adapter
         working-directory: adapters/prisma
         run: |
-          if grep -rnE "(from|import|require)[[:space:]]*\(?[[:space:]]*['\"](node:)?(crypto|argon2|bcrypt|libsodium[^'\"]*|tweetnacl|sodium-native)['\"]" src/; then
+          if grep -rnE --exclude=confighash.ts "(from|import|require)[[:space:]]*\(?[[:space:]]*['\"](node:)?(crypto|argon2|bcrypt|libsodium[^'\"]*|tweetnacl|sodium-native)['\"]" src/; then
             echo "AD-1 violation: an adapter must contain no cryptographic code (spec §11.3)."
             exit 1
           fi
+          excluded=src/backfill/confighash.ts
+          test "$(find src -name confighash.ts | wc -l)" -eq 1
+          test -f "$excluded"
+          test "$(grep -cE '^[[:space:]]*import[[:space:]]' "$excluded")" -eq 1
+          grep -qxF 'import { createHash, randomUUID } from "node:crypto";' "$excluded"
+          test "$(grep -cE '^[[:space:]]*export[[:space:]]+(async[[:space:]]+)?(function|class|const|let|var|default)\b' "$excluded")" -eq 2
+          test "$(grep -cE '^export function ' "$excluded")" -eq 2
+          test "$(grep -cE '\bfunction\b|=>' "$excluded")" -eq 2
+          if grep -nE '(require|import)[[:space:]]*\(' "$excluded"; then exit 1; fi
+          grep -qxF 'export function sha256Hex(data: Uint8Array): string {' "$excluded"
+          grep -qxF 'export function newRunId(): string {' "$excluded"
           echo "AD-1 holds: no cryptographic imports in adapters/prisma/src."
 
-      # GHSA-3f6p-5ww8-9rcr: prisma 7.10.0 and earlier pin mysql2 3.15.3, and
-      # both Prisma trees override it to >= 3.22.0. GHSA-7589-6fvf-x4pw:
-      # @prisma/config (7.10.0, 7.10.1) pins effect 3.20.0, and both trees
-      # override it to >= 3.22.5. The floor each check asserts is the first
-      # version its advisory calls fixed (mysql2 3.22.0, effect 3.22.1), not
-      # the override's lower bound: for mysql2 the two coincide, for effect
-      # they do not, and a lockfile between 3.22.1 and 3.22.4 still passes,
-      # because it is not vulnerable. A floor nothing asserts is dropped by
-      # the first stray `npm install`, and only `npm audit` or Dependabot
-      # notices, days later.
+      # GHSA-7589-6fvf-x4pw: @prisma/config (7.10.0, 7.10.1) pins effect
+      # 3.20.0, and both Prisma trees override it to >= 3.22.5. The floor the
+      # check asserts is the first version the advisory calls fixed (effect
+      # 3.22.1), not the override's lower bound: a lockfile between 3.22.1 and
+      # 3.22.4 still passes, because it is not vulnerable. A floor nothing
+      # asserts is dropped by the first stray `npm install`, and only
+      # `npm audit` or Dependabot notices, days later.
       # Reads the lockfiles, so it needs no install, and each package.json,
       # because a lockfile at a safe version says nothing about whether the
       # override that put it there survives the next `npm install`. It also
       # fails once prisma stops pulling a package in, because its override is
       # then dead and should go -- see the `//` note in either package.json.
-      - name: The mysql2 and effect overrides are in force
+      - name: The effect override is in force
         if: matrix.db == 'sqlite'
         run: |
           node -e '
             let bad = 0;
-            const floors = { mysql2: [3, 22, 0], effect: [3, 22, 1] };
+            const floors = { effect: [3, 22, 1] };
             const below = (v, f) => { const n = v.split(".").map(Number); for (let i = 0; i < 3; i++) if (n[i] !== f[i]) return n[i] < f[i]; return false; };
             for (const dir of ["adapters/prisma", "examples/patient-directory/prisma"]) {
               const pkgs = require(`./${dir}/package-lock.json`).packages;

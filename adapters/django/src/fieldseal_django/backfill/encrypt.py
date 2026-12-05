@@ -21,7 +21,7 @@ import json
 import math
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
@@ -70,10 +70,19 @@ class Limits:
     #: Seconds between one batch's commit and the next batch's begin, on
     #: SQLite only (PROCEDURE §5.2 step 9, #370).
     sqlite_yield: float = 0.25
+    #: The hold target (PROCEDURE §5.3): the time a batch should hold its
+    #: locks. `batch_size` is the cap on a batch's rows.
+    batch_seconds: float = 1.0
 
     def __post_init__(self) -> None:
         if self.batch_size < 1:
             raise BackfillError("--batch-size must be at least 1")
+        if not (math.isfinite(self.batch_seconds)
+                and self.batch_seconds > 0):
+            raise BackfillError(
+                "--batch-seconds must be a finite number greater than 0: "
+                "it is the time a batch should hold its locks, and sizes "
+                "every batch (PROCEDURE §5.3).")
         if not (math.isfinite(self.sqlite_yield)
                 and self.sqlite_yield >= MIN_SQLITE_YIELD):
             raise BackfillError(
@@ -172,6 +181,12 @@ class Outcome:
     stopped_by_max_failures: bool
     process_rows: int
     process_seconds: float
+    #: This process's smallest and largest batch (rows processed) and its
+    #: longest hold in seconds (PROCEDURE §5.3, §9 item 4). None: no batch
+    #: committed.
+    batch_rows_min: int | None = None
+    batch_rows_max: int | None = None
+    max_batch_seconds: float | None = None
     failures_by_code: dict[str, int] = field(default_factory=dict)
     #: The run's per-column counts (§3), by `column_uuid`.
     column_counts: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -1250,6 +1265,11 @@ class Runner:
                        else cursor.decode_key(p.key_type, run.cursor_value))
         self._failures = 0
         self._rows = 0
+        # §5.3: the rows each committed batch processed, which a resume
+        # starts over, and the count the batch in progress has reached.
+        self._processed = 0
+        self._sizes: list[int] = []
+        self._max_hold = 0.0
         # §5.2 step 9. On SQLite the batch's lock is the whole database, and
         # a writer waiting in its busy handler gets it only in a gap between
         # batches. Other databases queue their waiters, and need none.
@@ -1269,10 +1289,11 @@ class Runner:
         started = self._clock()
         errors = 0
         stopped = False
+        n = 1
         while True:
-            bucket.take(self.limits.batch_size)
+            bucket.take(n)
             try:
-                done = self._batch()
+                done, hold, processed = self._batch(n)
             except DatabaseError as e:
                 # §5.4. The rolled-back batch changed nothing, so the retry
                 # starts from the same cursor with the same `batch_seq`.
@@ -1283,8 +1304,17 @@ class Runner:
                         f"{type(e).__name__}. The run is still `running`; "
                         "resume it when the database is healthy.") from None
                 self._sleep(min(60.0, 2.0 ** (errors - 1)))
+                # §5.4: half the size, and the failed batch's time is not
+                # used.
+                n = max(1, n // 2)
                 continue
             errors = 0
+            if processed:
+                # An empty select (the end of the table) processed nothing
+                # and sizes nothing.
+                self._sizes.append(processed)
+                self._max_hold = max(self._max_hold, hold)
+                n = self._next_size(n, hold, processed)
             if done:
                 break
             # §7.4: tested once per batch, and the batch that reached it is
@@ -1307,6 +1337,9 @@ class Runner:
             stopped_by_max_failures=stopped,
             process_rows=self._rows,
             process_seconds=seconds,
+            batch_rows_min=min(self._sizes) if self._sizes else None,
+            batch_rows_max=max(self._sizes) if self._sizes else None,
+            max_batch_seconds=self._max_hold if self._sizes else None,
             failures_by_code=state.failures_by_code(
                 self._connection, self._run_id),
             column_counts=state.load_column_counts(
@@ -1315,9 +1348,33 @@ class Runner:
 
     # -- one batch (PROCEDURE §5.2 steps 2 to 8) ----------------------------
 
-    def _batch(self) -> bool:
+    def _next_size(self, n: int, hold: float, processed: int) -> int:
+        """§5.3: the next batch's size, from the batch that committed: its
+        hold over the rows it processed is the cost of a row."""
+        cap = min(self.limits.batch_size, 2 * n)
+        cost = hold / processed
+        if cost <= 0:
+            return cap
+        return max(1, min(cap, int(self.limits.batch_seconds / cost)))
+
+    def _each(self, rows: list[cursor.Row],
+              begun: float) -> Iterator[cursor.Row]:
+        """§5.2 steps 5 to 7: the selected rows one at a time, in key order,
+        stopping once `batch_seconds` have passed since the batch began and
+        rows remain. The first row is always taken. `self._processed` is
+        the number taken."""
+        self._processed = 0
+        for k, row in enumerate(rows):
+            if k and self._clock() - begun >= self.limits.batch_seconds:
+                return
+            self._processed = k + 1
+            yield row
+
+    def _batch(self, n: int) -> tuple[bool, float, int]:
+        """One batch of at most `n` rows. Returns whether the run is done,
+        the batch's hold in seconds (§5.3) and how many rows it processed."""
         p = self.plan
-        n = self.limits.batch_size
+        begun = self._clock()
         with transaction.atomic(using=p.alias):
             if not state.claim(self._connection, self._run_id,
                                self._batch_seq):
@@ -1329,9 +1386,12 @@ class Runner:
                 index_columns=p.select_index_columns, where=p.scope_where)
             if self.hooks.after_select is not None:
                 self.hooks.after_select(rows)
-            counts, column_counts, failures = self._process(rows)
-            done = len(rows) < n
-            last = rows[-1].key if rows else None
+            counts, column_counts, failures = self._process(rows, begun)
+            processed = self._processed
+            # Complete only if the select ran dry and every row it
+            # returned was processed.
+            done = len(rows) < n and processed == len(rows)
+            last = rows[processed - 1].key if processed else None
             state.record(
                 self._connection, self._run_id,
                 batch_seq=seq,
@@ -1344,62 +1404,67 @@ class Runner:
             )
             if self.hooks.before_commit is not None:
                 self.hooks.before_commit(seq)
+        hold = self._clock() - begun
         # Committed. Nothing above this line may be kept from a batch that
         # rolled back.
         self._batch_seq = seq
         if last is not None:
             self._after = last
         self._failures += len(failures)
-        self._rows += len(rows)
-        return done
+        self._rows += processed
+        return done, hold, processed
 
     def _process(
-        self, rows: list[cursor.Row],
+        self, rows: list[cursor.Row], begun: float,
     ) -> tuple[dict[str, int], dict[str, dict[str, int]],
                list[tuple[str, str, str]]]:
         p = self.plan
         counts = dict.fromkeys(state.COUNTS, 0)
-        counts["rows_scanned"] = len(rows)
         # The same five counts per column (§3): every value counted below is
         # counted once in each, so the sums agree at the commit.
         by_column = {t.column_uuid.hex(): dict.fromkeys(state.VALUE_COUNTS, 0)
                      for t, _ in p.targets}
         failures: list[tuple[str, str, str]] = []
         if p.job == "reindex":
-            self._reindex(rows, counts, by_column, failures)
+            self._reindex(rows, begun, counts, by_column, failures)
+            counts["rows_scanned"] = self._processed
             return counts, by_column, failures
         if p.job == "clear":
-            self._clear(rows, counts, by_column, failures)
+            self._clear(rows, begun, counts, by_column, failures)
+            counts["rows_scanned"] = self._processed
             return counts, by_column, failures
         if p.job == "rotate":
-            self._rotate(rows, counts, by_column, failures)
+            self._rotate(rows, begun, counts, by_column, failures)
+            counts["rows_scanned"] = self._processed
             return counts, by_column, failures
 
-        # §6.2, from the stored bytes alone: no decrypt and no key.
-        pending: list[tuple[cursor.Row, int]] = []
-        for row in rows:
-            for i, (target, source) in enumerate(p.targets):
-                kind = self._classify(row, i, target, source)
-                if kind == "pending":
-                    pending.append((row, i))
-                else:
-                    counts[f"values_{kind}"] += 1
-                    by_column[target.column_uuid.hex()][
-                        f"values_{kind}"] += 1
-
+        # §6.2, from the stored bytes alone: no decrypt and no key. Every
+        # selected row is classified here only to know which legacy values to
+        # read; a row not processed is neither counted nor written.
+        kinds = [[self._classify(row, i, target, source)
+                  for i, (target, source) in enumerate(p.targets)]
+                 for row in rows]
+        pending = [(row, i) for row, ks in zip(rows, kinds, strict=True)
+                   for i, kind in enumerate(ks) if kind == "pending"]
         legacy = self._legacy_values(pending)
-        for row, i in pending:
-            target, source = p.targets[i]
-            code = self._encrypt(row, i, target, source, legacy)
-            column = by_column[target.column_uuid.hex()]
-            if code is None:
-                counts["values_written"] += 1
-                column["values_written"] += 1
-            else:
-                counts["values_failed"] += 1
-                column["values_failed"] += 1
-                failures.append((cursor.encode_key(p.key_type, row.key),
-                                 target.column_uuid.hex(), code))
+        for k, row in enumerate(self._each(rows, begun)):
+            for i, (target, source) in enumerate(p.targets):
+                column = by_column[target.column_uuid.hex()]
+                kind = kinds[k][i]
+                if kind != "pending":
+                    counts[f"values_{kind}"] += 1
+                    column[f"values_{kind}"] += 1
+                    continue
+                code = self._encrypt(row, i, target, source, legacy)
+                if code is None:
+                    counts["values_written"] += 1
+                    column["values_written"] += 1
+                else:
+                    counts["values_failed"] += 1
+                    column["values_failed"] += 1
+                    failures.append((cursor.encode_key(p.key_type, row.key),
+                                     target.column_uuid.hex(), code))
+        counts["rows_scanned"] = self._processed
         return counts, by_column, failures
 
     def _classify(self, row: cursor.Row, i: int, target: Any,
@@ -1469,11 +1534,12 @@ class Runner:
 
     # -- the `reindex` job (PROCEDURE §13.2, §13.3) -------------------------
 
-    def _reindex(self, rows: list[cursor.Row], counts: dict[str, int],
+    def _reindex(self, rows: list[cursor.Row], begun: float,
+                 counts: dict[str, int],
                  by_column: dict[str, dict[str, int]],
                  failures: list[tuple[str, str, str]]) -> None:
         p = self.plan
-        for row in rows:
+        for row in self._each(rows, begun):
             for i, (target, _) in enumerate(p.targets):
                 kind = self._reindex_class(row, i, target)
                 code: str | None = None
@@ -1548,7 +1614,8 @@ class Runner:
 
     # -- the `clear` job (PROCEDURE §14.3) ------------------------------------
 
-    def _clear(self, rows: list[cursor.Row], counts: dict[str, int],
+    def _clear(self, rows: list[cursor.Row], begun: float,
+               counts: dict[str, int],
                by_column: dict[str, dict[str, int]],
                failures: list[tuple[str, str, str]]) -> None:
         """§14.3: for each row of the scope, each target whose declared
@@ -1561,7 +1628,7 @@ class Runner:
         for group in p.clear_indexes:
             offsets.append((at, at + len(group)))
             at += len(group)
-        for row in rows:
+        for row in self._each(rows, begun):
             # §14.2: the prefilter is a speed-up; membership is this test.
             if not p.in_scope(row):
                 continue
@@ -1600,7 +1667,8 @@ class Runner:
 
     # -- the `rotate` job (PROCEDURE §7) ------------------------------------
 
-    def _rotate(self, rows: list[cursor.Row], counts: dict[str, int],
+    def _rotate(self, rows: list[cursor.Row], begun: float,
+                counts: dict[str, int],
                 by_column: dict[str, dict[str, int]],
                 failures: list[tuple[str, str, str]]) -> None:
         p = self.plan
@@ -1609,7 +1677,7 @@ class Runner:
         # column and the row's tenant. A new dict per batch, so a key
         # version activated during the run is picked up at the next batch.
         probes: dict[tuple[str, bytes | None], bytes | str] = {}
-        for row in rows:
+        for row in self._each(rows, begun):
             for i, (target, _) in enumerate(p.targets):
                 code = None
                 kind = self._rotate_class(row, i, target)

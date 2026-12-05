@@ -33,8 +33,11 @@ from fieldseal_django.backfill import BackfillError, encrypt, sample, state
 from fieldseal_django.backfill.report import REINDEX_END
 from tests.models import ReindexDoc, ReindexRefuse, ReindexTenant
 
+from .backfill_cutoff import drive_cut_off
 from .test_backfill import (
     FAST,
+    RAMP_KILL,
+    RAMP_KILLED,
     Kill,
     all_raw,
     assert_no_leak,
@@ -256,16 +259,16 @@ def test_bf34_a_killed_run_resumes_and_a_new_run_writes_nothing():
     keys = seed(rows=rows)
     p, run = begin(ReindexDoc, EMAIL)
     with pytest.raises(Kill):
-        drive(p, run, hooks=kill_after_batch(1))
+        drive(p, run, hooks=kill_after_batch(RAMP_KILL))
     reached = {k: v for k, v in all_raw(ReindexDoc, "email_next").items()
                if v is not None}
-    assert len(reached) == 10
+    assert len(reached) == RAMP_KILLED
 
     outcome = resume(run.run_id)
 
     assert outcome.run.status == "complete"
     assert outcome.run.values_written == 25 and outcome.resumed
-    assert outcome.process_rows == 15
+    assert outcome.process_rows == 25 - RAMP_KILLED
     after = all_raw(ReindexDoc, "email_next")
     assert {k: after[k] for k in reached} == reached
     for value, pk in zip(rows, keys, strict=True):
@@ -535,7 +538,9 @@ def test_bf38_an_application_update_to_a_selected_row_is_not_lost():
     box: dict = {}
 
     def interleave(rows):
-        assert target in [row.key for row in rows]
+        # Batches of 1, 2 and 2 rows: the one that selects the target.
+        if target not in [row.key for row in rows]:
+            return
         box["thread"], box["result"] = in_thread(
             lambda: ReindexDoc.objects.filter(pk=target).update(email=fresh))
         box["thread"].join(0.75)
@@ -1173,3 +1178,23 @@ def test_bf16_a_reindex_run_prints_and_stores_no_value():
     assert_no_leak(text, ReindexDoc, rows + ["zebra-secret"],
                    ["email", "email_bidx", "email_next"])
 
+
+# -- BF-64: a batch cut off at `batch_seconds` ---------------------------------
+
+def test_bf64_a_reindex_batch_cut_off_leaves_its_rest_for_the_next(
+        monkeypatch):
+    rows = values(40)
+    keys = seed(rows=rows)
+    p, run = begin(ReindexDoc, EMAIL)
+
+    outcome, _ = drive_cut_off(monkeypatch, p, run)
+
+    done = outcome.run
+    assert done.status == "complete"
+    assert done.rows_scanned == 40
+    assert (done.values_written, done.values_current, done.values_null,
+            done.values_anomalous, done.values_failed) == (40, 0, 0, 0, 0)
+    # Every row has the index the current function gives, none skipped.
+    for value, pk in zip(rows, keys, strict=True):
+        assert raw(ReindexDoc, pk, "email_next") == reference(
+            ReindexDoc, "email", "exact2", value)

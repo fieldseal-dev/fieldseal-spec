@@ -41,12 +41,16 @@ from fieldseal_django.backfill import BackfillError, encrypt, state
 from fieldseal_django.backfill.report import NOT_ROTATED, ROTATE_END
 from tests.models import LegacyInPlace, TenantInPlace
 
+from .backfill_cutoff import drive_cut_off
 from .test_backfill import (
     PROCEDURE,
+    RAMP_KILL,
+    RAMP_KILLED,
     RESERVED,
     Kill,
     all_raw,
     assert_no_leak,
+    batches_for,
     command,
     drive,
     emails,
@@ -303,9 +307,10 @@ def test_the_probe_runs_once_per_batch_and_is_not_carried_over(
     with counting_probes(monkeypatch) as seen:
         outcome = go()
 
-    # Batches of 10, 10 and 5: one probe each, though 25 values rotated.
+    # Batches of 1, 2, 4, 8 and 10 rows, then one that is empty: a probe for
+    # each of the five that had a value, though 25 values rotated.
     assert outcome.run.values_written == 25
-    assert len(seen) == 3
+    assert len(seen) == batches_for(25) - 1 == 5
 
 
 def test_a_key_activated_during_a_run_is_picked_up_at_the_next_batch(keys):
@@ -316,19 +321,20 @@ def test_a_key_activated_during_a_run_is_picked_up_at_the_next_batch(keys):
     keys.active = NEW
 
     def activate(seq):
-        if seq == 1:
+        if seq == RAMP_KILL:
             keys.active = NEWER
 
     outcome = go(hooks=encrypt.Hooks(between_batches=activate))
 
     assert outcome.run.values_written == 25
     after = all_raw(LegacyInPlace, "secret")
-    assert {key_id_of(after[pk]) for pk in pks[:10]} == {NEW}
-    assert {key_id_of(after[pk]) for pk in pks[10:]} == {NEWER}
+    assert {key_id_of(after[pk]) for pk in pks[:RAMP_KILLED]} == {NEW}
+    assert {key_id_of(after[pk]) for pk in pks[RAMP_KILLED:]} == {NEWER}
 
     again = go()
 
-    assert (again.run.values_written, again.run.values_current) == (10, 15)
+    assert (again.run.values_written, again.run.values_current) == (
+        RAMP_KILLED, 25 - RAMP_KILLED)
 
 
 def test_a_provider_whose_key_id_depends_on_the_row_stops_the_process(keys):
@@ -376,24 +382,25 @@ def test_bf12_killed_and_resumed_then_a_new_run(keys):
     p, run = begin()
 
     with pytest.raises(Kill):
-        drive(p, run, hooks=kill_after_batch(1))
+        drive(p, run, hooks=kill_after_batch(RAMP_KILL))
 
     midway = state.load_run(connection, run.run_id)
-    assert midway.status == "running" and midway.batch_seq == 1
-    assert midway.cursor_value == json.dumps([str(pks[9])])
-    rotated = {pk: raw(LegacyInPlace, pk, "secret") for pk in pks[:10]}
+    assert midway.status == "running" and midway.batch_seq == RAMP_KILL
+    assert midway.cursor_value == json.dumps([str(pks[RAMP_KILLED - 1])])
+    rotated = {pk: raw(LegacyInPlace, pk, "secret")
+               for pk in pks[:RAMP_KILLED]}
     assert {key_id_of(b) for b in rotated.values()} == {NEW}
-    assert key_id_of(raw(LegacyInPlace, pks[10], "secret")) == OLD
+    assert key_id_of(raw(LegacyInPlace, pks[RAMP_KILLED], "secret")) == OLD
 
     outcome = resume(run.run_id)
 
-    assert outcome.resumed and outcome.process_rows == 15
+    assert outcome.resumed and outcome.process_rows == 25 - RAMP_KILLED
     assert {pk: raw(LegacyInPlace, pk, "secret")
-            for pk in pks[:10]} == rotated
+            for pk in pks[:RAMP_KILLED]} == rotated
     final = outcome.run
     assert final.status == "complete"
     assert (final.rows_scanned, final.values_written,
-            final.batch_seq) == (25, 25, 3)
+            final.batch_seq) == (25, 25, RAMP_KILL + batches_for(18))
     for pk, value in zip(pks, values, strict=True):
         assert key_id_of(raw(LegacyInPlace, pk, "secret")) == NEW
         assert LegacyInPlace.objects.get(pk=pk).secret == value
@@ -483,8 +490,9 @@ def test_each_value_is_rotated_under_its_own_rows_tenant(keys, monkeypatch):
     with counting_probes(monkeypatch) as seen:
         outcome = go(TenantInPlace, tenant="tenant")
 
-    # One probe per distinct tenant in the batch; none for a row with none.
-    assert sorted(seen) == [b"1", b"2"]
+    # One probe per distinct tenant in a batch; none for a row with none.
+    # The batches are [1], [1, 2] and [2, 2, none].
+    assert sorted(seen) == [b"1", b"1", b"2", b"2"]
     assert outcome.run.values_written == 5
     assert outcome.failures_by_code == {"CONTEXT_UNAVAILABLE": 1}
     for pk, tenant in rows:
@@ -611,3 +619,26 @@ def test_resume_finds_the_model_by_its_table(keys):
     live = encrypt.plan_for(state.load_run(connection, run.run_id),
                             list(django_apps.get_models()))
     assert live.job == "rotate" and live.config_hash == p.config_hash
+
+
+# -- BF-64: a batch cut off at `batch_seconds` ---------------------------------
+
+def test_bf64_a_rotate_batch_cut_off_leaves_its_rest_for_the_next(
+        keys, monkeypatch):
+    stale = emails(40)
+    pks = seed(keys, stale)
+    keys.active = NEW
+    p, run = begin()
+
+    outcome, _ = drive_cut_off(monkeypatch, p, run)
+
+    done = outcome.run
+    assert done.status == "complete"
+    assert done.rows_scanned == 40
+    # One handling per value: `secret` of every row rotated, `memo` NULL.
+    assert (done.values_written, done.values_current, done.values_null,
+            done.values_anomalous, done.values_failed) == (40, 0, 40, 0, 0)
+    after = all_raw(LegacyInPlace, "secret")
+    for pk, value in zip(pks, stale, strict=True):
+        assert key_id_of(after[pk]) == NEW
+        assert LegacyInPlace.objects.get(pk=pk).secret == value

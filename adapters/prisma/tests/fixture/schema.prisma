@@ -153,3 +153,95 @@ model Rebuild {
   @@index([emailBidxV2])
   @@index([handleBidx])
 }
+
+// The backfill frontend's fixture (docs/13 §10, tools/backfill/PROCEDURE.md §5).
+// A BigInt key, which SQLite stores as an INTEGER the driver rounds past 2^53;
+// physical names that are not the Prisma names (`@@map`, `@map`), so that the
+// frontend must quote the SQL name and not the model's; an integer tenant
+// column; a tenant-bound indexed column; and plaintext legacy columns, for the
+// two-column shape.
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-0000000000ff")
+model Ledger {
+  seq        BigInt  @id
+  orgId      Int?    @map("org_id")
+  /// @fieldseal(encrypted, tenant_bound, column_uuid: "018f3c2e-0000-7000-8000-000000000010")
+  memo       Bytes?
+  /// @fieldseal(index: "memo", index_id: "exact", suite_id: "0xFF01", idf: "hmac-sha512",
+  ///            normalize: "nfc-casefold-v1", truncate_bits: 15, projected_population: 100000)
+  memoBidx   Bytes?
+  /// @fieldseal(encrypted, storage: "base64", column_uuid: "018f3c2e-0000-7000-8000-000000000011")
+  tag        String?
+  legacyMemo String? @map("legacy_memo")
+  legacyTag  String? @map("legacy_tag")
+
+  @@index([memoBidx])
+  @@map("ledger_rows")
+}
+
+// More backfill fixtures (docs/13 §10, PROCEDURE §5.1, §5.5): the key and tenant
+// types Ledger does not have. `// pg:` marks a native type only Postgres has;
+// tests/fixture/build.ts moves it onto the line for the Postgres schema, so the
+// SQLite leg stores the same field as text and the one schema stays the source.
+
+/// A text key, two text tenant columns (so a run can name another one), an
+/// encrypted column that is not tenant-bound beside one that is, and a legacy
+/// column for the two-column shape.
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-000000000100")
+model TextKeyed {
+  id         String  @id
+  region     String?
+  site       String?
+  /// @fieldseal(encrypted, storage: "base64", column_uuid: "018f3c2e-0000-7000-8000-000000000012")
+  note       String?
+  /// @fieldseal(encrypted, tenant_bound, column_uuid: "018f3c2e-0000-7000-8000-000000000013")
+  body       Bytes?
+  /// @fieldseal(index: "body", index_id: "exact", suite_id: "0xFF01", idf: "hmac-sha512",
+  ///            normalize: "nfc-casefold-v1", truncate_bits: 15, projected_population: 100000)
+  bodyBidx   Bytes?
+  legacyBody String?  @map("legacy_body")
+
+  @@index([bodyBidx])
+  @@map("text_keyed")
+}
+
+/// An int key and a binary tenant column.
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-000000000101")
+model BinTenant {
+  id       Int    @id
+  tenant   Bytes?
+  /// @fieldseal(encrypted, tenant_bound, column_uuid: "018f3c2e-0000-7000-8000-000000000014")
+  body     Bytes?
+  /// @fieldseal(index: "body", index_id: "exact", suite_id: "0xFF01", idf: "hmac-sha512",
+  ///            normalize: "nfc-casefold-v1", truncate_bits: 15, projected_population: 100000)
+  bodyBidx Bytes?
+
+  @@index([bodyBidx])
+  @@map("bin_tenant")
+}
+
+/// A uuid key and a uuid tenant column on Postgres; text on SQLite.
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-000000000102")
+model UuidKeyed {
+  id       String  @id // pg:@db.Uuid
+  tenant   String? // pg:@db.Uuid
+  /// @fieldseal(encrypted, tenant_bound, column_uuid: "018f3c2e-0000-7000-8000-000000000015")
+  body     Bytes?
+  /// @fieldseal(index: "body", index_id: "exact", suite_id: "0xFF01", idf: "hmac-sha512",
+  ///            normalize: "nfc-casefold-v1", truncate_bits: 15, projected_population: 100000)
+  bodyBidx Bytes?
+
+  @@index([bodyBidx])
+  @@map("uuid_keyed")
+}
+
+/// A composite primary key, which PROCEDURE §5.1 allows and this frontend does not take.
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-000000000103")
+model Pair {
+  region String
+  num    Int
+  /// @fieldseal(encrypted, column_uuid: "018f3c2e-0000-7000-8000-000000000016")
+  body   Bytes?
+
+  @@id([region, num])
+  @@map("pair_rows")
+}
