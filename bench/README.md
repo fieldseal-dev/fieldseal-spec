@@ -12,7 +12,7 @@ One measurement exists ahead of that, deliberately outside this directory,
 because it is decision evidence for a single open question rather than the
 start of the programme:
 
-- **The WS-C Argon2id event-loop benchmark** (`docs/07` §6), which decided
+- **The WS-C Argon2id event-loop benchmark** (`docs/07` §7), which decided
   that the TypeScript core ships `blindIndexAsync` — shipped 2026-09-04,
   together with `unindexableMarkerAsync`. Two legs —
   `core/typescript/tests/bench/argon2-eventloop.ts` (`npm run bench:argon2`)

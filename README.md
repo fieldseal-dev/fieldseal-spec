@@ -145,7 +145,7 @@ tools/
   leakage-estimator/   placeholder (docs/15)
 examples/
   patient-directory/   Django + Prisma over one Postgres table (docs/20)
-bench/                 placeholder
+bench/                 benchmarks: methodology in docs/30; backfill-rate/ so far
 docs/                  design documents, below
 www/                   fieldseal.dev: Hugo, no theme, no JavaScript; docs/ is synced in
 ```
