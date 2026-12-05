@@ -57,10 +57,19 @@ The baseline is the same query on a plaintext column with a B-tree.
   The adapter's index column carries no database index by default
   (`docs/12` §1.2), and without one W4 would time a table scan rather than
   the lookup an application with an index pays.
-- **Throughput**: lookups divided by the timed loop's wall time. The loop
-  includes each answer's check, a comparison of two values that is cheap
-  beside a lookup, so the figure reads slightly low; the per-lookup latencies
-  exclude it.
+- **Terms**: the timed terms are the seeded sequence from term 1,000 on, for
+  every configuration, so a 1,000-lookup Argon2id run times the first 1,000
+  of the terms a 10,000-lookup run times; the warm-up takes terms from the
+  start of the sequence.
+- **Throughput**: lookups divided by the timed loop's wall time. The terms
+  and the answers expected are built before the loop, so the loop holds the
+  lookups, the clock reads and each answer's comparison with two values it
+  already has; on the SQLite smoke, the samples sum to 99% or more of the
+  loop's time.
+- **The code measured**: a run refuses unless `fieldseal` and
+  `fieldseal_django` are imported from this checkout (an editable install),
+  and records the paths, so the session's `git_dirty` speaks for the code
+  that ran.
 
 ### Reproducing it
 
@@ -68,10 +77,12 @@ From the repository root, with the core and the adapter installed from this
 checkout and Postgres at `127.0.0.1` (the `PG*` variables):
 
 ```
-pip install -e "./core/python[argon2]" -e "./adapters/django" "psycopg[binary]"
+pip install -c core/python/constraints-ci.txt -e "./core/python[argon2]" \
+    -e "./adapters/django" "psycopg[binary]"
 python bench/adapter-overhead/django/w4.py plan --db postgres > /tmp/w4-plan.json
 python bench/tools/orchestrate.py /tmp/w4-plan.json --runs 5 \
-    --machine-class workstation --out bench/adapter-overhead/results-YYYY-MM-DD-<machine>.json
+    --machine-class workstation --machine-name <machine> \
+    --out bench/adapter-overhead/results-YYYY-MM-DD-<machine>.json
 python bench/tools/summarise.py bench/adapter-overhead/results-YYYY-MM-DD-<machine>.json
 ```
 
@@ -84,12 +95,18 @@ most of it `hmac-b9` and the two Argon2id configurations. `--db sqlite` runs
 the secondary leg; `--configs` narrows the set.
 
 The script drops and creates Postgres databases whose names start with
-`--pg-prefix` (default `fsbench_w4`), and keeps SQLite files under
-`--state-dir` (default `~/.cache/fieldseal-bench/w4`).
+`--pg-prefix` (default `fsbench_w4`; lowercase letters, digits and `_`),
+and keeps SQLite files under `--state-dir` (default
+`~/.cache/fieldseal-bench/w4`). A run's Postgres copy uses `STRATEGY
+FILE_COPY` from Postgres 15 on, which checkpoints first, so no flush of the
+copy overlaps the timed loop. The orchestrator waits `--settle` seconds
+(default 30) after `prepare`, so a machine hot from loading cools before the
+start control.
 
 ### Smoke run
 
 CI runs the whole chain in the Django job, on SQLite and Postgres, with 200
 rows, 20 lookups a configuration and one run each, so the scripts break
 loudly when what they drive changes. Nothing is compared against a number
-(`docs/14` §7).
+(`docs/14` §7). `test_w4.py`, in the same job, shows that a run fails with no
+numbers on a wrong answer and on a key-cache eviction.

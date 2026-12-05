@@ -376,8 +376,8 @@ jobs:
       # The shared bench tools' own tests (bench/tools/): the summariser's
       # percentile and spread rules, the data set's golden values, the
       # orchestrator's order. Stdlib and pytest.
-      - name: Bench tools, unit tests
-        run: python -m pytest bench/tools -q
+      - name: Bench tools and W4 harness, unit tests
+        run: python -m pytest bench/tools bench/adapter-overhead/django -q
 
       # A smoke run of W4 (bench/adapter-overhead/, docs/30 §3.2), not a
       # benchmark: 200 rows, 20 lookups a configuration, one run each,
@@ -395,7 +395,7 @@ jobs:
             --rows 200 --lookups 20 --warmup 2 --load-workers 2 \
             --state-dir "$RUNNER_TEMP/w4" > "$RUNNER_TEMP/w4-plan.json"
           python bench/tools/orchestrate.py "$RUNNER_TEMP/w4-plan.json" \
-            --runs 1 --machine-class shared --smoke \
+            --runs 1 --machine-class shared --smoke --settle 0 \
             --control-argon-samples 2 --out "$RUNNER_TEMP/w4.json"
           python bench/tools/summarise.py "$RUNNER_TEMP/w4.json"
 

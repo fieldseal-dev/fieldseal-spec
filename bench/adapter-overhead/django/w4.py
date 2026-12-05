@@ -39,22 +39,33 @@ set's generator, the row count, the model file, and the core's and the
 adapter's source) still matches, and rebuilds it otherwise.
 
 Postgres is reached with the usual PG* variables (PGHOST default 127.0.0.1,
-PGUSER/PGPASSWORD default postgres/postgres, PGPORT 5432). The script drops
-and creates databases whose names start with `--pg-prefix` (default
-`fsbench_w4`): do not point it at a prefix you use for anything else.
+PGUSER default postgres, PGPORT 5432; with no PGPASSWORD, libpq's own
+lookup, `~/.pgpass` included, supplies one). The script drops and creates
+databases whose names start with `--pg-prefix` (default `fsbench_w4`,
+lowercase letters, digits and underscores): do not point it at a prefix you
+use for anything else. A run's copy is made with `STRATEGY FILE_COPY` on
+Postgres 15 and later, which checkpoints before copying, so no write of the
+copy is still being flushed while the run is timed.
 
 **The production key path** (docs/30 §3.1, applied here too): the adapter's
 client is built over an `EnvelopeKeyProvider` with an in-process wrapper
 whose `unwrap` returns the key it was given, no I/O, and the cache is warmed
 before the first lookup, with a policy that evicts nothing during the run.
 A run reads the eviction counters afterwards and fails if any moved.
-`FIELDSEAL_TEST_MODE` must be unset (docs/30 principle 5); the run refuses to
-start otherwise.
+`FIELDSEAL_TEST_MODE` must be unset (docs/30 principle 5); every subcommand
+but `plan` refuses to start otherwise.
+
+**The code measured is this checkout's** (docs/30 principle 1): the
+`fieldseal` and `fieldseal_django` that a run imports must load from this
+repository's `core/python/src` and `adapters/django/src` (an editable
+install), or the run refuses, since the session's `git_dirty` speaks only
+for the repository. Each run records the paths it imported.
 
 **What a run checks** (docs/30 §5.3): before timing, one known row is found
 through the query being timed; during the run, every lookup's answer is
 compared, outside the timed region, with what the seeded data set says it
-must be (the row whose `seq` the term came from, holding the term, or no row
+must be (terms and expected values are built before the loop, so the loop
+holds the lookups and these comparisons only) (the row whose `seq` the term came from, holding the term, or no row
 for an absent term). One wrong answer fails the run, which then carries no
 number. After timing, the number of candidate rows each lookup decrypted is
 counted (for a present term, the rows sharing its row's index value, read
@@ -70,8 +81,8 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
-import statistics
 import subprocess
 import sys
 import time
@@ -96,6 +107,15 @@ POPULATION = 100_000
 DEFAULT_LOOKUPS = {"argon2id": 1000, "hmac-sha512": 10_000, None: 10_000}
 DEFAULT_WARMUP = {"argon2id": 20, "hmac-sha512": 200, None: 200}
 
+#: Where the timed terms start in the seeded term sequence, for every
+#: configuration: the warm-up takes terms before it, so each configuration's
+#: timed terms are the same sequence from the same place, and a shorter run's
+#: terms are the start of a longer one's.
+TIMED_START = 1000
+
+#: A Postgres prefix goes into quoted identifiers; keep it plain.
+PG_PREFIX = re.compile(r"[a-z_][a-z0-9_]{0,30}")
+
 #: Rows a bulk insert writes per statement while loading a template.
 LOAD_BATCH = 500
 
@@ -108,13 +128,17 @@ def _idf(config: str) -> str | None:
 # -- the database ------------------------------------------------------------
 
 def _pg_params(database: str) -> dict[str, str]:
-    return {
+    params = {
         "host": os.environ.get("PGHOST", "127.0.0.1"),
         "port": os.environ.get("PGPORT", "5432"),
         "user": os.environ.get("PGUSER", "postgres"),
-        "password": os.environ.get("PGPASSWORD", "postgres"),
         "dbname": database,
     }
+    # No fallback password: without PGPASSWORD, libpq finds one itself
+    # (~/.pgpass, a service file), which a default here would override.
+    if os.environ.get("PGPASSWORD"):
+        params["password"] = os.environ["PGPASSWORD"]
+    return params
 
 
 def _pg_admin(sql: str, params: tuple[Any, ...] = ()) -> list[Any]:
@@ -219,8 +243,11 @@ def _configure(args: argparse.Namespace, name: str) -> Any:
     # Nothing may be evicted during a run (docs/30 §3.1): an age longer than
     # any run and the spec §5.5 ceiling on uses. The cache holds two entries
     # (the DEK and the index key of the one scope).
+    # `--cache-capacity` exists for the harness's own test, which sets it to
+    # 1 so the two entries evict each other, to show that a run fails on an
+    # eviction; the policy is recorded.
     policy = CachePolicy(max_age=timedelta(days=1), max_uses=2**32,
-                         capacity=16)
+                         capacity=getattr(args, "cache_capacity", None) or 16)
     provider = EnvelopeKeyProvider(wrapper=InProcessWrapper(),
                                    directory=directory, cache=policy)
 
@@ -229,7 +256,8 @@ def _configure(args: argparse.Namespace, name: str) -> Any:
         databases = {"default": {
             "ENGINE": "django.db.backends.postgresql",
             "NAME": p["dbname"], "USER": p["user"],
-            "PASSWORD": p["password"], "HOST": p["host"], "PORT": p["port"],
+            "PASSWORD": p.get("password", ""), "HOST": p["host"],
+            "PORT": p["port"],
         }}
     else:
         databases = {"default": {
@@ -288,7 +316,8 @@ def cmd_plan(args: argparse.Namespace) -> None:
     entries = []
     for config in configs:
         idf = _idf(config)
-        lookups = args.lookups or DEFAULT_LOOKUPS[idf]
+        lookups = (args.lookups if args.lookups is not None
+                   else DEFAULT_LOOKUPS[idf])
         warmup = args.warmup if args.warmup is not None else DEFAULT_WARMUP[idf]
         params: dict[str, Any] = {
             "adapter": "django", "db": args.db, "idf": idf,
@@ -315,6 +344,7 @@ def cmd_plan(args: argparse.Namespace) -> None:
 # -- prepare -----------------------------------------------------------------
 
 def cmd_prepare(args: argparse.Namespace) -> dict[str, Any]:
+    _measured_code()
     os.makedirs(args.state_dir, exist_ok=True)
     script = os.path.abspath(__file__)
     out: dict[str, Any] = {"checked": True, "templates": {}}
@@ -398,17 +428,48 @@ def cmd_load_slice(args: argparse.Namespace) -> dict[str, Any]:
 
 # -- run ---------------------------------------------------------------------
 
-def _fresh_copy(args: argparse.Namespace) -> str:
+def _fresh_copy(args: argparse.Namespace) -> tuple[str, str]:
+    """(the run's database, how it was copied)."""
     template, run_db = _names(args, args.config)
     if args.db == "postgres":
         _pg_admin(f'DROP DATABASE IF EXISTS "{run_db}"')
+        version = int(_pg_admin("SHOW server_version_num")[0][0])
+        if version >= 150000:
+            # WAL_LOG, the default since 15, writes the copy through shared
+            # buffers and WAL just before the run, and the flushes could
+            # overlap the timed loop; FILE_COPY checkpoints first.
+            _pg_admin(f'CREATE DATABASE "{run_db}" TEMPLATE "{template}" '
+                      "STRATEGY FILE_COPY")
+            return run_db, "CREATE DATABASE ... TEMPLATE, STRATEGY FILE_COPY"
         _pg_admin(f'CREATE DATABASE "{run_db}" TEMPLATE "{template}"')
-    else:
-        for suffix in ("", "-wal", "-shm", "-journal"):
-            if os.path.exists(run_db + suffix):
-                os.remove(run_db + suffix)
-        shutil.copyfile(template, run_db)
-    return run_db
+        return run_db, "CREATE DATABASE ... TEMPLATE"
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        if os.path.exists(run_db + suffix):
+            os.remove(run_db + suffix)
+    shutil.copyfile(template, run_db)
+    return run_db, "file copy"
+
+
+def _measured_code() -> dict[str, str]:
+    """The files `fieldseal` and `fieldseal_django` were imported from,
+    refusing any outside this checkout (docs/30 principle 1)."""
+    import fieldseal
+    import fieldseal_django
+
+    roots = {"fieldseal": os.path.join(REPO, "core", "python", "src"),
+             "fieldseal_django": os.path.join(REPO, "adapters", "django",
+                                              "src")}
+    out = {}
+    for mod in (fieldseal, fieldseal_django):
+        path = os.path.realpath(mod.__file__ or "")
+        root = os.path.realpath(roots[mod.__name__])
+        if os.path.commonpath([path, root]) != root:
+            raise SystemExit(f"{mod.__name__} is imported from {path}, not "
+                             f"from this checkout ({root}): install it "
+                             "editable from here, or git_dirty speaks for "
+                             "code that was not measured")
+        out[mod.__name__] = os.path.relpath(path, REPO)
+    return out
 
 
 def _db_info(args: argparse.Namespace, connection: Any) -> dict[str, Any]:
@@ -446,11 +507,9 @@ def _versions() -> dict[str, Any]:
 
 
 def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
-    if os.environ.get("FIELDSEAL_TEST_MODE"):
-        raise SystemExit("FIELDSEAL_TEST_MODE is set: a benchmark runs the "
-                         "production path only (docs/30 §2 principle 5)")
     config = args.config
-    run_db = _fresh_copy(args)
+    code = _measured_code()
+    run_db, copied = _fresh_copy(args)
     provider, policy = _configure(args, run_db)
     from django.db import connection
 
@@ -465,7 +524,9 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         "client": "closed loop, one client",
         "timed": "list(Model.objects.filter(email=term))",
         "data_set": corpus.describe(),
-        "versions": _versions(),
+        "timed_terms": {"first": TIMED_START,
+                        "last": TIMED_START + args.lookups - 1},
+        "versions": _versions(), "code": code, "copied_by": copied,
         "cache_policy": {"max_age_seconds": policy.max_age.total_seconds(),
                          "max_uses": policy.max_uses,
                          "capacity": policy.capacity},
@@ -481,31 +542,37 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         result["error"] = f"pre-check: value({known}) found {got}"
         return result
 
-    def check(present: bool, i: int, rows: list[Any]) -> bool:
-        if not present:
+    def check(expect: int | None, value: str, rows: list[Any]) -> bool:
+        if expect is None:
             return rows == []
-        return (len(rows) == 1 and rows[0].seq == i
-                and rows[0].email == corpus.value(i))
+        return len(rows) == 1 and rows[0].seq == expect and rows[0].email == value
 
-    terms = [corpus.term(k, args.rows) for k in
-             range(args.warmup + args.lookups)]
+    def prepared(ks: range) -> list[tuple[bool, int, int | None, str]]:
+        """(present, i, the seq expected or None, the term), built before
+        any loop so the loop pays for none of it."""
+        out = []
+        for k in ks:
+            present, i = corpus.term(k, args.rows)
+            out.append((present, i, i if present else None, corpus.value(i)))
+        return out
+
     wrong = 0
-    for present, i in terms[:args.warmup]:
-        wrong += not check(present, i, lookup(corpus.value(i)))
+    for _, _, expect, value in prepared(range(args.warmup)):
+        wrong += not check(expect, value, lookup(value))
 
+    timed = prepared(range(TIMED_START, TIMED_START + args.lookups))
     gc_before = [s["collections"] for s in gc.get_stats()]
     samples: list[int] = []
-    timed = terms[args.warmup:]
     clock = time.perf_counter_ns
     t_start = clock()
-    for present, i in timed:
-        term = corpus.value(i)
+    for _, _, expect, value in timed:
         t0 = clock()
-        rows = lookup(term)
+        rows = lookup(value)
         samples.append(clock() - t0)
         # Outside the timed region, and it consumes the answer: no runtime
-        # can elide a lookup whose rows are then read (docs/30 §5.1).
-        wrong += not check(present, i, rows)
+        # can elide a lookup whose rows are then read (docs/30 §5.1). Two
+        # comparisons of values built before the loop.
+        wrong += not check(expect, value, rows)
     elapsed = clock() - t_start
     gc_after = [s["collections"] for s in gc.get_stats()]
 
@@ -513,9 +580,8 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
     result.update({
         "samples": samples, "ops": len(samples), "elapsed_ns": elapsed,
         "lookups": len(samples),
-        "terms_present": sum(1 for p, _ in timed if p),
-        "terms_absent": sum(1 for p, _ in timed if not p),
-        "median_ns": statistics.median(samples),
+        "terms_present": sum(1 for t in timed if t[0]),
+        "terms_absent": sum(1 for t in timed if not t[0]),
         "gc": {"enabled": gc.isenabled(),
                "collections_during_timing": [b - a for a, b in
                                              zip(gc_before, gc_after)]},
@@ -530,7 +596,7 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         counts: list[int] = []
         memo: dict[int, int] = {}
         with connection.cursor() as c:
-            for present, i in timed:
+            for present, i, _, _ in timed:
                 if i not in memo:
                     if present:
                         c.execute(f"SELECT COUNT(*) FROM {table} WHERE {column} "
@@ -553,7 +619,7 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
     if problems:
         result["error"] = "; ".join(problems)
         # A run that failed its check carries no number (docs/30 §5.3).
-        for key in ("samples", "median_ns", "candidates"):
+        for key in ("samples", "candidates"):
             result.pop(key, None)
         return result
     result["checked"] = True
@@ -614,17 +680,38 @@ def main() -> None:
     p.add_argument("--config", choices=CONFIGURATIONS, required=True)
     p.add_argument("--lookups", type=int, required=True)
     p.add_argument("--warmup", type=int, required=True)
+    p.add_argument("--cache-capacity", type=int, default=None,
+                   help=argparse.SUPPRESS)
 
     args = ap.parse_args()
     args.state_dir = os.path.abspath(args.state_dir)
     if args.rows < 3 or args.rows > POPULATION * 10:
         ap.error("--rows must be between 3 and 10^6")
+    if not PG_PREFIX.fullmatch(args.pg_prefix):
+        ap.error("--pg-prefix: a lowercase letter or '_', then up to 30 "
+                 "lowercase letters, digits or '_'")
+    if getattr(args, "lookups", None) is not None and args.lookups < 1:
+        ap.error("--lookups must be at least 1")
+    if getattr(args, "warmup", None) is not None and not (
+            0 <= args.warmup <= TIMED_START):
+        ap.error(f"--warmup must be between 0 and {TIMED_START}")
+    if args.cmd != "plan" and os.environ.get("FIELDSEAL_TEST_MODE"):
+        raise SystemExit("FIELDSEAL_TEST_MODE is set: a benchmark runs the "
+                         "production path only (docs/30 §2 principle 5)")
     if args.cmd == "plan":
         cmd_plan(args)
         return
     handler = {"prepare": cmd_prepare, "build-template": cmd_build_template,
                "load-slice": cmd_load_slice, "run": cmd_run}[args.cmd]
-    result = handler(args)
+    try:
+        result = handler(args)
+    except Exception as exc:
+        if args.cmd != "run":
+            raise
+        # A run that raised (a key the cache no longer holds, say) carries
+        # no number and says why, as a failed check does.
+        result = {"checked": False, "configuration": args.config,
+                  "error": f"{type(exc).__name__}: {exc}"}
     print(json.dumps(result))
     sys.exit(0 if result.get("checked") else 1)
 

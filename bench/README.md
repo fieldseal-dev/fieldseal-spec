@@ -11,8 +11,9 @@ No result has been published under it yet.
 Built under it so far:
 
 - **[`tools/`](tools/)**: the orchestrator, the summariser, the calibration
-  control, the machine-info collector and the seeded data set that every
-  family shares (`docs/30` §5.1, §7, §9).
+  control and the machine-info collector that every family shares
+  (`docs/30` §5.1, §7, §9), and the seeded 30-byte email values W4 looks up
+  (storage's 9- and 200-byte values, §3.3, are not built yet).
 - **[`adapter-overhead/`](adapter-overhead/)**: `docs/30` §3.2. Workload W4,
   the blind-index lookup, through the Django adapter; no result yet.
 

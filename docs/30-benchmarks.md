@@ -232,3 +232,5 @@ Each was the maintainer's to make. The draft gave a recommendation and its reaso
 3. `bench/storage/` on Postgres, then `bench/adapter-overhead/` for Django, Prisma and Hibernate.
 4. The next `bench/backfill-rate/` run under this document, and a run for each frontend as it ships.
 5. Each new core and adapter joins its families as it passes its own gate (P2-M1 to P2-M4).
+
+**Changed 2026-12-05 ([#412](https://github.com/fieldseal-dev/fieldseal-spec/pull/412)):** step 1 was built together with the first piece of step 3, W4 through the Django adapter, because the owner asked for W4 first. Steps 2 and 3's storage, and W4 through Prisma and Hibernate, keep this order.

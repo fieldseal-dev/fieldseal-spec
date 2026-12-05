@@ -23,23 +23,35 @@ In an argv, the element "{python}" stands for this interpreter, and paths
 are relative to the repository root, where every process starts.
 
 What a run prints: one JSON object on its last stdout line, holding at least
-`"checked"`. A run that exits non-zero, or prints no such line, is recorded
-with `"checked": false` and its error, and the session goes on: the runs
-already finished are worth keeping. The script exits 1 at the end if any run
-failed its check, as `bench/backfill-rate/run.py` does.
+`"checked"`. A run that exits non-zero, times out, or prints no such line, is
+recorded with `"checked": false` and its error, and the session goes on: the
+runs already finished are worth keeping. A child's stderr is passed through
+as it runs, so a long `prepare` shows its progress. The script exits 1 at the
+end if any run failed its check, as `bench/backfill-rate/run.py` does.
 
-Rounds: round r runs every configuration once, starting at configuration
-r mod n, so that no configuration always runs first after the control or
-last before it. The order actually run is recorded.
+Rounds: each round runs every configuration once, in the order of one row of
+a balanced Latin square (Williams' design), so that no configuration always
+follows the same one, and none always runs first after the control or last
+before it. The square is balanced for neighbours over n rounds when n is
+even and 2n when it is odd; the order actually run is recorded.
+
+The results file is written after every step. Its `draft_reasons` are
+written each time, and `finished` only at the end; the summariser works the
+reasons out again from the file (`drafts.py`), so an interrupted session
+still reads as a draft.
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from typing import Any
 
@@ -47,23 +59,57 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import calibrate
+import drafts
 import machine
+from drafts import MIN_RUNS
 from schema import PLAN_SCHEMA, RESULTS_SCHEMA
-
-#: docs/30 §5.1: R is at least 5 for every timing.
-MIN_RUNS = 5
 
 
 def _argv(argv: list[str]) -> list[str]:
     return [sys.executable if a == "{python}" else a for a in argv]
 
 
-def _invoke(argv: list[str]) -> dict[str, Any]:
+def _invoke(argv: list[str], timeout: float | None = None) -> dict[str, Any]:
+    """Run one child: stdout to a file (it can be large), stderr passed
+    through line by line and its tail kept for the error."""
     t0 = time.time()
-    done = subprocess.run(_argv(argv), check=False, capture_output=True,
-                          text=True, cwd=machine.REPO)
+    tail: collections.deque[str] = collections.deque(maxlen=50)
+    timed_out = threading.Event()
+    with tempfile.TemporaryFile(mode="w+") as stdout:
+        proc = subprocess.Popen(_argv(argv), stdout=stdout,
+                                stderr=subprocess.PIPE, text=True,
+                                cwd=machine.REPO)
+
+        def kill() -> None:
+            timed_out.set()
+            proc.kill()
+
+        timer = threading.Timer(timeout, kill) if timeout else None
+        if timer:
+            # A daemon, so an interrupted session exits at once rather than
+            # waiting out the timeout.
+            timer.daemon = True
+            timer.start()
+        try:
+            assert proc.stderr is not None
+            for line in proc.stderr:
+                sys.stderr.write("  | " + line)
+                sys.stderr.flush()
+                tail.append(line.rstrip("\n"))
+            returncode = proc.wait()
+        except BaseException:
+            # Interrupted: take the child down too, so no run outlives the
+            # session that started it.
+            proc.kill()
+            proc.wait()
+            raise
+        finally:
+            if timer:
+                timer.cancel()
+        stdout.seek(0)
+        text = stdout.read()
     out: dict[str, Any] | None = None
-    lines = [ln for ln in done.stdout.splitlines() if ln.strip()]
+    lines = [ln for ln in text.splitlines() if ln.strip()]
     if lines:
         try:
             parsed = json.loads(lines[-1])
@@ -72,13 +118,15 @@ def _invoke(argv: list[str]) -> dict[str, Any]:
             out = None
     if out is None:
         out = {"checked": False}
-    if done.returncode != 0:
+    if timed_out.is_set():
+        out["checked"] = False
+        out["error"] = f"timed out after {timeout:g} s"
+    if returncode != 0:
         out["checked"] = False
         # The exception's own line: a traceback's last unindented line.
-        top = [ln for ln in done.stderr.splitlines()
-               if ln.strip() and not ln[0].isspace()]
+        top = [ln for ln in tail if ln.strip() and not ln[0].isspace()]
         out.setdefault("error", top[-1] if top else "(no stderr)")
-        out["exit_code"] = done.returncode
+        out["exit_code"] = returncode
     out["wall_seconds"] = round(time.time() - t0, 3)
     return out
 
@@ -88,43 +136,35 @@ def _calibrate(plan: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]
         "{python}", os.path.relpath(os.path.join(HERE, "calibrate.py"),
                                     machine.REPO),
         str(args.control_argon_samples), "20", "2000"]
-    got = _invoke(argv)
+    got = _invoke(argv, args.timeout)
     got.pop("checked", None)
     return got
 
 
+def williams(n: int) -> list[list[int]]:
+    """The rows of a balanced Latin square on 0..n-1 (Williams' design):
+    over all its rows, each configuration follows each other one equally
+    often. n rows when n is even, 2n when it is odd."""
+    first: list[int] = []
+    lo, hi = 0, n - 1
+    for k in range(n):
+        if k % 2 == 0:
+            first.append(lo)
+            lo += 1
+        else:
+            first.append(hi)
+            hi -= 1
+    rows = [[(x + r) % n for x in first] for r in range(n)]
+    if n % 2:
+        rows += [list(reversed(row)) for row in rows]
+    return rows
+
+
 def order(n: int, runs: int) -> list[int]:
-    """Configuration indices in the order they run: round r is a rotation of
-    0..n-1 starting at r mod n."""
-    seq: list[int] = []
-    for r in range(runs):
-        seq += [(r + i) % n for i in range(n)]
-    return seq
-
-
-def draft_reasons(doc: dict[str, Any], runs: int, smoke: bool) -> list[str]:
-    """Why this session is a draft under docs/30, if it is. A draft is kept
-    and can be read; it is not cited from another document (§2)."""
-    m = doc["machine"]
-    reasons = []
-    if smoke:
-        reasons.append("smoke run: a few rows, nothing to compare")
-    if m.get("git_dirty") is not False:
-        reasons.append("git_dirty is not false (principle 1)")
-    if runs < MIN_RUNS:
-        reasons.append(f"{runs} runs per configuration, below {MIN_RUNS} (§5.1)")
-    if doc.get("drift", {}).get("drifted"):
-        reasons.append("the calibration control drifted (§5.1)")
-    if m.get("class") == "workstation" and m.get("power_source") != "ac":
-        reasons.append("workstation not shown on mains power (§4)")
-    if m.get("class") == "shared":
-        reasons.append("shared-class machine: ratios only (§4)")
-    if any(not r.get("checked") for r in doc["runs"]):
-        reasons.append("a run failed its check (§5.3)")
-    if any("argon2id" not in doc.get(k, {})
-           for k in ("control_start", "control_end")):
-        reasons.append("the calibration control did not run (§5.1)")
-    return reasons
+    """Configuration indices in the order they run: round r is row r of the
+    balanced Latin square, cycling when there are more rounds than rows."""
+    rows = williams(n)
+    return [i for r in range(runs) for i in rows[r % len(rows)]]
 
 
 def main() -> None:
@@ -137,8 +177,23 @@ def main() -> None:
                     help="docs/30 §4. Stated by whoever runs the session; "
                     "nothing here can tell a quiet workstation from a "
                     "dedicated machine.")
+    ap.add_argument("--machine-name", default=None,
+                    help="The machine's short name, as in the results "
+                    "file's name (§7); a dedicated machine's spec is "
+                    "bench/machines/<name>.md (§4).")
     ap.add_argument("--other-load", default=None,
                     help="What else was running, in a few words (§4).")
+    ap.add_argument("--note", default=None,
+                    help="Anything a reader would otherwise have to ask "
+                    "(§7).")
+    ap.add_argument("--settle", type=float, default=30.0,
+                    help="Seconds to wait after prepare and before the "
+                    "start control, so a machine hot from loading cools "
+                    "first (default 30).")
+    ap.add_argument("--timeout", type=float, default=3600.0,
+                    help="Seconds a run or a control may take before it is "
+                    "killed and recorded as failed (default 3600; prepare "
+                    "has none).")
     ap.add_argument("--smoke", action="store_true",
                     help="Mark the session a smoke run (CI): it is a draft "
                     "whatever else it is, and its numbers mean nothing.")
@@ -154,20 +209,28 @@ def main() -> None:
     configs = plan["configurations"]
     if args.runs < 1 or not configs:
         raise SystemExit("nothing to run")
+    if args.machine_name is not None and not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]*", args.machine_name):
+        raise SystemExit("--machine-name: letters, digits, '.', '_' and '-' "
+                         "only, as in a file name")
 
     doc: dict[str, Any] = {
         "schema": RESULTS_SCHEMA,
         "family": plan["family"], "workload": plan.get("workload"),
         "harness": plan.get("harness"), "smoke": args.smoke,
-        "machine": machine.collect(args.machine_class, args.other_load),
+        "machine": {**machine.collect(args.machine_class, args.other_load),
+                    "name": args.machine_name},
+        "note": args.note,
         "plan": plan, "runs_per_configuration": args.runs,
         "order": [configs[i]["name"] for i in order(len(configs), args.runs)],
-        "runs": [],
+        "runs": [], "finished": False,
     }
 
     def save() -> None:
         # After every step, through a temporary file, so a failure later in
-        # the session (or an interrupted one) keeps what finished.
+        # the session (or an interrupted one) keeps what finished, and with
+        # the reasons as they stand, so it is never read as a clean session.
+        doc["draft_reasons"] = drafts.reasons(doc)
         tmp = args.out + ".tmp"
         with open(tmp, "w") as f:
             json.dump(doc, f, separators=(",", ":"))
@@ -182,9 +245,11 @@ def main() -> None:
         if not doc["prepare"].get("checked"):
             print(f"prepare failed: {doc['prepare'].get('error')}",
                   file=sys.stderr)
-            doc["draft_reasons"] = ["prepare failed"]
-            save()
             sys.exit(1)
+        if args.settle > 0:
+            print(f"settling {args.settle:g} s", file=sys.stderr, flush=True)
+            time.sleep(args.settle)
+        doc["settle_seconds"] = args.settle
 
     print("control (start)", file=sys.stderr, flush=True)
     doc["control_start"] = _calibrate(plan, args)
@@ -193,7 +258,7 @@ def main() -> None:
     for n, i in enumerate(seq, 1):
         cfg = configs[i]
         print(f"[{n}/{len(seq)}] {cfg['name']}", file=sys.stderr, flush=True)
-        result = _invoke(cfg["argv"])
+        result = _invoke(cfg["argv"], args.timeout)
         result["configuration"] = cfg["name"]
         result["sequence"] = n
         doc["runs"].append(result)
@@ -206,7 +271,9 @@ def main() -> None:
         doc["drift"] = calibrate.drift(doc["control_start"], doc["control_end"])
     except (KeyError, TypeError, ZeroDivisionError):
         doc["drift"] = {"drifted": None, "error": "a control did not run"}
-    doc["draft_reasons"] = draft_reasons(doc, args.runs, args.smoke)
+    # Read again, so an edit made during a long session is caught.
+    doc["git_end"] = machine.git_state()
+    doc["finished"] = True
     save()
     failed = [r for r in doc["runs"] if not r.get("checked")]
     if failed:
