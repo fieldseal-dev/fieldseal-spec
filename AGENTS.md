@@ -76,7 +76,8 @@ tools/
   leakage-estimator/      measures actual vs. assumed column distribution skew (placeholder)
   backfill/               resumable migration tooling: PROCEDURE.md, the shared procedure
                           every frontend implements (version 5); the Django frontend is in
-                          adapters/django (`encrypt`, `rotate`, `reindex` and `clear` jobs)
+                          adapters/django (`encrypt`, `rotate`, `reindex` and `clear` jobs),
+                          the Prisma frontend in adapters/prisma (`encrypt` so far, #390)
 bench/                    the benchmark programme (PRD DO-4; methodology in docs/30); so far
                           only backfill-rate/, and no result published under docs/30 yet
 docs/
@@ -270,7 +271,7 @@ When starting on this codebase:
 
 ## Code and the Split Gate (Phase 0 → Phase 1)
 
-This repository contains the specification, its documentation, the vector generator, two Phase 1 cores (`core/python`, `core/typescript`), the first Phase 2 core (`core/java`), two Phase 1 adapters (`adapters/django`, `adapters/prisma`), the first Phase 2 adapter (`adapters/hibernate`), the backfill procedure (`tools/backfill/PROCEDURE.md`) with its one frontend, in the Django adapter, one demonstration application (`examples/patient-directory`) and the fieldseal.dev site; the remaining adapters, the other backfill frontends, `tools/leakage-estimator` and the benchmark programme's measurements are not started (its methodology, `docs/30`, is written). The Phase 0 exit gate is split (`docs/01-prd.md` §8): **Gate 0a** authorizes implementation and is closed; **Gate 0b** — independent cryptographic review — authorizes freezing and remains open. Phase 1 work may start. When implementations are written:
+This repository contains the specification, its documentation, the vector generator, two Phase 1 cores (`core/python`, `core/typescript`), the first Phase 2 core (`core/java`), two Phase 1 adapters (`adapters/django`, `adapters/prisma`), the first Phase 2 adapter (`adapters/hibernate`), the backfill procedure (`tools/backfill/PROCEDURE.md`) with two frontends, the Django adapter's and the Prisma adapter's (its `encrypt` job so far), one demonstration application (`examples/patient-directory`) and the fieldseal.dev site; the remaining adapters, the other backfill frontends, `tools/leakage-estimator` and the benchmark programme's measurements are not started (its methodology, `docs/30`, is written). The Phase 0 exit gate is split (`docs/01-prd.md` §8): **Gate 0a** authorizes implementation and is closed; **Gate 0b** — independent cryptographic review — authorizes freezing and remains open. Phase 1 work may start. When implementations are written:
 
 - Core libraries will be in `core/{python,typescript,java,dotnet,go}` and MUST pass the shared test vectors in CI.
 - ORM adapters will be in `adapters/{django,sqlalchemy,...}` and MUST contain zero cryptographic code.
