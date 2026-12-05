@@ -1,6 +1,6 @@
 # Benchmark Methodology
 
-**Date:** 2026-12-05 · **Status:** Draft 1. Methodology only: no result is published under it yet, and the five decisions in §11 are open · **Purpose:** WS-Q's first deliverable ([`docs/26`](26-phase-2-plan.md) §2.1): what `bench/` measures for PRD DO-4, on what hardware, how the numbers are taken and summarised, and what every published result must disclose. `docs/26` asks for this before any number, so that the method is fixed before anyone has a result to defend.
+**Date:** 2026-12-05 · **Status:** Draft 1. Methodology only: no result is published under it yet. The five decisions in §11 were made by the maintainer on 2026-12-05 · **Purpose:** WS-Q's first deliverable ([`docs/26`](26-phase-2-plan.md) §2.1): what `bench/` measures for PRD DO-4, on what hardware, how the numbers are taken and summarised, and what every published result must disclose. `docs/26` asks for this before any number, so that the method is fixed before anyone has a result to defend.
 
 PRD DO-4 asks for "latency and throughput deltas per operation, per ORM, per suite; storage overhead measured, not estimated", and adds: "The literature has none of this." (`docs/01` §6). `docs/26` §2.1 turns that into three things to measure (per-operation latency and throughput for each core, suite and IDF; per-ORM write- and read-path overhead; storage overhead on real tables) and one rule: "a benchmark that cannot be re-run from the repository is an estimate". Its risk register names the failure this document exists to prevent: **benchmarks become marketing** (`docs/26` §6).
 
@@ -16,7 +16,7 @@ What follows is written against what ships on `dev` at the date above: three cor
 
 **It is not the migration cost model.** PRD DO-5 asks for person-hours "from real migrations", and `docs/26` §5 item 4 keeps it out of Phase 2. The backfill rates below are an input to that model, not the model.
 
-**It is not decision evidence.** Two measurements predate it and were taken to settle one question each: the WS-C Argon2id event-loop benchmark (`docs/07` §7, 2026-08-31) and `bench/backfill-rate/` (#247, #370, D-4). §10 says how each relates to this document. A future measurement taken to settle a question may still be taken that way, outside this programme; it says so, as those two do.
+**It is not decision evidence.** Two measurements predate it and were taken to settle one question each: the WS-C Argon2id event-loop benchmark (`docs/07` §7, 2026-08-31) and `bench/backfill-rate/` (#247, #370, `PROCEDURE.md` D-4). §10 says how each relates to this document. A future measurement taken to settle a question may still be taken that way, outside this programme; it says so, as those two do.
 
 ## 2. Principles
 
@@ -82,7 +82,7 @@ Measured on real tables, which is what DO-4 asks for and what spec §3.3's arith
 
 - **Tables:** a plaintext baseline; the same columns encrypted in binary (`bytea`); in base64 text where the adapter offers it (Django's `storage="base64"`, Prisma's `storage: "base64"`; `docs/29` describes no base64 option for Hibernate, whose columns are `VARBINARY`); and each encrypted shape with an HMAC-SHA-512 index sibling and a B-tree on it.
 - **Values:** 9-byte, about 30-byte (an email address) and 200-byte plaintexts, from a seeded generator committed with the script.
-- **Row counts:** 10⁵ and 10⁶ (§11, D-4).
+- **Row counts:** 10⁵ and 10⁶, adding 10⁷ only if the per-row figures differ between the two (§11, D-4).
 - **Readings:** heap (`pg_relation_size`), indexes (`pg_indexes_size`) and total with TOAST (`pg_total_relation_size`) after `VACUUM (ANALYZE)`; bytes a row and bytes an encrypted field, against spec §3.3's figure; and WAL bytes generated per 1,000 inserts, read as the difference of `pg_current_wal_lsn()` around the insert, since §3.3 names WAL amplification and does not size it.
 - **One stated asymmetry:** Postgres may compress a long plaintext value and cannot compress an envelope, which is random bytes. The 200-byte case is below the default TOAST threshold, so this does not arise in it; any larger case that is added reports the compression it saw.
 
@@ -111,7 +111,7 @@ Exists, and becomes this programme's fourth family: the rate of a backfill front
 | `workstation` | A developer's machine, quiet but not isolated, its state recorded | Results with ratios and ranges; absolute numbers labelled with the machine |
 | `shared` | A cloud VM or container on shared hardware | Ratios only, and smoke runs. `bench/backfill-rate/`'s first run is this class: its Argon2id primitive ranged 54–114 ms within one session |
 
-Which class P2-M5 needs is §11, D-1.
+What P2-M5 needs: `dedicated`-class results are the target, and until a dedicated machine exists, `workstation`-class results on two machines of different architectures count, with the class printed beside every number (§11, D-1).
 
 **At least two machines for any claim about a runtime's behaviour,** and of two architectures where the project has them. Both earlier measurements found the second machine changed a conclusion's wording: the async Argon2id path kept the event loop 97% alive on one machine and 50% on the other (`docs/07` §7, 2026-08-31), and per-call Argon2id cost was about 44 ms on a Zen 4 desktop and about 70 ms on Apple Silicon in that measurement, and 31–69 ms across the machines in `bench/backfill-rate/README.md`.
 
@@ -137,9 +137,9 @@ Which class P2-M5 needs is §11, D-1.
 
 ### 5.2 Per runtime
 
-- **Python.** `time.perf_counter_ns`. Garbage collection is left on, because the application has it on, and the collector's counts are recorded. [pyperf](https://pyperf.readthedocs.io/en/latest/run_benchmark.html) is the obvious harness: it "spawns 20 worker processes", calibrates the loop count, and suggests `python3 -m pyperf system tune` "to reduce the system jitter". Whether to depend on it or keep the stdlib harness `run.py` already uses is §11, D-2.
+- **Python.** `time.perf_counter_ns`. Garbage collection is left on, because the application has it on, and the collector's counts are recorded. [pyperf](https://pyperf.readthedocs.io/en/latest/run_benchmark.html) is the obvious harness: it "spawns 20 worker processes", calibrates the loop count, and suggests `python3 -m pyperf system tune` "to reduce the system jitter". Core-ops uses pyperf; adapter and storage runs, dominated by the database, keep the stdlib harness `run.py` already uses (§11, D-2).
 - **TypeScript.** `process.hrtime.bigint()`. For anything measured against the event loop, `setImmediate` chaining and never `perf_hooks.monitorEventLoopDelay`: on two platforms the latter reported `count = 0, max = 0.00 ms` across a full stall of 893 and 1219 ms, because a histogram of delays between samples cannot see a stall during which it took none (`core/typescript/tests/bench/argon2-eventloop.ts`, whose header records the finding). `UV_THREADPOOL_SIZE` is recorded on every run.
-- **Java.** JIT compilation, on-stack replacement and dead-code elimination make a hand-written timing loop unreliable on the JVM, and JMH exists for that reason. Its own README is plain that a harness is not enough: "Do not assume that a nice harness will magically free you from considering benchmarking pitfalls", and "Your benchmarks should be peer-reviewed" ([openjdk/jmh](https://github.com/openjdk/jmh)). JMH would be a build dependency in a separate source set, never in the core's runtime dependencies, which `docs/27` §2 holds to BouncyCastle alone. Whether to add it is §11, D-3.
+- **Java.** JIT compilation, on-stack replacement and dead-code elimination make a hand-written timing loop unreliable on the JVM, and JMH exists for that reason. Its own README is plain that a harness is not enough: "Do not assume that a nice harness will magically free you from considering benchmarking pitfalls", and "Your benchmarks should be peer-reviewed" ([openjdk/jmh](https://github.com/openjdk/jmh)). The Java core and the Hibernate adapter use JMH (§11, D-3), as a build dependency in a separate source set, never in the core's runtime dependencies, which `docs/27` §2 holds to BouncyCastle alone.
 - **Adapters.** Each adapter's harness drives the ORM's public API, the way an application would, with its own database connection settings recorded. Django and Prisma reuse their CI fixtures' database set-up; Hibernate reuses its Postgres leg's.
 
 ### 5.3 Correctness checks
@@ -196,17 +196,17 @@ A harness that must live inside its package to build (a JMH source set under `co
 
 **The WS-C Argon2id event-loop benchmark** (`core/typescript/tests/bench/argon2-eventloop.ts`, `adapters/prisma/tests/bench/argon2-request-path.ts`; result of record `docs/07` §7, 2026-08-31). Decision evidence; it decided that `blindIndexAsync` ships. It commits no results artifact, by its own design, so it cannot meet principle 2 and is not re-labelled as a programme result. Three of its findings are rules here: open-loop for latency under load (§3.2), `setImmediate` chaining over `monitorEventLoopDelay` (§5.2), and no percentile from too few samples (§6). If the threadpool sizing figure it withdrew is ever wanted, it is measured again under this document.
 
-**`bench/backfill-rate/`.** The closest thing to a programme result that exists, and the template for §7's disclosure. Against this document its runs so far fall short in four ways, each already stated in its own caveats or files: two runs per configuration, below §6's five; a fixed order, not interleaved; no warm-up run; and the 2026-12-02 results recorded `git_dirty: true` (its README says the script had "new knobs" at the time). Its results stand as what they say they are, decision evidence for D-4 and #370. Its next run follows this document.
+**`bench/backfill-rate/`.** The closest thing to a programme result that exists, and the template for §7's disclosure. Against this document its runs so far fall short in four ways, each already stated in its own caveats or files: two runs per configuration, below §6's five; a fixed order, not interleaved; no warm-up run; and the 2026-12-02 results recorded `git_dirty: true` (its README says the script had "new knobs" at the time). Its results stand as what they say they are, decision evidence for `PROCEDURE.md` D-4 and #370. Its next run follows this document.
 
-## 11. Open decisions
+## 11. Decisions
 
-Each is the maintainer's. The recommendation is the author's, and the reason is given so it can be weighed.
+Each was the maintainer's to make. The draft gave a recommendation and its reason for each; **the maintainer took all five as recommended on 2026-12-05**, before this document merged. The options set aside are kept, so a later change can see what was weighed.
 
-1. **D-1: what P2-M5 requires of the machine.** (a) Only `dedicated`-class results count toward P2-M5, which needs a machine the project does not have; (b) `workstation`-class results on two machines of different architectures count, with the class printed beside every number; (c) both, with (b) standing until (a) exists. *Recommended: (c).* It keeps `docs/14` §7's standard as the target without letting the lack of a machine block the milestone, and the class label keeps the difference visible.
-2. **D-2: Python harness.** pyperf (a dev dependency, calibration and worker processes done well) or the stdlib harness `bench/backfill-rate/run.py` uses (no new dependency, already reviewed). *Recommended: pyperf for core-ops only*, where calibration matters most; adapter and storage runs, dominated by the database, keep the stdlib harness.
-3. **D-3: Java harness.** JMH in a separate source set of `core/java` and `adapters/hibernate`, or a hand-written harness. *Recommended: JMH*, for §5.2's reason. It changes no runtime dependency, and the module descriptor pin (`docs/27`) is unaffected by a separate source set; that last point is **[VERIFY]** when the source set is added.
-4. **D-4: storage row counts.** 10⁵ and 10⁶, or also 10⁷. *Recommended: 10⁵ and 10⁶ first*, adding 10⁷ only if the per-row figures differ between the two, which would mean something scales that the arithmetic does not predict.
-5. **D-5: an `argon2id` case in the adapter lookup workload (W4).** It is the path spec §7.3 requires for enumerable data and therefore the realistic one, and it costs a derivation per query term on every run: at about 30–70 ms a call (§4), a W4 run of 10,000 lookups is several minutes per configuration. *Recommended: yes*, at a sample count chosen to reach p99 (§6) and no higher.
+1. **D-1: what P2-M5 requires of the machine.** (a) Only `dedicated`-class results count toward P2-M5, which needs a machine the project does not have; (b) `workstation`-class results on two machines of different architectures count, with the class printed beside every number; (c) both, with (b) standing until (a) exists. **Decided 2026-12-05: (c).** It keeps `docs/14` §7's standard as the target without letting the lack of a machine block the milestone, and the class label keeps the difference visible.
+2. **D-2: Python harness.** pyperf (a dev dependency, calibration and worker processes done well) or the stdlib harness `bench/backfill-rate/run.py` uses (no new dependency, already reviewed). **Decided 2026-12-05: pyperf for core-ops only**, where calibration matters most; adapter and storage runs, dominated by the database, keep the stdlib harness.
+3. **D-3: Java harness.** JMH in a separate source set of `core/java` and `adapters/hibernate`, or a hand-written harness. **Decided 2026-12-05: JMH**, for §5.2's reason. It changes no runtime dependency, and the module descriptor pin (`docs/27`) is unaffected by a separate source set; that last point is **[VERIFY]** when the source set is added.
+4. **D-4: storage row counts.** 10⁵ and 10⁶, or also 10⁷. **Decided 2026-12-05: 10⁵ and 10⁶ first**, adding 10⁷ only if the per-row figures differ between the two, which would mean something scales that the arithmetic does not predict.
+5. **D-5: an `argon2id` case in the adapter lookup workload (W4).** It is the path spec §7.3 requires for enumerable data and therefore the realistic one, and it costs a derivation per query term on every run: at about 30–70 ms a call (§4), a W4 run of 10,000 lookups is several minutes per configuration. **Decided 2026-12-05: yes**, at a sample count chosen to reach p99 (§6) and no higher.
 
 ## 12. Order of work after this merges
 
