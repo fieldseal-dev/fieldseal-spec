@@ -271,6 +271,25 @@ describe("values the run cannot convert are failures, and are left as they were"
       expect(await app["ledger"]!["findMany"]!({ where: { memo: "ok@example.com" } })).toHaveLength(0);
     });
   });
+
+  it("§7.4: a value the serving index refuses (docs/09 §7.2) fails with INVALID_ARGUMENT, not RENDERING_REFUSED, bytes unchanged, and the run goes on", async () => {
+    await init();
+    // U+0378 is unassigned, and `exact`'s nfc-casefold-v1 refuses it (on_unindexable defaults to refuse).
+    await plantLedger(admin, [
+      { seq: 1n, orgId: 100, memo: "bad\u0378@example.com" },
+      { seq: 2n, orgId: 100, memo: "ok@example.com" },
+    ]);
+    const before = await rawLedger(admin);
+    const o = capture();
+    expect(await runBackfill(["encrypt", "Ledger", "--in-place", "memo", "--tenant", "orgId", ...FAST, ...ACK], { definition: definition(), ...o })).toBe(0);
+    const report = reportOf(o.out);
+    expect(report).toMatchObject({ values_written: 1, values_failed: 1, fully_converted: false });
+    expect(report.failures_by_code).toEqual({ INVALID_ARGUMENT: 1 });
+    const after = await rawLedger(admin);
+    expect(sameStored(after.get("1"), before.get("1"))).toBe(true);
+    expect(after.get("1")!["memoBidx"]).toBeNull();
+    expect(await read(2n, 100)).toMatchObject({ memo: "ok@example.com" });
+  });
 });
 
 describe("start refusals", () => {
@@ -308,7 +327,7 @@ describe("start refusals", () => {
   });
 
   it("refuses the jobs it has not built, naming them", async () => {
-    for (const job of ["rotate", "reindex", "clear", "verify"]) {
+    for (const job of ["rotate", "clear", "verify"]) {
       const o = capture();
       expect(await runBackfill([job, "Ledger"], { definition: definition(), ...o })).toBe(1);
       expect(o.err.join("\n")).toContain(`\`${job}\` is not built yet`);

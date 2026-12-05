@@ -289,13 +289,12 @@ index only. A column whose only index is building refuses equality, saying the
 index is still building, rather than return no rows.
 
 Rows written before the building index existed have NULL in it until a reindex
-run fills them (`tools/backfill/PROCEDURE.md` §13). **This package's backfill
-frontend has no `reindex` yet** (see *Backfill*, below), so a Prisma deployment
-fills the new column from another frontend over the same database, such as
-Django's `manage.py fieldseal_backfill reindex`
-([#328](https://github.com/fieldseal-dev/fieldseal-spec/issues/328)), or by
-other means. `prisma generate` names this route when it refuses a changed
-index declaration. Switch only once all four conditions of §13.4 hold for
+run fills them (`tools/backfill/PROCEDURE.md` §13). This package's backfill
+frontend runs it (see *Backfill*, below):
+`fieldseal-prisma-backfill reindex MODEL --target email=exact-v2`. Another
+frontend's run over the same database, such as Django's
+`manage.py fieldseal_backfill reindex`, fills it the same way. `prisma generate`
+names this route when it refuses a changed index declaration. Switch only once all four conditions of §13.4 hold for
 the column and the new index:
 
 1. A reindex run targeting it completed with no failures on the column.
@@ -354,13 +353,18 @@ export default defineBackfill(({ job }) => ({
 $ fieldseal-prisma-backfill init
 $ fieldseal-prisma-backfill encrypt Patient --source email=legacyEmail --acknowledge-preexisting-backups
 $ fieldseal-prisma-backfill encrypt Account --in-place note,body --tenant orgId
+$ fieldseal-prisma-backfill reindex Patient --target email=exact-v2 --tenant orgId
+$ fieldseal-prisma-backfill reindex Patient --target email=exact-v2 --tenant orgId --check --sample 500
 $ fieldseal-prisma-backfill resume <run-id>
 $ fieldseal-prisma-backfill abandon <run-id>
 ```
 
 Built so far: `init`, `encrypt` (two columns with `--source FIELD=LEGACY_FIELD`,
-or in place with `--in-place`), `resume` and `abandon`. `reindex`, `verify`,
-`rotate` and `clear` are refused by name until they are built. The limits are
+or in place with `--in-place`), `reindex` (fills a `building` index over the
+envelopes a column holds, `--target FIELD=INDEX_ID` once per column, and with
+`--check` the §13.5 sample check, which writes nothing), `resume` and
+`abandon`. `verify`, `rotate` and `clear` are refused by name until they are
+built. The limits are
 `--batch-size`, `--batch-seconds`, `--rows-per-second`, `--max-failures` and,
 on SQLite, `--sqlite-yield`. A tenant-bound column needs `--tenant FIELD`, the
 model field that holds each row's tenant.
@@ -591,10 +595,8 @@ The specification requires every implementation to state these.
 - **Writes to `Bytes` columns need a cast**, because Prisma types them by
   storage. For text, `String` with `storage: "base64"` avoids it, at a third
   more space.
-- **The backfill frontend has `init` and `encrypt` only.** A building index can
-  be declared and is written on every write, but filling it for existing rows
-  needs another frontend or other means until `reindex` is built (*Backfill*,
-  *Rebuilding an index*). `verify`, `rotate` and `clear` are not built either.
+- **The backfill frontend has `init`, `encrypt` and `reindex` only.** `verify`,
+  `rotate` and `clear` are not built (*Backfill*).
 - **Every index derives under index-key version 1.** The core lets an index
   declaration name the version of the tenant index key it derives under
   (spec §5.6). The schema annotation has no option for it yet, so the index

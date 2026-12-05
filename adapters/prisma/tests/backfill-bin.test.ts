@@ -141,7 +141,7 @@ describe.skipIf(BACKEND !== "sqlite")("fieldseal-prisma-backfill", () => {
     expect(unknown.err).toContain("unknown subcommand");
     const help = bin(["--help"]);
     expect(help.code).toBe(0);
-    expect(help.out).toContain("rotate, reindex, clear and verify are not built yet");
+    expect(help.out).toContain("rotate, clear and verify are not built yet");
     const verify = bin(["--config", join(dir, "fieldseal.backfill.ts"), "verify", "Ledger"]);
     expect(verify.code).toBe(1);
     expect(verify.err).toContain("`verify` is not built yet");

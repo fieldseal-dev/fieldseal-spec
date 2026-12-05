@@ -110,6 +110,11 @@ export function appWrite(seq: number, value: string): Peer {
   return new Peer({ script: join(PACKAGE, "tests", "peers", "app-write.ts"), args: [String(seq), value] });
 }
 
+/** The same, for one `Rebuild` row's `email` under the live declarations (BF-38). */
+export function appWriteRebuild(id: string, value: string): Peer {
+  return new Peer({ script: join(PACKAGE, "tests", "peers", "app-write-rebuild.ts"), args: [id, value] });
+}
+
 export const realSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 /**

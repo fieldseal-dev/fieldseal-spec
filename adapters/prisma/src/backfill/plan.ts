@@ -16,7 +16,16 @@ import {
 } from "../fieldmap.ts";
 import type { ExtensionInternals } from "../internals.ts";
 import { checkCatalog, readCatalog } from "./catalog.ts";
-import { build as buildConfig, digest, differences, type Doc, serialize, type TenantMember, unrecordedNote } from "./config.ts";
+import {
+  build as buildConfig,
+  digest,
+  differences,
+  type Doc,
+  REMOVED,
+  serialize,
+  type TenantMember,
+  unrecordedNote,
+} from "./config.ts";
 import { type KeyKind, type SelectSpec, type TenantKind } from "./cursor.ts";
 import { Db } from "./db.ts";
 import { BackfillError, PROCEDURE_VERSION } from "./procedure.ts";
@@ -34,10 +43,14 @@ export interface TargetPlan {
   readonly indexes: readonly IndexFieldDecl[];
   /** §4's `tenant` member for this column, or null where it is not tenant-bound. */
   readonly tenant: TenantMember | null;
+  /** A `reindex` run's target index on this column and its SQL column (PROCEDURE §13.1); null for `encrypt`. */
+  readonly target: { readonly decl: IndexFieldDecl; readonly column: string } | null;
 }
 
+export type PlanJob = "encrypt" | "reindex";
+
 export interface Plan {
-  readonly job: "encrypt";
+  readonly job: PlanJob;
   readonly modelName: string;
   readonly model: ResolvedModel;
   readonly table: TableName;
@@ -77,6 +90,12 @@ export interface PlanInput {
    * then not made, because the comparison names the member.
    */
   readonly members?: Readonly<Record<string, TenantMember | null>> | undefined;
+  /** The job; default `encrypt`. */
+  readonly job?: PlanJob | undefined;
+  /** For `reindex`: `(FIELD, INDEX_ID)` pairs as the operator named them (PROCEDURE §13.1). */
+  readonly targets?: readonly (readonly [string, string])[] | undefined;
+  /** For `reindex`: the plan is §13.5's sample check's, which writes nothing. */
+  readonly check?: boolean | undefined;
 }
 
 function hex(uuid: string): string {
@@ -129,6 +148,34 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
   const columnOf = new Map(physical.columns.map((c) => [c.field, c]));
   const encrypted = new Map(model.encrypted.map((e) => [e.field, e]));
 
+  const job: PlanJob = input.job ?? "encrypt";
+  const check = input.check === true;
+  // §13.1: a reindex run covers the columns it names a target for, one target each.
+  let reindex: Map<string, string> | null = null;
+  if (job === "reindex") {
+    if (Object.keys(input.sources).length > 0 || input.inPlace.length > 0) {
+      throw new BackfillError(
+        "a reindex run reads each value from its encrypted column; it has no --source (PROCEDURE §4).",
+      );
+    }
+    reindex = new Map();
+    const twice: string[] = [];
+    for (const [field, indexId] of input.targets ?? []) {
+      const seen = reindex.get(field);
+      if (seen !== undefined) twice.push(`${field} ('${seen}' and '${indexId}')`);
+      else reindex.set(field, indexId);
+    }
+    if (twice.length > 0) {
+      throw new BackfillError(
+        `${twice.join(", ")}: two targets on one column. A reindex run fills one index per column (PROCEDURE ` +
+          "§13.1); run them one after the other.",
+      );
+    }
+    if (reindex.size === 0) {
+      throw new BackfillError("a reindex run needs a target: --target FIELD=INDEX_ID (PROCEDURE §13.1).");
+    }
+  }
+
   // The columns this run covers.
   const sourceNames = Object.keys(input.sources);
   const both = input.inPlace.filter((c) => sourceNames.includes(c));
@@ -138,7 +185,9 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
     );
   }
   const names =
-    input.columns !== null
+    reindex !== null
+      ? [...reindex.keys()]
+      : input.columns !== null
       ? [...input.columns]
       : sourceNames.length + input.inPlace.length > 0
         ? [...new Set([...sourceNames, ...input.inPlace])]
@@ -169,15 +218,48 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
     sourceOf.set(field, { field: legacy, column: info.column });
   }
 
+  // §13.1: each column's one target index, read from the declarations.
+  const targetOf = new Map<string, { decl: IndexFieldDecl; column: string }>();
+  if (reindex !== null) {
+    for (const [field, indexId] of reindex) {
+      const declared = model.indexes.filter((i) => i.source === field);
+      const matching = declared.filter((i) => i.indexId === indexId);
+      if (matching.length === 0) {
+        throw new BackfillError(
+          `--target ${field}=${indexId}: ${name}.${field} declares no index '${indexId}' (it declares ` +
+            `${declared.map((i) => `'${i.indexId}'`).join(", ") || "none"}). The target is a building index ` +
+            "declared beside the serving one: an index column whose @fieldseal annotation names this column and " +
+            "carries `building: true` (PROCEDURE §13.1, docs/13 §1.1).",
+        );
+      }
+      if (matching.length !== 1) {
+        throw new BackfillError(
+          `--target ${field}=${indexId}: ${name} has ${String(matching.length)} index columns storing ` +
+            `'${indexId}', and a reindex run writes exactly one. Declare one.`,
+        );
+      }
+      const decl = matching[0]!;
+      if (!check && decl.building !== true) {
+        throw new BackfillError(
+          `--target ${field}=${indexId}: '${indexId}' serves ${name}.${field}'s lookups (its annotation has no ` +
+            "`building: true`). A reindex target must not serve lookups: until every row has it, a lookup through " +
+            "it misses every row the run has not reached, with nothing raised (PROCEDURE §13.1). Declare the new " +
+            "index with `building: true` and switch to it after the run (PROCEDURE §13.4).",
+        );
+      }
+      targetOf.set(field, { decl, column: columnOf.get(decl.field)?.column ?? decl.field });
+    }
+  }
+
   // §2 item 4: the read mode fits the job.
   const mode = internals.client.readMode;
-  if (mode === "readonly") {
+  if (mode === "readonly" && !check) {
     throw new BackfillError(
-      "the client is `readonly`, and `encrypt` writes (PROCEDURE §2 item 4). Return a `readMode` of `strict` or " +
-        "`permissive` from defineBackfill for the `encrypt` job.",
+      `the client is \`readonly\`, and \`${job}\` writes (PROCEDURE §2 item 4). Return a \`readMode\` of \`strict\` or ` +
+        `\`permissive\` from defineBackfill for the \`${job}\` job.`,
     );
   }
-  const inPlace = names.filter((n) => !sourceOf.has(n));
+  const inPlace = job === "encrypt" ? names.filter((n) => !sourceOf.has(n)) : [];
   if (inPlace.length > 0 && mode !== "permissive") {
     throw new BackfillError(
       `${inPlace.join(", ")}: encrypting in place reads the legacy value through the adapter, and in \`strict\` that ` +
@@ -205,6 +287,7 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
     ...names.map((n) => ({ field: n, column: columnOf.get(n)?.column ?? n })),
     ...[...sourceOf.values()],
     ...(tenantInfo === undefined ? [] : [{ field: input.tenant ?? "", column: tenantInfo.column }]),
+    ...[...targetOf.values()].map((t) => ({ field: t.decl.field, column: t.column })),
   ];
   checkCatalog(name, physical.table, mapKey, catalog, needed);
   if (mapKey.length !== 1) {
@@ -268,13 +351,15 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
       source: sourceOf.get(n) ?? null,
       indexes: model.indexes.filter((i) => i.source === n),
       tenant: members[columnUuid] ?? null,
+      target: targetOf.get(n) ?? null,
     };
   });
   const registry = internals.client.indexes;
   const document = buildConfig({
-    job: "encrypt",
+    job,
     tableUuid,
-    writeSuite: internals.client.writeSuite,
+    // `reindex` writes no envelope (PROCEDURE §4).
+    writeSuite: job === "encrypt" ? internals.client.writeSuite : null,
     cursor: [{ name: keyField.column, type: keyKind }],
     targets: targets.map((t) => ({
       columnUuid: t.columnUuid,
@@ -282,7 +367,8 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
       storage: t.decl.storage,
       source: t.source === null ? null : t.source.column,
       tenant: t.tenant,
-      indexes: t.indexes.map((i): ValidatedIndex => {
+      // `reindex` records its one target (PROCEDURE §4, §13.1).
+      indexes: (t.target === null ? t.indexes : [t.target.decl]).map((i): ValidatedIndex => {
         const v = registry.get(indexRegistryKey(tableBytes, Buffer.from(t.columnUuid, "hex"), i.indexId));
         if (v === undefined) {
           throw new BackfillError(
@@ -300,7 +386,7 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
       : null;
   const table = physical.table;
   const plan: Plan = {
-    job: "encrypt",
+    job,
     modelName: name,
     model,
     table,
@@ -315,7 +401,12 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
     spec: {
       table,
       key: { column: keyField.column, kind: keyKind, sqlType: keySql },
-      targets: targets.map((t) => ({ column: t.column, storage: t.decl.storage, sourceColumn: t.source?.column ?? null })),
+      targets: targets.map((t) => ({
+        column: t.column,
+        storage: t.decl.storage,
+        sourceColumn: t.source?.column ?? null,
+        indexColumn: t.target?.column ?? null,
+      })),
       tenant: tenant === null ? null : { column: tenant.column, kind: tenant.kind },
     },
   };
@@ -346,9 +437,10 @@ export async function planFor(internals: ExtensionInternals, db: Db, run: state.
         `implements version ${String(PROCEDURE_VERSION)} and will not resume it.`,
     );
   }
-  if (run.job !== "encrypt") {
+  if (run.job !== "encrypt" && run.job !== "reindex") {
     throw new BackfillError(`run ${run.run_id} is a \`${run.job}\` job, which this frontend has not built yet.`);
   }
+  const job: PlanJob = run.job;
   const stored = JSON.parse(run.config) as Doc;
   const model = [...internals.map.byModel.values()].find(
     (m) => m.tableUuid !== null && hex(m.tableUuid) === run.table_uuid,
@@ -363,6 +455,7 @@ export async function planFor(internals: ExtensionInternals, db: Db, run: state.
   const sources: Record<string, string> = {};
   const gone: string[] = [];
   const entries: { target: EncryptedFieldDecl; own: TenantMember | null }[] = [];
+  const reindex: [string, string][] = [];
   let tenantName: string | null = null;
   for (const entry of stored["columns"] as Doc[]) {
     const uuidHex = String(entry["column_uuid"]);
@@ -370,6 +463,30 @@ export async function planFor(internals: ExtensionInternals, db: Db, run: state.
     if (target === undefined) {
       gone.push(`columns[${uuidHex}]`);
       continue;
+    }
+    if (job === "reindex") {
+      // The targets are the run's own, from its stored `config` (PROCEDURE §13.1), checked against the live
+      // declarations.
+      const ids = ((entry["indexes"] ?? []) as Doc[]).map((i) => String(i["index_id"]));
+      if (ids.length !== 1) {
+        gone.push(`columns[${uuidHex}].indexes`);
+        continue;
+      }
+      const indexId = ids[0]!;
+      const decl = model.indexes.find((i) => i.source === target.field && i.indexId === indexId);
+      if (decl === undefined) {
+        gone.push(`columns[${uuidHex}].indexes[${indexId}]${REMOVED}`);
+        continue;
+      }
+      if (decl.building !== true) {
+        throw new BackfillError(
+          `run ${run.run_id} cannot be resumed: its target index '${indexId}' on ${model.model}.${target.field} ` +
+            "serves lookups now (its annotation has no `building: true`). A lookup through it misses every row the " +
+            "run has not reached, with nothing raised; the switch comes after a complete run (PROCEDURE §13.1, " +
+            "§13.4). Declare it `building: true` again and resume, or abandon the run. Nothing was written.",
+        );
+      }
+      reindex.push([target.field, indexId]);
     }
     columns.push(target.field);
     if (entry["source"] !== null && entry["source"] !== undefined) {
@@ -435,6 +552,8 @@ export async function planFor(internals: ExtensionInternals, db: Db, run: state.
     inPlace: [],
     tenant: tenantName,
     members,
+    job,
+    targets: job === "reindex" ? reindex : undefined,
   });
   const differing = [...new Set([...differences(stored, live.config), ...unplaced])].sort();
   if (differing.length > 0 || live.configHash !== run.config_hash) {
