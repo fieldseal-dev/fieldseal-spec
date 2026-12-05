@@ -229,7 +229,7 @@ From `docs/04-orm-adapter-notes.md` and spec §10.2:
 Each ORM has hard limits. When implementing adapters, consult the spec's per-ORM notes and the matrix. Key carve-outs:
 
 - **Django** — Field types cannot see the record. Row binding requires a context var (side channel). Raw SQL parameters never encrypted.
-- **SQLAlchemy** — Attempting to await raises `MissingGreenlet`. Type processors are sync-only.
+- **SQLAlchemy** — Type processors are sync-only. Awaiting inside one raises `MissingGreenlet` under a sync `Session`; under `AsyncSession` it works but holds a pooled connection inside an open transaction (spec §11.1), so L4 stays ❌.
 - **Hibernate** — Best context-binding support via `Interceptor.onPersist` and full state array. Sequence/UUID generators allow L3-row binding.
 - **EF Core** — `SavingChanges` hook gives record access; async available in write path only via `SavingChangesAsync`.
 - **GORM** — Excellent callback access. Map-based `Updates(map[...])` and single-column `Update("col", v)` bypass the serializer entirely — adapters MUST reject these.

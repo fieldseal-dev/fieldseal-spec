@@ -836,7 +836,7 @@ Requires sibling-field access in the value path.
 ### L4 — Async key acquisition in the value path
 
 **Available in:** Prisma (`$allOperations` is async), EF Core (`SavingChangesAsync`, `*ExecutingAsync` — write path only, not materialization), GORM (context-aware blocking).
-**Not available in:** Django, SQLAlchemy (attempting to await inside a type processor raises `MissingGreenlet`), TypeORM, Hibernate, Rails, Sequelize.
+**Not available in:** Django, SQLAlchemy (type processors are synchronous; under a sync `Session` awaiting inside one raises `MissingGreenlet`, and under `AsyncSession` the greenlet bridge lets it await, but with a pooled connection held inside an open transaction, the hazard of §11.1), TypeORM, Hibernate, Rails, Sequelize.
 
 **This is why the core API is synchronous (§11.1).** An async-first core would be unimplementable in the majority of target ORMs.
 
