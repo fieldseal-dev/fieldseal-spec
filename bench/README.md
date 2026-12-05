@@ -1,9 +1,12 @@
 # bench
 
-Not yet implemented. See `docs/01-prd.md` for phasing — the benchmark
-programme (PRD DO-4: latency, throughput and storage overhead measured per
-operation, per ORM, per suite) is **Phase 2**, and `docs/07` §8 says so
-explicitly.
+The benchmark programme (PRD DO-4: latency and throughput measured per
+operation, per ORM and per suite, and storage overhead measured on real
+tables) is **Phase 2**, WS-Q (`docs/26` §2.1). Its methodology is
+[`docs/30-benchmarks.md`](../docs/30-benchmarks.md): what is measured, on
+what hardware, how the numbers are summarised, and what every result here
+must disclose. Read it before adding a script or a number to this directory.
+No result has been published under it yet.
 
 One measurement exists ahead of that, deliberately outside this directory,
 because it is decision evidence for a single open question rather than the
@@ -21,7 +24,9 @@ start of the programme:
 
 One more is decision evidence of the same kind, and sits here because it
 belongs to no single package: it drives a frontend in `adapters/django`
-against two databases. It is not the start of the programme either.
+against two databases. It was not the start of the programme either;
+`docs/30` §3.4 now takes it in as the programme's backfill family, and §10
+there lists where its runs so far fall short of the methodology.
 
 - **`backfill-rate/`**, the rate of the Django `encrypt` backfill job over an
   Argon2id-indexed column (`tools/backfill/PROCEDURE.md` §5.3, D-4,
