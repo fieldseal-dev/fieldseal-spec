@@ -1,6 +1,7 @@
 package dev.fieldseal.hibernate;
 
 import dev.fieldseal.core.FieldContext;
+import dev.fieldseal.core.Fieldseal;
 import java.nio.charset.StandardCharsets;
 import org.hibernate.engine.spi.SharedSessionContractImplementor;
 
@@ -37,6 +38,18 @@ final class ColumnSpec {
         return columnUuid.clone();
     }
 
+    /**
+     * The value {@code stored} holds, as an entity load reads it: {@code decrypt} under {@code
+     * context}, then the codec's {@code parse}. The one read, shared by {@link
+     * EncryptedType#nullSafeGet} and the backfill frontend (docs/29 §11.5 item 2), so that the
+     * frontend reads a value exactly as the application would. Under {@code permissive} the core
+     * returns legacy bytes as they are, and they parse as this column's rendering. {@code stored}
+     * is non-null: a NULL column is a null value, which the caller decides.
+     */
+    Object read(Fieldseal client, byte[] stored, FieldContext context) {
+        return codec.parse(client.decrypt(stored, context));
+    }
+
     /** The context for this column in {@code session}: the tenant is the session's (docs/29 §4). */
     FieldContext context(SharedSessionContractImplementor session) {
         FieldContext ctx = FieldContext.of(tableUuid, columnUuid);
@@ -47,7 +60,7 @@ final class ColumnSpec {
                 : session.getTenantIdentifierValue()));
     }
 
-    /** The context with an explicit tenant, for {@code warm}. */
+    /** The context with an explicit tenant, for {@code warm} and {@link Sealing#seal}. */
     FieldContext context(Object tenant) {
         FieldContext ctx = FieldContext.of(tableUuid, columnUuid);
         return tenantBound ? ctx.withTenant(tenantBytes(tenant)) : ctx;

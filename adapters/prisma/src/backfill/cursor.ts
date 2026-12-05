@@ -146,6 +146,8 @@ export interface SelectSpec {
     readonly column: string;
     readonly storage: "binary" | "base64";
     readonly sourceColumn: string | null;
+    /** A `reindex` run's target index column, read as a stored value (PROCEDURE §13.2); null otherwise. */
+    readonly indexColumn?: string | null;
   }[];
   readonly tenant: { readonly column: string; readonly kind: TenantKind } | null;
 }
@@ -159,10 +161,12 @@ export interface Row {
   readonly sourceNull: readonly (boolean | null)[];
   /** The stored value of the tenant column, or null when the run has none. */
   readonly tenant: Stored | null;
+  /** For each target, the stored value of its target index column (`reindex`), or null when it has none. */
+  readonly index: readonly (Stored | null)[];
 }
 
-/** The key as a parameter of the select's `key > ?`. A string, never a `number` (docs/13 §10.4). */
-function keyParam(db: Db, spec: SelectSpec): string {
+/** The key as a parameter of the select's `key > ?`, and of an `UPDATE`'s `key = ?`. A string, never a `number` (docs/13 §10.4). */
+export function keyParam(db: Db, spec: SelectSpec): string {
   if (db.dialect === "sqlite") return "?";
   if (spec.key.kind === "int") return "CAST(? AS BIGINT)";
   if (spec.key.kind === "uuid") return "CAST(? AS UUID)";
@@ -181,6 +185,22 @@ export async function selectBatch(
   spec: SelectSpec,
   options: { readonly after: string | null; readonly limit: number; readonly lock: boolean },
 ): Promise<Row[]> {
+  return await select(db, spec, { ...options, only: null });
+}
+
+/**
+ * The one row whose key is `key`, read as a batch reads it, or null when there is none. The sample check re-reads
+ * a sampled row with it (PROCEDURE §13.5).
+ */
+export async function selectRow(db: Db, spec: SelectSpec, key: string): Promise<Row | null> {
+  return (await select(db, spec, { after: null, limit: 1, lock: false, only: key }))[0] ?? null;
+}
+
+async function select(
+  db: Db,
+  spec: SelectSpec,
+  options: { readonly after: string | null; readonly limit: number; readonly lock: boolean; readonly only: string | null },
+): Promise<Row[]> {
   const sqlite = db.dialect === "sqlite";
   const stored = (alias: string, column: string): string =>
     sqlite
@@ -195,11 +215,15 @@ export async function selectBatch(
     if (t.sourceColumn !== null) {
       select.push(`CASE WHEN ${quote(t.sourceColumn)} IS NULL THEN 1 ELSE 0 END AS ${quote(`s${String(i)}`)}`);
     }
+    if (t.indexColumn !== undefined && t.indexColumn !== null) select.push(stored(`x${String(i)}`, t.indexColumn));
   });
   if (spec.tenant !== null) select.push(stored("tenant", spec.tenant.column));
   let sql = `SELECT ${select.join(", ")} FROM ${quoteTable(spec.table)}`;
   const params: unknown[] = [];
-  if (options.after !== null) {
+  if (options.only !== null) {
+    sql += ` WHERE ${keyColumn} = ${keyParam(db, spec)}`;
+    params.push(options.only);
+  } else if (options.after !== null) {
     sql += ` WHERE ${keyColumn} > ${keyParam(db, spec)}`;
     params.push(options.after);
   }
@@ -212,6 +236,9 @@ export async function selectBatch(
     stored: spec.targets.map((_, i) => read(r, `c${String(i)}`)),
     sourceNull: spec.targets.map((t, i) => (t.sourceColumn === null ? null : Number(r[`s${String(i)}`]) === 1)),
     tenant: spec.tenant === null ? null : read(r, "tenant"),
+    index: spec.targets.map((t, i) =>
+      t.indexColumn === undefined || t.indexColumn === null ? null : read(r, `x${String(i)}`),
+    ),
   }));
 }
 

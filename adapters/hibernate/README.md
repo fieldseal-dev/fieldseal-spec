@@ -2,7 +2,7 @@
 
 Transparent field-level encryption for Hibernate ORM 7.4, over the Fieldseal Java core (`core/java`). Pre-alpha: nothing here is frozen, released as stable, or offered for production use (PRD §8, Gate 0b). The design, and the reasons behind every rule below, are in [`docs/29-adapter-hibernate.md`](../../docs/29-adapter-hibernate.md).
 
-**Conformance (spec §10):** L1 ✅ · L2 (a) ✅, re-verified · L3 ✅ (the session's tenant identifier) · L3-row ❌ not built · L4 ❌ (Hibernate cannot await in the value path). The adapter contains no cryptographic code (spec §11.3); every operation is the core's.
+**Conformance (spec §10):** L1 ✅ · L2 (a) ✅, re-verified · L3 ✅ (the session's tenant identifier) · L3-row ❌ not built · L4 ❌ (Hibernate cannot await in the value path). The adapter contains no cryptographic code (spec §11.3); every cryptographic operation is the core's. One file is excluded from CI's check by name, `BackfillConfigHash.java`: it takes the SHA-256 of the backfill's public configuration and mints its run id, which `tools/backfill/PROCEDURE.md` §4 puts outside AD-1 ([docs/29](../../docs/29-adapter-hibernate.md) §11.2).
 
 ## Declaring columns
 

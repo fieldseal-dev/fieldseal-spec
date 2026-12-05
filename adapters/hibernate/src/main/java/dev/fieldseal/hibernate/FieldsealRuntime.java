@@ -31,6 +31,17 @@ final class FieldsealRuntime {
             return null;
         }
 
+        /** The indexes declared on {@code source}, building ones included, in declaration order. */
+        List<IndexSpec> indexesOn(ColumnSpec source) {
+            List<IndexSpec> on = new java.util.ArrayList<>();
+            for (IndexSpec i : indexes) {
+                if (i.source == source) {
+                    on.add(i);
+                }
+            }
+            return List.copyOf(on);
+        }
+
         /**
          * The index that serves {@code source}'s lookups, or null if none does: a source has at
          * most one (the integrator refuses two, FS-H003), and may have only building ones (spec

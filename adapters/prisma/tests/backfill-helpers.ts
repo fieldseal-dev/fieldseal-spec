@@ -134,7 +134,7 @@ export async function dropStateTables(base: PrismaClient): Promise<void> {
 }
 
 /** The tables the backfill tests plant rows in on the shared fixture database. */
-const PLANTED_TABLES = ["ledger_rows", "text_keyed", "bin_tenant", "uuid_keyed", "pair_rows", "Rebuild"] as const;
+const PLANTED_TABLES = ["ledger_rows", "text_keyed", "bin_tenant", "uuid_keyed", "pair_rows", "Rebuild", "reindex_rows"] as const;
 
 /**
  * Leave the shared fixture database as the fixture build made it: the state tables dropped and every table a test
@@ -213,12 +213,12 @@ export function dbOf(base: PrismaClient): Db {
   return new Db(base as unknown as ConstructorParameters<typeof Db>[0], BACKEND);
 }
 
-/** The configuration document `encrypt` would record for `input`, from the live declarations. */
+/** The configuration document `encrypt` (or `input.job`) would record for `input`, from the live declarations. */
 export async function liveConfig(
   def: ReturnType<typeof definition>,
   input: Partial<PlanInput> & { model: string },
 ): Promise<Doc> {
-  const client = await buildClient(await def.build({ job: "encrypt" }));
+  const client = await buildClient(await def.build({ job: input.job ?? "encrypt" }));
   try {
     const plan = await buildPlan(client.internals, client.db, {
       columns: null,

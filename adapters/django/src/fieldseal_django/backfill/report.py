@@ -79,8 +79,9 @@ NOT_CONVERTED = ("The table is NOT fully converted: this run left values it "
 NOT_ROTATED = ("The table is NOT fully converted: this run left values that "
                "are not envelopes under the write key.")
 
-NOT_INDEXED = ("The index is NOT complete: this run recorded failures, and "
-               "a row it failed has no value in the target index.")
+NOT_INDEXED = ("The index is NOT complete: this run recorded failures. A row "
+               "it failed has no value in the target index, or, under "
+               "STALE_INDEX, has one where its column is NULL.")
 
 #: §14.5: zero rows is the gate once the scope's rows are deleted, and also
 #: what a mistyped tenant gives, so it is said apart from the gate.

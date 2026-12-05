@@ -1,6 +1,6 @@
 /**
- * One process's work on one `encrypt` run (PROCEDURE §5.2, §5.3, §5.4): the
- * batch loop, sizing, cutoff, rate limit, yield and retry.
+ * One process's work on one `encrypt` or `reindex` run (PROCEDURE §5.2, §5.3,
+ * §5.4, §13): the batch loop, sizing, cutoff, rate limit, yield and retry.
  *
  * One batch is one interactive `$transaction` on the frontend's extended
  * client, every statement on the transaction client its callback receives
@@ -13,6 +13,7 @@ import { tenantScope } from "../context.ts";
 import type { ExtendedClient, FrontendClient, TxClient } from "./define.ts";
 import { type Row, decodeKey, encodeKey, selectBatch, tenantBytes } from "./cursor.ts";
 import { classify, errorCode, isDatabaseError, isRecordNotFound, type ValueClass } from "./encrypt.ts";
+import { classifyIndex, derive, type IndexClass, writeIndex } from "./reindex.ts";
 import { type Hooks, type Limits } from "./limits.ts";
 import type { Plan, TargetPlan } from "./plan.ts";
 import { BackfillError } from "./procedure.ts";
@@ -66,7 +67,7 @@ export interface RunnerOptions {
 }
 
 /** The Prisma delegate name of a model: its first letter lowercased. */
-function delegateName(model: string): string {
+export function delegateName(model: string): string {
   return model.charAt(0).toLowerCase() + model.slice(1);
 }
 
@@ -77,7 +78,7 @@ type Delegate = {
 };
 
 /** A key as the model's own Prisma type takes it: never a `number` for a `BigInt` (docs/13 §10.4). */
-function prismaKey(prismaType: string, text: string): number | bigint | string {
+export function prismaKey(prismaType: string, text: string): number | bigint | string {
   if (prismaType === "Int") return Number(text);
   if (prismaType === "BigInt") return BigInt(text);
   return text;
@@ -255,8 +256,13 @@ export class Runner {
     // §6.2, from the stored bytes alone: no decrypt and no key. Every selected row is classified here only to know
     // which legacy values to read; a row not processed is neither counted nor written.
     const isCiphertext = (b: Uint8Array): boolean => this.#client.internals.client.isCiphertext(b);
-    const kinds: ValueClass[][] = rows.map((row) => p.targets.map((t, i) => classify(row, i, t, isCiphertext)));
-    const legacy = await this.#legacyValues(tx, rows, kinds);
+    const reindex = p.job === "reindex";
+    const kinds: (ValueClass | IndexClass)[][] = rows.map((row) =>
+      p.targets.map((t, i) => (reindex ? classifyIndex(row, i, t, isCiphertext) : classify(row, i, t, isCiphertext))),
+    );
+    const legacy = reindex
+      ? new Map<string, Record<string, unknown>>()
+      : await this.#legacyValues(tx, rows, kinds as ValueClass[][]);
     let processed = 0;
     for (const [k, row] of rows.entries()) {
       // §5.2 step 6, the cutoff: after a row, if `batch_seconds` has passed since the begin and selected rows
@@ -266,13 +272,19 @@ export class Runner {
       for (const [i, target] of p.targets.entries()) {
         const column = columnCounts[target.columnUuid]!;
         const kind = kinds[k]![i]!;
-        if (kind !== "pending") {
+        if (kind !== "pending" && kind !== "STALE_INDEX") {
           const name = `values_${kind}` as const;
           counts[name] += 1;
           column[name] += 1;
           continue;
         }
-        const code = await this.#encrypt(tx, row, i, target, legacy);
+        // §13.2: a NULL value with an index value is a failure under its own code, and is left as it is.
+        const code =
+          kind === "STALE_INDEX"
+            ? "STALE_INDEX"
+            : reindex
+              ? await this.#reindex(tx, row, target)
+              : await this.#encrypt(tx, row, i, target, legacy);
         if (code === null) {
           counts.values_written += 1;
           column.values_written += 1;
@@ -345,6 +357,46 @@ export class Runner {
       if (isDatabaseError(e)) throw e;
       return errorCode(e);
     }
+  }
+
+  /** §13.3 for one value. Returns null, or the failure's error code. A database error aborts the batch. */
+  async #reindex(tx: TxClient, row: Row, target: TargetPlan): Promise<string | null> {
+    const p = this.plan;
+    try {
+      if (!target.decl.tenantBound) return await this.#deriveAndWrite(tx, row, target);
+      // The row's own tenant, from the row's own column (§5.5).
+      const tenant = p.tenant === null ? null : tenantBytes(p.tenant.kind, row.tenant);
+      if (tenant === null) return "CONTEXT_UNAVAILABLE";
+      let code: string | null = null;
+      await tenantScope(tenant, async () => {
+        code = await this.#deriveAndWrite(tx, row, target);
+      });
+      return code;
+    } catch (e) {
+      if (isRecordNotFound(e)) return "INTERNAL";
+      if (isDatabaseError(e)) throw e;
+      return errorCode(e);
+    }
+  }
+
+  async #deriveAndWrite(tx: TxClient, row: Row, target: TargetPlan): Promise<string | null> {
+    const p = this.plan;
+    const internals = this.#client.internals;
+    // Step 1: the adapter's own read of that row and column, under the row's tenant, in the batch's transaction,
+    // so it reads the bytes this batch selected and locked.
+    const found = await this.#delegate(tx).findUnique({
+      where: { [p.key.field]: prismaKey(p.key.prismaType, row.key) },
+      select: { [p.key.field]: true, [target.decl.field]: true },
+    });
+    if (found === null) return "INTERNAL";
+    const value = found[target.decl.field];
+    // An envelope that reads as NULL: nothing to index, and no index value would be right (spec §10.2).
+    if (value === null || value === undefined) return "INTERNAL";
+    // Step 2: the adapter's own derivation, the one its write path calls.
+    const derived = derive(internals, p, target, value);
+    // Step 3: that row's target index column alone, as a bound parameter, in the batch's transaction.
+    const changed = await writeIndex(this.#client.db.over(tx), p, target, row.key, derived);
+    return changed === 1 ? null : "INTERNAL";
   }
 
   async #write(
