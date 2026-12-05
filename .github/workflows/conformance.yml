@@ -13,6 +13,8 @@ on:
       - "tools/conformance/**"
       - "examples/**"
       - "bench/backfill-rate/**"
+      - "bench/tools/**"
+      - "bench/adapter-overhead/**"
       - ".github/workflows/conformance.yml"
   pull_request:
     paths:
@@ -25,6 +27,8 @@ on:
       - "tools/conformance/**"
       - "examples/**"
       - "bench/backfill-rate/**"
+      - "bench/tools/**"
+      - "bench/adapter-overhead/**"
       - ".github/workflows/conformance.yml"
   workflow_dispatch:
   schedule:
@@ -368,6 +372,32 @@ jobs:
         run: >-
           python run.py --dbs ${{ matrix.db }} --argon-rows 20 --hmac-rows 40
           --batch-sizes 10 --repeat 1 --primitive-samples 1
+
+      # The shared bench tools' own tests (bench/tools/): the summariser's
+      # percentile and spread rules, the data set's golden values, the
+      # orchestrator's order. Stdlib and pytest.
+      - name: Bench tools and W4 harness, unit tests
+        run: python -m pytest bench/tools bench/adapter-overhead/django -q
+
+      # A smoke run of W4 (bench/adapter-overhead/, docs/30 §3.2), not a
+      # benchmark: 200 rows, 20 lookups a configuration, one run each,
+      # nothing compared against a number (docs/14 §7, docs/30 §1). It runs
+      # the whole chain (plan, template load, orchestrator, every
+      # configuration through the adapter's queryset, summariser) and fails
+      # when a lookup returns a wrong answer or a script breaks.
+      - name: W4 adapter-overhead bench, smoke run
+        env:
+          PGHOST: localhost
+          PGUSER: postgres
+          PGPASSWORD: postgres
+        run: |
+          python bench/adapter-overhead/django/w4.py plan --db ${{ matrix.db }} \
+            --rows 200 --lookups 20 --warmup 2 --load-workers 2 \
+            --state-dir "$RUNNER_TEMP/w4" > "$RUNNER_TEMP/w4-plan.json"
+          python bench/tools/orchestrate.py "$RUNNER_TEMP/w4-plan.json" \
+            --runs 1 --machine-class shared --smoke --settle 0 \
+            --control-argon-samples 2 --out "$RUNNER_TEMP/w4.json"
+          python bench/tools/summarise.py "$RUNNER_TEMP/w4.json"
 
       # AD-1 (spec §11.3): zero cryptography in an adapter. Asserted rather
       # than asked for in review, because it is the kind of rule that decays
