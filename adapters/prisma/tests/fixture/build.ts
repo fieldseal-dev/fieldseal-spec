@@ -49,7 +49,11 @@ process.stderr.write(`fixture: wrote ${file}\n`);
 // The Postgres view of the same schema: one line differs, and the header says
 // so, so nobody edits this file thinking it is a source.
 const source = readFileSync(schema, "utf8");
-const pgSchema = source.replace(/provider = "sqlite"/, 'provider = "postgresql"');
+// `// pg:@db.Uuid` on a field line is a Postgres-only native type: SQLite rejects `@db.*`, so the line
+// carries it as a comment, and the Postgres view makes it an attribute.
+const pgSchema = source
+  .replace(/provider = "sqlite"/, 'provider = "postgresql"')
+  .replace(/ \/\/ pg:(@db\.\w+(?:\([^)]*\))?)/g, " $1");
 if (pgSchema === source) {
   throw new Error(
     'fixture: schema.prisma no longer declares `provider = "sqlite"`, so the ' +
@@ -61,9 +65,9 @@ const pgFile = join(here, "schema.postgres.prisma");
 writeFileSync(
   pgFile,
   "// GENERATED from schema.prisma by tests/fixture/build.ts. Do not edit.\n" +
-    "// The only difference is the datasource provider; everything else is the\n" +
-    "// same file, because two schemas would drift apart exactly where the\n" +
-    "// second backend was supposed to catch something.\n" +
+    "// The differences are the datasource provider and the `// pg:` native types;\n" +
+    "// everything else is the same file, because two schemas would drift apart\n" +
+    "// exactly where the second backend was supposed to catch something.\n" +
     pgSchema,
   "utf8",
 );
