@@ -19,6 +19,10 @@
  * earlier. A sampled row that changed in between so that it is no longer
  * eligible, or that was deleted, is counted as `gone` and not compared.
  *
+ * The pass also counts the envelopes, whatever their target index value, so a
+ * column whose envelopes have no target index value yet, which fails the
+ * check, reads apart from one with no envelope, which passes it (#411).
+ *
  * These transactions write nothing, so they are the exception to docs/13
  * §10.4's "every transaction begins with a write": that rule is about a
  * transaction that writes later, which on SQLite must hold the write lock from
@@ -33,7 +37,7 @@ import type { Limits } from "./limits.ts";
 import type { Plan, TargetPlan } from "./plan.ts";
 import { BackfillError } from "./procedure.ts";
 import { type Clock, monotonicClock, realSleep, type Sleep, TokenBucket } from "./ratelimit.ts";
-import { derive, indexBytes, sampleEligible } from "./reindex.ts";
+import { classifyIndex, derive, indexBytes, sampleEligible } from "./reindex.ts";
 import { sortedJson } from "./report.ts";
 import { delegateName, prismaKey } from "./runner.ts";
 
@@ -48,6 +52,8 @@ export const METHOD =
 export interface TargetResult {
   readonly column: string;
   readonly index_id: string;
+  /** Rows whose value is an envelope, seen in the pass, whatever their target index value. */
+  envelopes: number;
   /** Rows the sample could be drawn from, seen in the pass. */
   eligible: number;
   sampled: number;
@@ -70,6 +76,8 @@ export interface SampleOptions {
   readonly rng?: () => number;
   readonly clock?: Clock;
   readonly sleep?: Sleep;
+  /** Called once, after the pass and before the second reads: a test changes rows there (BF-66). */
+  readonly afterPass?: () => Promise<void>;
 }
 
 /**
@@ -118,6 +126,7 @@ export async function runSample(
   const results: TargetResult[] = plan.targets.map((t) => ({
     column: t.decl.field,
     index_id: t.target!.decl.indexId,
+    envelopes: 0,
     eligible: 0,
     sampled: 0,
     matched: 0,
@@ -133,7 +142,10 @@ export async function runSample(
     const rows = await selectBatch(client.db, plan.spec, { after, limit: limits.batchSize, lock: false });
     for (const row of rows) {
       plan.targets.forEach((target, i) => {
-        if (!sampleEligible(row, i, target, isCiphertext)) return;
+        const cls = classifyIndex(row, i, target, isCiphertext);
+        if (cls !== "current" && cls !== "pending") return;
+        results[i]!.envelopes += 1;
+        if (cls !== "current") return;
         results[i]!.eligible += 1;
         reservoirs[i]!.offer(row);
       });
@@ -142,6 +154,7 @@ export async function runSample(
     if (rows.length < limits.batchSize) break;
     after = rows[rows.length - 1]!.key;
   }
+  await options.afterPass?.();
 
   for (const [i, target] of plan.targets.entries()) {
     const result = results[i]!;
@@ -221,16 +234,19 @@ async function deriveAndCompare(
   return stored !== null && Buffer.from(stored).equals(Buffer.from(derived)) ? "matched" : "mismatched";
 }
 
-/** §13.5's report: per target, counts only, with the method and N. */
-/** Whether a target had eligible rows and compared none of them: every sampled row was gone (§13.5). */
+/**
+ * Whether a target's column holds envelopes and the check compared none of its rows: none has a value in the
+ * target index, or every sampled row was gone. It proves nothing, and is not a pass (§13.5).
+ */
 export function comparedNothing(t: TargetResult): boolean {
-  return t.eligible > 0 && t.sampled === 0;
+  return t.envelopes > 0 && t.sampled === 0;
 }
 
 /**
  * §13.5's exit status: the refusal a script gating §13.4's switch stops on, or
- * null for a pass. A mismatch, a failure, or a target that had eligible rows
- * and compared none, is not a pass; a target with no eligible row is one.
+ * null for a pass. A mismatch, a failure, or a target whose column holds
+ * envelopes and that compared none, is not a pass; a target whose column holds
+ * no envelope is one, since switching it loses no lookup.
  */
 export function sampleVerdict(result: SampleResult): string | null {
   const mismatched = result.targets.reduce((a, t) => a + t.mismatched, 0);
@@ -238,20 +254,32 @@ export function sampleVerdict(result: SampleResult): string | null {
   if (mismatched > 0 || failed > 0) {
     return `the sample check found ${String(mismatched)} mismatch(es) and ${String(failed)} failure(s); do not switch to the index.`;
   }
-  if (result.targets.some(comparedNothing)) {
-    return "the sample check compared no row of a target that has eligible rows, so it proves nothing; do not switch to the index on it.";
+  const nothing = result.targets.filter(comparedNothing);
+  if (nothing.some((t) => t.eligible === 0)) {
+    return (
+      "the sample check found envelopes with no value in the target index, so it compared nothing and proves " +
+      "nothing; run reindex first, and do not switch to the index on it."
+    );
+  }
+  if (nothing.length > 0) {
+    return (
+      "the sample check compared no row of a target that has eligible rows, every sampled row being gone, so it " +
+      "proves nothing; run the check again, and do not switch to the index on it."
+    );
   }
   return null;
 }
 
+/** §13.5's report: per target, counts only, with the method and N. */
 export function sampleLines(result: SampleResult): string[] {
   const lines = [`sample check: N=${String(result.n)}, method: ${result.method}`, `rows scanned ${String(result.rows_scanned)}`];
   const targets: Record<string, unknown>[] = [];
   for (const t of result.targets) {
     const failed = Object.values(t.failed).reduce((a, b) => a + b, 0);
     lines.push(
-      `  ${t.column} -> ${t.index_id}: sampled ${String(t.sampled)} of ${String(t.eligible)} eligible; matched ` +
-        `${String(t.matched)}, mismatched ${String(t.mismatched)}, failed ${String(failed)}`,
+      `  ${t.column} -> ${t.index_id}: sampled ${String(t.sampled)} of ${String(t.eligible)} eligible, over ` +
+        `${String(t.envelopes)} envelope(s); matched ${String(t.matched)}, mismatched ${String(t.mismatched)}, ` +
+        `failed ${String(failed)}, gone ${String(t.gone)}`,
     );
     for (const code of Object.keys(t.failed).sort()) lines.push(`    failed with ${code}: ${String(t.failed[code])}`);
     if (t.gone > 0) {
@@ -259,10 +287,12 @@ export function sampleLines(result: SampleResult): string[] {
         `    ${String(t.gone)} sampled row(s) changed or were deleted after the pass, so they were not compared.`,
       );
     }
-    if (t.eligible === 0) {
+    if (t.envelopes === 0) {
+      lines.push("    the column holds no envelope, so there is nothing to compare: switching it to the index loses no lookup.");
+    } else if (t.eligible === 0) {
       lines.push(
-        `    no row has a value in ${t.index_id} over an envelope, so nothing was sampled: this proves nothing ` +
-          "about the index. Run reindex first.",
+        `    the column holds envelopes and none has a value in ${t.index_id}, so nothing was sampled: this proves ` +
+          "nothing about the index. Run reindex first.",
       );
     } else if (comparedNothing(t)) {
       lines.push(
@@ -273,6 +303,7 @@ export function sampleLines(result: SampleResult): string[] {
     targets.push({
       column: t.column,
       index_id: t.index_id,
+      envelopes: t.envelopes,
       eligible: t.eligible,
       sampled: t.sampled,
       matched: t.matched,

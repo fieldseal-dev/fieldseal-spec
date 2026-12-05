@@ -1041,8 +1041,9 @@ def test_bf45_the_sample_check_finds_a_planted_index_value():
     assert_no_leak(str(error), ReindexDoc, rows, ["email"])
     document = report_of(out)
     (target,) = document["targets"]
-    assert (target["sampled"], target["matched"], target["mismatched"],
-            target["failed_by_code"], target["gone"]) == (12, 11, 1, {}, 0)
+    assert (target["envelopes"], target["eligible"], target["sampled"],
+            target["matched"], target["mismatched"], target["failed_by_code"],
+            target["gone"]) == (12, 12, 12, 11, 1, {}, 0)
     assert document["n"] == 1000 and "reservoir" in document["method"]
     assert (table(), runs(), state_dump()) == before
     assert_no_leak(out, ReindexDoc, rows + ["zebra-secret"],
@@ -1064,7 +1065,7 @@ def test_bf45_a_check_that_compared_nothing_proves_nothing():
     from fieldseal_django.backfill.report import sample_lines
 
     gone = sample.TargetResult(column="email", index_id="exact2",
-                               eligible=3, gone=3)
+                               envelopes=3, eligible=3, gone=3)
     text = "\n".join(sample_lines(sample.SampleResult(
         n=3, method="m", rows_scanned=5, targets=[gone])))
     assert gone.compared_nothing
@@ -1073,8 +1074,12 @@ def test_bf45_a_check_that_compared_nothing_proves_nothing():
     empty = sample.TargetResult(column="email", index_id="exact2")
     assert not empty.compared_nothing
     compared = sample.TargetResult(column="email", index_id="exact2",
-                                   eligible=3, sampled=2, matched=2, gone=1)
+                                   envelopes=3, eligible=3, sampled=2,
+                                   matched=2, gone=1)
     assert not compared.compared_nothing
+    unindexed = sample.TargetResult(column="email", index_id="exact2",
+                                    envelopes=3)
+    assert unindexed.compared_nothing
 
 
 def test_bf45_a_sample_of_zero_is_refused_by_the_command():
@@ -1088,13 +1093,42 @@ def test_bf45_a_sample_of_zero_is_refused_by_the_command():
     assert "targets" not in out
 
 
-def test_bf45_a_check_with_nothing_to_sample_says_it_proves_nothing():
+def test_bf45_envelopes_with_no_index_value_exit_non_zero():
+    """#411: a column holding envelopes, none with a value in the target
+    index, compared nothing; that is not a pass, and it says to run
+    reindex first."""
     seed(rows=values(4))
     out, _, error = reindex_command("--target", "email=exact2", "--check")
-    assert error is None
-    assert "this proves nothing about the index" in out
+    assert error is not None
+    assert "run reindex first" in str(error)
+    assert "this proves nothing about the index. Run reindex first." in out
     (target,) = report_of(out)["targets"]
-    assert (target["eligible"], target["sampled"]) == (0, 0)
+    assert (target["envelopes"], target["eligible"], target["sampled"],
+            target["gone"]) == (4, 0, 0, 0)
+
+
+def test_bf45_a_column_with_no_envelope_exits_zero():
+    """#411: with no envelope in the column, switching it loses no lookup,
+    so a check that compared nothing there exits zero, and says why."""
+    seed(rows=[None, None])
+    out, _, error = reindex_command("--target", "email=exact2", "--check")
+    assert error is None
+    assert "the column holds no envelope" in out
+    (target,) = report_of(out)["targets"]
+    assert (target["envelopes"], target["eligible"], target["sampled"]) \
+        == (0, 0, 0)
+
+
+def test_bf66_is_not_applicable():
+    """BF-66 changes sampled rows between the pass and a second read. This
+    frontend compares the `T` bytes its pass selected beside `I`, one read
+    (§13.5), and reads no row again, so no row is ever gone: BF-66 is not
+    applicable (§10), and every report says gone 0."""
+    seed(rows=values(5), fill_b=True)
+    out, _, error = reindex_command("--target", "email=exact2", "--check")
+    assert error is None
+    (target,) = report_of(out)["targets"]
+    assert (target["sampled"], target["matched"], target["gone"]) == (5, 5, 0)
 
 
 def test_sample_without_check_is_refused_and_writes_nothing():

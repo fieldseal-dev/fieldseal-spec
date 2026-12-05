@@ -97,6 +97,8 @@ export interface RunEnv {
   readonly hooks?: Hooks;
   /** The sample check's random source (§13.5), for a test. */
   readonly rng?: () => number;
+  /** Called between the sample check's pass and its second reads (§13.5), for a test that changes rows there (BF-66). */
+  readonly afterSamplePass?: () => Promise<void>;
 }
 
 /** A refusal that is the operator's to act on, and not a bug: printed without a stack. */
@@ -379,6 +381,7 @@ async function reindex(
       ...(env.rng === undefined ? {} : { rng: env.rng }),
       ...(env.clock === undefined ? {} : { clock: env.clock }),
       ...(env.sleep === undefined ? {} : { sleep: env.sleep }),
+      ...(env.afterSamplePass === undefined ? {} : { afterPass: env.afterSamplePass }),
     });
     for (const line of sampleLines(result)) out(line);
     // A non-zero exit, so a script gating the switch on this check stops (PROCEDURE §13.4's SHOULD, §13.5).

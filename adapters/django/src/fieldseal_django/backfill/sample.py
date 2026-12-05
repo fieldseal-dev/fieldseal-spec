@@ -6,8 +6,10 @@ a uniform random sample of `N` rows among those whose value is an envelope
 and whose target index value is not NULL (reservoir sampling, Algorithm R).
 Each sampled row's value is read through the adapter under the row's tenant,
 its target index derived by the adapter's own derivation, and the result
-compared with the stored index value. Only counts leave this module: never
-a value, an envelope or an index value (§9 item 5).
+compared with the stored index value. The pass also counts the envelopes,
+so a column whose envelopes have no target index value yet, which fails the
+check, reads apart from one with no envelope, which passes it. Only counts
+leave this module: never a value, an envelope or an index value (§9 item 5).
 """
 
 from __future__ import annotations
@@ -41,6 +43,9 @@ class TargetResult:
 
     column: str
     index_id: str
+    #: Rows whose value is an envelope, seen in the pass, whatever their
+    #: target index value: none means switching the column loses no lookup.
+    envelopes: int = 0
     #: Rows the sample could be drawn from, seen in the pass.
     eligible: int = 0
     sampled: int = 0
@@ -54,8 +59,10 @@ class TargetResult:
 
     @property
     def compared_nothing(self) -> bool:
-        """Eligible rows, none compared: the check proves nothing (§13.5)."""
-        return self.eligible > 0 and self.sampled == 0
+        """Envelopes in the column, and no row compared: no envelope has a
+        value in the target index, or every sampled row was gone. The check
+        proves nothing, and is not a pass (§13.5)."""
+        return self.envelopes > 0 and self.sampled == 0
 
 
 @dataclass
@@ -95,9 +102,12 @@ def run(p: Plan, n: int = DEFAULT_N, limits: Limits | None = None, *,
             index_columns=[c for c, _ in p.index_targets])
         for row in rows:
             for i, (target, _) in enumerate(p.targets):
-                if not _eligible(client, row, i, target):
+                if not _envelope(client, row, i, target):
                     continue
                 result, reservoir = results[i], reservoirs[i]
+                result.envelopes += 1
+                if row.index_stored[i] is None:
+                    continue
                 result.eligible += 1
                 if len(reservoir) < n:
                     reservoir.append(row)
@@ -126,8 +136,10 @@ def run(p: Plan, n: int = DEFAULT_N, limits: Limits | None = None, *,
                         targets=results)
 
 
-def _eligible(client: Any, row: cursor.Row, i: int, target: Any) -> bool:
-    if row.stored[i] is None or row.index_stored[i] is None:
+def _envelope(client: Any, row: cursor.Row, i: int, target: Any) -> bool:
+    """Whether the row's value is an envelope; it is eligible when its
+    target index value is not NULL as well."""
+    if row.stored[i] is None:
         return False
     blob = cursor.stored_bytes(row.stored[i], target.storage)
     return blob is not None and client.is_ciphertext(blob)

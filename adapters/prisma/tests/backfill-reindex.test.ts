@@ -733,7 +733,7 @@ describe("the sample check (§13.5)", () => {
     expect(code).toBe(1);
     const json = reportOf(o.out);
     expect(json.targets).toHaveLength(1);
-    expect(json.targets[0]).toMatchObject({ eligible: 6, sampled: 6, matched: 5, mismatched: 1, gone: 0 });
+    expect(json.targets[0]).toMatchObject({ envelopes: 6, eligible: 6, sampled: 6, matched: 5, mismatched: 1, gone: 0 });
     expect(o.err.join("\n")).toMatch(/1 mismatch\(es\) and 0 failure\(s\); do not switch/);
     expect(await table("Rebuild")).toEqual(before);
     // No run row: the state tables were dropped, and the check did not need them.
@@ -748,16 +748,54 @@ describe("the sample check (§13.5)", () => {
     for (const row of before.values()) for (const v of [row["email"], row["emailBidxV2"]]) if (v !== null) expect(text).not.toContain(v);
   });
 
-  it("BF-45: a clean check exits 0, and a sample larger than none eligible says so", async () => {
+  it("BF-45: a column with no envelope exits 0; envelopes with no index value exit non-zero; a clean check exits 0 (#411)", async () => {
+    const none = await run(CHECK);
+    expect(none.code).toBe(0);
+    expect(none.o.out.join("\n")).toContain("the column holds no envelope");
+    expect(reportOf(none.o.out).targets[0]).toMatchObject({ envelopes: 0, eligible: 0, sampled: 0 });
     await rebuildRows(5);
-    const empty = await run(CHECK);
-    expect(empty.code).toBe(0);
-    expect(reportOf(empty.o.out).targets[0]).toMatchObject({ eligible: 0, sampled: 0 });
+    const unindexed = await run(CHECK);
+    expect(unindexed.code).toBe(1);
+    expect(unindexed.o.err.join("\n")).toMatch(/envelopes with no value in the target index.*run reindex first/);
+    expect(unindexed.o.out.join("\n")).toContain("none has a value in exact-v2, so nothing was sampled");
+    expect(reportOf(unindexed.o.out).targets[0]).toMatchObject({ envelopes: 5, eligible: 0, sampled: 0, gone: 0 });
     expect((await run(REBUILD)).code).toBe(0);
     const { code, o } = await run([...CHECK, "--sample", "3"]);
     expect(o.err).toEqual([]);
     expect(code).toBe(0);
-    expect(reportOf(o.out).targets[0]).toMatchObject({ eligible: 5, sampled: 3, matched: 3, mismatched: 0 });
+    expect(reportOf(o.out).targets[0]).toMatchObject({ envelopes: 5, eligible: 5, sampled: 3, matched: 3, mismatched: 0 });
+  });
+
+  it("BF-66: a sampled row deleted, and one made no longer eligible, between the pass and its second read: gone 2, neither compared, no mismatch; every sampled row gone exits non-zero", async () => {
+    const ids = await rebuildRows(4);
+    expect((await run(REBUILD)).code).toBe(0);
+    const before = await table("Rebuild");
+    const changed = await run([...CHECK, "--sample", "100"], undefined, {
+      afterSamplePass: async () => {
+        await admin.$executeRawUnsafe(`DELETE FROM "Rebuild" WHERE "id" = ${ph(1)}`, ids[0]!);
+        await setRaw("Rebuild", "emailBidxV2", null, ids[1]!);
+      },
+    });
+    expect(changed.o.err).toEqual([]);
+    expect(changed.code).toBe(0);
+    expect(reportOf(changed.o.out).targets[0]).toMatchObject({
+      envelopes: 4, eligible: 4, sampled: 2, matched: 2, mismatched: 0, failed_by_code: {}, gone: 2,
+    });
+    expect(changed.o.out.join("\n")).toContain("2 sampled row(s) changed or were deleted after the pass");
+    // The check wrote nothing: the two rows it did not touch are as they were.
+    const after = await table("Rebuild");
+    for (const id of ids.slice(2)) expect(after.get(id)).toEqual(before.get(id));
+
+    // Every sampled row gone: nothing compared, and that is not a pass.
+    const gone = await run([...CHECK, "--sample", "100"], undefined, {
+      afterSamplePass: async () => {
+        for (const id of ids.slice(2)) await setRaw("Rebuild", "emailBidxV2", null, id);
+      },
+    });
+    expect(gone.code).toBe(1);
+    expect(gone.o.err.join("\n")).toMatch(/every sampled row being gone.*run the check again/);
+    expect(reportOf(gone.o.out).targets[0]).toMatchObject({ envelopes: 3, eligible: 2, sampled: 0, gone: 2 });
+    expect(gone.o.out.join("\n")).toContain("so nothing was compared: this proves nothing");
   });
 
   it("BF-45: the sample is uniform: Algorithm R keeps each item seen with probability n/seen", () => {
@@ -786,25 +824,32 @@ describe("the sample check (§13.5)", () => {
 
   it("says a check proves nothing when every sampled row was gone, as when none was eligible", () => {
     const target = { column: "email", index_id: "exact-v2", sampled: 0, matched: 0, mismatched: 0, failed: {} };
-    const lines = (eligible: number, gone: number) =>
-      sampleLines({ n: 3, method: "m", rows_scanned: 5, targets: [{ ...target, eligible, gone }] }).join("\n");
-    expect(lines(3, 3)).toContain("every sampled row changed or was deleted after the pass, so nothing was compared");
-    expect(lines(0, 0)).toContain("so nothing was sampled: this proves nothing");
-    expect(lines(0, 0)).not.toContain("nothing was compared");
-    const compared = sampleLines({ n: 3, method: "m", rows_scanned: 5, targets: [{ ...target, eligible: 3, sampled: 2, matched: 2, gone: 1 }] });
+    const lines = (envelopes: number, eligible: number, gone: number) =>
+      sampleLines({ n: 3, method: "m", rows_scanned: 5, targets: [{ ...target, envelopes, eligible, gone }] }).join("\n");
+    expect(lines(3, 3, 3)).toContain("every sampled row changed or was deleted after the pass, so nothing was compared");
+    expect(lines(3, 0, 0)).toContain("so nothing was sampled: this proves nothing");
+    expect(lines(3, 0, 0)).not.toContain("nothing was compared");
+    expect(lines(0, 0, 0)).toContain("the column holds no envelope");
+    expect(lines(0, 0, 0)).not.toContain("proves nothing");
+    const compared = sampleLines({
+      n: 3, method: "m", rows_scanned: 5, targets: [{ ...target, envelopes: 3, eligible: 3, sampled: 2, matched: 2, gone: 1 }],
+    });
     expect(compared.join("\n")).not.toContain("proves nothing");
   });
 
-  it("a check that compared nothing exits non-zero; one with no eligible row, or a clean one, exits zero (§13.5, #411)", () => {
+  it("a check that compared nothing over envelopes exits non-zero; one over no envelope, or a clean one, exits zero (§13.5, #411)", () => {
     const target = { column: "email", index_id: "exact-v2", matched: 0, mismatched: 0, failed: {} as Record<string, number> };
-    const verdict = (...targets: (typeof target & { eligible: number; sampled: number; gone: number })[]) =>
+    const verdict = (...targets: (typeof target & { envelopes: number; eligible: number; sampled: number; gone: number })[]) =>
       sampleVerdict({ n: 3, method: "m", rows_scanned: 5, targets });
-    expect(verdict({ ...target, eligible: 3, sampled: 0, gone: 3 })).toMatch(/compared no row of a target that has eligible rows/);
-    expect(verdict({ ...target, eligible: 0, sampled: 0, gone: 0 })).toBeNull();
-    expect(verdict({ ...target, eligible: 3, sampled: 2, matched: 2, gone: 1 })).toBeNull();
+    expect(verdict({ ...target, envelopes: 3, eligible: 3, sampled: 0, gone: 3 })).toMatch(/every sampled row being gone.*run the check again/);
+    expect(verdict({ ...target, envelopes: 3, eligible: 0, sampled: 0, gone: 0 })).toMatch(/no value in the target index.*run reindex first/);
+    expect(verdict({ ...target, envelopes: 0, eligible: 0, sampled: 0, gone: 0 })).toBeNull();
+    expect(verdict({ ...target, envelopes: 3, eligible: 3, sampled: 2, matched: 2, gone: 1 })).toBeNull();
     // One target that compared nothing fails the check, beside one that passed.
-    expect(verdict({ ...target, eligible: 3, sampled: 3, matched: 3, gone: 0 }, { ...target, eligible: 2, sampled: 0, gone: 2 })).not.toBeNull();
-    expect(verdict({ ...target, eligible: 3, sampled: 3, matched: 2, mismatched: 1, gone: 0 })).toMatch(/1 mismatch\(es\) and 0 failure\(s\)/);
+    expect(
+      verdict({ ...target, envelopes: 3, eligible: 3, sampled: 3, matched: 3, gone: 0 }, { ...target, envelopes: 2, eligible: 2, sampled: 0, gone: 2 }),
+    ).not.toBeNull();
+    expect(verdict({ ...target, envelopes: 3, eligible: 3, sampled: 3, matched: 2, mismatched: 1, gone: 0 })).toMatch(/1 mismatch\(es\) and 0 failure\(s\)/);
   });
 
   it("BF-45: the check draws from the whole pass: the first row and the last are both reachable", async () => {
