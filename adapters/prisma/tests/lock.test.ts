@@ -372,10 +372,10 @@ describe("renderRefusals: the route (#329)", () => {
         "https://github.com/fieldseal-dev/fieldseal-spec/issues/330).",
     );
     expect(msg).toContain(
-      "This package has no backfill frontend to fill it for the rows written before " +
-        "(tools/backfill/README.md): fill it with another frontend's reindex run over the " +
-        "same database, such as the Django adapter's `manage.py fieldseal_backfill " +
-        "reindex`, or by other means.",
+      "Fill it for the rows written before with a reindex run: this package's " +
+        "`fieldseal-prisma-backfill reindex MODEL --target FIELD=INDEX_ID`, or another " +
+        "frontend's over the same database, such as the Django adapter's " +
+        "`manage.py fieldseal_backfill reindex`.",
     );
     expect(msg).toContain(
       "Only once all four conditions of tools/backfill/PROCEDURE.md §13.4 hold, switch: " +

@@ -245,3 +245,36 @@ model Pair {
   @@id([region, num])
   @@map("pair_rows")
 }
+
+// The `reindex` job's fixture (PROCEDURE §13, docs/13 §10): an Int key, physical
+// names that are not the Prisma names, an integer tenant column, a tenant-bound
+// column with a serving index and a building one beside it, and a base64 column
+// whose only index is building. Both building indexes refuse what
+// `nfc-casefold-v1` cannot index (on_unindexable defaults to refuse), and the
+// serving one under `identity` takes it, so the application can write a value
+// that only the new index refuses (BF-41).
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-000000000104")
+model Reindexed {
+  id          Int     @id
+  orgId       Int?    @map("org_id")
+  /// @fieldseal(encrypted, tenant_bound, column_uuid: "018f3c2e-0000-7000-8000-000000000017")
+  secret      Bytes?
+  /// @fieldseal(index: "secret", index_id: "exact", suite_id: "0xFF01", idf: "hmac-sha512",
+  ///            normalize: "identity", truncate_bits: 15, projected_population: 100000)
+  secretBidx  Bytes?  @map("secret_bidx")
+  /// @fieldseal(index: "secret", index_id: "exact-v2", suite_id: "0xFF01", idf: "hmac-sha512",
+  ///            normalize: "nfc-casefold-v1", truncate_bits: 14, projected_population: 100000,
+  ///            building: true)
+  secretNext  Bytes?  @map("secret_next")
+  /// @fieldseal(encrypted, storage: "base64", column_uuid: "018f3c2e-0000-7000-8000-000000000018")
+  label       String?
+  /// @fieldseal(index: "label", index_id: "exact", suite_id: "0xFF01", idf: "hmac-sha512",
+  ///            normalize: "nfc-casefold-v1", truncate_bits: 15, projected_population: 100000,
+  ///            building)
+  labelNext   Bytes?  @map("label_next")
+
+  @@index([secretBidx])
+  @@index([secretNext])
+  @@index([labelNext])
+  @@map("reindex_rows")
+}

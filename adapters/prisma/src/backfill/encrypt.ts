@@ -47,10 +47,10 @@ const CORE_CODES = new Set([
 
 /** PROCEDURE §7.4. Only ever a code: a message can carry a value. */
 export function errorCode(e: unknown): string {
+  // A value a blind index refuses (docs/09 §7.2). First: `FieldsealUnindexable` is a `FieldsealNotSupported`.
+  if (e instanceof FieldsealUnindexable) return "INVALID_ARGUMENT";
   // The adapter's codec refusal (spec §3.6), on read or on write.
   if (e instanceof FieldsealNotSupported) return "RENDERING_REFUSED";
-  // A value a blind index refuses (docs/09 §7.2).
-  if (e instanceof FieldsealUnindexable) return "INVALID_ARGUMENT";
   if (e instanceof FieldsealError && CORE_CODES.has(e.code)) return e.code;
   return "INTERNAL";
 }

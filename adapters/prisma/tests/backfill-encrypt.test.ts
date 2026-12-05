@@ -308,7 +308,7 @@ describe("start refusals", () => {
   });
 
   it("refuses the jobs it has not built, naming them", async () => {
-    for (const job of ["rotate", "reindex", "clear", "verify"]) {
+    for (const job of ["rotate", "clear", "verify"]) {
       const o = capture();
       expect(await runBackfill([job, "Ledger"], { definition: definition(), ...o })).toBe(1);
       expect(o.err.join("\n")).toContain(`\`${job}\` is not built yet`);

@@ -563,8 +563,8 @@ export function renderRefusals(refusals: readonly Refusal[], lockfile: string): 
     );
   }
   if (hasIndex) {
-    // #329: the route #315 built. Prisma can declare the new index (#330)
-    // but has no backfill frontend to fill it, so the message says which.
+    // #329: the route #315 built. Prisma declares the new index (#330) and its
+    // backfill frontend fills it (docs/13 §10.6 step 4); the message says how.
     routes.push(
       "A declaration changed under the same index_id is never the route: the index_id " +
         "names one declaration (spec §7.8) and is part of the index key's derivation " +
@@ -578,11 +578,11 @@ export function renderRefusals(refusals: readonly Refusal[], lockfile: string): 
             "The route is a new index, under a new index_id and declared `building`, " +
             "which every write derives ") +
         "(tools/backfill/PROCEDURE.md §13; docs/13 §1.1, " +
-        "https://github.com/fieldseal-dev/fieldseal-spec/issues/330). This package has " +
-        "no backfill frontend to fill it for the rows written before " +
-        "(tools/backfill/README.md): fill it with another frontend's reindex run over " +
-        "the same database, such as the Django adapter's `manage.py fieldseal_backfill " +
-        "reindex`, or by other means. Only once all four conditions of " +
+        "https://github.com/fieldseal-dev/fieldseal-spec/issues/330). Fill it for the " +
+        "rows written before with a reindex run: this package's " +
+        "`fieldseal-prisma-backfill reindex MODEL --target FIELD=INDEX_ID`, or another " +
+        "frontend's over the same database, such as the Django adapter's " +
+        "`manage.py fieldseal_backfill reindex`. Only once all four conditions of " +
         "tools/backfill/PROCEDURE.md §13.4 hold, switch: " +
         (hasSibling
           ? "drop `building` from the new sibling, and delete the old one or mark it `building`."

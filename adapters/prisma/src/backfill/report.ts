@@ -30,6 +30,17 @@ recoverable from this table. Confirm that each column was converted by a route
 its adapter's documentation says keeps the value, then re-run with
 --acknowledge-in-place-conversion to proceed.`;
 
+/** PROCEDURE §9 text 7, verbatim. */
+export const REINDEX_END = `\
+This run is not proof that every row has the new index. Switch lookups to it
+only when this run recorded no failure in the column, every writer derived the
+index before this run started, and a new reindex run of it writes no value and
+records no failure. A sample check should find no mismatch first. Until the
+switch the old index serves every lookup; remove it only after the switch.`;
+
+export const NOT_INDEXED =
+  "The index is NOT complete: this run recorded failures, and a row it failed has no value in the target index.";
+
 export const NOT_CONVERTED =
   "The table is NOT fully converted: this run left values it did not encrypt.";
 
@@ -95,7 +106,10 @@ export interface FinalDoc {
     max_batch_seconds: number | null;
   };
   run: { seconds: number; rows_per_second: number | null };
-  fully_converted: boolean;
+  /** `encrypt`. */
+  fully_converted?: boolean;
+  /** `reindex`. */
+  index_complete?: boolean;
 }
 
 /** §9 item 4, as the JSON document. */
@@ -127,7 +141,11 @@ export function final(outcome: Outcome): FinalDoc {
       max_batch_seconds: outcome.maxBatchSeconds === null ? null : round3(outcome.maxBatchSeconds),
     },
     run: { seconds: runSeconds, rows_per_second: rate(run.rows_scanned, runSeconds) },
-    fully_converted: run.status === "complete" && run.values_failed === 0 && run.values_anomalous === 0,
+    // §9 item 4: for `reindex`, failures alone decide; an anomaly is a value `encrypt` has not converted, reported
+    // as a count only.
+    ...(run.job === "reindex"
+      ? { index_complete: run.status === "complete" && run.values_failed === 0 }
+      : { fully_converted: run.status === "complete" && run.values_failed === 0 && run.values_anomalous === 0 }),
   };
 }
 
@@ -147,7 +165,12 @@ export function sortedJson(value: unknown): string {
 export function finalLines(outcome: Outcome): string[] {
   const doc = final(outcome);
   const lines: string[] = [];
-  if (doc.values_failed > 0 || doc.values_anomalous > 0) lines.push(NOT_CONVERTED);
+  const reindex = doc.job === "reindex";
+  if (reindex) {
+    if (doc.values_failed > 0) lines.push(NOT_INDEXED);
+  } else if (doc.values_failed > 0 || doc.values_anomalous > 0) {
+    lines.push(NOT_CONVERTED);
+  }
   if (outcome.stoppedByMaxFailures) {
     lines.push(
       "Stopped: --max-failures was reached. The run is still `running` and its cursor is past the rows that " +
@@ -182,9 +205,13 @@ export function finalLines(outcome: Outcome): string[] {
   }
   if (doc.status === "complete") {
     lines.push(
-      "`complete` means the cursor reached the end of the table, not that every value was converted.",
+      "`complete` means the cursor reached the end of the table, not " +
+        (reindex ? "that every row has the index." : "that every value was converted."),
     );
   }
+  // §9 item 7, at the end of every `reindex` run: the last of the human-readable report, so that the JSON line stays
+  // the last line, as it is for every job.
+  if (reindex) lines.push(REINDEX_END);
   lines.push(sortedJson(doc));
   return lines;
 }
