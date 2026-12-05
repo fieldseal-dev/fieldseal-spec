@@ -47,9 +47,10 @@ The baseline is the same query on a plaintext column with a B-tree.
 - **Order**: the orchestrator runs each round in the order of one row of a
   balanced Latin square (Williams' design). With W4's five configurations,
   an odd number, the square has 10 rows, so the default 5 rounds cover half
-  of it: each configuration is then followed only by the one 2 or 4 places
-  after it, counting round from the last to the first. `--runs 10` covers the whole square, where each configuration
-  follows every other one equally often.
+  of it: within a round, each configuration is then followed only by the
+  one 2 or 4 places after it, wrapping from the last configuration to the
+  first. `--runs 10` covers the whole square, where within a round each
+  configuration follows every other one equally often.
 - **State**: each run starts from a fresh copy of a loaded template (a
   Postgres `CREATE DATABASE … TEMPLATE`, a copied SQLite file). Templates are
   built once by `prepare` and reused while their fingerprint matches.
