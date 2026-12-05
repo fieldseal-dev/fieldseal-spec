@@ -1,0 +1,717 @@
+/**
+ * The backfill frontend's machinery and its `encrypt` job (docs/13 §10,
+ * tools/backfill/PROCEDURE.md): `init`, the state tables, `encrypt` in both
+ * shapes, `resume`, `abandon`, the startup checks, the sizing and the cutoff.
+ *
+ * Each test cites the scenario id it covers (PROCEDURE §10), where there is one.
+ */
+
+import { afterAll, beforeEach, describe, expect, it } from "vitest";
+
+import { runBackfill } from "../src/backfill/index.ts";
+import { tenantScope } from "../src/index.ts";
+import {
+  baseClient,
+  capture,
+  databaseError,
+  definition,
+  dropStateTables,
+  emptyLedger,
+  FakeTime,
+  Kill,
+  plantLedger,
+  rawLedger,
+  reportOf,
+  runIdOf,
+  sameStored,
+  resetFixture,
+} from "./backfill-helpers.ts";
+import { fieldsealFieldMap } from "./fixture/generated/fieldseal-map.ts";
+import { loose, makeClient, ph } from "./helpers.ts";
+
+const { base, prisma } = makeClient({ readMode: "permissive" });
+const app = loose(prisma);
+const admin = baseClient();
+
+afterAll(async () => {
+  await resetFixture(admin);
+  await base.$disconnect();
+  await admin.$disconnect();
+});
+
+beforeEach(async () => {
+  await emptyLedger(admin);
+  await dropStateTables(admin);
+});
+
+/** Tenant of row `i`: two organisations, and the legacy values to match. */
+function seed(n: number) {
+  return Array.from({ length: n }, (_, i) => ({
+    seq: BigInt(i + 1),
+    orgId: 100 + (i % 2),
+    legacyMemo: `memo-${String(i + 1)}@example.com`,
+    legacyTag: `tag-${String(i + 1)}`,
+  }));
+}
+
+const FAST = ["--rows-per-second", "1000000", "--sqlite-yield", "0.1"];
+const ACK = ["--acknowledge-preexisting-backups"];
+
+async function init(): Promise<void> {
+  const o = capture();
+  expect(await runBackfill(["init"], { definition: definition(), ...o })).toBe(0);
+}
+
+async function read(seq: bigint, orgId: number): Promise<Record<string, unknown> | null> {
+  let row: Record<string, unknown> | null = null;
+  await tenantScope(String(orgId), async () => {
+    row = await app["ledger"]!["findUnique"]!({ where: { seq } });
+  });
+  return row;
+}
+
+async function stateRun(runId: string): Promise<Record<string, unknown>> {
+  const rows = await admin.$queryRawUnsafe<Record<string, unknown>[]>(
+    `SELECT * FROM fieldseal_backfill_runs WHERE run_id = ${ph(1)}`,
+    runId,
+  );
+  return rows[0]!;
+}
+
+describe("init", () => {
+  it("creates the three state tables, and creates only what is missing the second time", async () => {
+    const o = capture();
+    expect(await runBackfill(["init"], { definition: definition(), ...o })).toBe(0);
+    expect(o.out).toEqual(["Created fieldseal_backfill_runs, fieldseal_backfill_failures, fieldseal_backfill_columns."]);
+    const again = capture();
+    expect(await runBackfill(["init"], { definition: definition(), ...again })).toBe(0);
+    expect(again.out).toEqual(["All three state tables already exist."]);
+
+    await admin.$executeRawUnsafe(`DROP TABLE fieldseal_backfill_columns`);
+    const partial = capture();
+    expect(await runBackfill(["init"], { definition: definition(), ...partial })).toBe(0);
+    expect(partial.out).toEqual(["Created fieldseal_backfill_columns."]);
+  });
+
+  it("is what every other subcommand tells you to run when a table is missing", async () => {
+    await plantLedger(admin, seed(1));
+    const o = capture();
+    const code = await runBackfill(["encrypt", "Ledger", "--source", "tag=legacyTag", ...ACK], {
+      definition: definition(),
+      ...o,
+    });
+    expect(code).toBe(1);
+    expect(o.err.join("\n")).toMatch(/fieldseal_backfill_\w+ .*do(es)? not exist.*init/s);
+  });
+});
+
+describe("encrypt, two columns", () => {
+  it("BF-01 two columns: converts every row once, writes the index, and reads back through the extension (BF-04 and BF-08 as well)", async () => {
+    await init();
+    await plantLedger(admin, [...seed(25), { seq: 26n, orgId: 100, legacyMemo: null, legacyTag: null }]);
+    const o = capture();
+    const code = await runBackfill(
+      [
+        "encrypt", "Ledger", "--source", "memo=legacyMemo", "--source", "tag=legacyTag", "--tenant", "orgId",
+        "--batch-size", "8", ...FAST, ...ACK,
+      ],
+      { definition: definition(), ...o },
+    );
+    expect(o.err).toEqual([]);
+    expect(code).toBe(0);
+    const report = reportOf(o.out);
+    expect(report).toMatchObject({
+      job: "encrypt",
+      status: "complete",
+      rows_scanned: 26,
+      values_written: 50,
+      values_null: 2,
+      values_current: 0,
+      values_failed: 0,
+      values_anomalous: 0,
+      fully_converted: true,
+      stopped_by_max_failures: false,
+    });
+    expect(report.process.batch_rows_min).toBe(1);
+    expect(report.process.batch_rows_max).toBeLessThanOrEqual(8);
+    const columns = Object.values(report.columns) as Record<string, number>[];
+    expect(columns.map((c) => c["values_written"])).toEqual([25, 25]);
+    // The start lines carry the config, the limits and both overrides (§9 item 3, docs/13 §10.2).
+    const text = o.out.join("\n");
+    expect(text).toMatch(/limits: batch_size=8 rows_per_second=1e\+06 max_failures=100 batch_seconds=1/);
+    expect(text).toContain("strictRaw: false");
+    expect(text).toContain("tenant callback");
+
+    // Every value reads back under its row's tenant, and the index finds the row (BF-01, BF-23's good half).
+    for (const r of seed(25)) {
+      const row = await read(r.seq, r.orgId);
+      expect(row).toMatchObject({ memo: r.legacyMemo, tag: r.legacyTag });
+    }
+    expect(await read(26n, 100)).toMatchObject({ memo: null, tag: null });
+    await tenantScope("101", async () => {
+      const found = await app["ledger"]!["findMany"]!({ where: { memo: "memo-2@example.com" } });
+      expect(found).toHaveLength(1);
+    });
+    await tenantScope("100", async () => {
+      const found = await app["ledger"]!["findMany"]!({ where: { memo: "memo-2@example.com" } });
+      expect(found).toHaveLength(0);
+    });
+
+    // BF-04: a new run converts nothing and rewrites no byte.
+    const before = await rawLedger(admin);
+    const again = capture();
+    expect(
+      await runBackfill(
+        ["encrypt", "Ledger", "--source", "memo=legacyMemo", "--source", "tag=legacyTag", "--tenant", "orgId", ...FAST, ...ACK],
+        { definition: definition(), ...again },
+      ),
+    ).toBe(0);
+    expect(reportOf(again.out)).toMatchObject({ values_written: 0, values_current: 50, values_null: 2, rows_scanned: 26 });
+    const after = await rawLedger(admin);
+    for (const [k, v] of before) expect(sameStored(v, after.get(k))).toBe(true);
+  });
+});
+
+describe("encrypt, in place", () => {
+  it("BF-01 in place: converts the values the column holds, once each, under each row's tenant", async () => {
+    await init();
+    await plantLedger(
+      admin,
+      Array.from({ length: 12 }, (_, i) => ({
+        seq: BigInt(i + 1),
+        orgId: 100 + (i % 3),
+        memo: `plain-${String(i + 1)}@example.com`,
+        tag: `plain-tag-${String(i + 1)}`,
+      })),
+    );
+    const o = capture();
+    const code = await runBackfill(
+      ["encrypt", "Ledger", "--in-place", "memo,tag", "--tenant", "orgId", "--batch-size", "5", ...FAST, ...ACK],
+      { definition: definition(), ...o },
+    );
+    expect(o.err).toEqual([]);
+    expect(code).toBe(0);
+    expect(reportOf(o.out)).toMatchObject({ status: "complete", rows_scanned: 12, values_written: 24, values_failed: 0 });
+    for (let i = 0; i < 12; i += 1) {
+      expect(await read(BigInt(i + 1), 100 + (i % 3))).toMatchObject({
+        memo: `plain-${String(i + 1)}@example.com`,
+        tag: `plain-tag-${String(i + 1)}`,
+      });
+    }
+    // The stored bytes are envelopes now, and the index sibling holds a value.
+    const raw = await rawLedger(admin);
+    for (const v of raw.values()) {
+      expect(Buffer.from(v["memo"] as Uint8Array).length).toBeGreaterThan(40);
+      expect(v["memoBidx"]).not.toBeNull();
+    }
+  });
+
+  it("refuses `strict`, which cannot read the legacy value, and `readonly`, which cannot write (PROCEDURE §2 item 4)", async () => {
+    await init();
+    await plantLedger(admin, seed(1));
+    for (const [mode, text] of [["strict", /NOT_CIPHERTEXT/], ["readonly", /readonly/]] as const) {
+      const o = capture();
+      expect(
+        await runBackfill(["encrypt", "Ledger", "--in-place", "tag", ...ACK], {
+          definition: definition({ readMode: mode }),
+          ...o,
+        }),
+      ).toBe(1);
+      expect(o.err.join("\n")).toMatch(text);
+    }
+  });
+});
+
+describe("the client the frontend builds (docs/13 §10.2)", () => {
+  it("removes the user's tenant callback and overrides strictRaw, and prints both", async () => {
+    await init();
+    await plantLedger(
+      admin,
+      Array.from({ length: 4 }, (_, i) => ({ seq: BigInt(i + 1), orgId: 100 + i, memo: `m${String(i)}@example.com` })),
+    );
+    const o = capture();
+    // A callback that returns one tenant for every write would store each row under it, with nothing raised.
+    const code = await runBackfill(
+      ["encrypt", "Ledger", "--in-place", "memo", "--tenant", "orgId", ...FAST, ...ACK],
+      { definition: definition({ tenant: () => "constant-tenant", strictRaw: true }), ...o },
+    );
+    expect(o.err).toEqual([]);
+    expect(code).toBe(0);
+    const text = o.out.join("\n");
+    expect(text).toContain("tenant callback: REMOVED");
+    expect(text).toContain("strictRaw: false (OVERRIDDEN from true");
+    expect(reportOf(o.out)).toMatchObject({ values_written: 4, values_failed: 0 });
+    for (let i = 0; i < 4; i += 1) expect(await read(BigInt(i + 1), 100 + i)).toMatchObject({ memo: `m${String(i)}@example.com` });
+  });
+});
+
+describe("values the run cannot convert are failures, and are left as they were", () => {
+  it("BF-09 a reserved-version value in place fails with UNKNOWN_FORMAT_VERSION, bytes unchanged; BF-23 a value of another tenant does not decrypt under this one", async () => {
+    await init();
+    const reserved = Buffer.concat([Buffer.from([0x02]), Buffer.alloc(120, 7)]);
+    await plantLedger(admin, [
+      { seq: 1n, orgId: 100, memo: reserved },
+      { seq: 2n, orgId: 100, memo: "ok@example.com" },
+      { seq: 3n, orgId: 101, memo: "other@example.com" },
+    ]);
+    const o = capture();
+    expect(await runBackfill(["encrypt", "Ledger", "--in-place", "memo", "--tenant", "orgId", ...FAST, ...ACK], { definition: definition(), ...o })).toBe(0);
+    const report = reportOf(o.out);
+    expect(report).toMatchObject({ values_written: 2, values_failed: 1, fully_converted: false });
+    expect(report.failures_by_code).toEqual({ UNKNOWN_FORMAT_VERSION: 1 });
+    const raw = await rawLedger(admin);
+    expect(Buffer.from(raw.get("1")!["memo"] as Uint8Array).equals(reserved)).toBe(true);
+    // Each written value decrypts under its own row's tenant, and does not under the other's (BF-23).
+    expect(await read(2n, 100)).toMatchObject({ memo: "ok@example.com" });
+    await expect(read(2n, 101)).rejects.toMatchObject({ code: expect.stringMatching(/COMMITMENT_INVALID|AAD_MISMATCH|TAG_INVALID/) });
+    expect(await read(3n, 101)).toMatchObject({ memo: "other@example.com" });
+    // The index finds the row under its tenant, and not under the other.
+    await tenantScope("101", async () => {
+      expect(await app["ledger"]!["findMany"]!({ where: { memo: "other@example.com" } })).toHaveLength(1);
+      expect(await app["ledger"]!["findMany"]!({ where: { memo: "ok@example.com" } })).toHaveLength(0);
+    });
+  });
+});
+
+describe("start refusals", () => {
+  it("BF-10: a populated table without the acknowledgement prints the text and writes nothing", async () => {
+    await init();
+    await plantLedger(admin, seed(2));
+    const o = capture();
+    const code = await runBackfill(["encrypt", "Ledger", "--source", "tag=legacyTag"], { definition: definition(), ...o });
+    expect(code).toBe(1);
+    expect(o.out.join("\n")).toContain("This table already holds data. Encrypting it now does not encrypt the copies");
+    expect(o.err.join("\n")).toMatch(/--acknowledge-preexisting-backups was not given/);
+    const runs = await admin.$queryRawUnsafe<unknown[]>(`SELECT 1 FROM fieldseal_backfill_runs`);
+    expect(runs).toHaveLength(0);
+  });
+
+  it("BF-26: a tenant-bound column with no tenant column, and a tenant column that is not needed", async () => {
+    await init();
+    await plantLedger(admin, seed(1));
+    let o = capture();
+    expect(await runBackfill(["encrypt", "Ledger", "--columns", "memo", ...ACK], { definition: definition(), ...o })).toBe(1);
+    expect(o.err.join("\n")).toMatch(/memo of Ledger is tenant-bound.*--tenant FIELD/s);
+    o = capture();
+    expect(
+      await runBackfill(["encrypt", "Ledger", "--columns", "tag", "--tenant", "orgId", ...ACK], { definition: definition(), ...o }),
+    ).toBe(1);
+    expect(o.err.join("\n")).toMatch(/no column of this run is tenant-bound/);
+    // A tenant column the adapter encrypts.
+    o = capture();
+    expect(
+      await runBackfill(["encrypt", "Ledger", "--columns", "memo", "--tenant", "tag", ...ACK], { definition: definition(), ...o }),
+    ).toBe(1);
+    expect(o.err.join("\n")).toMatch(/encrypts/);
+    const runs = await admin.$queryRawUnsafe<unknown[]>(`SELECT 1 FROM fieldseal_backfill_runs`);
+    expect(runs).toHaveLength(0);
+  });
+
+  it("refuses the jobs it has not built, naming them", async () => {
+    for (const job of ["rotate", "reindex", "clear", "verify"]) {
+      const o = capture();
+      expect(await runBackfill([job, "Ledger"], { definition: definition(), ...o })).toBe(1);
+      expect(o.err.join("\n")).toContain(`\`${job}\` is not built yet`);
+    }
+  });
+});
+
+describe("the catalog check (docs/13 §10.3 item 1)", () => {
+  const withLedger = (patch: Record<string, unknown>) => ({
+    ...fieldsealFieldMap,
+    models: fieldsealFieldMap.models.map((m) => (m.model === "Ledger" ? { ...m, ...patch } : m)),
+  }) as typeof fieldsealFieldMap;
+
+  it("refuses a map whose primary key is not the database's, naming both", async () => {
+    await init();
+    await plantLedger(admin, seed(2));
+    const o = capture();
+    const code = await runBackfill(["encrypt", "Ledger", "--source", "tag=legacyTag", ...ACK], {
+      definition: definition({}, withLedger({ primaryKey: ["orgId"] })),
+      ...o,
+    });
+    expect(code).toBe(1);
+    expect(o.err.join("\n")).toMatch(/field map says the primary key is \(org_id\).*has \(seq\)/s);
+  });
+
+  it("refuses a map with no physical names, and a table with no primary key in the map", async () => {
+    await init();
+    const stripped = fieldsealFieldMap.models.map((m) => {
+      if (m.model !== "Ledger") return m;
+      const { table: _t, columns: _c, primaryKey: _p, ...rest } = m as unknown as Record<string, unknown>;
+      return rest;
+    });
+    let o = capture();
+    expect(
+      await runBackfill(["encrypt", "Ledger", "--source", "tag=legacyTag", ...ACK], {
+        definition: definition({}, { ...fieldsealFieldMap, models: stripped } as never),
+        ...o,
+      }),
+    ).toBe(1);
+    expect(o.err.join("\n")).toMatch(/no physical names for Ledger/);
+    o = capture();
+    expect(
+      await runBackfill(["encrypt", "Ledger", "--source", "tag=legacyTag", ...ACK], {
+        definition: definition({}, withLedger({ primaryKey: null })),
+        ...o,
+      }),
+    ).toBe(1);
+    expect(o.err.join("\n")).toMatch(/no primary key/);
+  });
+
+  it("refuses a table the database does not have a key for", async () => {
+    await init();
+    await admin.$executeRawUnsafe(`CREATE TABLE "nokey_rows" ("a" TEXT, "b" TEXT)`);
+    try {
+      const map = withLedger({ table: { name: "nokey_rows", schema: null } });
+      const o = capture();
+      expect(
+        await runBackfill(["encrypt", "Ledger", "--source", "tag=legacyTag", ...ACK], { definition: definition({}, map), ...o }),
+      ).toBe(1);
+      expect(o.err.join("\n")).toMatch(/has no primary key|does not have/);
+    } finally {
+      await admin.$executeRawUnsafe(`DROP TABLE "nokey_rows"`);
+    }
+  });
+});
+
+describe("resume, kill and abandon", () => {
+  const ARGS = [
+    "encrypt", "Ledger", "--source", "memo=legacyMemo", "--source", "tag=legacyTag", "--tenant", "orgId",
+    "--batch-size", "4", ...FAST, ...ACK,
+  ];
+
+  it("BF-02: killed between two batches, then resumed, ends where an uninterrupted run does", async () => {
+    await init();
+    await plantLedger(admin, seed(20));
+    const o = capture();
+    await expect(
+      runBackfill(ARGS, {
+        definition: definition(),
+        hooks: { betweenBatches: (seq) => { if (seq === 3) throw new Kill(); } },
+        ...o,
+      }),
+    ).rejects.toBeInstanceOf(Kill);
+    const runId = runIdOf(o.out);
+    const stopped = await stateRun(runId);
+    expect(stopped["status"]).toBe("running");
+    expect(Number(stopped["batch_seq"])).toBe(3);
+    const done = Number(stopped["rows_scanned"]);
+    expect(done).toBeGreaterThan(0);
+    expect(done).toBeLessThan(20);
+    const mid = await rawLedger(admin);
+
+    const resumed = capture();
+    expect(await runBackfill(["resume", runId, ...FAST], { definition: definition(), ...resumed })).toBe(0);
+    expect(resumed.out[0]).toContain(`run ${runId}: job encrypt, resumed`);
+    expect(reportOf(resumed.out)).toMatchObject({ status: "complete", rows_scanned: 20, values_written: 40, values_failed: 0 });
+    // The rows converted before the kill have the bytes they had.
+    const end = await rawLedger(admin);
+    const firstKeys = [...mid.keys()].filter((k) => mid.get(k)!["tag"] !== null).slice(0, done);
+    expect(firstKeys.length).toBeGreaterThan(0);
+    for (let i = 1; i <= done; i += 1) expect(sameStored(mid.get(String(i)), end.get(String(i)))).toBe(true);
+    for (const r of seed(20)) expect(await read(r.seq, r.orgId)).toMatchObject({ memo: r.legacyMemo, tag: r.legacyTag });
+  });
+
+  it("BF-03: killed inside a batch, after its writes and before the commit, nothing moved", async () => {
+    await init();
+    await plantLedger(admin, seed(6));
+    const o = capture();
+    await expect(
+      runBackfill(ARGS, {
+        definition: definition(),
+        hooks: { beforeCommit: (seq) => { if (seq === 2) throw new Kill(); } },
+        ...o,
+      }),
+    ).rejects.toBeInstanceOf(Kill);
+    const run = await stateRun(runIdOf(o.out));
+    // Batch 1 committed (one row); batch 2 wrote rows and the cursor, and took them all back.
+    expect(Number(run["batch_seq"])).toBe(1);
+    expect(Number(run["rows_scanned"])).toBe(1);
+    expect(run["status"]).toBe("running");
+    const raw = await rawLedger(admin);
+    expect([...raw.values()].filter((v) => v["tag"] !== null && (v["memo"] as Uint8Array | null) !== null)).toHaveLength(1);
+  });
+
+  it("BF-19 a start while a run is running is refused by the unique constraint, naming it; abandon releases the table and a new run starts", async () => {
+    await init();
+    await plantLedger(admin, seed(10));
+    const o = capture();
+    await expect(
+      runBackfill(ARGS, { definition: definition(), hooks: { betweenBatches: () => { throw new Kill(); } }, ...o }),
+    ).rejects.toBeInstanceOf(Kill);
+    const runId = runIdOf(o.out);
+
+    // While it is running, a new run on the table is refused by the unique constraint, naming it.
+    const held = capture();
+    expect(await runBackfill(ARGS, { definition: definition(), ...held })).toBe(1);
+    expect(held.err.join("\n")).toContain(`run ${runId} is already running on this table`);
+    const rows = await admin.$queryRawUnsafe<unknown[]>(`SELECT 1 FROM fieldseal_backfill_runs`);
+    expect(rows).toHaveLength(1);
+
+    const a = capture();
+    expect(await runBackfill(["abandon", runId], { definition: definition(), ...a })).toBe(0);
+    expect(a.out.join("\n")).toContain(`run ${runId} is abandoned`);
+    const run = await stateRun(runId);
+    expect(run["status"]).toBe("abandoned");
+    expect(run["running_table_uuid"]).toBeNull();
+    const none = capture();
+    expect(await runBackfill(["abandon", runId], { definition: definition(), ...none })).toBe(1);
+    // Resuming an ended run is refused; a new run starts and finishes the table.
+    const gone = capture();
+    expect(await runBackfill(["resume", runId], { definition: definition(), ...gone })).toBe(1);
+    expect(gone.err.join("\n")).toMatch(/is `abandoned`, not `running`/);
+    const fresh = capture();
+    expect(await runBackfill(ARGS, { definition: definition(), ...fresh })).toBe(0);
+    expect(reportOf(fresh.out)).toMatchObject({ status: "complete", rows_scanned: 10 });
+  });
+
+  it("BF-18: a run row of another procedure version is refused on resume", async () => {
+    await init();
+    await plantLedger(admin, seed(10));
+    const o = capture();
+    await expect(
+      runBackfill(ARGS, { definition: definition(), hooks: { betweenBatches: () => { throw new Kill(); } }, ...o }),
+    ).rejects.toBeInstanceOf(Kill);
+    const runId = runIdOf(o.out);
+    for (const version of [4, 6]) {
+      await admin.$executeRawUnsafe(`UPDATE fieldseal_backfill_runs SET procedure_version = ${ph(1)} WHERE run_id = ${ph(2)}`, version, runId);
+      const r = capture();
+      expect(await runBackfill(["resume", runId], { definition: definition(), ...r })).toBe(1);
+      expect(r.err.join("\n")).toContain(`written under procedure version ${String(version)}`);
+    }
+  });
+
+  it("BF-05: a resume under a changed write suite or index parameter is refused, naming the member", async () => {
+    await init();
+    await plantLedger(admin, seed(10));
+    const o = capture();
+    await expect(
+      runBackfill(ARGS, { definition: definition(), hooks: { betweenBatches: () => { throw new Kill(); } }, ...o }),
+    ).rejects.toBeInstanceOf(Kill);
+    const runId = runIdOf(o.out);
+    const before = await rawLedger(admin);
+    // A different map: the index's truncate_bits changed.
+    const changed = {
+      ...fieldsealFieldMap,
+      models: fieldsealFieldMap.models.map((m) =>
+        m.model === "Ledger" ? { ...m, indexes: m.indexes.map((i) => ({ ...i, truncateBits: 14 })) } : m,
+      ),
+    } as typeof fieldsealFieldMap;
+    const r = capture();
+    expect(await runBackfill(["resume", runId], { definition: definition({}, changed), ...r })).toBe(1);
+    expect(r.err.join("\n")).toMatch(/Differs: columns\[[0-9a-f]{32}\]\.indexes\[exact\]\.truncate_bits/);
+    const after = await rawLedger(admin);
+    for (const [k, v] of before) expect(sameStored(v, after.get(k))).toBe(true);
+  });
+});
+
+describe("a failing value (§7.4)", () => {
+  it("BF-23 a NULL tenant is CONTEXT_UNAVAILABLE and the value is left; BF-20 --max-failures stops after the batch and the run stays running", async () => {
+    await init();
+    await plantLedger(admin, [
+      { seq: 1n, orgId: 100, legacyMemo: "a@example.com", legacyTag: "t1" },
+      { seq: 2n, orgId: null, legacyMemo: "b@example.com", legacyTag: "t2" },
+      { seq: 3n, orgId: 101, legacyMemo: "c@example.com", legacyTag: "t3" },
+    ]);
+    const o = capture();
+    const code = await runBackfill(
+      ["encrypt", "Ledger", "--source", "memo=legacyMemo", "--source", "tag=legacyTag", "--tenant", "orgId", ...FAST, ...ACK],
+      { definition: definition(), ...o },
+    );
+    expect(code).toBe(0);
+    const report = reportOf(o.out);
+    expect(report).toMatchObject({ status: "complete", values_written: 5, values_failed: 1, fully_converted: false });
+    expect(report.failures_by_code).toEqual({ CONTEXT_UNAVAILABLE: 1 });
+    expect(o.out[o.out.findIndex((l) => l.startsWith("The table is NOT fully converted"))]).toBeDefined();
+    const raw = await rawLedger(admin);
+    expect(raw.get("2")!["memo"]).toBeNull();
+    expect(raw.get("2")!["tag"]).not.toBeNull();
+    const failure = await admin.$queryRawUnsafe<Record<string, unknown>[]>(`SELECT row_key, error_code FROM fieldseal_backfill_failures`);
+    expect(failure).toEqual([{ row_key: '["2"]', error_code: "CONTEXT_UNAVAILABLE" }]);
+
+    // --max-failures: stops after the batch that reached it, and a resume starts beyond the failed rows.
+    await emptyLedger(admin);
+    await dropStateTables(admin);
+    await init();
+    await plantLedger(
+      admin,
+      Array.from({ length: 10 }, (_, i) => ({ seq: BigInt(i + 1), orgId: null, legacyMemo: "x@example.com", legacyTag: null })),
+    );
+    const stop = capture();
+    expect(
+      await runBackfill(
+        ["encrypt", "Ledger", "--source", "memo=legacyMemo", "--tenant", "orgId", "--max-failures", "2", "--batch-size", "4", ...FAST, ...ACK],
+        { definition: definition(), ...stop },
+      ),
+    ).toBe(1);
+    expect(stop.err.join("\n")).toMatch(/stopped at --max-failures and is still `running`/);
+    const run = await stateRun(runIdOf(stop.out));
+    expect(run["status"]).toBe("running");
+    expect(Number(run["values_failed"])).toBeGreaterThanOrEqual(2);
+    const cursor = JSON.parse(String(run["cursor_value"])) as string[];
+    expect(Number(cursor[0])).toBe(Number(run["rows_scanned"]));
+  });
+});
+
+describe("sizing, cutoff and retry (PROCEDURE §5.2 step 6, §5.3, §5.4)", () => {
+  /** A run on a fake clock, whose rows cost `cost()` seconds each. */
+  async function drive(
+    rows: number,
+    cost: (row: { key: string }) => number,
+    extra: string[] = [],
+    hooksIn: Record<string, unknown> = {},
+    planted: Parameters<typeof plantLedger>[1] = seed(rows),
+  ) {
+    await init();
+    await plantLedger(admin, planted);
+    const t = new FakeTime();
+    const selected: number[] = [];
+    const o = capture();
+    const code = await runBackfill(
+      ["encrypt", "Ledger", "--source", "tag=legacyTag", "--rows-per-second", "1000000", "--sqlite-yield", "0.1", ...extra, ...ACK],
+      {
+        definition: definition(),
+        clock: t.clock,
+        sleep: t.recordingSleep,
+        hooks: {
+          afterSelect: (r: readonly unknown[]) => void selected.push(r.length),
+          afterRow: (row: { key: string }) => void (t.now += cost(row)),
+          ...hooksIn,
+        },
+        ...o,
+      },
+    );
+    return { code, t, selected, report: reportOf(o.out), out: o.out };
+  }
+
+  it("BF-64 the first batch has one row, and none selects more than twice the one before", async () => {
+    const { selected, report, code } = await drive(40, () => 2 ** -10, ["--batch-size", "50"]);
+    expect(code).toBe(0);
+    expect(selected.slice(0, 6)).toEqual([1, 2, 4, 8, 16, 9]);
+    expect(report.values_written).toBe(40);
+    expect(report.process.batch_rows_min).toBe(1);
+    expect(report.process.batch_rows_max).toBe(16);
+  });
+
+  it("BF-64 sizing settles at batch_seconds over the cost of a processed row", async () => {
+    const { selected, report } = await drive(100, () => 0.0625, ["--batch-size", "200", "--batch-seconds", "1"]);
+    // c = 1/16 s, so floor(1 / c) = 16 once the doubling reaches it.
+    expect(selected.slice(0, 6)).toEqual([1, 2, 4, 8, 16, 16]);
+    expect(Math.max(...selected)).toBe(16);
+    expect(report.values_written).toBe(100);
+    expect(report.process.max_batch_seconds).toBeLessThanOrEqual(1.001);
+  });
+
+  it("BF-64 a batch is cut off at batch_seconds, records the last row processed, and the next batch selects the rest", async () => {
+    let cost = 0.015625;
+    const seen: { seq: number; rows: number }[] = [];
+    let checked = false;
+    const { selected, report, code } = await drive(70, () => cost, ["--batch-size", "200", "--batch-seconds", "1"], {
+      afterSelect: (r: readonly unknown[]) => {
+        seen.push({ seq: seen.length, rows: r.length });
+        // From the sixth select (which asks for 32), a row costs half a second.
+        if (seen.length === 6) cost = 0.5;
+      },
+      betweenBatches: async (seq: number) => {
+        if (seq === 6) {
+          checked = true;
+          const runs = await admin.$queryRawUnsafe<Record<string, unknown>[]>(`SELECT cursor_value, rows_scanned FROM fieldseal_backfill_runs`);
+          // 1+2+4+8+16 rows, then two of the 32 selected: the cutoff after the second 0.5 s row.
+          expect(Number(runs[0]!["rows_scanned"])).toBe(31 + 2);
+          expect(JSON.parse(String(runs[0]!["cursor_value"]))).toEqual(["33"]);
+        }
+      },
+    });
+    expect(code).toBe(0);
+    expect(checked).toBe(true);
+    void selected;
+    expect(seen.slice(0, 6).map((s) => s.rows)).toEqual([1, 2, 4, 8, 16, 32]);
+    // The seventh batch selects again from the row after the cutoff, and the run converts every row once.
+    expect(report).toMatchObject({ status: "complete", rows_scanned: 70, values_written: 70 });
+    expect(report.process.batch_rows_min).toBe(1);
+    expect(report.process.max_batch_seconds).toBeLessThanOrEqual(1.5);
+  });
+
+  it("BF-64 a batch rolled back on a database error is retried with half the rows, after the back-off (PROCEDURE §5.4)", async () => {
+    let failed = false;
+    const { selected, report, t, code } = await drive(30, () => 0.001, ["--batch-size", "16"], {
+      beforeCommit: (seq: number) => {
+        // The batch of 4 rows (the third) fails once, with the transaction's timeout error.
+        if (seq === 3 && !failed) {
+          failed = true;
+          throw databaseError("P2028");
+        }
+      },
+    });
+    expect(code).toBe(0);
+    // 1, 2, 4 (rolled back), then 2 again, from the same cursor; the size then doubles from the halved one.
+    expect(selected.slice(0, 5)).toEqual([1, 2, 4, 2, 4]);
+    expect(t.sleeps).toContain(1);
+    expect(report).toMatchObject({ status: "complete", values_written: 30, rows_scanned: 30 });
+  });
+
+  it("§5.4 gives up after eight consecutive database errors, leaving the run running", async () => {
+    await init();
+    await plantLedger(admin, seed(5));
+    const t = new FakeTime();
+    const o = capture();
+    const code = await runBackfill(
+      ["encrypt", "Ledger", "--source", "tag=legacyTag", "--rows-per-second", "1000000", ...ACK],
+      { definition: definition(), clock: t.clock, sleep: t.recordingSleep, hooks: { beforeCommit: () => { throw databaseError("P2034"); } }, ...o },
+    );
+    expect(code).toBe(1);
+    expect(o.err.join("\n")).toMatch(/8 consecutive database errors/);
+    expect(t.sleeps.slice(0, 7)).toEqual([1, 2, 4, 8, 16, 32, 60]);
+    const rows = await admin.$queryRawUnsafe<Record<string, unknown>[]>(`SELECT status, batch_seq FROM fieldseal_backfill_runs`);
+    expect(rows[0]!["status"]).toBe("running");
+    expect(Number(rows[0]!["batch_seq"])).toBe(0);
+  });
+
+
+  /** `rows` rows of which only `pending` hold a legacy value to convert; the rest are NULL. */
+  const sparse = (rows: number, pending: (i: number) => boolean) =>
+    seed(rows).map((r, i) => (pending(i + 1) ? r : { ...r, legacyTag: null, legacyMemo: null }));
+
+  it("BF-64 over a table mostly converted already, with a few pending rows, the batches grow toward the cap instead of staying small", async () => {
+    // Every twentieth row is pending and costs a quarter of a second; the rest cost nothing to pass.
+    const isPending = (i: number): boolean => i % 20 === 0;
+    const { selected, report } = await drive(
+      200,
+      (row) => (isPending(Number(row.key)) ? 0.25 : 0),
+      ["--batch-size", "100", "--batch-seconds", "1"],
+      {},
+      sparse(200, isPending),
+    );
+    expect(selected[0]).toBe(1);
+    for (let i = 1; i < selected.length; i += 1) expect(selected[i]!).toBeLessThanOrEqual(2 * Math.max(1, selected[i - 1]!));
+    expect(Math.max(...selected)).toBeGreaterThan(8);
+    expect(report).toMatchObject({ status: "complete", rows_scanned: 200, values_written: 10, values_null: 190 });
+    expect(report.process.max_batch_seconds).toBeLessThanOrEqual(1 + 0.25);
+  });
+
+  it("BF-64 a stretch of pending rows after the converted ones: the cutoff ends the batch at batch_seconds and one row's cost, and the next batch processes the rest, every row once", async () => {
+    // Forty rows that cost nothing, then forty at half a second each.
+    const isPending = (i: number): boolean => i > 40;
+    const { selected, report } = await drive(
+      80,
+      (row) => (isPending(Number(row.key)) ? 0.5 : 0),
+      ["--batch-size", "100", "--batch-seconds", "1"],
+      {},
+      sparse(80, isPending),
+    );
+    expect(report).toMatchObject({ status: "complete", rows_scanned: 80, values_written: 40, values_null: 40, values_failed: 0 });
+    // No hold is more than batch_seconds and one row's cost, the stretch of dear rows included.
+    expect(report.process.max_batch_seconds).toBeLessThanOrEqual(1.5);
+    // The batch that reached the stretch selected more rows than it processed, so the stretch took several batches.
+    expect(selected.length).toBeGreaterThan(5);
+    expect(selected.reduce((a, b) => a + b, 0)).toBeGreaterThan(80);
+  });
+
+  it("BF-14: with a rate that binds, the measured rate does not exceed it beyond one batch", async () => {
+    const { report } = await drive(30, () => 0, ["--batch-size", "10", "--rows-per-second", "10"]);
+    expect(report.rows_scanned).toBe(30);
+    // The fake clock advances only by the limiter's sleeps: 30 rows at 10 per second, with a first batch of burst.
+    expect(report.process.seconds).toBeGreaterThanOrEqual(2);
+  });
+});
