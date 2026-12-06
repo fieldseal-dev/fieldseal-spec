@@ -47,7 +47,8 @@ export interface TargetPlan {
   readonly target: { readonly decl: IndexFieldDecl; readonly column: string } | null;
 }
 
-export type PlanJob = "encrypt" | "reindex";
+/** `verify` writes nothing: its plan is the columns it reads and how (PROCEDURE §8). */
+export type PlanJob = "encrypt" | "reindex" | "verify";
 
 export interface Plan {
   readonly job: PlanJob;
@@ -76,11 +77,14 @@ export interface Plan {
 
 export interface PlanInput {
   readonly model: string;
-  /** The encrypted fields to cover; null: the ones `sources` and `inPlace` name, or all of them. */
+  /**
+   * The encrypted fields to cover; null: for `encrypt`, the ones `sources` and `inPlace` name, or all of them; for
+   * `verify`, all of them (PROCEDURE §8).
+   */
   readonly columns: readonly string[] | null;
   /** `FIELD` to `LEGACY_FIELD`, the two-column shape. */
   readonly sources: Readonly<Record<string, string>>;
-  /** Columns named in place. */
+  /** Columns named in place; for `verify`, the columns whose in-place shape is stated (PROCEDURE §8). */
   readonly inPlace: readonly string[];
   /** The model field that holds each row's tenant. */
   readonly tenant: string | null;
@@ -150,6 +154,9 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
 
   const job: PlanJob = input.job ?? "encrypt";
   const check = input.check === true;
+  const verify = job === "verify";
+  /** How a message names what is being planned. */
+  const what = verify ? "this verify" : "this run";
   // §13.1: a reindex run covers the columns it names a target for, one target each.
   let reindex: Map<string, string> | null = null;
   if (job === "reindex") {
@@ -189,7 +196,7 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
       ? [...reindex.keys()]
       : input.columns !== null
       ? [...input.columns]
-      : sourceNames.length + input.inPlace.length > 0
+      : !verify && sourceNames.length + input.inPlace.length > 0
         ? [...new Set([...sourceNames, ...input.inPlace])]
         : model.encrypted.map((e) => e.field);
   if (names.length === 0) throw new BackfillError(`${name} declares no encrypted column.`);
@@ -198,13 +205,15 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
   const repeated = [...new Set(names.filter((c, i) => names.indexOf(c) !== i))].sort();
   if (repeated.length > 0) {
     throw new BackfillError(
-      `${repeated.join(", ")}: named more than once in the columns of this run. A column is converted once per ` +
-        "run (PROCEDURE §3 keys its counts by column).",
+      verify
+        ? `${repeated.join(", ")}: named more than once in --columns.`
+        : `${repeated.join(", ")}: named more than once in the columns of this run. A column is converted once ` +
+          "per run (PROCEDURE §3 keys its counts by column).",
     );
   }
   const stray = [...sourceNames, ...input.inPlace].filter((c) => !names.includes(c)).sort();
   if (stray.length > 0) {
-    throw new BackfillError(`--source or --in-place names ${stray.join(", ")}, which this run does not cover.`);
+    throw new BackfillError(`--source or --in-place names ${stray.join(", ")}, which ${what} does not cover.`);
   }
 
   // The legacy source columns: plaintext columns of the model, never an encrypted or index column.
@@ -253,7 +262,13 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
 
   // §2 item 4: the read mode fits the job.
   const mode = internals.client.readMode;
-  if (mode === "readonly" && !check) {
+  if (verify && mode !== "readonly") {
+    throw new BackfillError(
+      `the client is \`${mode}\`, and verify runs under a \`readonly\` client, which cannot write (PROCEDURE §2 ` +
+        "item 4). Return `readMode: \"readonly\"` from defineBackfill for the `verify` job.",
+    );
+  }
+  if (mode === "readonly" && !check && !verify) {
     throw new BackfillError(
       `the client is \`readonly\`, and \`${job}\` writes (PROCEDURE §2 item 4). Return a \`readMode\` of \`strict\` or ` +
         `\`permissive\` from defineBackfill for the \`${job}\` job.`,
@@ -318,14 +333,18 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
   if (input.members === undefined) {
     if (bound.length > 0 && tenantInfo === undefined) {
       throw new BackfillError(
-        `${bound.join(", ")} of ${name} is tenant-bound, and this run names no tenant column for it. A tenant-bound ` +
-          "column is written under each row's own tenant, which the procedure takes from a column of the row: name " +
-          "it with --tenant FIELD (PROCEDURE §5.5).",
+        verify
+          ? `${bound.join(", ")} of ${name} is tenant-bound, and this verify names no tenant column for it. The ` +
+            "sample decrypts each value under its row's own tenant, which the procedure takes from a column of the " +
+            "row: name it with --tenant FIELD (PROCEDURE §5.5, §8)."
+          : `${bound.join(", ")} of ${name} is tenant-bound, and this run names no tenant column for it. A ` +
+            "tenant-bound column is written under each row's own tenant, which the procedure takes from a column of " +
+            "the row: name it with --tenant FIELD (PROCEDURE §5.5).",
       );
     }
     if (tenantInfo !== undefined && bound.length === 0) {
       throw new BackfillError(
-        `--tenant ${input.tenant ?? ""}: no column of this run is tenant-bound, and a column that is not ` +
+        `--tenant ${input.tenant ?? ""}: no column ${verify ? "this verify covers" : "of this run"} is tenant-bound, and a column that is not ` +
           "tenant-bound has no tenant column (PROCEDURE §5.5).",
       );
     }
@@ -358,7 +377,7 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
   const document = buildConfig({
     job,
     tableUuid,
-    // `reindex` writes no envelope (PROCEDURE §4).
+    // `reindex` and `verify` write no envelope (PROCEDURE §4, §8).
     writeSuite: job === "encrypt" ? internals.client.writeSuite : null,
     cursor: [{ name: keyField.column, type: keyKind }],
     targets: targets.map((t) => ({

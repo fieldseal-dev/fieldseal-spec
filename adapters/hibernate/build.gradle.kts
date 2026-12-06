@@ -35,6 +35,13 @@ tasks.withType<JavaCompile>().configureEach {
     options.compilerArgs.addAll(listOf("-Xlint:all", "-Xlint:-processing", "-Xlint:-classfile", "-Werror"))
 }
 
+// The version the backfill frontend writes into each run row's `frontend` column (docs/29 §11.2).
+tasks.processResources {
+    val v = project.version.toString()
+    inputs.property("version", v)
+    filesMatching("dev/fieldseal/hibernate/backfill.properties") { expand("version" to v) }
+}
+
 tasks.test {
     useJUnitPlatform()
     // The vector suite lives at the repository root, two levels up.

@@ -193,13 +193,27 @@ export async function selectBatch(
  * a sampled row with it (PROCEDURE §13.5).
  */
 export async function selectRow(db: Db, spec: SelectSpec, key: string): Promise<Row | null> {
-  return (await select(db, spec, { after: null, limit: 1, lock: false, only: key }))[0] ?? null;
+  return (await select(db, spec, { after: null, limit: 1, lock: false, only: [key] }))[0] ?? null;
+}
+
+/**
+ * The rows whose keys are `keys`, read as a batch reads them, in key order; a key with no row has none. `verify`'s
+ * sample re-reads a chunk of sampled rows with it (PROCEDURE §8).
+ */
+export async function selectRows(db: Db, spec: SelectSpec, keys: readonly string[]): Promise<Row[]> {
+  if (keys.length === 0) return [];
+  return await select(db, spec, { after: null, limit: keys.length, lock: false, only: keys });
 }
 
 async function select(
   db: Db,
   spec: SelectSpec,
-  options: { readonly after: string | null; readonly limit: number; readonly lock: boolean; readonly only: string | null },
+  options: {
+    readonly after: string | null;
+    readonly limit: number;
+    readonly lock: boolean;
+    readonly only: readonly string[] | null;
+  },
 ): Promise<Row[]> {
   const sqlite = db.dialect === "sqlite";
   const stored = (alias: string, column: string): string =>
@@ -221,8 +235,8 @@ async function select(
   let sql = `SELECT ${select.join(", ")} FROM ${quoteTable(spec.table)}`;
   const params: unknown[] = [];
   if (options.only !== null) {
-    sql += ` WHERE ${keyColumn} = ${keyParam(db, spec)}`;
-    params.push(options.only);
+    sql += ` WHERE ${keyColumn} IN (${options.only.map(() => keyParam(db, spec)).join(", ")})`;
+    params.push(...options.only);
   } else if (options.after !== null) {
     sql += ` WHERE ${keyColumn} > ${keyParam(db, spec)}`;
     params.push(options.after);
