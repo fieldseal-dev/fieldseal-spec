@@ -2,12 +2,14 @@ package dev.fieldseal.hibernate;
 
 import dev.fieldseal.core.Fieldseal;
 import dev.fieldseal.core.errors.FieldsealError;
+import jakarta.persistence.PersistenceException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.DateTimeException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -20,6 +22,7 @@ import org.hibernate.JDBCException;
 import org.hibernate.engine.internal.Versioning;
 import org.hibernate.engine.spi.SharedSessionContractImplementor;
 import org.hibernate.metamodel.mapping.JdbcMapping;
+import org.hibernate.type.descriptor.java.CoercionException;
 
 /**
  * One process's work on one {@code encrypt} run (PROCEDURE.md §5.2, §5.3, §5.4, §6): the batch
@@ -499,8 +502,11 @@ final class BackfillRunner {
     /**
      * The legacy value, converted by the legacy attribute's own mapping in its own call, so it is
      * the value an entity load would hold (docs/29 §11.4 item 1). A value the mapping cannot
-     * convert (SQLState class 22, or the mapping's own exception) is the one value's failure,
-     * {@code RENDERING_REFUSED}; any other driver error is the database's.
+     * convert is the one value's failure, {@code RENDERING_REFUSED} (PROCEDURE §7.4): see {@link
+     * #isConversionFailure}. A value the mapping converts to null is one too, the conservative
+     * choice over treating it as NULL. Any other driver error is the database's, which aborts the
+     * batch (§5.4), and any other exception is the row's {@code INTERNAL}: a bug or a
+     * misconfiguration, not a bad value.
      */
     private static void readLegacy(ResultSet rs, int at, JdbcMapping mapping,
             SharedSessionContractImplementor s, Row row, int i) throws SQLException {
@@ -513,20 +519,47 @@ final class BackfillRunner {
                 row.legacy[i] = value;
             }
         } catch (SQLException e) {
-            if (e.getSQLState() != null && e.getSQLState().startsWith("22")) {
-                row.readFailure[i] = "RENDERING_REFUSED";
-            } else {
+            if (!isConversionFailure(e)) {
                 throw e;
             }
-        } catch (JDBCException e) {
-            if (e.getSQLState() != null && e.getSQLState().startsWith("22")) {
-                row.readFailure[i] = "RENDERING_REFUSED";
-            } else {
-                throw e;
-            }
-        } catch (RuntimeException e) {
             row.readFailure[i] = "RENDERING_REFUSED";
+        } catch (RuntimeException e) {
+            if (isConversionFailure(e)) {
+                row.readFailure[i] = "RENDERING_REFUSED";
+            } else if (e instanceof JDBCException) {
+                throw e;
+            } else {
+                row.readFailure[i] = "INTERNAL";
+            }
         }
+    }
+
+    /** Hibernate's wrapper around whatever an {@code AttributeConverter} throws. */
+    private static final String CONVERTER_WRAPPER = "Error attempting to apply AttributeConverter";
+
+    /**
+     * A value the read path cannot convert to the attribute's type (PROCEDURE §7.4's {@code
+     * RENDERING_REFUSED}): an SQLState class 22 error, Hibernate's {@link CoercionException}, an
+     * {@link IllegalArgumentException} ({@link NumberFormatException} included) or a {@link
+     * DateTimeException}, thrown by the extractor, the Java type or the attribute's {@code
+     * AttributeConverter}, whose exception Hibernate wraps.
+     */
+    static boolean isConversionFailure(Throwable e) {
+        if (e instanceof SQLException q) {
+            return q.getSQLState() != null && q.getSQLState().startsWith("22");
+        }
+        if (e instanceof JDBCException j) {
+            return j.getSQLState() != null && j.getSQLState().startsWith("22");
+        }
+        if (e instanceof CoercionException || e instanceof IllegalArgumentException
+                || e instanceof DateTimeException) {
+            return true;
+        }
+        if (e instanceof PersistenceException p && p.getCause() != null
+                && p.getMessage() != null && p.getMessage().startsWith(CONVERTER_WRAPPER)) {
+            return isConversionFailure(p.getCause());
+        }
+        return false;
     }
 
     // --- §6.3, §11.4: one row's write ---------------------------------------------------------
@@ -549,15 +582,9 @@ final class BackfillRunner {
                 continue;
             }
             BackfillPlan.Target t = plan.targets.get(i);
-            if (row.readFailure[i] != null) {
-                codes[i] = row.readFailure[i];
-                continue;
-            }
-            if (row.notBytes[i]) {
-                codes[i] = "RENDERING_REFUSED";
-                continue;
-            }
             // The row's own tenant, from the row's own column (§5.5): never one carried over.
+            // Checked before the value, as Django and Prisma do, so a row with no tenant and an
+            // unreadable value gets the same code in every frontend.
             Object own = null;
             if (t.spec().tenantBound) {
                 if (tenant == null) {
@@ -565,6 +592,14 @@ final class BackfillRunner {
                     continue;
                 }
                 own = tenant;
+            }
+            if (row.readFailure[i] != null) {
+                codes[i] = row.readFailure[i];
+                continue;
+            }
+            if (row.notBytes[i]) {
+                codes[i] = "RENDERING_REFUSED";
+                continue;
             }
             try {
                 Object value = t.source() != null ? row.legacy[i]

@@ -81,9 +81,27 @@ final class BackfillDb {
                 c.setAutoCommit(autoCommit);
             } catch (SQLException e) {
                 if (done) {
-                    // The commit stands; a connection that cannot be reset is the pool's to discard.
-                    throw new BackfillDbError(e);
+                    // The commit stands, and its result is returned: a reset that fails after it
+                    // must not report the transaction as rolled back.
+                    // The connection cannot be trusted back in the pool, so it is discarded.
+                    discard(c);
                 }
+            }
+        }
+    }
+
+    /**
+     * Ends the physical connection ({@link Connection#abort}), so no pool hands it out again
+     * with this transaction's settings; a pool that is told it is closed drops it.
+     */
+    private static void discard(Connection c) {
+        try {
+            c.abort(Runnable::run);
+        } catch (SQLException | RuntimeException abortFailed) {
+            try {
+                c.close();
+            } catch (SQLException | RuntimeException ignored) {
+                // Nothing more can be done for this connection.
             }
         }
     }

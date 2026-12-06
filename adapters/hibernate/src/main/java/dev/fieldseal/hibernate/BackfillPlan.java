@@ -4,10 +4,8 @@ import dev.fieldseal.core.Fieldseal;
 import dev.fieldseal.core.ReadMode;
 import dev.fieldseal.core.ValidatedIndex;
 import dev.fieldseal.hibernate.BackfillConfig.TenantMember;
-import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
-import java.sql.SQLException;
 import java.sql.Types;
 import java.time.Instant;
 import java.time.OffsetDateTime;
@@ -61,7 +59,7 @@ final class BackfillPlan {
         }
     }
 
-    /** One key column: the attribute (for messages), its SQL name and its §5.1 type. */
+    /** One key column: the attribute (for messages), its name as the catalog stores it, its type. */
     record KeyColumn(String attribute, String column, KeyKind kind) {}
 
     /** The legacy attribute of a two-column target: read through its own mapping (§11.4 item 1). */
@@ -190,6 +188,8 @@ final class BackfillPlan {
         if (s.isFormula()) {
             throw new BackfillError(entity + "." + attribute + " is a formula, not a column.");
         }
+        // The containing table is the mapping's own expression, schema-qualified when the entity's
+        // table names a schema, so it is compared with the qualified name.
         if (!sameName(s.getContainingTableExpression(), table)) {
             throw new BackfillError(entity + "." + attribute + " is in the table "
                     + s.getContainingTableExpression() + ", not the entity's table " + table
@@ -319,7 +319,6 @@ final class BackfillPlan {
         }
 
         String table = p.getMappedTableDetails().getTableName();
-        String bare = table.contains(".") ? table.substring(table.lastIndexOf('.') + 1) : table;
         for (String part : table.split("\\.", -1)) {
             if (!PLAIN.matcher(part).matches()) {
                 throw new BackfillError(name + " maps to the table " + table + ", which is not a "
@@ -327,6 +326,10 @@ final class BackfillPlan {
                         + "ASCII letters, digits and underscores (PROCEDURE §4).");
             }
         }
+
+        // The database's own view of the table (PROCEDURE §4, §5.1): every name the run
+        // records or writes is the catalog's, and the key's order is the catalog's.
+        Catalog cat = readCatalog(ctx.db(), name, table);
 
         // The attributes the adapter owns: never a legacy source or a tenant.
         Set<String> reserved = new LinkedHashSet<>();
@@ -341,7 +344,7 @@ final class BackfillPlan {
                 throw new BackfillError("--source " + e.getKey() + "=" + legacy + ": " + legacy
                         + " is not a plaintext attribute of " + name + ".");
             }
-            String column = checkedColumn(name, bare, legacy, b);
+            String column = cat.name(checkedColumn(name, table, legacy, b));
             Class<?> want = rp.column(e.getKey()).codec.javaType;
             Class<?> have = javaType(b.getJdbcMapping());
             if (want != have) {
@@ -365,18 +368,20 @@ final class BackfillPlan {
             sourceOf.put(e.getKey(), new Source(legacy, column, b.getJdbcMapping()));
         }
 
-        // The key (§5.1), in its declared order.
-        List<KeyColumn> key = new ArrayList<>();
+        // The key (§5.1): its columns from the mapping, its order from the catalog (below).
+        List<KeyColumn> mappedKey = new ArrayList<>();
         List<String> keyProblems = new ArrayList<>();
         p.getIdentifierMapping().forEachSelectable((i, s) -> {
             String attr = s.getSelectableName();
             Class<?> t = javaType(s.getJdbcMapping());
             int code = s.getJdbcMapping().getJdbcType().getDefaultSqlTypeCode();
             KeyKind kind = null;
-            if (t == Long.class || t == Integer.class || t == Short.class) {
-                kind = KeyKind.INT;
-            } else if (t == UUID.class && code == SqlTypes.UUID) {
+            // The type code first, as tenantKindOf: a String mapped to the database's uuid is a
+            // uuid key, bound and recorded as one (PROCEDURE §5.1).
+            if ((t == UUID.class || t == String.class) && code == SqlTypes.UUID) {
                 kind = KeyKind.UUID;
+            } else if (t == Long.class || t == Integer.class || t == Short.class) {
+                kind = KeyKind.INT;
             } else if (t == String.class) {
                 kind = KeyKind.TEXT;
             }
@@ -385,9 +390,10 @@ final class BackfillPlan {
                         + (t == UUID.class ? " not mapped to the database's own uuid type" : ""));
                 return;
             }
-            key.add(new KeyColumn(attr, checkedColumn(name, bare, attr, s), kind));
+            mappedKey.add(new KeyColumn(attr, cat.name(checkedColumn(name, table, attr, s)),
+                    kind));
         });
-        if (!keyProblems.isEmpty() || key.isEmpty()) {
+        if (!keyProblems.isEmpty() || mappedKey.isEmpty()) {
             throw new BackfillError(name + "'s primary key: " + String.join(", ", keyProblems)
                     + ". PROCEDURE §5.1 supports int (Long, Integer, Short), uuid (a UUID mapped to "
                     + "the database's uuid type) and text (String) key columns.");
@@ -407,7 +413,7 @@ final class BackfillPlan {
                         + "attribute the adapter encrypts, so it stores an envelope or an index "
                         + "value and not a tenant (PROCEDURE §5.5).");
             }
-            tenantColumn = new TenantColumn(t, checkedColumn(name, bare, t, b),
+            tenantColumn = new TenantColumn(t, cat.name(checkedColumn(name, table, t, b)),
                     tenantKindOf(name, t, b.getJdbcMapping()));
         }
         List<String> bound = names.stream().filter(n -> rp.column(n).tenantBound).toList();
@@ -431,7 +437,13 @@ final class BackfillPlan {
                 members.put(hex(rp.column(n).columnUuid()), rp.column(n).tenantBound ? recorded : null);
             }
         } else {
-            members = input.members();
+            // A resume's members name the live mapping's column: recorded as the catalog has it.
+            members = new LinkedHashMap<>();
+            for (Map.Entry<String, TenantMember> e : input.members().entrySet()) {
+                TenantMember m = e.getValue();
+                members.put(e.getKey(), m == null ? null
+                        : new TenantMember(cat.name(m.column()), m.type()));
+            }
         }
         boolean anyTenant = members.values().stream().anyMatch(m -> m != null);
 
@@ -442,12 +454,13 @@ final class BackfillPlan {
             ColumnSpec spec = rp.column(n);
             String uuid = hex(spec.columnUuid());
             BasicValuedModelPart b = basic(p, n);
-            String column = checkedColumn(name, bare, n, b);
+            String column = cat.name(checkedColumn(name, table, n, b));
             List<IndexSpec> indexes = rp.indexesOn(spec);
             List<String> indexColumns = new ArrayList<>();
             List<ValidatedIndex> validated = new ArrayList<>();
             for (IndexSpec i : indexes) {
-                indexColumns.add(checkedColumn(name, bare, i.attribute, basic(p, i.attribute)));
+                indexColumns.add(cat.name(checkedColumn(name, table, i.attribute,
+                        basic(p, i.attribute))));
                 ValidatedIndex v = client.indexes()
                         .get(Fieldseal.validateIndexDeclaration(i.declaration).registryKey());
                 if (v == null) {
@@ -466,11 +479,11 @@ final class BackfillPlan {
         Version version = null;
         EntityVersionMapping vm = p.getVersionMapping();
         if (vm != null) {
-            version = new Version(checkedColumn(name, bare, vm.getVersionAttribute()
-                    .getAttributeName(), vm), vm);
+            version = new Version(cat.name(checkedColumn(name, table, vm.getVersionAttribute()
+                    .getAttributeName(), vm)), vm);
         }
 
-        // The database's own view of the table.
+        // Every column the run reads or writes is in the table.
         List<String[]> needed = new ArrayList<>();
         for (Target t : targets) {
             needed.add(new String[] {t.spec().attribute, t.column()});
@@ -487,7 +500,11 @@ final class BackfillPlan {
         if (version != null) {
             needed.add(new String[] {vm.getVersionAttribute().getAttributeName(), version.column()});
         }
-        checkCatalog(ctx.db(), name, table, key, needed);
+        List<KeyColumn> key = keyInCatalogOrder(cat, name, table, mappedKey);
+        String missing = cat.missing(name, table, needed);
+        if (missing != null) {
+            throw new BackfillError(missing);
+        }
 
         List<BackfillConfig.CursorColumn> cursor = key.stream()
                 .map(k -> new BackfillConfig.CursorColumn(k.column(), k.kind().id)).toList();
@@ -517,75 +534,108 @@ final class BackfillPlan {
     }
 
     /**
-     * Refuses a table whose primary key is not the mapping's, naming both sides, and one that
-     * lacks a column the run reads or writes (docs/29 §11.3), from {@link DatabaseMetaData}.
+     * The table as the database's catalog ({@link DatabaseMetaData}) reports it: its columns'
+     * names and its primary key in {@code KEY_SEQ} order. Names are matched exactly, not as
+     * {@code LIKE} patterns, so an {@code _} in a name matches only itself.
      */
-    private static void checkCatalog(BackfillDb db, String entity, String table,
-            List<KeyColumn> key, List<String[]> needed) {
-        String refusal = db.inTransaction((c, s) -> catalogRefusal(c, entity, table, key, needed));
-        if (refusal != null) {
-            throw new BackfillError(refusal);
+    record Catalog(Set<String> columns, List<String> primaryKey, boolean upper, boolean lower) {
+        /** An unquoted name as the catalog stores it: upper case on H2, lower on Postgres. */
+        String name(String unquoted) {
+            if (upper) {
+                return unquoted.toUpperCase(Locale.ROOT);
+            }
+            if (lower) {
+                return unquoted.toLowerCase(Locale.ROOT);
+            }
+            return unquoted;
+        }
+
+        /** A refusal naming each {@code {attribute, column}} the table lacks, or null. */
+        String missing(String entity, String table, List<String[]> needed) {
+            List<String> absent = new ArrayList<>();
+            for (String[] n : needed) {
+                if (!columns.contains(n[1])) {
+                    absent.add(n[0] + " (column " + n[1] + ")");
+                }
+            }
+            if (absent.isEmpty()) {
+                return null;
+            }
+            return entity + ": the mapping names " + String.join(", ", absent) + ", which the "
+                    + "database's table " + table + " does not have (" + CATALOG + "). Migrate the "
+                    + "database so that the two agree.";
         }
     }
 
-    private static String catalogRefusal(Connection c, String entity, String table,
-            List<KeyColumn> key, List<String[]> needed) throws SQLException {
-        DatabaseMetaData md = c.getMetaData();
-        String schema = table.contains(".") ? table.substring(0, table.lastIndexOf('.'))
-                : BackfillState.schema(c);
-        if (table.contains(".")) {
-            schema = BackfillState.folded(md, schema);
-        }
-        String bare = BackfillState.folded(md, table.contains(".")
-                ? table.substring(table.lastIndexOf('.') + 1) : table);
-        String source = "the database catalog (DatabaseMetaData)";
-        Set<String> columns = new TreeSet<>();
-        try (ResultSet rs = md.getColumns(c.getCatalog(), schema, bare, null)) {
-            while (rs.next()) {
-                columns.add(rs.getString("COLUMN_NAME"));
+    private static final String CATALOG = "the database catalog (DatabaseMetaData)";
+
+    private static Catalog readCatalog(BackfillDb db, String entity, String table) {
+        Catalog cat = db.inTransaction((c, s) -> {
+            DatabaseMetaData md = c.getMetaData();
+            String schema = table.contains(".")
+                    ? BackfillState.folded(md, table.substring(0, table.lastIndexOf('.')))
+                    : BackfillState.schema(c);
+            String bare = BackfillState.folded(md, table.contains(".")
+                    ? table.substring(table.lastIndexOf('.') + 1) : table);
+            Set<String> columns = new TreeSet<>();
+            try (ResultSet rs = md.getColumns(c.getCatalog(), BackfillState.pattern(md, schema),
+                    BackfillState.pattern(md, bare), null)) {
+                while (rs.next()) {
+                    if (bare.equals(rs.getString("TABLE_NAME"))
+                            && (schema == null || schema.equals(rs.getString("TABLE_SCHEM")))) {
+                        columns.add(rs.getString("COLUMN_NAME"));
+                    }
+                }
             }
-        }
-        if (columns.isEmpty()) {
-            return entity + ": the mapping names the table " + table + ", and " + source
-                    + " has no such table. Migrate the database so that the two agree.";
-        }
-        Map<Integer, String> pk = new TreeMap<>();
-        try (ResultSet rs = md.getPrimaryKeys(c.getCatalog(), schema, bare)) {
-            while (rs.next()) {
-                pk.put(rs.getInt("KEY_SEQ"), rs.getString("COLUMN_NAME"));
+            Map<Integer, String> pk = new TreeMap<>();
+            try (ResultSet rs = md.getPrimaryKeys(c.getCatalog(), schema, bare)) {
+                while (rs.next()) {
+                    if (bare.equals(rs.getString("TABLE_NAME"))) {
+                        pk.put(rs.getInt("KEY_SEQ"), rs.getString("COLUMN_NAME"));
+                    }
+                }
             }
+            return new Catalog(columns, new ArrayList<>(pk.values()),
+                    md.storesUpperCaseIdentifiers(), md.storesLowerCaseIdentifiers());
+        });
+        if (cat.columns().isEmpty()) {
+            throw new BackfillError(entity + ": the mapping names the table " + table + ", and "
+                    + CATALOG + " has no such table. Migrate the database so that the two agree.");
         }
-        List<String> mapped = new ArrayList<>();
-        List<String> mappedFolded = new ArrayList<>();
-        for (KeyColumn k : key) {
-            mapped.add(k.column());
-            mappedFolded.add(BackfillState.folded(md, k.column()));
+        return cat;
+    }
+
+    /**
+     * The key in the catalog's {@code KEY_SEQ} order, each column named as the catalog has it
+     * (PROCEDURE §5.1: the declared order is the database's, not an ORM's attribute order, which
+     * for a composite key Hibernate always sorts by name). Refused only when the catalog's key
+     * holds other columns than the mapping's.
+     */
+    private static List<KeyColumn> keyInCatalogOrder(Catalog cat, String entity, String table,
+            List<KeyColumn> mapped) {
+        List<String> mappedNames = mapped.stream().map(KeyColumn::column).toList();
+        if (cat.primaryKey().isEmpty()) {
+            return refuseKey(entity + ": the mapping says the primary key is ("
+                    + String.join(", ", mappedNames) + "), and the database's table " + table
+                    + " has no primary key (" + CATALOG + "). The cursor is the primary key "
+                    + "(PROCEDURE §5.1), and a table without one is refused.");
         }
-        List<String> actual = new ArrayList<>(pk.values());
-        if (actual.isEmpty()) {
-            return entity + ": the mapping says the primary key is (" + String.join(", ", mapped)
-                    + "), and the database's table " + table + " has no primary key (" + source
-                    + "). The cursor is the primary key (PROCEDURE §5.1), and a table without one "
-                    + "is refused.";
+        Map<String, KeyColumn> byName = new LinkedHashMap<>();
+        mapped.forEach(k -> byName.put(k.column(), k));
+        if (!new TreeSet<>(cat.primaryKey()).equals(new TreeSet<>(byName.keySet()))
+                || cat.primaryKey().size() != mapped.size()) {
+            return refuseKey(entity + ": the mapping's primary key holds the columns ("
+                    + String.join(", ", new TreeSet<>(mappedNames)) + "), but the database's "
+                    + "table " + table + "'s holds (" + String.join(", ",
+                    new TreeSet<>(cat.primaryKey())) + ") (" + CATALOG + "). The cursor is the "
+                    + "table's primary key (PROCEDURE §5.1): migrate the database or change the "
+                    + "mapping so that the two hold the same columns.");
         }
-        if (!actual.equals(mappedFolded)) {
-            return entity + ": the mapping says the primary key is (" + String.join(", ", mapped)
-                    + "), but the database's table " + table + " has (" + String.join(", ", actual)
-                    + ") (" + source + "). A cursor over the wrong key would skip or repeat rows: "
-                    + "migrate the database or change the mapping so that the two agree.";
-        }
-        List<String> missing = new ArrayList<>();
-        for (String[] n : needed) {
-            if (!columns.contains(BackfillState.folded(md, n[1]))) {
-                missing.add(n[0] + " (column " + n[1] + ")");
-            }
-        }
-        if (!missing.isEmpty()) {
-            return entity + ": the mapping names " + String.join(", ", missing) + ", which the "
-                    + "database's table " + table + " does not have (" + source + "). Migrate the "
-                    + "database so that the two agree.";
-        }
-        return null;
+        return cat.primaryKey().stream().map(byName::get).toList();
+    }
+
+    private static List<KeyColumn> refuseKey(String message) {
+        throw new BackfillError(message);
     }
 
     // --- resume ------------------------------------------------------------------------------

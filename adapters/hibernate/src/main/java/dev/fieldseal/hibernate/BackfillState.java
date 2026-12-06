@@ -205,20 +205,51 @@ final class BackfillState {
         return c.getSchema();
     }
 
+    /**
+     * A name as a {@link DatabaseMetaData} pattern that matches only itself: {@code _} and
+     * {@code %} escaped with the driver's escape string. Callers also filter on the exact name,
+     * since a driver may report no escape.
+     */
+    static String pattern(DatabaseMetaData md, String name) throws SQLException {
+        if (name == null) {
+            return null;
+        }
+        String escape = md.getSearchStringEscape();
+        if (escape == null || escape.isEmpty()) {
+            return name;
+        }
+        return name.replace(escape, escape + escape).replace("_", escape + "_")
+                .replace("%", escape + "%");
+    }
+
     private static boolean exists(Connection c, String table) throws SQLException {
         DatabaseMetaData md = c.getMetaData();
-        try (ResultSet rs = md.getTables(c.getCatalog(), schema(c), folded(md, table),
+        String schema = schema(c);
+        String name = folded(md, table);
+        try (ResultSet rs = md.getTables(c.getCatalog(), pattern(md, schema), pattern(md, name),
                 new String[] {"TABLE"})) {
-            return rs.next();
+            while (rs.next()) {
+                if (name.equals(rs.getString("TABLE_NAME"))
+                        && (schema == null || schema.equals(rs.getString("TABLE_SCHEM")))) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
     private static TreeSet<String> columnsOf(Connection c, String table) throws SQLException {
         DatabaseMetaData md = c.getMetaData();
+        String schema = schema(c);
+        String name = folded(md, table);
         TreeSet<String> out = new TreeSet<>();
-        try (ResultSet rs = md.getColumns(c.getCatalog(), schema(c), folded(md, table), null)) {
+        try (ResultSet rs = md.getColumns(c.getCatalog(), pattern(md, schema), pattern(md, name),
+                null)) {
             while (rs.next()) {
-                out.add(rs.getString("COLUMN_NAME").toLowerCase(Locale.ROOT));
+                if (name.equals(rs.getString("TABLE_NAME"))
+                        && (schema == null || schema.equals(rs.getString("TABLE_SCHEM")))) {
+                    out.add(rs.getString("COLUMN_NAME").toLowerCase(Locale.ROOT));
+                }
             }
         }
         return out;

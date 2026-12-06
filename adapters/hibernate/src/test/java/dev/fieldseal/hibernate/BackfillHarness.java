@@ -85,6 +85,8 @@ final class BackfillHarness implements AutoCloseable {
         Map<String, Object> s = new HashMap<>(base);
         FieldsealSettings.apply(s, TestSupport.configurer(ReadMode.STRICT));
         s.put("hibernate.hbm2ddl.auto", "create-drop");
+        // An entity whose table names a schema (BackfillCatalogTest) needs the schema created.
+        s.put("hibernate.hbm2ddl.create_namespaces", "true");
         this.app = TestSupport.build(s, entities);
     }
 
