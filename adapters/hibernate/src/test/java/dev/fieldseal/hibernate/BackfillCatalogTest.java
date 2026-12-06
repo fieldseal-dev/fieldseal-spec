@@ -11,10 +11,14 @@ import static dev.fieldseal.hibernate.BackfillStartTest.refused;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.fieldseal.core.FieldContext;
+import dev.fieldseal.core.Fieldseal;
 import dev.fieldseal.hibernate.fixture.Composite;
+import dev.fieldseal.hibernate.fixture.Grouped;
 import dev.fieldseal.hibernate.fixture.Ledger;
 import dev.fieldseal.hibernate.fixture.Schemed;
 import dev.fieldseal.hibernate.fixture.Texted;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -31,6 +35,7 @@ import org.junit.jupiter.api.Test;
  */
 class BackfillCatalogTest {
     static final String COMPOSITE_SECRET = "018f3c2e7a1b7c3d8e4f000000000071";
+    static final String GROUPED_SECRET = "018f3c2e7a1b7c3d8e4f00000000007b";
 
     /** An unquoted name as the catalog stores it: upper case on H2, lower on Postgres. */
     static String cat(String name) {
@@ -80,12 +85,16 @@ class BackfillCatalogTest {
 
     /** Redefines the table's primary key, as a migration tool or hand-written DDL would. */
     static void primaryKey(BackfillHarness h, String columns) {
+        primaryKey(h, "bf_composite", columns);
+    }
+
+    static void primaryKey(BackfillHarness h, String table, String columns) {
         String name = (String) h.one("SELECT constraint_name FROM "
-                + "information_schema.table_constraints WHERE LOWER(table_name) = 'bf_composite' "
-                + "AND constraint_type = 'PRIMARY KEY'");
-        h.exec("ALTER TABLE bf_composite DROP CONSTRAINT " + name);
-        h.exec("ALTER TABLE bf_composite ADD CONSTRAINT bf_composite_key PRIMARY KEY (" + columns
-                + ")");
+                + "information_schema.table_constraints WHERE LOWER(table_name) = '" + table
+                + "' AND constraint_type = 'PRIMARY KEY'");
+        h.exec("ALTER TABLE " + table + " DROP CONSTRAINT " + name);
+        h.exec("ALTER TABLE " + table + " ADD CONSTRAINT " + table + "_key PRIMARY KEY ("
+                + columns + ")");
     }
 
     static void assertConverted(BackfillHarness h) {
@@ -133,6 +142,68 @@ class BackfillCatalogTest {
                 inOrder.sort((x, y) -> x.get(0).equals(y.get(0)) ? x.get(1).compareTo(y.get(1))
                         : x.get(0).compareTo(y.get(0)));
                 assertEquals(inOrder, visited(h));
+            }
+        }
+    }
+
+    /**
+     * BF-67: a composite key the catalog lists in another order than the mapping, and legacy and
+     * tenant columns the catalog names in another spelling (PROCEDURE §4, §5.1, as #418 clarified
+     * them). On Postgres the unquoted camelCase names fold to lower case; on H2, to upper case.
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void bf67ACompositeKeyAndFoldedNamesAreRecordedAsTheCatalogHasThem() {
+        byte[] table = TestSupport.hex("018f3c2e7a1b7c3d8e4f00000000007a");
+        byte[] column = TestSupport.hex(GROUPED_SECRET);
+        Fieldseal c = BackfillEncryptTest.client();
+        try (BackfillHarness h = new BackfillHarness(Grouped.class)) {
+            // Hibernate creates the key as (a_id, zone); a migration created it (zone, a_id).
+            primaryKey(h, "bf_grouped", "zone, a_id");
+            for (String zone : List.of("z", "a", "m")) {
+                for (long n : List.of(3L, 1L, 2L)) {
+                    h.exec("INSERT INTO bf_grouped (zone, a_id, tenantId, secretLegacy) VALUES "
+                            + "(?, ?, ?, ?)", zone, n, "tenant-" + zone, "secret " + zone + n);
+                }
+            }
+            // A row with no tenant, so the run records one row_key.
+            h.exec("INSERT INTO bf_grouped (zone, a_id, secretLegacy) VALUES (?, ?, ?)", "m", 4L,
+                    "secret m4");
+            init(h);
+            String id = killedAfterFirst(h, h.setup(), "encrypt", "Grouped", "--source",
+                    "secret=secretLegacy", "--tenant", "tenantId", ACK, "--batch-size", "2");
+            ok(h.run(h.setup(), "resume", id, "--batch-size", "2"));
+            assertEquals("complete", h.runRow(id).get("status"));
+            eachOnce(h, 10);
+            assertEquals(9L, h.runCount(id, "values_written"));
+
+            // config: the key in the catalog's order, every name the catalog's spelling.
+            assertEquals(List.of(List.of(cat("zone"), "text"), List.of(cat("a_id"), "int")),
+                    cursor(h, id));
+            Map<String, Object> col = BackfillHarness.columnOf(config(h, id), GROUPED_SECRET);
+            assertEquals(cat("secretLegacy"), col.get("source"));
+            assertEquals(Map.of("column", cat("tenantId"), "type", "text"), col.get("tenant"));
+            if (PG) {
+                String raw = (String) h.runRow(id).get("config");
+                assertTrue(raw.contains("\"source\":\"secretlegacy\""), raw);
+                assertTrue(raw.contains("\"column\":\"tenantid\""), raw);
+            }
+            // cursor_value and row_key follow the same order: (zone, a_id).
+            assertEquals(List.of("z", "3"),
+                    BackfillJson.parse((String) h.runRow(id).get("cursor_value")));
+            Map<Object, String> failed = new LinkedHashMap<>();
+            h.failures(id, GROUPED_SECRET).forEach((k, v) -> failed.put(BackfillJson.parse(k), v));
+            assertEquals(Map.of(List.of("m", "4"), "CONTEXT_UNAVAILABLE"), failed);
+
+            // Each row's value is sealed under its own tenant.
+            for (String zone : List.of("z", "a", "m")) {
+                for (long n : List.of(3L, 1L, 2L)) {
+                    byte[] stored = (byte[]) h.one("SELECT secret FROM bf_grouped WHERE zone = ? "
+                            + "AND a_id = ?", zone, n);
+                    assertEquals("secret " + zone + n, new String(c.decrypt(stored,
+                            FieldContext.of(table, column).withTenant(("tenant-" + zone)
+                                    .getBytes(StandardCharsets.UTF_8))), StandardCharsets.UTF_8));
+                }
             }
         }
     }
