@@ -1029,7 +1029,7 @@ describe("primary keys of each type (PROCEDURE §5.1)", () => {
     expect(JSON.parse(String((await stateRun(runIdOf(o.out)))["cursor_value"]))).toEqual(["ffffffff-0000-4000-8000-000000000001"]);
   });
 
-  it("a composite primary key is refused at start with its message, as Django's single-column cursor refuses it, and nothing is written", async () => {
+  it("BF-67 is not applicable: a composite primary key is refused at start with its message, as Django's single-column cursor refuses it, and nothing is written", async () => {
     await init();
     await admin.$executeRawUnsafe(`INSERT INTO "pair_rows" ("region", "num", "body") VALUES (${ph(1)}, ${ph(2)}, ${ph(3)})`, "eu", 1, Buffer.from("x"));
     const o = capture();
