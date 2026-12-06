@@ -1,0 +1,590 @@
+package dev.fieldseal.hibernate;
+
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.function.Consumer;
+import org.hibernate.JDBCException;
+import org.hibernate.SessionFactory;
+import org.hibernate.boot.MetadataSources;
+import org.hibernate.boot.registry.StandardServiceRegistry;
+import org.hibernate.boot.registry.StandardServiceRegistryBuilder;
+import org.hibernate.boot.spi.SessionFactoryOptions;
+import org.hibernate.dialect.Dialect;
+import org.hibernate.dialect.H2Dialect;
+import org.hibernate.dialect.PostgreSQLDialect;
+import org.hibernate.engine.spi.SessionFactoryImplementor;
+
+/**
+ * The Hibernate backfill frontend of {@code tools/backfill/PROCEDURE.md} version 5 (docs/29 §11):
+ * {@code init}, {@code encrypt}, {@code resume} and {@code abandon}. The other jobs are refused as
+ * not built yet (docs/29 §11.9).
+ *
+ * <p>{@code java -cp "<the application's class path>" dev.fieldseal.hibernate.FieldsealBackfill
+ * encrypt --setup com.acme.AcmeBackfill Patient --source email=emailLegacy}, or {@link
+ * #run(String[], BackfillSetup)} from the application's own {@code main}. The frontend builds the
+ * session factory from the setup's settings and entities, after checking that no schema action
+ * would write DDL and no tenant is chosen outside the row (docs/29 §11.3).
+ */
+public final class FieldsealBackfill {
+    private FieldsealBackfill() {}
+
+    static final String PROGRAM = "fieldseal-hibernate-backfill";
+
+    static final String USAGE = """
+            usage: java dev.fieldseal.hibernate.FieldsealBackfill SUBCOMMAND --setup CLASS ...
+
+              init                         create the state tables that are missing (PROCEDURE §3)
+              encrypt ENTITY               start a new encrypt run over one entity
+                  [--columns ATTRIBUTE[,ATTRIBUTE...]] [--source ATTRIBUTE=LEGACY_ATTRIBUTE]...
+                  [--in-place ATTRIBUTE[,ATTRIBUTE...]]... [--tenant ATTRIBUTE]
+                  [--acknowledge-preexisting-backups] [--acknowledge-in-place-conversion]
+              resume RUN_ID                continue a run from its stored cursor
+              abandon RUN_ID               mark a running run abandoned, releasing its table
+
+              limits (encrypt, resume): [--batch-size N] [--batch-seconds S] [--rows-per-second R]
+                  [--max-failures N]
+
+              --setup CLASS                a class implementing dev.fieldseal.hibernate.BackfillSetup,
+                                           with a public no-argument constructor (docs/29 §11.3)
+
+            rotate, reindex, clear and verify are not built yet.""";
+
+    /** What a test replaces. */
+    record Env(Consumer<String> out, Consumer<String> err, BackfillLimits.Clock clock,
+            BackfillLimits.Sleep sleep, BackfillLimits.Hooks hooks) {
+
+        static Env system() {
+            PrintStream o = new PrintStream(System.out, true, StandardCharsets.UTF_8);
+            PrintStream e = new PrintStream(System.err, true, StandardCharsets.UTF_8);
+            return new Env(o::println, e::println, BackfillLimits.Clock.MONOTONIC,
+                    BackfillLimits.Sleep.REAL, BackfillLimits.Hooks.NONE);
+        }
+    }
+
+    /** The command line: exits 0, 1 for a refusal or a stop, 2 for a usage error. */
+    public static void main(String[] args) {
+        System.exit(run(args, null, Env.system()));
+    }
+
+    /**
+     * The library entry: runs {@code args} (the arguments after the program name) with {@code
+     * setup}, or, when it is null, with the class {@code --setup} names. Returns the exit status:
+     * 0, 1 for a refusal or a stop, 2 for a usage error.
+     */
+    public static int run(String[] args, BackfillSetup setup) {
+        return run(args, setup, Env.system());
+    }
+
+    static int run(String[] args, BackfillSetup setup, Env env) {
+        Parsed parsed;
+        try {
+            parsed = Parsed.of(args);
+        } catch (UsageError e) {
+            env.err().accept(PROGRAM + ": " + e.getMessage());
+            env.err().accept(USAGE);
+            return 2;
+        }
+        if (parsed == null) {
+            env.out().accept(USAGE);
+            return 0;
+        }
+        if (setup != null && parsed.setup != null) {
+            env.err().accept(PROGRAM + ": --setup is not taken when the caller gives the setup");
+            return 2;
+        }
+        if (setup == null && parsed.setup == null) {
+            env.err().accept(PROGRAM + ": --setup CLASS is required");
+            env.err().accept(USAGE);
+            return 2;
+        }
+        try {
+            return dispatch(parsed, setup != null ? setup : loadSetup(parsed.setup), env);
+        } catch (BackfillError e) {
+            env.err().accept("error: " + e.getMessage());
+            return 1;
+        } catch (BackfillDbError e) {
+            env.err().accept("error: " + e.getMessage() + ". Nothing was left half done: the "
+                    + "transaction rolled back.");
+            return 1;
+        } catch (JDBCException e) {
+            // Its message can quote a value (PROCEDURE §9 item 5): the SQLState only.
+            env.err().accept("error: database error, SQLState " + e.getSQLState()
+                    + ". Nothing was left half done: the transaction rolled back.");
+            return 1;
+        }
+    }
+
+    // --- the command line --------------------------------------------------------------------
+
+    private static final class UsageError extends Exception {
+        private static final long serialVersionUID = 1L;
+
+        UsageError(String message) {
+            super(message, null, false, false);
+        }
+    }
+
+    private static final List<String> NOT_BUILT = List.of("rotate", "reindex", "clear", "verify");
+    private static final List<String> LIMITS = List.of("--batch-size", "--batch-seconds",
+            "--rows-per-second", "--max-failures");
+    private static final List<String> FLAGS = List.of("--acknowledge-preexisting-backups",
+            "--acknowledge-in-place-conversion");
+
+    private static List<String> optionsOf(String command) {
+        return switch (command) {
+            case "encrypt" -> {
+                List<String> o = new ArrayList<>(List.of("--columns", "--source", "--in-place",
+                        "--tenant"));
+                o.addAll(LIMITS);
+                yield o;
+            }
+            case "resume" -> LIMITS;
+            default -> List.of();
+        };
+    }
+
+    static final class Parsed {
+        String command;
+        String setup;
+        final List<String> positionals = new ArrayList<>();
+        final Map<String, List<String>> values = new LinkedHashMap<>();
+        final List<String> flags = new ArrayList<>();
+
+        /** Null for {@code --help}. */
+        static Parsed of(String[] argv) throws UsageError {
+            Parsed p = new Parsed();
+            List<String> args = new ArrayList<>(List.of(argv));
+            for (int i = 0; i < args.size();) {
+                String a = args.get(i);
+                if (a.equals("--setup")) {
+                    if (i + 1 >= args.size()) {
+                        throw new UsageError("--setup takes a class name");
+                    }
+                    p.setup = args.get(i + 1);
+                    args.subList(i, i + 2).clear();
+                } else if (a.startsWith("--setup=")) {
+                    p.setup = a.substring("--setup=".length());
+                    args.remove(i);
+                } else {
+                    i++;
+                }
+            }
+            if (args.isEmpty() || args.get(0).equals("--help") || args.get(0).equals("-h")) {
+                return null;
+            }
+            p.command = args.get(0);
+            if (!List.of("init", "encrypt", "resume", "abandon").contains(p.command)
+                    && !NOT_BUILT.contains(p.command)) {
+                throw new UsageError("unknown subcommand \"" + p.command + "\"");
+            }
+            List<String> options = optionsOf(p.command);
+            for (int i = 1; i < args.size(); i++) {
+                String a = args.get(i);
+                if (a.equals("--help") || a.equals("-h")) {
+                    return null;
+                }
+                if (!a.startsWith("--")) {
+                    p.positionals.add(a);
+                    continue;
+                }
+                String name = a.contains("=") ? a.substring(0, a.indexOf('=')) : a;
+                if (p.command.equals("encrypt") && FLAGS.contains(name)) {
+                    if (a.contains("=")) {
+                        throw new UsageError(name + " takes no value");
+                    }
+                    p.flags.add(name);
+                    continue;
+                }
+                if (!options.contains(name) && !NOT_BUILT.contains(p.command)) {
+                    throw new UsageError("unknown option " + name + " for " + p.command);
+                }
+                String value;
+                if (a.contains("=")) {
+                    value = a.substring(a.indexOf('=') + 1);
+                } else if (i + 1 < args.size()) {
+                    value = args.get(++i);
+                } else {
+                    throw new UsageError(name + " takes a value");
+                }
+                p.values.computeIfAbsent(name, k -> new ArrayList<>()).add(value);
+            }
+            if (NOT_BUILT.contains(p.command)) {
+                return p;
+            }
+            int wanted = p.command.equals("init") ? 0 : 1;
+            if (p.positionals.size() != wanted) {
+                String what = p.command.equals("encrypt") ? "an ENTITY" : "a RUN_ID";
+                throw new UsageError(wanted == 0 ? p.command + " takes no argument"
+                        : p.command + " takes " + what);
+            }
+            for (String single : List.of("--columns", "--tenant", "--batch-size",
+                    "--batch-seconds", "--rows-per-second", "--max-failures")) {
+                if (p.values.getOrDefault(single, List.of()).size() > 1) {
+                    throw new UsageError(single + " is given more than once");
+                }
+            }
+            return p;
+        }
+
+        String one(String name) {
+            List<String> v = values.get(name);
+            return v == null ? null : v.get(0);
+        }
+
+        List<String> all(String name) {
+            return values.getOrDefault(name, List.of());
+        }
+
+        List<String> commaList(String name) {
+            List<String> out = new ArrayList<>();
+            for (String v : all(name)) {
+                for (String part : v.split(",", -1)) {
+                    if (!part.isEmpty()) {
+                        out.add(part);
+                    }
+                }
+            }
+            return out;
+        }
+    }
+
+    private static long wholeNumber(String name, String v) {
+        try {
+            return Long.parseLong(v.trim());
+        } catch (NumberFormatException e) {
+            throw new BackfillError(name + " takes a whole number, not '" + v + "'");
+        }
+    }
+
+    private static double number(String name, String v) {
+        try {
+            return Double.parseDouble(v.trim());
+        } catch (NumberFormatException e) {
+            throw new BackfillError(name + " takes a number, not '" + v + "'");
+        }
+    }
+
+    static BackfillLimits limitsOf(Parsed p) {
+        BackfillLimits d = BackfillLimits.DEFAULT;
+        String bs = p.one("--batch-size");
+        String sec = p.one("--batch-seconds");
+        String rps = p.one("--rows-per-second");
+        String mf = p.one("--max-failures");
+        return new BackfillLimits(bs == null ? d.batchSize() : wholeNumber("--batch-size", bs),
+                rps == null ? d.rowsPerSecond() : number("--rows-per-second", rps),
+                mf == null ? d.maxFailures() : wholeNumber("--max-failures", mf),
+                sec == null ? d.batchSeconds() : number("--batch-seconds", sec));
+    }
+
+    private static Map<String, String> sourcesOf(List<String> items) {
+        Map<String, String> out = new LinkedHashMap<>();
+        for (String item : items) {
+            int at = item.indexOf('=');
+            String target = at < 0 ? "" : item.substring(0, at);
+            String legacy = at < 0 ? "" : item.substring(at + 1);
+            if (target.isEmpty() || legacy.isEmpty()) {
+                throw new BackfillError("--source takes ATTRIBUTE=LEGACY_ATTRIBUTE, not \"" + item
+                        + "\".");
+            }
+            out.put(target, legacy);
+        }
+        return out;
+    }
+
+    // --- the setup and the session factory (docs/29 §11.3) -----------------------------------
+
+    static BackfillSetup loadSetup(String name) {
+        Class<?> c;
+        try {
+            ClassLoader loader = Thread.currentThread().getContextClassLoader();
+            c = Class.forName(name, true, loader != null ? loader
+                    : FieldsealBackfill.class.getClassLoader());
+        } catch (ClassNotFoundException | LinkageError e) {
+            throw new BackfillError("--setup " + name + ": no such class on the class path.");
+        }
+        if (!BackfillSetup.class.isAssignableFrom(c)) {
+            throw new BackfillError("--setup " + name + " does not implement "
+                    + BackfillSetup.class.getName() + " (docs/29 §11.3).");
+        }
+        try {
+            return (BackfillSetup) c.getConstructor().newInstance();
+        } catch (NoSuchMethodException | IllegalAccessException | InstantiationException e) {
+            throw new BackfillError("--setup " + name + " needs a public no-argument constructor "
+                    + "(docs/29 §11.3).");
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException r) {
+                throw r;
+            }
+            throw new IllegalStateException(cause);
+        }
+    }
+
+    static final String HBM2DDL = "hibernate.hbm2ddl.auto";
+    static final String DATABASE_ACTION = "jakarta.persistence.schema-generation.database.action";
+    static final String DATABASE_ACTION_SUFFIX = "schema-generation.database.action";
+    static final List<String> MULTI_TENANT_KEYS = List.of("hibernate.multi_tenant_connection_provider",
+            "hibernate.multi_tenant.schema_mapper", "hibernate.multi_tenant.credentials_mapper");
+    static final List<String> PRINTED = List.of("hibernate.jdbc.time_zone",
+            "hibernate.type.preferred_instant_jdbc_type", "hibernate.timezone.default_storage");
+
+    /** The built factory, its settings as used, and the lines §9 item 3 adds at start. */
+    record Built(SessionFactoryImplementor factory, Map<String, Object> settings,
+            List<String> lines, BackfillDb db, FieldsealRuntime runtime) implements AutoCloseable {
+        @Override
+        public void close() {
+            factory.close();
+        }
+    }
+
+    /**
+     * Checks the settings, sets the schema actions to {@code none}, builds the factory, and
+     * checks it (docs/29 §11.3). Nothing is built while a setting is refused.
+     */
+    static Built build(BackfillSetup setup, BackfillSetup.Job job) {
+        BackfillSetup.Bootstrap b = setup.configure(job);
+        if (b == null) {
+            throw new BackfillError("the setup returned no Bootstrap for " + job + ".");
+        }
+        Map<String, Object> settings = new LinkedHashMap<>(b.settings());
+        List<String> lines = new ArrayList<>();
+        List<String> keys = new ArrayList<>(settings.keySet());
+        for (String key : keys) {
+            if (!key.equals(HBM2DDL) && !key.endsWith(DATABASE_ACTION_SUFFIX)) {
+                continue;
+            }
+            Object v = settings.get(key);
+            String action = v == null ? "none" : String.valueOf(v).trim().toLowerCase(Locale.ROOT);
+            if (action.isEmpty() || action.equals("none")) {
+                continue;
+            }
+            if (action.equals("validate")) {
+                settings.put(key, "none");
+                lines.add("override: " + key + " was validate, set to none for this run: the "
+                        + "frontend runs no schema action, and checks the columns it needs itself "
+                        + "(docs/29 §11.3)");
+                continue;
+            }
+            throw new BackfillError("the settings set " + key + " to " + action + ", a schema "
+                    + "action that writes DDL when the session factory is built. The backfill "
+                    + "leaves all DDL on the application's tables to the deployment (PROCEDURE §1): "
+                    + "set it to none in the setup (docs/29 §11.3). Nothing was built.");
+        }
+        settings.put(HBM2DDL, "none");
+        settings.put(DATABASE_ACTION, "none");
+        for (String key : MULTI_TENANT_KEYS) {
+            if (settings.get(key) != null) {
+                throw new BackfillError("the settings name " + key + ", which chooses the tenant "
+                        + "by connection, schema or credentials, not by a column of the row. "
+                        + "PROCEDURE §5.5 takes a tenant from a column of the row only (docs/29 "
+                        + "§11.8). Nothing was built.");
+            }
+        }
+        for (String key : PRINTED) {
+            Object v = settings.get(key);
+            lines.add("setting: " + key + " = " + (v == null ? "(not set)" : String.valueOf(v)));
+        }
+        lines.add("setting: JVM default time zone = " + ZoneId.systemDefault());
+
+        SessionFactoryImplementor factory;
+        StandardServiceRegistry ssr = new StandardServiceRegistryBuilder().applySettings(settings)
+                .build();
+        try {
+            MetadataSources sources = new MetadataSources(ssr);
+            for (Class<?> c : b.entities()) {
+                sources.addAnnotatedClass(c);
+            }
+            SessionFactory f = sources.buildMetadata().buildSessionFactory();
+            factory = (SessionFactoryImplementor) f;
+        } catch (FieldsealHibernateException e) {
+            StandardServiceRegistryBuilder.destroy(ssr);
+            throw new BackfillError(e.getMessage());
+        } catch (RuntimeException e) {
+            StandardServiceRegistryBuilder.destroy(ssr);
+            FieldsealHibernateException f = causeOf(e, FieldsealHibernateException.class);
+            if (f != null) {
+                throw new BackfillError(f.getMessage());
+            }
+            throw e;
+        }
+        try {
+            SessionFactoryOptions o = factory.getSessionFactoryOptions();
+            if (o.isMultiTenancyEnabled() || o.getTenantSchemaMapper() != null
+                    || o.getTenantCredentialsMapper() != null) {
+                throw new BackfillError("the session factory chooses the tenant by connection, "
+                        + "schema or credentials (a multi-tenant connection provider, schema mapper "
+                        + "or credentials mapper, from the settings or the bean container), not by "
+                        + "a column of the row. PROCEDURE §5.5 takes a tenant from a column of the "
+                        + "row only (docs/29 §11.3).");
+            }
+            Dialect dialect = factory.getJdbcServices().getDialect();
+            boolean postgres = dialect instanceof PostgreSQLDialect;
+            if (!postgres && !(dialect instanceof H2Dialect)) {
+                throw new BackfillError("the dialect is " + dialect.getClass().getSimpleName()
+                        + ". This frontend runs on H2 and Postgres only (docs/29 §11.6).");
+            }
+            FieldsealRuntime runtime;
+            try {
+                runtime = FieldsealHibernate.runtime(factory);
+            } catch (FieldsealConfigurationException e) {
+                throw new BackfillError(e.getMessage());
+            }
+            BackfillDb db = new BackfillDb(factory, b.sessionTenant(), postgres);
+            return new Built(factory, settings, lines, db, runtime);
+        } catch (RuntimeException e) {
+            factory.close();
+            throw e;
+        }
+    }
+
+    private static <X extends Throwable> X causeOf(Throwable t, Class<X> type) {
+        for (Throwable c = t; c != null; c = c.getCause()) {
+            if (type.isInstance(c)) {
+                return type.cast(c);
+            }
+        }
+        return null;
+    }
+
+    // --- the subcommands ---------------------------------------------------------------------
+
+    private static int dispatch(Parsed p, BackfillSetup setup, Env env) {
+        if (NOT_BUILT.contains(p.command)) {
+            throw new BackfillError("`" + p.command + "` is not built yet in the Hibernate "
+                    + "frontend (docs/29 §11.9): this release has init, encrypt, resume and abandon.");
+        }
+        try (Built built = build(setup, BackfillSetup.Job.ENCRYPT)) {
+            return switch (p.command) {
+                case "init" -> init(built, env);
+                case "abandon" -> abandon(built, p.positionals.get(0), env);
+                case "encrypt" -> encrypt(built, p, env);
+                case "resume" -> resume(built, p, env);
+                default -> throw new BackfillError("`" + p.command + "` is not built yet.");
+            };
+        }
+    }
+
+    private static int init(Built b, Env env) {
+        List<String> created = BackfillState.init(b.db());
+        BackfillState.requireTables(b.db());
+        env.out().accept(created.isEmpty() ? "All three state tables already exist."
+                : "Created " + String.join(", ", created) + ".");
+        return 0;
+    }
+
+    private static int abandon(Built b, String runId, Env env) {
+        BackfillState.requireTables(b.db());
+        if (!b.db().inTransaction((c, s) -> BackfillState.abandon(c, runId))) {
+            throw new BackfillError("no running run " + runId + " in this database.");
+        }
+        env.out().accept("run " + runId + " is abandoned. The rows it converted stay converted, "
+                + "and the index values it wrote stay written; a new run skips them and does not "
+                + "re-derive them, so a new run is refused if its index declarations or tenant "
+                + "column differ from this run's (PROCEDURE §4).");
+        return 0;
+    }
+
+    private static BackfillPlan.Context context(Built b) {
+        return new BackfillPlan.Context(b.factory(), b.runtime(), b.db(), b.settings());
+    }
+
+    private static boolean hasRows(BackfillDb db, String table) {
+        return db.inTransaction((c, s) -> {
+            try (PreparedStatement ps = c.prepareStatement("SELECT 1 FROM " + table
+                    + " FETCH FIRST 1 ROWS ONLY"); ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        });
+    }
+
+    private static int encrypt(Built b, Parsed p, Env env) {
+        List<String> columns = p.values.containsKey("--columns") ? p.commaList("--columns") : null;
+        Map<String, String> sources = sourcesOf(p.all("--source"));
+        List<String> inPlace = p.commaList("--in-place");
+        BackfillLimits limits = limitsOf(p);
+        BackfillPlan plan = BackfillPlan.build(context(b), new BackfillPlan.Input(
+                p.positionals.get(0), columns, sources, inPlace, p.one("--tenant"), null));
+        BackfillState.requireTables(b.db());
+        if (hasRows(b.db(), plan.table)) {
+            List<String> missing = new ArrayList<>();
+            if (!p.flags.contains("--acknowledge-preexisting-backups")) {
+                env.out().accept(BackfillReport.PREEXISTING_BACKUPS);
+                missing.add("--acknowledge-preexisting-backups");
+            }
+            List<String> concerned = inPlaceConversionColumns(b.db(), plan);
+            if (!concerned.isEmpty() && !p.flags.contains("--acknowledge-in-place-conversion")) {
+                env.out().accept(BackfillReport.IN_PLACE_CONVERSION);
+                for (String name : concerned) {
+                    env.out().accept("  " + plan.entityName + "." + name);
+                }
+                missing.add("--acknowledge-in-place-conversion");
+            }
+            if (!missing.isEmpty()) {
+                throw new BackfillError("refused: the table holds rows and " + String.join(" and ",
+                        missing) + " " + (missing.size() == 1 ? "was" : "were") + " not given. "
+                        + "Nothing was written.");
+            }
+        }
+        BackfillState.Run run = BackfillStart.newRun(b.db(), plan, env.out(), env.hooks());
+        return drive(b, plan, run, limits, false, env);
+    }
+
+    /**
+     * PROCEDURE §6.1, §9 item 6: the in-place columns whose type conversion can rewrite a value
+     * without an error. On Postgres, every in-place column: {@code USING col::bytea} decodes
+     * backslash escapes (#252). On H2, none (docs/29 §11.6).
+     */
+    static List<String> inPlaceConversionColumns(BackfillDb db, BackfillPlan plan) {
+        if (!db.postgres) {
+            return List.of();
+        }
+        return plan.targets.stream().filter(t -> t.source() == null)
+                .map(t -> t.spec().attribute).toList();
+    }
+
+    private static int resume(Built b, Parsed p, Env env) {
+        BackfillLimits limits = limitsOf(p);
+        BackfillState.requireTables(b.db());
+        String runId = p.positionals.get(0);
+        BackfillState.Run run = b.db().inTransaction((c, s) -> BackfillState.loadRun(c, runId));
+        if (run == null) {
+            throw new BackfillError("no run " + runId + " in this database.");
+        }
+        if (!run.status().equals("running")) {
+            throw new BackfillError("run " + run.runId() + " is `" + run.status() + "`, not "
+                    + "`running`. Start a new run instead.");
+        }
+        BackfillPlan plan = BackfillPlan.forRun(context(b), run);
+        return drive(b, plan, run, limits, true, env);
+    }
+
+    private static int drive(Built b, BackfillPlan plan, BackfillState.Run run,
+            BackfillLimits limits, boolean resumed, Env env) {
+        List<String> extra = new ArrayList<>(b.lines());
+        if (plan.tenantIdAttribute != null) {
+            extra.add("@TenantId: " + plan.entityName + "." + plan.tenantIdAttribute + ", which "
+                    + "Hibernate fills from the session's tenant identifier. This run takes each "
+                    + "row's tenant from " + (plan.tenant == null ? "no column (no column of the "
+                    + "run is tenant-bound)" : "the column " + plan.tenant.column()) + " (PROCEDURE "
+                    + "§5.5).");
+        }
+        BackfillRunner runner = new BackfillRunner(b.db(), plan, run, limits, resumed,
+                env.clock(), env.sleep(), env.hooks());
+        BackfillReport.startLines(run, resumed, limits, extra).forEach(env.out());
+        BackfillRunner.Outcome outcome = runner.run();
+        BackfillReport.finalLines(outcome).forEach(env.out());
+        if (outcome.stoppedByMaxFailures()) {
+            throw new BackfillError("run " + run.runId() + " stopped at --max-failures and is "
+                    + "still `running`.");
+        }
+        return 0;
+    }
+}
