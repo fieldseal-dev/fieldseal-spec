@@ -134,7 +134,7 @@ export async function dropStateTables(base: PrismaClient): Promise<void> {
 }
 
 /** The tables the backfill tests plant rows in on the shared fixture database. */
-const PLANTED_TABLES = ["ledger_rows", "text_keyed", "bin_tenant", "uuid_keyed", "pair_rows", "Rebuild", "reindex_rows"] as const;
+const PLANTED_TABLES = ["ledger_rows", "text_keyed", "bin_tenant", "uuid_keyed", "pair_rows", "Rebuild", "reindex_rows", "verified_rows"] as const;
 
 /**
  * Leave the shared fixture database as the fixture build made it: the state tables dropped and every table a test
