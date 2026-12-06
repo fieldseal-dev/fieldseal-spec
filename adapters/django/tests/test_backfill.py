@@ -1692,6 +1692,31 @@ def test_a_key_of_another_type_is_refused():
         cursor.key_field(Dated)
 
 
+@isolate_apps("tests")
+def test_bf67_is_not_applicable():
+    """BF-67 runs over a composite primary key created in another order than
+    the mapping lists its fields, with legacy and tenant columns the catalog
+    spells otherwise than the mapping, and pins the catalog's order and
+    names (§4, §5.1, #418). This frontend takes one key column and refuses a
+    composite key at start, and records each column's `field.column`, the
+    name Django quotes in its SQL, so BF-67 is not applicable (§10). When it
+    gains composite keys, the cursor's order is the catalog's, not
+    `CompositePrimaryKey`'s."""
+    from django.db import models
+
+    class Pair(models.Model):
+        pk = models.CompositePrimaryKey("zone", "num")
+        zone = models.CharField(max_length=8)
+        num = models.IntegerField()
+        body = Encrypted(models.TextField(),
+                         column_uuid="018f3c2e-0000-7000-8000-0000000000d7")
+        fieldseal = FieldsealMeta(
+            table_uuid="018f3c2e-0000-7000-8000-0000000000d6")
+
+    with pytest.raises(BackfillError, match="no single-column primary key"):
+        cursor.key_field(Pair)
+
+
 # -- refusals at start ---------------------------------------------------------
 
 @isolate_apps("tests")
