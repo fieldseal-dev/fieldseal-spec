@@ -1699,8 +1699,11 @@ def test_bf67_is_not_applicable():
     spells otherwise than the mapping, and pins the catalog's order and
     names (§4, §5.1, #418). This frontend takes one key column and refuses a
     composite key at start, and records each column's `field.column`, the
-    name Django quotes in its SQL, so BF-67 is not applicable (§10). When it
-    gains composite keys, the cursor's order is the catalog's, not
+    name Django quotes in its SQL, which on Postgres must be the catalog's
+    exactly, so BF-67 is not applicable (§10). On SQLite, which matches
+    names without regard to case, a `db_column` that differs from the
+    catalog only in case is recorded as written (PROCEDURE §4's flag). When
+    it gains composite keys, the cursor's order is the catalog's, not
     `CompositePrimaryKey`'s."""
     from django.db import models
 
