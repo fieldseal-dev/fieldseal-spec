@@ -369,7 +369,8 @@ every row and a sampled decrypt, under a `readonly` client, with `--sample N`
 and `--gate strict`), `resume` and `abandon`. `rotate` and `clear` are refused
 by name until they are built. The limits are
 `--batch-size`, `--batch-seconds`, `--rows-per-second`, `--max-failures` and,
-on SQLite, `--sqlite-yield`. A tenant-bound column needs `--tenant FIELD`, the
+on SQLite, `--sqlite-yield`; `verify` takes `--batch-size` and
+`--rows-per-second` only. A tenant-bound column needs `--tenant FIELD`, the
 model field that holds each row's tenant.
 
 **Changing a `String` field to `Bytes` for `--in-place`: edit the migration.**

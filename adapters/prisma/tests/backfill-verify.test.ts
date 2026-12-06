@@ -170,6 +170,10 @@ describe("verify: refusals (PROCEDURE §2 item 4, §5.5, §8)", () => {
     const usage = await verify([]);
     expect(usage.code).toBe(2);
     expect(usage.o.err.join("\n")).toContain("verify takes a MODEL");
+    // No --batch-seconds: verify has no cut-off for it to set, only a transaction timeout, as Django's has none.
+    const seconds = await verify(["Ledger", "--columns", "tag", "--batch-seconds", "2"]);
+    expect(seconds.code).toBe(2);
+    expect(seconds.o.err.join("\n")).toContain("--batch-seconds");
 
     expect(await stateCounts(admin)).toEqual(before);
     expect(await rawLedger(admin)).toEqual(rows);
@@ -266,9 +270,9 @@ describe("verify: the census and the sample (PROCEDURE §8)", () => {
     // In place, the reserved-version value is `pending` (§6.2), and under no key (§8).
     expect(memo["census"]).toMatchObject({ current: 8, null: 0, pending: 1, anomalous: 0 });
     // The patched header is a census entry only: its decrypt fails, as the decrypt of any value whose header was
-    // altered does.
+    // altered does, here because the client does not allow suite 0xFF02.
     expect(memo["sample"]).toMatchObject({ sampled: 9, not_current: 1, decrypted: 7 });
-    expect(Object.values(memo["sample"]["failed_by_code"] as Record<string, number>)).toEqual([1]);
+    expect(memo["sample"]["failed_by_code"]).toEqual({ SUITE_NOT_ALLOWED: 1 });
     const text = o.out.join("\n");
     expect(text).toContain(`current under suite_id ff01 key_id ${OLD.toString("hex")}: 4`);
     expect(text).toContain(`current under suite_id ff01 key_id ${NEW.toString("hex")}: 3`);
@@ -369,7 +373,7 @@ describe("verify: the census and the sample (PROCEDURE §8)", () => {
     expect(o.out.join("\n")).toContain("1 sampled row(s) were deleted before the sample read them again");
   });
 
-  it("samples N rows uniformly, in chunks of --batch-size, and says so", async () => {
+  it("samples N rows uniformly, each read again in a transaction of its own, and says so", async () => {
     await plantLedger(admin, seed(12));
     await encrypt("Ledger", ["--columns", "tag", "--source", "tag=legacyTag"]);
     const { code, o, json } = await verify(

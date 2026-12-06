@@ -26,12 +26,12 @@
  *   reserved-version value is not an envelope to `isCiphertext`, so it is
  *   `pending` in place, `anomalous` in two columns, and under no key (§8).
  * - **The sample.** `N` rows chosen uniformly at random among the rows the
- *   pass scanned (reservoir sampling, Algorithm R). After the pass, in chunks
- *   of `--batch-size` keys, each in one read-only transaction: the chunk's
- *   stored target values and tenant are read again by key, then its legacy
- *   values by the ordinary read a run takes them with (§6.3 step 1), and each
- *   `current` value is decrypted through the adapter's read path, under the
- *   row's tenant for a tenant-bound column (§5.5). In the two-column shape,
+ *   pass scanned (reservoir sampling, Algorithm R). After the pass, each
+ *   sampled row in one read-only transaction of its own: its stored target
+ *   values and tenant are read again by key, then its legacy values by the
+ *   ordinary read a run takes them with (§6.3 step 1), and each `current`
+ *   value is decrypted through the adapter's read path, under the row's
+ *   tenant for a tenant-bound column (§5.5). In the two-column shape,
  *   the plaintext is compared with the legacy value as the adapter's write
  *   path converts it (`codec.toBytes`, which the extension's write visitor
  *   encrypts): the value an `encrypt` run would have sealed. The two
@@ -39,13 +39,17 @@
  *
  * The adapter's read path is a query, so the decrypt reads the value again by
  * key (`findUnique`), as the sample check of §13.5 does (#411). The three
- * reads of a chunk are one transaction: on Postgres `REPEATABLE READ`, one
+ * reads of a row are one transaction: on Postgres `REPEATABLE READ`, one
  * snapshot; on SQLite a deferred transaction, which reads one snapshot from
  * its first statement. So a value decrypted, the stored bytes it is
  * classified by, and the legacy value it is compared with are the same
- * moment's, which Django's separate statements do not promise. These
- * transactions write nothing, so they are the exception to docs/13 §10.4's
- * "every transaction begins with a write".
+ * moment's, which Django's separate statements do not promise. One row per
+ * transaction, not a chunk: the comparison is per row, so the snapshot need
+ * cover no more, and on SQLite in rollback-journal mode a read transaction
+ * holds a SHARED lock that stops every other connection's commit until it
+ * ends, so it is kept to one row's reads. These transactions write nothing,
+ * so they are the exception to docs/13 §10.4's "every transaction begins
+ * with a write".
  *
  * Only counts, codes and header identifiers leave this module: never a value,
  * an envelope or an index value (§9 item 5). A `key_id` is the header's key
@@ -68,7 +72,7 @@ import type { Plan, TargetPlan } from "./plan.ts";
 import { BackfillError } from "./procedure.ts";
 import { type Clock, monotonicClock, realSleep, type Sleep, TokenBucket } from "./ratelimit.ts";
 import { sortedJson } from "./report.ts";
-import { delegateName, prismaKey, transactionTimeoutMs } from "./runner.ts";
+import { delegateName, prismaKey } from "./runner.ts";
 import { Reservoir } from "./sample.ts";
 import * as state from "./state.ts";
 
@@ -240,10 +244,9 @@ export async function runVerify(client: FrontendClient, plan: Plan, options: Ver
 
   let gone = 0;
   const keys = reservoir.items;
-  for (let at = 0; at < keys.length; at += limits.batchSize) {
-    const chunk = keys.slice(at, at + limits.batchSize);
-    await bucket.take(chunk.length);
-    gone += await sampleChunk(client, plan, chunk, results, limits, isCiphertext);
+  for (const key of keys) {
+    await bucket.take(1);
+    if (await sampleRow(client, plan, key, results, isCiphertext)) gone += 1;
   }
   return {
     table: plan.modelName,
@@ -324,15 +327,14 @@ type Delegate = {
   findUnique(args: unknown): Promise<Record<string, unknown> | null>;
 };
 
-/** One chunk of the sample, in one read-only transaction. Returns how many of its rows were gone. */
-async function sampleChunk(
+/** One sampled row, in a read-only transaction of its own (§8). Returns whether it was gone. */
+async function sampleRow(
   client: FrontendClient,
   plan: Plan,
-  keys: readonly string[],
+  key: string,
   results: ColumnResult[],
-  limits: Limits,
   isCiphertext: (bytes: Uint8Array) => boolean,
-): Promise<number> {
+): Promise<boolean> {
   const postgres = client.db.dialect === "postgres";
   const names = plan.targets.flatMap((t) => (t.source === null ? [] : [t.source.field]));
   return await client.prisma.$transaction(
@@ -340,33 +342,26 @@ async function sampleChunk(
       const delegate = tx[delegateName(plan.modelName)] as Delegate;
       // The stored target values and tenant again, then the legacy values: the value decrypted and the value it is
       // compared with are read together, not hours apart (§8).
-      const fresh = new Map((await selectRows(client.db.over(tx), plan.spec, keys)).map((r) => [r.key, r]));
-      let legacy: Map<string, Record<string, unknown>> | null = null;
+      const [row] = await selectRows(client.db.over(tx), plan.spec, [key]);
+      if (row === undefined) return true;
+      let record: Record<string, unknown> | null = null;
       if (names.length > 0) {
         // The ordinary read a run takes legacy values with (§6.3 step 1), keyed as the run keys them.
-        const found = await delegate.findMany({
-          where: { [plan.key.field]: { in: keys.map((k) => prismaKey(plan.key.prismaType, k)) } },
+        record = await delegate.findUnique({
+          where: { [plan.key.field]: prismaKey(plan.key.prismaType, key) },
           select: { [plan.key.field]: true, ...Object.fromEntries(names.map((f) => [f, true])) },
         });
-        legacy = new Map(found.map((record) => [String(record[plan.key.field]), record]));
+        if (record === null) return true;
       }
-      let gone = 0;
-      for (const key of keys) {
-        const row = fresh.get(key);
-        const record = legacy === null ? null : (legacy.get(key) ?? null);
-        if (row === undefined || (legacy !== null && record === null)) {
-          gone += 1;
-          continue;
-        }
-        for (const [i, target] of plan.targets.entries()) {
-          await sampleValue(plan, delegate, row, i, target, results[i]!, record, isCiphertext);
-        }
+      for (const [i, target] of plan.targets.entries()) {
+        await sampleValue(plan, delegate, row, i, target, results[i]!, record, isCiphertext);
       }
-      return gone;
+      return false;
     },
     {
+      // The adapter's own floor, as the sample check of §13.5 takes: one row's reads stay far under it.
       maxWait: 2000,
-      timeout: transactionTimeoutMs(limits.batchSeconds),
+      timeout: 30_000,
       // One snapshot for the three reads on Postgres; SQLite's deferred transaction reads one snapshot already.
       ...(postgres ? { isolationLevel: "RepeatableRead" } : {}),
     },
@@ -584,8 +579,9 @@ export function verifyLines(result: VerifyResult): string[] {
   if (result.columns.some((c) => c.mismatched > 0)) {
     lines.push(
       "A mismatch is a value that decrypts to something other than its row's legacy value as the write path " +
-        "converts it. The two were read together, in one transaction; an application that writes the two columns " +
-        "in separate transactions can still leave them apart for a moment: run verify again before acting on one.",
+        "converts it. The two were read together, in one read-only transaction per sampled row; an application " +
+        "that writes the two columns in separate transactions can still leave them apart for a moment: run verify " +
+        "again before acting on one.",
     );
   }
   const covered = result.columns.map((c) => c.column).join(", ");

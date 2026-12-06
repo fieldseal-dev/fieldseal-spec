@@ -67,10 +67,10 @@ const OPTIONS = {
     tenant: { type: "string" },
     sample: { type: "string" },
     gate: { type: "string" },
-    // `verify` records nothing, never stops on a value and holds no lock between its reads (PROCEDURE §8): it has
-    // neither --max-failures nor --sqlite-yield, as Django's has not.
+    // `verify` records nothing, never stops on a value, and reads each sampled row in a read-only transaction of
+    // its own (PROCEDURE §8): it has neither --max-failures nor --sqlite-yield, as Django's has not, and no
+    // --batch-seconds, which would set nothing but a transaction timeout.
     "batch-size": { type: "string" },
-    "batch-seconds": { type: "string" },
     "rows-per-second": { type: "string" },
   },
   resume: { ...LIMIT_OPTIONS },
@@ -96,7 +96,7 @@ usage: fieldseal-prisma-backfill [--config PATH] SUBCOMMAND ...
 
   limits (encrypt, reindex, resume): [--batch-size N] [--batch-seconds S] [--rows-per-second R]
       [--max-failures N] [--sqlite-yield S]
-  limits (verify): [--batch-size N] [--batch-seconds S] [--rows-per-second R]
+  limits (verify): [--batch-size N] [--rows-per-second R]
 
   --config PATH                the configuration module (default ${DEFAULT_CONFIG})
 
