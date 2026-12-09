@@ -485,12 +485,17 @@ class BackfillEncryptTest {
         }
     }
 
-    /** BF-60's encrypt half: an integer stored as text converts; "abc" is the value's failure. */
+    /**
+     * BF-60's encrypt half: an integer stored as text converts; "secret-not-a-number" is the
+     * value's failure. The sentinel has letters outside [0-9a-f], so it cannot turn up inside
+     * the run's random UUID or a hex digest and fail the BF-16 check by chance.
+     */
     @Test
     void bf60LegacyValueOfAnotherTypeConvertsAndAnUnconvertibleOneFails() {
         try (BackfillHarness h = new BackfillHarness(Ledger.class)) {
+            String bad = "secret-not-a-number";
             legacy(h, 1, 6);
-            h.exec("UPDATE bf_ledger SET ageLegacy = 'abc' WHERE id = 4");
+            h.exec("UPDATE bf_ledger SET ageLegacy = ? WHERE id = 4", bad);
             init(h);
             BackfillHarness.Result r = h.run(h.setup(), "encrypt", "Ledger", "--source",
                     "age=ageLegacy", ACK, "--batch-size", "2");
@@ -500,10 +505,10 @@ class BackfillEncryptTest {
             assertEquals(5, num(rep, "values_written"));
             assertEquals(Map.of("RENDERING_REFUSED", 1L), rep.get("failures_by_code"));
             assertNull(h.one("SELECT age FROM bf_ledger WHERE id = 4"));
-            assertEquals("abc", h.one("SELECT ageLegacy FROM bf_ledger WHERE id = 4"));
+            assertEquals(bad, h.one("SELECT ageLegacy FROM bf_ledger WHERE id = 4"));
             assertEquals(age(5), load(h, 5).age);
-            assertFalse(r.all().contains("abc"), "BF-16: the value appears in no output");
-            assertFalse(h.stateText().contains("abc"));
+            assertFalse(r.all().contains(bad), "BF-16: the value appears in no output");
+            assertFalse(h.stateText().contains(bad));
         }
     }
 
