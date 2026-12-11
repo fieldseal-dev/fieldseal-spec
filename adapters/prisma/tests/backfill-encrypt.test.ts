@@ -13,6 +13,7 @@ import { tenantScope } from "../src/index.ts";
 import {
   baseClient,
   capture,
+  columnHex,
   databaseError,
   definition,
   dropStateTables,
@@ -27,7 +28,7 @@ import {
   resetFixture,
 } from "./backfill-helpers.ts";
 import { fieldsealFieldMap } from "./fixture/generated/fieldseal-map.ts";
-import { loose, makeClient, ph } from "./helpers.ts";
+import { BACKEND, loose, makeClient, ph } from "./helpers.ts";
 
 const { base, prisma } = makeClient({ readMode: "permissive" });
 const app = loose(prisma);
@@ -289,6 +290,92 @@ describe("values the run cannot convert are failures, and are left as they were"
     expect(sameStored(after.get("1"), before.get("1"))).toBe(true);
     expect(after.get("1")!["memoBidx"]).toBeNull();
     expect(await read(2n, 100)).toMatchObject({ memo: "ok@example.com" });
+  });
+});
+
+describe.skipIf(BACKEND !== "sqlite")("#420: a legacy value the client cannot read, in the two-column shape", () => {
+  // SQLite keeps whatever storage class a value was written in, so a legacy column can hold a value its Prisma type
+  // cannot be read as. Prisma refuses it on the client, for the whole `findMany` the batch reads legacy values with:
+  // text in a `BigInt` column is `BigInt()`'s `SyntaxError`, a BLOB in a `BigInt` or `DateTime` one is `P2023`, and
+  // both messages quote the stored value. Postgres enforces its types and cannot hold one.
+  const SECRET_COUNT = "unreadable-count-7f3a";
+  const SECRET_DAY = "unreadable-day-9c1e";
+  const day = (d: string) => new Date(`${d}T00:00:00.000Z`);
+  const COUNT = columnHex(fieldsealFieldMap, "Verified", "count");
+  const DAY = columnHex(fieldsealFieldMap, "Verified", "day");
+  const RUN = ["encrypt", "Verified", "--source", "count=legacyCount", "--source", "day=legacyDay", ...FAST, ...ACK];
+
+  async function plant(): Promise<void> {
+    await admin.$executeRawUnsafe(`DELETE FROM "verified_rows"`);
+    for (const id of [1, 2, 3, 4, 5]) {
+      await loose(admin)["verified"]!["create"]!({ data: { id, legacyCount: BigInt(id * 1000), legacyDay: day(`2001-01-0${String(id)}`) } });
+    }
+    // Row 2: text in the BigInt column. Row 3: a BLOB in the DateTime column. Row 4: a BLOB in both.
+    await admin.$executeRawUnsafe(`UPDATE "verified_rows" SET "legacy_count" = ? WHERE "id" = 2`, SECRET_COUNT);
+    await admin.$executeRawUnsafe(`UPDATE "verified_rows" SET "legacy_day" = CAST(? AS BLOB) WHERE "id" = 3`, SECRET_DAY);
+    await admin.$executeRawUnsafe(
+      `UPDATE "verified_rows" SET "legacy_count" = CAST(? AS BLOB), "legacy_day" = CAST(? AS BLOB) WHERE "id" = 4`,
+      SECRET_COUNT,
+      SECRET_DAY,
+    );
+  }
+
+  async function stored(): Promise<Map<number, { count: string; day: string }>> {
+    const rows = await admin.$queryRawUnsafe<Record<string, unknown>[]>(
+      `SELECT "id", typeof("count") AS ct, hex("count") AS ch, typeof("day") AS dt, hex("day") AS dh FROM "verified_rows" ORDER BY "id"`,
+    );
+    return new Map(rows.map((r) => [Number(r["id"]), { count: `${String(r["ct"])}:${String(r["ch"])}`, day: `${String(r["dt"])}:${String(r["dh"])}` }]));
+  }
+
+  afterAll(async () => {
+    await admin.$executeRawUnsafe(`DELETE FROM "verified_rows"`);
+  });
+
+  it("fails that one value with RENDERING_REFUSED, leaves it, converts every other value and completes", async () => {
+    await init();
+    await plant();
+    const o = capture();
+    // Before #420 this rejected with the client's error, and the run stayed `running` with nothing recorded.
+    expect(await runBackfill(RUN, { definition: definition(), ...o })).toBe(0);
+    expect(o.err).toEqual([]);
+    const report = reportOf(o.out);
+    expect(report).toMatchObject({ status: "complete", rows_scanned: 5, values_written: 6, values_failed: 4, fully_converted: false });
+    expect(report.failures_by_code).toEqual({ RENDERING_REFUSED: 4 });
+    const failures = await admin.$queryRawUnsafe<Record<string, unknown>[]>(
+      `SELECT row_key, column_uuid, error_code FROM fieldseal_backfill_failures ORDER BY row_key, column_uuid`,
+    );
+    const pinned = failures.map((f) => `${String((JSON.parse(String(f["row_key"])) as unknown[])[0])} ${f["column_uuid"] === COUNT ? "count" : f["column_uuid"] === DAY ? "day" : "?"} ${String(f["error_code"])}`);
+    expect(pinned.sort()).toEqual(["2 count RENDERING_REFUSED", "3 day RENDERING_REFUSED", "4 count RENDERING_REFUSED", "4 day RENDERING_REFUSED"]);
+
+    // The refused values' targets are untouched (NULL); every readable value in the same rows was written.
+    const after = await stored();
+    expect(after.get(2)!.count).toBe("null:");
+    expect(after.get(3)!.day).toBe("null:");
+    expect(after.get(4)).toEqual({ count: "null:", day: "null:" });
+    for (const [id, col] of [[1, "count"], [1, "day"], [2, "day"], [3, "count"], [5, "count"], [5, "day"]] as const) {
+      expect(after.get(id)![col]).toMatch(/^blob:/);
+    }
+    const legacy = await admin.$queryRawUnsafe<Record<string, unknown>[]>(
+      `SELECT "id", typeof("legacy_count") AS ct, typeof("legacy_day") AS dt FROM "verified_rows" WHERE "id" IN (2, 3, 4) ORDER BY "id"`,
+    );
+    expect(legacy.map((r) => `${String(r["ct"])}/${String(r["dt"])}`)).toEqual(["text/text", "integer/blob", "blob/blob"]);
+
+    // BF-16: no output names a refused value, though the client's own errors quote it.
+    const text = o.all();
+    for (const v of [SECRET_COUNT, SECRET_DAY, Buffer.from(SECRET_COUNT).toString("hex"), Buffer.from(SECRET_DAY).toString("hex")]) {
+      expect(text).not.toContain(v);
+      expect(text.toLowerCase()).not.toContain(v.toLowerCase());
+    }
+  });
+
+  it("finds nothing more to do on a second run: the failed values stay failures, the converted ones current", async () => {
+    await init();
+    await plant();
+    expect(await runBackfill(RUN, { definition: definition(), ...capture() })).toBe(0);
+    const o = capture();
+    expect(await runBackfill(RUN, { definition: definition(), ...o })).toBe(0);
+    expect(reportOf(o.out)).toMatchObject({ status: "complete", values_written: 0, values_failed: 4 });
+    expect(reportOf(o.out).failures_by_code).toEqual({ RENDERING_REFUSED: 4 });
   });
 });
 

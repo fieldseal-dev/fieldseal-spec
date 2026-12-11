@@ -67,6 +67,7 @@ import { physicalModel } from "../fieldmap.ts";
 import { type Row, selectBatch, selectRows, storedBytes, tenantBytes } from "./cursor.ts";
 import type { FrontendClient, TxClient } from "./define.ts";
 import { classify, errorCode, isDatabaseError } from "./encrypt.ts";
+import { readLegacy, Unreadable } from "./legacy.ts";
 import type { Limits } from "./limits.ts";
 import type { Plan, TargetPlan } from "./plan.ts";
 import { BackfillError } from "./procedure.ts";
@@ -346,11 +347,10 @@ async function sampleRow(
       if (row === undefined) return true;
       let record: Record<string, unknown> | null = null;
       if (names.length > 0) {
-        // The ordinary read a run takes legacy values with (§6.3 step 1), keyed as the run keys them.
-        record = await delegate.findUnique({
-          where: { [plan.key.field]: prismaKey(plan.key.prismaType, key) },
-          select: { [plan.key.field]: true, ...Object.fromEntries(names.map((f) => [f, true])) },
-        });
+        // The ordinary read a run takes legacy values with (§6.3 step 1), keyed as the run keys them, and the same
+        // reader: a legacy value the client cannot convert is a failure in its own column, not the end of the sample.
+        const read = await readLegacy(delegate, plan.key.field, [{ text: key, value: prismaKey(plan.key.prismaType, key) }], names);
+        record = read.get(key) ?? null;
         if (record === null) return true;
       }
       for (const [i, target] of plan.targets.entries()) {
@@ -424,6 +424,11 @@ async function sampleValue(
   result.decrypted += 1;
   if (target.source === null || record === null) return;
   const legacyValue = record[target.source.field];
+  // §8: a legacy value the conversion refuses is a failure with its code, not a mismatch (#420).
+  if (legacyValue instanceof Unreadable) {
+    fail(result, legacyValue.code);
+    return;
+  }
   if (legacyValue === null || legacyValue === undefined) {
     // The legacy column is NULL and the target holds a value: they disagree, and there is nothing to convert.
     result.compared += 1;
