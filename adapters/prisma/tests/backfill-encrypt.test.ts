@@ -326,11 +326,15 @@ describe("start refusals", () => {
     expect(runs).toHaveLength(0);
   });
 
-  it("refuses the jobs it has not built, naming them", async () => {
+  it("takes no --source on the jobs that read no legacy column", async () => {
     for (const job of ["rotate", "clear"]) {
       const o = capture();
-      expect(await runBackfill([job, "Ledger"], { definition: definition(), ...o })).toBe(1);
-      expect(o.err.join("\n")).toContain(`\`${job}\` is not built yet`);
+      expect(
+        await runBackfill([job, "Ledger", "--columns", "tag", "--source", "tag=tagLegacy", "--all-rows"], {
+          definition: definition(),
+          ...o,
+        }),
+      ).toBe(2);
     }
   });
 });

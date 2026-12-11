@@ -133,7 +133,7 @@ describe.skipIf(BACKEND !== "sqlite")("fieldseal-prisma-backfill", () => {
     expect(r.err).toContain("second client");
   });
 
-  it("refuses a module that does not export a definition, an unknown subcommand and the jobs not built", () => {
+  it("refuses a module that does not export a definition and an unknown subcommand, and lists every job", () => {
     writeFileSync(join(dir, "plain.ts"), `export default 1;\n`);
     expect(bin(["--config", join(dir, "plain.ts"), "init"]).err).toMatch(/does not export a backfill definition/);
     const unknown = bin(["frobnicate"]);
@@ -141,10 +141,9 @@ describe.skipIf(BACKEND !== "sqlite")("fieldseal-prisma-backfill", () => {
     expect(unknown.err).toContain("unknown subcommand");
     const help = bin(["--help"]);
     expect(help.code).toBe(0);
-    expect(help.out).toContain("rotate and clear are not built yet");
-    const clear = bin(["--config", join(dir, "fieldseal.backfill.ts"), "clear", "Ledger"]);
-    expect(clear.code).toBe(1);
-    expect(clear.err).toContain("`clear` is not built yet");
+    expect(help.out).not.toContain("not built yet");
+    expect(help.out).toContain("rotate MODEL");
+    expect(help.out).toContain("clear MODEL");
     expect(bin(["encrypt", "Ledger", "--frobnicate"]).code).toBe(2);
   });
 });

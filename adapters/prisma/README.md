@@ -357,6 +357,9 @@ $ fieldseal-prisma-backfill encrypt Account --in-place note,body --tenant orgId
 $ fieldseal-prisma-backfill reindex Patient --target email=exact-v2 --tenant orgId
 $ fieldseal-prisma-backfill reindex Patient --target email=exact-v2 --tenant orgId --check --sample 500
 $ fieldseal-prisma-backfill verify Patient --source email=legacyEmail --tenant orgId --gate strict
+$ fieldseal-prisma-backfill rotate Patient --tenant orgId
+$ fieldseal-prisma-backfill clear Patient --tenant orgId --scope 42 --check
+$ fieldseal-prisma-backfill clear Patient --tenant orgId --scope 42 --acknowledge-lookups-end
 $ fieldseal-prisma-backfill resume <run-id>
 $ fieldseal-prisma-backfill abandon <run-id>
 ```
@@ -366,11 +369,16 @@ or in place with `--in-place`), `reindex` (fills a `building` index over the
 envelopes a column holds, `--target FIELD=INDEX_ID` once per column, and with
 `--check` the §13.5 sample check, which writes nothing), `verify` (a census of
 every row and a sampled decrypt, under a `readonly` client, with `--sample N`
-and `--gate strict`), `resume` and `abandon`. `rotate` and `clear` are refused
-by name until they are built. The limits are
+and `--gate strict`), `rotate` (re-encrypts every envelope that is not under
+the write suite and the write key, and leaves the indexes alone), `clear` (sets
+one tenant's index values to NULL, `--scope VALUE` or `--scope-hex HEX`, or
+every row's with `--all-rows` where no column is tenant-bound, and with
+`--check` counts what is left without writing), `resume` and `abandon`. A
+resume of a tenant `clear` names its tenant again. The limits are
 `--batch-size`, `--batch-seconds`, `--rows-per-second`, `--max-failures` and,
 on SQLite, `--sqlite-yield`; `verify` takes `--batch-size` and
-`--rows-per-second` only. A tenant-bound column needs `--tenant FIELD`, the
+`--rows-per-second` only. `rotate` cannot rotate the tenant index key:
+every index derives under index-key version 1 (*Limits*). A tenant-bound column needs `--tenant FIELD`, the
 model field that holds each row's tenant.
 
 **Changing a `String` field to `Bytes` for `--in-place`: edit the migration.**
@@ -599,8 +607,6 @@ The specification requires every implementation to state these.
 - **Writes to `Bytes` columns need a cast**, because Prisma types them by
   storage. For text, `String` with `storage: "base64"` avoids it, at a third
   more space.
-- **The backfill frontend has `init`, `encrypt`, `reindex` and `verify` only.**
-  `rotate` and `clear` are not built (*Backfill*).
 - **Every index derives under index-key version 1.** The core lets an index
   declaration name the version of the tenant index key it derives under
   (spec §5.6). The schema annotation has no option for it yet, so the index

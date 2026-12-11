@@ -77,7 +77,7 @@ tools/
   backfill/               resumable migration tooling: PROCEDURE.md, the shared procedure
                           every frontend implements (version 5); the Django frontend is in
                           adapters/django (`encrypt`, `rotate`, `reindex` and `clear` jobs),
-                          the Prisma frontend in adapters/prisma (`encrypt`, `reindex`, `verify` so far, #390)
+                          the Prisma frontend in adapters/prisma (all five jobs, #390)
 bench/                    the benchmark programme (PRD DO-4; methodology in docs/30): tools/
                           (orchestrator, summariser, control, data set), adapter-overhead/
                           (W4 through Django so far) and backfill-rate/; no result
