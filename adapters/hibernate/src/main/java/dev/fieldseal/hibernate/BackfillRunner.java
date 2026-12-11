@@ -25,8 +25,9 @@ import org.hibernate.metamodel.mapping.JdbcMapping;
 import org.hibernate.type.descriptor.java.CoercionException;
 
 /**
- * One process's work on one {@code encrypt} run (PROCEDURE.md §5.2, §5.3, §5.4, §6): the batch
- * loop, sizing, cutoff, rate limit and retry, and §11.4's write (docs/29).
+ * One process's work on one {@code encrypt} or {@code reindex} run (PROCEDURE.md §5.2, §5.3,
+ * §5.4, §6, §13.2, §13.3): the batch loop, sizing, cutoff, rate limit and retry, and the write:
+ * §11.4's for {@code encrypt}, §11.6's index-only write for {@code reindex} (docs/29).
  *
  * <p>One batch is one JDBC transaction ({@link BackfillDb}). It begins with a write, the claim, and
  * its select ends {@code FOR UPDATE}. A process killed at any point leaves either the whole batch,
@@ -50,8 +51,11 @@ final class BackfillRunner {
             Double maxBatchSeconds, Map<String, Long> failuresByCode,
             Map<String, BackfillState.Counts> columnCounts) {}
 
-    /** §6.2's classes, and a value read that failed before its write. */
-    enum Kind { CURRENT, NULL, PENDING, ANOMALOUS }
+    /**
+     * §6.2's classes, and §13.2's for {@code reindex}, whose {@code STALE} (an index value where
+     * the column is NULL) is recorded as a failure under {@code STALE_INDEX}.
+     */
+    enum Kind { CURRENT, NULL, PENDING, ANOMALOUS, STALE }
 
     private final BackfillDb db;
     private final BackfillPlan plan;
@@ -116,7 +120,7 @@ final class BackfillRunner {
                 + "it.");
     }
 
-    private static String keyText(BackfillPlan.KeyKind kind, ResultSet rs, int at)
+    static String keyText(BackfillPlan.KeyKind kind, ResultSet rs, int at)
             throws SQLException {
         return switch (kind) {
             case INT -> {
@@ -132,7 +136,7 @@ final class BackfillRunner {
         };
     }
 
-    private static void bindKey(PreparedStatement ps, int at, BackfillPlan.KeyKind kind,
+    static void bindKey(PreparedStatement ps, int at, BackfillPlan.KeyKind kind,
             String text) throws SQLException {
         switch (kind) {
             case INT -> ps.setLong(at, Long.parseLong(text));
@@ -292,10 +296,10 @@ final class BackfillRunner {
             long failed) {}
 
     /** One row as the batch selected it. */
-    private static final class Row {
+    static final class Row {
         List<String> key;
         Kind[] kinds;
-        /** The in-place target's stored bytes, or null. */
+        /** The in-place target's stored bytes, or a reindex target's envelope; else null. */
         byte[][] stored;
         /** True where a pending in-place value's column holds a value that is not bytes. */
         boolean[] notBytes;
@@ -334,7 +338,7 @@ final class BackfillRunner {
                 }
                 processed = k + 1;
                 Row row = selected.get(k);
-                String[] codes = process(c, s, row);
+                String[] codes = plan.reindex() ? reindex(c, row) : process(c, s, row);
                 for (int i = 0; i < plan.targets.size(); i++) {
                     BackfillPlan.Target t = plan.targets.get(i);
                     BackfillState.Counts col = columnCounts.get(t.columnUuid());
@@ -344,6 +348,7 @@ final class BackfillRunner {
                         case ANOMALOUS -> BackfillState.Counts.ANOMALOUS;
                         case PENDING -> codes[i] == null ? BackfillState.Counts.WRITTEN
                                 : BackfillState.Counts.FAILED;
+                        case STALE -> BackfillState.Counts.FAILED;
                     };
                     counts.add(slot);
                     col.add(slot);
@@ -396,10 +401,16 @@ final class BackfillRunner {
         }
         int[] targetAt = new int[plan.targets.size()];
         int[] sourceAt = new int[plan.targets.size()];
+        int[] indexAt = new int[plan.targets.size()];
         for (int i = 0; i < plan.targets.size(); i++) {
             BackfillPlan.Target t = plan.targets.get(i);
             cols.add(t.column());
             targetAt[i] = cols.size();
+            if (plan.reindex()) {
+                // §13.2 reads the target index beside the column.
+                cols.add(t.indexColumns().get(0));
+                indexAt[i] = cols.size();
+            }
             if (t.source() != null) {
                 cols.add(t.source().column());
                 sourceAt[i] = cols.size();
@@ -411,7 +422,8 @@ final class BackfillRunner {
             tenantAt = cols.size();
         }
         int versionAt = 0;
-        if (plan.version != null) {
+        // `reindex` bumps no @Version (docs/29 §11.6), so it does not read one.
+        if (plan.version != null && !plan.reindex()) {
             cols.add(plan.version.column());
             versionAt = cols.size();
         }
@@ -453,6 +465,10 @@ final class BackfillRunner {
                     for (int i = 0; i < m; i++) {
                         BackfillPlan.Target t = plan.targets.get(i);
                         Object stored = rs.getObject(targetAt[i]);
+                        if (plan.reindex()) {
+                            classifyForIndex(client, stored, rs.getObject(indexAt[i]), row, i);
+                            continue;
+                        }
                         boolean two = t.source() != null;
                         // §6.2, from the stored bytes alone: no decrypt and no key.
                         if (stored != null) {
@@ -497,6 +513,25 @@ final class BackfillRunner {
             }
         }
         return out;
+    }
+
+    /**
+     * §13.2, from the stored column {@code t} and target index {@code ix} alone: no decrypt and no
+     * key. A NULL column has a NULL index ({@code NULL}) or a value there that no write of it
+     * could have derived ({@code STALE}); a column that is not an envelope is {@code ANOMALOUS};
+     * an envelope is {@code CURRENT} when its index is filled and {@code PENDING} when not.
+     */
+    static void classifyForIndex(Fieldseal client, Object t, Object ix, Row row, int i) {
+        if (t == null) {
+            row.kinds[i] = ix == null ? Kind.NULL : Kind.STALE;
+        } else if (!(t instanceof byte[] b) || !client.isCiphertext(b)) {
+            row.kinds[i] = Kind.ANOMALOUS;
+        } else if (ix != null) {
+            row.kinds[i] = Kind.CURRENT;
+        } else {
+            row.kinds[i] = Kind.PENDING;
+            row.stored[i] = b;
+        }
     }
 
     /**
@@ -656,6 +691,92 @@ final class BackfillRunner {
             }
         }
         return codes;
+    }
+
+    // --- §13.3, docs/29 §11.6: one row's index write ---------------------------------------------
+
+    /**
+     * The target index of every pending value of the row (PROCEDURE §13.3): the value read as an
+     * entity load reads it, under the row's own tenant, rendered by the column's codec as the
+     * listener renders it, and derived by {@link Indexing#derive}. Written in one native {@code
+     * UPDATE} of the index columns alone, keyed by the primary key, with no {@code @Version} bump
+     * (docs/29 §11.6). Returns each target's failure code, or null. A database error aborts the
+     * batch.
+     */
+    private String[] reindex(Connection c, Row row) throws SQLException {
+        int m = plan.targets.size();
+        String[] codes = new String[m];
+        List<String> sets = new ArrayList<>();
+        List<byte[]> values = new ArrayList<>();
+        List<Integer> derived = new ArrayList<>();
+        Object tenant = plan.tenant == null ? null : tenantArg(plan.tenant.kind(), row.tenant);
+        for (int i = 0; i < m; i++) {
+            if (row.kinds[i] == Kind.STALE) {
+                codes[i] = "STALE_INDEX";
+                continue;
+            }
+            if (row.kinds[i] != Kind.PENDING) {
+                continue;
+            }
+            BackfillPlan.Target t = plan.targets.get(i);
+            Object own = null;
+            if (t.spec().tenantBound) {
+                if (tenant == null) {
+                    codes[i] = "CONTEXT_UNAVAILABLE";
+                    continue;
+                }
+                own = tenant;
+            }
+            try {
+                byte[] index = derive(plan.client, t, row.stored[i], own);
+                sets.add(t.indexColumns().get(0) + " = ?");
+                values.add(index);
+                derived.add(i);
+            } catch (RuntimeException e) {
+                if (isDatabaseError(e)) {
+                    throw e;
+                }
+                codes[i] = errorCode(e);
+            }
+        }
+        if (derived.isEmpty()) {
+            return codes;
+        }
+        String sql = "UPDATE " + plan.table + " SET " + String.join(", ", sets) + " WHERE "
+                + keyMatch();
+        int changed;
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
+            int at = 1;
+            for (byte[] v : values) {
+                ps.setBytes(at++, v);
+            }
+            for (int i = 0; i < plan.key.size(); i++) {
+                bindKey(ps, at++, plan.key.get(i).kind(), row.key.get(i));
+            }
+            changed = ps.executeUpdate();
+        }
+        if (changed != 1) {
+            for (int i : derived) {
+                codes[i] = "INTERNAL";
+            }
+        }
+        return codes;
+    }
+
+    /**
+     * §13.3 steps 1 and 2 for one envelope: the target index of the value it holds, under the
+     * tenant {@code own} (null for a column that is not tenant-bound). Shared with the sample
+     * check (§13.5), so that the check derives as the run does. Raises what the read or the
+     * derivation raises; {@link #errorCode} names it.
+     */
+    static byte[] derive(Fieldseal client, BackfillPlan.Target t, byte[] envelope, Object own) {
+        IndexSpec ix = t.indexes().get(0);
+        Object value = t.spec().read(client, envelope, t.spec().context(own));
+        if (value == null) {
+            throw new IllegalStateException("an envelope read as NULL");
+        }
+        byte[] rendered = t.spec().codec.render(value);
+        return Indexing.derive(client, ix, rendered, ix.context(own));
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
