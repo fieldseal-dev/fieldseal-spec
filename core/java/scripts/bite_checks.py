@@ -911,14 +911,26 @@ MUTATIONS = [
      "        if (reported.get() && !reported.get()) {",
      [CORE + "*MetricsHookTest"], "red"),
     ("metrics client: a throwing warning sink escapes on the value path", M / "Fieldseal.java",
-     "        } catch (RuntimeException ignored) {\n            // The outcome stands",
-     "        } catch (ArithmeticException ignored) {\n            // The outcome stands",
+     "        } catch (RuntimeException | LinkageError ignored) {\n            // The outcome stands",
+     "        } catch (ArithmeticException | LinkageError ignored) {\n            // The outcome stands",
      [CORE + "*MetricsHookTest"], "red"),
     ("metrics client: rotate's re-encrypt failure counted", M / "Fieldseal.java",
      "            return seal(plaintext, ctx, csprng);\n",
      "            try {\n                return seal(plaintext, ctx, csprng);\n"
      "            } catch (FieldsealError e) {\n                countDecryptError(e);\n"
      "                throw e;\n            }\n",
+     [CORE + "*MetricsHookTest"], "red"),
+    ("metrics client: a LinkageError from plaintextRead escapes", M / "Fieldseal.java",
+     "            m.plaintextRead();\n        } catch (RuntimeException | LinkageError e) {",
+     "            m.plaintextRead();\n        } catch (RuntimeException e) {",
+     [CORE + "*MetricsHookTest"], "red"),
+    ("metrics client: a LinkageError from decryptError escapes", M / "Fieldseal.java",
+     "        } catch (RuntimeException | LinkageError failure) {",
+     "        } catch (RuntimeException failure) {",
+     [CORE + "*MetricsHookTest"], "red"),
+    ("metrics client: a LinkageError from the warning sink escapes", M / "Fieldseal.java",
+     "        } catch (RuntimeException | LinkageError ignored) {\n            // The outcome stands",
+     "        } catch (RuntimeException ignored) {\n            // The outcome stands",
      [CORE + "*MetricsHookTest"], "red"),
 ]
 

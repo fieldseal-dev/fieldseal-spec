@@ -343,7 +343,57 @@ class MetricsHookTest {
         assertEquals(2, reports.get(), "both methods' failures reached the throwing sink");
     }
 
-    /** An Error is not a hook failure to contain: it propagates, as it would anywhere else. */
+    /**
+     * A LinkageError is contained as a RuntimeException is: a metrics library missing or
+     * mismatched at run time is the likely way a hook fails, and it must not fail every read.
+     * The sink's own LinkageError is contained too.
+     */
+    @Test
+    void aLinkageErrorFromTheHookOrTheSinkChangesNoOutcome() {
+        Fixtures.SpyProvider p = new Fixtures.SpyProvider();
+        byte[] env = envelope(p);
+        AtomicBoolean armed = new AtomicBoolean();
+        List<String> warnings = Collections.synchronizedList(new ArrayList<>());
+        FieldsealMetrics linkage = new FieldsealMetrics() {
+            @Override
+            public void plaintextRead() {
+                throw new NoClassDefFoundError("io/metrics/Counter");
+            }
+
+            @Override
+            public void decryptError(String code) {
+                throw new ExceptionInInitializerError("static setup failed");
+            }
+        };
+        Fieldseal fs = builder(p).readMode(ReadMode.PERMISSIVE).onWarning(w -> {
+            if (armed.get()) {
+                warnings.add(w);
+            }
+        }).metrics(linkage).build();
+        armed.set(true);
+        FieldContext other = ctx().withRow("row-2".getBytes(
+                java.nio.charset.StandardCharsets.US_ASCII));
+        for (int i = 0; i < 2; i++) {
+            assertSame(LEGACY, fs.decrypt(LEGACY, ctx()));
+            expect("COMMITMENT_INVALID", () -> fs.decrypt(env, other));
+        }
+        assertEquals(2, warnings.size(), warnings.toString());
+        assertTrue(warnings.get(0).contains("java.lang.NoClassDefFoundError"), warnings.get(0));
+        assertTrue(warnings.get(1).contains("java.lang.ExceptionInInitializerError"),
+                warnings.get(1));
+
+        AtomicBoolean sinkArmed = new AtomicBoolean();
+        Fieldseal sinkFails = builder(p).readMode(ReadMode.PERMISSIVE).onWarning(w -> {
+            if (sinkArmed.get()) {
+                throw new NoClassDefFoundError("org/logging/Sink");
+            }
+        }).metrics(linkage).build();
+        sinkArmed.set(true);
+        assertSame(LEGACY, sinkFails.decrypt(LEGACY, ctx()));
+        expect("COMMITMENT_INVALID", () -> sinkFails.decrypt(env, other));
+    }
+
+    /** Any other Error is not a hook failure to contain: it propagates, as it would anywhere else. */
     @Test
     void anErrorFromTheHookPropagates() {
         Fieldseal fs = builder(new Fixtures.SpyProvider()).readMode(ReadMode.PERMISSIVE)

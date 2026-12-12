@@ -26,9 +26,14 @@ package dev.fieldseal.core;
  * <p><b>Contract for an implementation.</b> Each method is called on the caller's thread, inside
  * the value path, after the outcome is fixed; it must be cheap and safe to call from many threads
  * at once, because the client does no locking for it. It is handed no value, context, key or
- * message. An exception it throws is contained: the read still returns its value or raises its
- * own error, and the client reports the first failure of each method through its warning sink
- * ({@link Fieldseal.Builder#onWarning}), naming the exception's class only. Both methods are
+ * message. A {@code RuntimeException} or {@code LinkageError} it throws is contained: the read
+ * still returns its value or raises its own error, and the client reports the first failure of
+ * each method through its warning sink ({@link Fieldseal.Builder#onWarning}), naming the
+ * exception's class only. A {@code LinkageError} is contained because the likely way a hook
+ * fails is a metrics library missing or mismatched at run time. Every other {@code Error}
+ * propagates and replaces the operation's outcome. A failure leaves the count short for as long
+ * as it lasts, and a {@code LinkageError} usually lasts for the life of the process; after the
+ * first report of a method, its failures are not reported again. Both methods are
  * abstract on purpose, so that an implementation states what it does with each, and a method
  * added later does not compile into a silent no-op.
  */

@@ -395,8 +395,9 @@ public final class Fieldseal {
     }
 
     // ----------------------------------------------------------------------------------------
-    // docs/09 §2's metrics hook. Called once the outcome is fixed; a hook that throws is
-    // contained, so it can neither turn a read into a failure nor replace a spec §9 code.
+    // docs/09 §2's metrics hook. Called once the outcome is fixed; a hook that throws a
+    // RuntimeException or a LinkageError is contained, so it can neither turn a read into a
+    // failure nor replace a spec §9 code (hookFailed says why those two).
 
     private void countPlaintextRead() {
         FieldsealMetrics m = metrics;
@@ -405,7 +406,7 @@ public final class Fieldseal {
         }
         try {
             m.plaintextRead();
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | LinkageError e) {
             hookFailed("plaintextRead", e, plaintextReadFailureReported);
         }
     }
@@ -417,7 +418,7 @@ public final class Fieldseal {
         }
         try {
             m.decryptError(e.code());
-        } catch (RuntimeException failure) {
+        } catch (RuntimeException | LinkageError failure) {
             hookFailed("decryptError", failure, decryptErrorFailureReported);
         }
     }
@@ -426,8 +427,14 @@ public final class Fieldseal {
      * Reports a failing hook once per method per client, by the exception's class only (its
      * message is the embedder's text). The report itself is contained too: it never replaces
      * the outcome it was reporting on.
+     *
+     * <p>What is contained, here and in the sink, is a {@code RuntimeException} or a {@code
+     * LinkageError}: the likely way a hook fails is a metrics library missing or mismatched at
+     * run time ({@code NoClassDefFoundError}, {@code ExceptionInInitializerError}), which says
+     * the hook's dependency is broken, not that the JVM is unhealthy, and the client holds no
+     * state the hook could have left half-changed. Every other {@code Error} propagates.
      */
-    private void hookFailed(String method, RuntimeException e, AtomicBoolean reported) {
+    private void hookFailed(String method, Throwable e, AtomicBoolean reported) {
         if (!reported.compareAndSet(false, true)) {
             return;
         }
@@ -436,7 +443,7 @@ public final class Fieldseal {
                     + e.getClass().getName() + "; the operation's outcome is unchanged, and"
                     + " further failures of this method on this client are not reported. The"
                     + " count it feeds is now short (docs/09 §2)");
-        } catch (RuntimeException ignored) {
+        } catch (RuntimeException | LinkageError ignored) {
             // The outcome stands; a sink that throws loses only this report.
         }
     }
@@ -919,8 +926,9 @@ public final class Fieldseal {
          * Where warnings go (docs/09 §2): a permissive or readonly client, and the static provider
          * outside test configuration, at construction; and, on the value path, the first failure
          * of each {@link #metrics} hook method. By default, {@link System.Logger} at {@code
-         * WARNING}. A sink that throws at construction fails {@link #build}; on the value path
-         * what it throws is contained, so it never changes an operation's outcome.
+         * WARNING}. A sink that throws at construction fails {@link #build}. On the value path a
+         * {@code RuntimeException} or {@code LinkageError} it throws is contained, so it does not
+         * change an operation's outcome; any other {@code Error} propagates and replaces it.
          */
         public Builder onWarning(Consumer<String> sink) {
             this.onWarning = sink;
