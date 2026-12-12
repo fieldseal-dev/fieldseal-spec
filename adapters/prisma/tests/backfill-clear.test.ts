@@ -345,16 +345,19 @@ describe("clear", () => {
     expect(c.out.join("\n")).toContain("NOT at the gate");
   });
 
-  it("refuses an int scope no 64-bit column can hold, before any run row", async () => {
+  it("refuses a run whose int scope no 64-bit column can hold, before any run row; the check says no row is in it", async () => {
     await ledger(2);
     const before = await ledgerRows();
     for (const scope of ["9223372036854775808", "-9223372036854775809", "99999999999999999999"]) {
-      for (const extra of [ACK, ["--check"]]) {
-        // `=`: a value that begins with - would otherwise be read as an option.
-        const { o, code } = await run([...TENANT, `--scope=${scope}`, ...extra]);
-        expect(code, scope).toBe(1);
-        expect(o.err.join("\n"), scope).toMatch(/outside the 64-bit range, so no row can hold it/);
-      }
+      // `=`: a value that begins with - would otherwise be read as an option.
+      const refused = await run([...TENANT, `--scope=${scope}`, ...ACK]);
+      expect(refused.code, scope).toBe(1);
+      expect(refused.o.err.join("\n"), scope).toMatch(/outside the 64-bit range, so no row can hold it/);
+      // BF-56's tenant that is not in the table: the check takes no prefilter, so it reaches no CAST, and reports.
+      const checked = await run([...TENANT, `--scope=${scope}`, "--check"]);
+      expect(checked.code, scope).toBe(0);
+      expect(checked.o.out.join("\n"), scope).toContain(NO_ROW_IN_SCOPE);
+      expect(reportOf(checked.o.out), scope).toMatchObject({ rows_in_scope: 0, at_gate: true });
     }
     // The ends of the range are tenants like any other.
     for (const scope of ["9223372036854775807", "-9223372036854775808"]) {

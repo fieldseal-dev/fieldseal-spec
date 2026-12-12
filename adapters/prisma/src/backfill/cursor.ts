@@ -121,6 +121,7 @@ export function scopeValue(
   kind: TenantKind,
   text: string | null,
   hexText: string | null,
+  options: { readonly refuseOutsideInt64?: boolean } = {},
 ): { readonly bytes: Uint8Array; readonly param: string | Buffer } {
   let stored: Stored;
   let param: string | Buffer;
@@ -148,11 +149,12 @@ export function scopeValue(
             "negative value and no leading zeros or spaces (PROCEDURE §5.1, §5.5).",
         );
       }
-      // No row holds an integer outside 64 bits, so no row is in such a scope. Refused here, before the run row: past
-      // it, SQLite's CAST clamps the value to the nearest 64-bit integer, so the prefilter lets another tenant through,
-      // and Postgres's CAST to BIGINT raises on every batch's select (docs/13 §10.8).
+      // No row holds an integer outside 64 bits, so no row is in such a scope. A run is refused here, before its run
+      // row: past it, SQLite's CAST clamps the value to the nearest 64-bit integer, so the prefilter lets another tenant
+      // through, and Postgres's CAST to BIGINT raises on every batch's select (docs/13 §10.8). The check takes no
+      // prefilter, so it reaches no CAST, and reports that no row is in the scope (PROCEDURE §14.5, BF-56).
       const n = BigInt(text);
-      if (n > INT64_MAX || n < -INT64_MAX - 1n) {
+      if (options.refuseOutsideInt64 === true && (n > INT64_MAX || n < -INT64_MAX - 1n)) {
         throw new BackfillError(
           "--scope: the tenant column is int, and the tenant is outside the 64-bit range, so no row can hold it " +
             "(PROCEDURE §14.2). Nothing was written.",

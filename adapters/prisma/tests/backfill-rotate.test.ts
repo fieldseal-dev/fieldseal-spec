@@ -226,7 +226,7 @@ describe("rotate", () => {
     expect(reportOf(again.o.out)).toMatchObject({ values_written: 0, values_current: 30, values_anomalous: 2 });
   });
 
-  it("BF-11: a stale-suite envelope under the write key is rotated, not current, and a reserved-version value is anomalous", async () => {
+  it("BF-11: a stale-suite envelope under the write key is not current and is attempted, and a reserved-version value is anomalous", async () => {
     // One suite can be written here (0xFF02 is registered and unbuilt), so the stale-suite envelope is a write-key
     // envelope whose header names 0xFF02, as verify's BF-15k builds it. Its key id is the probe's, so only the suite
     // tells it from a current one; rotating it fails at the decrypt, as any value whose header was altered does.

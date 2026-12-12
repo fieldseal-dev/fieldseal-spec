@@ -413,7 +413,7 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
   if (job === "clear") {
     const scoped = clearScope(name, names, encrypted, input);
     if (scoped && tenantInfo !== undefined && tenantKind !== null && anyTenant) {
-      const value = scopeValue(tenantKind, input.scope ?? null, input.scopeHex ?? null);
+      const value = scopeValue(tenantKind, input.scope ?? null, input.scopeHex ?? null, { refuseOutsideInt64: !check });
       scope = value.bytes;
       where = prefilter(db, tenantInfo.column, tenantKind, value.param);
     }
