@@ -40,6 +40,8 @@ from ..fields import Encrypted, index_siblings, resolved_index_id
 from ..query import FieldsealManager, FieldsealQuerySet
 from . import PROCEDURE_VERSION, BackfillError, config, cursor, state
 from .confighash import sha256_hex
+from .legacy import Unreadable
+from .legacy import read as legacy_read
 from .ratelimit import TokenBucket
 
 #: PROCEDURE §7.4: the codes a core error may be recorded under.
@@ -1475,14 +1477,13 @@ class Runner:
     def _legacy_values(
         self, pending: list[tuple[cursor.Row, int]],
     ) -> dict[Any, tuple[Any, ...]]:
-        """The legacy columns of the pending rows, by the ORM's ordinary read."""
+        """The legacy columns of the pending rows, by the ORM's ordinary
+        read; a value the client cannot convert is an `Unreadable` in its
+        own row and field, not an error for the batch (#436)."""
         p = self.plan
         names = [s.name for _, s in p.targets if s is not None]
-        keys = {row.key for row, i in pending if p.targets[i][1] is not None}
-        if not names or not keys:
-            return {}
-        found = self._queryset.filter(pk__in=keys).values_list("pk", *names)
-        return {record[0]: record[1:] for record in found}
+        keys = [row.key for row, i in pending if p.targets[i][1] is not None]
+        return legacy_read(self._queryset, keys, names)
 
     def _encrypt(self, row: cursor.Row, i: int, target: Any, source: Any,
                  legacy: dict[Any, tuple[Any, ...]]) -> str | None:
@@ -1521,6 +1522,9 @@ class Runner:
             if record is None:
                 return "INTERNAL"
             value = record[names.index(source.name)]
+            if isinstance(value, Unreadable):
+                # §5.2 step 6, §7.4: this value fails alone, by its code.
+                return value.code
         obj = p.model(pk=row.key)
         setattr(obj, target.attname, value)
         # A savepoint, because Django's `bulk_update` runs in
