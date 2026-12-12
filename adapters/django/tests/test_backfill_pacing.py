@@ -162,6 +162,8 @@ def _spy_batches(monkeypatch):
     return asked, sizes, holds, values
 
 
+# The cutoff itself is pinned by the fake-clock tests in `test_backfill_sizing.py`;
+# this bounds the end-to-end hold.
 def _hold_bound(target, values):
     """The most a batch may hold its locks: the target, then the value that
     crosses it and the one in progress, and the transaction's own overhead.
