@@ -25,11 +25,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import org.hibernate.Session;
 import org.junit.jupiter.api.Test;
@@ -71,6 +74,16 @@ class BackfillRotateTest {
         volatile byte[] active = OLD;
         /** When set, the write key id alternates from one call to the next (§7.2's bad provider). */
         volatile byte[][] flapping;
+        /** When set, a tenant-bound request's write version, by the tenant id's hex. */
+        final Map<String, byte[]> perTenant = new ConcurrentHashMap<>();
+        /**
+         * When set, a DEK request misses ({@code KEY_UNAVAILABLE}) until a warm: a provider doing
+         * I/O with a cold cache, or one whose cached key aged out or used up its budget.
+         */
+        volatile boolean cold;
+        /** When set, a warm leaves the provider cold: a miss the warm cannot cure. */
+        volatile boolean warmFails;
+        final AtomicInteger warms = new AtomicInteger();
         private int turn;
 
         Versions() {
@@ -87,9 +100,15 @@ class BackfillRotateTest {
             if (request.isIndex()) {
                 return fixed.encryptionKey(request);
             }
+            if (cold) {
+                throw new KeyUnavailableError("the key is not cached");
+            }
             byte[] keyId;
             synchronized (this) {
                 keyId = flapping == null ? active : flapping[turn++ % flapping.length];
+            }
+            if (request.tenantId() != null && perTenant.containsKey(hex(request.tenantId()))) {
+                keyId = perTenant.get(hex(request.tenantId()));
             }
             byte[] dek = deks.get(hex(keyId));
             if (dek == null) {
@@ -107,6 +126,15 @@ class BackfillRotateTest {
         @Override
         public byte[] indexKey(KeyRequest request, int version) {
             return fixed.indexKey(request, version);
+        }
+
+        @Override
+        public CompletableFuture<Void> warm(Collection<KeyRequest> requests) {
+            warms.incrementAndGet();
+            if (!warmFails) {
+                cold = false;
+            }
+            return CompletableFuture.completedFuture(null);
         }
 
         void destroy(byte[] keyId) {
@@ -384,6 +412,87 @@ class BackfillRotateTest {
             }
             assertTrue(ids.contains(hex(NEW)), ids.toString());
             assertTrue(ids.contains(hex(NEWER)), ids.toString());
+        }
+    }
+
+    @Test
+    void takesTheWriteKeyIdPerTenantSoEachTenantsValuesGoToItsOwnVersion() {
+        Versions keys = new Versions();
+        try (BackfillHarness h = harness(keys)) {
+            seed(h, keys, 1, 6, OLD);
+            keys.active = NEW;
+            // A provider with a write version per tenant: one batch holds both tenants' rows,
+            // so a probe shared between them would stop the process on a key id mismatch.
+            keys.perTenant.put(hex("t1".getBytes(StandardCharsets.UTF_8)), NEW);
+            keys.perTenant.put(hex("t2".getBytes(StandardCharsets.UTF_8)), NEWER);
+            BackfillHarness.Result r = h.run(h.setup(), ROTATE);
+            ok(r);
+            assertEquals(12, num(report(r), "values_written"), r.all());
+            for (long id = 1; id <= 6; id++) {
+                assertEquals(hex(NEW), keyIdOf(h, "plain", id));
+                assertEquals(hex(id % 2 == 0 ? NEWER : NEW), keyIdOf(h, "secret", id));
+                assertEquals("secret " + id, read(h, id).secret);
+            }
+            BackfillHarness.Result again = h.run(h.setup(), ROTATE);
+            ok(again);
+            assertEquals(0, num(report(again), "values_written"), again.all());
+            assertEquals(12, num(report(again), "values_current"), again.all());
+        }
+    }
+
+    // --- docs/29 §11.6 item 7: a key miss is retried once after a warm -------------------------
+
+    @Test
+    void rotateRetriesAKeyMissOnceAfterAWarmAndAMissTheWarmCannotCureFailsTheValue() {
+        Versions keys = new Versions();
+        try (BackfillHarness h = harness(keys)) {
+            seed(h, keys, 1, 8, OLD);
+            keys.active = NEW;
+            keys.cold = true;
+            // The cache goes cold again between batches, as a key that ages out mid-run does.
+            h.betweenBatches = seq -> keys.cold = true;
+            BackfillHarness.Result r = h.run(h.setup(), rotate("--batch-size", "4"));
+            ok(r);
+            assertEquals(16, num(report(r), "values_written"), r.all());
+            assertTrue(keys.warms.get() >= 2, "warms " + keys.warms.get());
+            for (long id = 1; id <= 8; id++) {
+                assertEquals(hex(NEW), keyIdOf(h, "secret", id));
+            }
+        }
+        Versions dead = new Versions();
+        try (BackfillHarness h = harness(dead)) {
+            seed(h, dead, 1, 4, OLD);
+            dead.active = NEW;
+            dead.cold = true;
+            dead.warmFails = true;
+            BackfillHarness.Result r = h.run(h.setup(), ROTATE);
+            assertEquals(0, num(report(r), "values_written"), r.all());
+            assertEquals(8, num(report(r), "values_failed"), r.all());
+            assertEquals(Map.of("KEY_UNAVAILABLE", 8L), report(r).get("failures_by_code"));
+            assertTrue(dead.warms.get() >= 1);
+        }
+    }
+
+    @Test
+    void encryptRetriesAKeyMissOnceAfterAWarm() {
+        Versions keys = new Versions();
+        try (BackfillHarness h = harness(keys)) {
+            for (long id = 1; id <= 8; id++) {
+                h.exec("INSERT INTO bf_tenanted (id, tenant, region, plainLegacy, secretLegacy) "
+                        + "VALUES (?, ?, ?, ?, ?)", id, tenant(id), "r" + id, "plain " + id,
+                        "secret " + id);
+            }
+            keys.cold = true;
+            h.betweenBatches = seq -> keys.cold = true;
+            BackfillHarness.Result r = h.run(h.setup(), "encrypt", "Tenanted", "--source",
+                    "plain=plainLegacy", "--source", "secret=secretLegacy", "--tenant", "tenant",
+                    BackfillEncryptTest.ACK, "--batch-size", "4");
+            ok(r);
+            assertEquals(16, num(report(r), "values_written"), r.all());
+            assertTrue(keys.warms.get() >= 2, "warms " + keys.warms.get());
+            for (long id = 1; id <= 8; id++) {
+                assertEquals("secret " + id, read(h, id).secret);
+            }
         }
     }
 

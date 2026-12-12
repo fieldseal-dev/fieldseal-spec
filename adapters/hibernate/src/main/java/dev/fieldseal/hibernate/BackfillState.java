@@ -274,7 +274,6 @@ final class BackfillState {
         });
     }
 
-    /** Refuses to run when a table is missing or lacks a column (§3). */
     /**
      * True when none of §3's state tables exists on this connection: no backfill ever ran here,
      * so a clear check has no earlier run to compare (PROCEDURE §14.6).
@@ -290,6 +289,7 @@ final class BackfillState {
         });
     }
 
+    /** Refuses to run when a table is missing or lacks a column (§3). */
     static void requireTables(BackfillDb db) {
         String refusal = db.inTransaction((c, s) -> {
             List<String> absent = new ArrayList<>();

@@ -753,8 +753,9 @@ final class BackfillRunner {
                     codes[i] = "INTERNAL";
                     continue;
                 }
-                Sealing.Column sealed = Sealing.seal(plan.client, plan.runtimePlan, t.spec(),
-                        value, own, Sealing.Reuse.NONE);
+                Object o = own;
+                Sealing.Column sealed = warmOnMiss(t.spec().context(own), () -> Sealing.seal(
+                        plan.client, plan.runtimePlan, t.spec(), value, o, Sealing.Reuse.NONE));
                 sets.add(t.column() + " = ?");
                 values.add(sealed.sealed().envelope());
                 for (int x = 0; x < t.indexes().size(); x++) {
@@ -888,12 +889,41 @@ final class BackfillRunner {
     }
 
     /**
+     * docs/29 §11.6 (*`rotate` and `clear` as built*, item 7): {@code fn}, retried once after an
+     * awaited warm of {@code ctx} when it raises {@code KEY_UNAVAILABLE}, as Prisma's
+     * {@code warmOnMiss} does (docs/13 §10.8). A provider that does I/O raises it for a key it has
+     * not fetched yet, and for one that aged out, used up its budget or was evicted during the
+     * run, which a warm before the run cannot prevent. The warm covers the column's DEK and every
+     * index key declared on it. A miss after the warm, or a warm that fails, is the value's
+     * failure, with the code it raises; any other error is not retried.
+     */
+    private <T> T warmOnMiss(FieldContext ctx, java.util.function.Supplier<T> fn) {
+        try {
+            return fn.get();
+        } catch (RuntimeException e) {
+            if (isDatabaseError(e) || !"KEY_UNAVAILABLE".equals(errorCode(e))) {
+                throw e;
+            }
+        }
+        try {
+            plan.client.warm(List.of(ctx)).join();
+        } catch (java.util.concurrent.CompletionException e) {
+            if (e.getCause() instanceof RuntimeException r) {
+                throw r;
+            }
+            throw e;
+        }
+        return fn.get();
+    }
+
+    /**
      * §7.2: the key id a write under {@code ctx} carries, from an encryption of the empty
      * plaintext, discarded: a {@code byte[]}, or the failure's code. A database error is thrown.
      */
     private Object probe(FieldContext ctx) {
         try {
-            Optional<HeaderFields> h = Fieldseal.readHeader(plan.client.encrypt(new byte[0], ctx));
+            Optional<HeaderFields> h = Fieldseal.readHeader(warmOnMiss(ctx,
+                    () -> plan.client.encrypt(new byte[0], ctx)));
             return h.isPresent() ? h.get().keyId() : "INTERNAL";
         } catch (RuntimeException e) {
             if (isDatabaseError(e)) {
@@ -966,7 +996,8 @@ final class BackfillRunner {
             byte[] out;
             try {
                 // Step 1: the core's own rotate, under the row's context.
-                out = plan.client.rotate(blob, ctx);
+                FieldContext c0 = ctx;
+                out = warmOnMiss(ctx, () -> plan.client.rotate(blob, c0));
             } catch (RuntimeException e) {
                 if (isDatabaseError(e)) {
                     throw e;
