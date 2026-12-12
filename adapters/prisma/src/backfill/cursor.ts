@@ -216,6 +216,62 @@ export function decodeKey(text: string): string {
   return parsed[0];
 }
 
+/**
+ * On SQLite, a condition on a two-column legacy column that holds when its value is stored in a way its Prisma type's
+ * ordinary read (PROCEDURE §6.3 step 1) does not take exactly, or null for a type whose read is always exact or refuses
+ * (#435). SQLite keeps whatever storage class a value was written in, and for these Prisma's result conversion reads a
+ * value as another one, with no error (measured, Prisma 7.10.1, better-sqlite3):
+ *
+ * - `Int`, `BigInt` (an INTEGER column): a REAL reads as its integer part (`12.5` as `12`); the empty text as `0`;
+ *   the text `'0x10'` as `16`. Only an integer is exact: SQLite stores a REAL with no fraction, and text that is an
+ *   integer, as an integer in such a column, so any other class is a value that is not one. This also refuses a
+ *   REAL too large to be stored as an integer that would read back exactly, such as `1e20`; Prisma never writes one.
+ * - `Float` (a REAL column): the empty text reads as `0`. SQLite stores every number as a REAL there, so only a REAL
+ *   is exact.
+ * - `Boolean`: an integer other than 0 or 1 reads as `false`, as does a REAL; a BLOB reads as `true`, or as `false`
+ *   when it is empty or all zero bytes. Exact are the integers 0 and 1 and the texts `true`, `false`, `TRUE` and
+ *   `FALSE`, which read as the value they spell; every other text is refused by the read itself.
+ * - `DateTime`: a REAL reads as a count of milliseconds truncated to an integer (`12.5` as 12 ms). An integer is read
+ *   as milliseconds exactly. Text is parsed as a date with millisecond precision, which reads some text as another
+ *   instant: a fraction past the millisecond is dropped (`05.678123` as `05.678`, as Python and Django write a
+ *   DATETIME), and a day the month does not have rolls over (`2020-02-30` as `2020-03-01`). So text is taken only
+ *   when it starts with a `YYYY-MM-DD` that is a real day and has no non-zero digit past the third of its fraction;
+ *   the fraction, when there is one, starts at the 20th character, as in every layout Prisma parses. Any other text
+ *   is refused here, including some the read would take exactly (`2020-01`, an expanded year) or refuse itself.
+ *
+ * `String`, `Decimal` and `Bytes` read every class exactly or refuse it. A value this condition holds for is the
+ * value's `RENDERING_REFUSED` (§7.4), as a value the read itself refuses is (#420): the read is the ORM's own, and
+ * the condition is in the batch's select, so no second read is made.
+ */
+export function legacyRefusedSql(prismaType: string | null, column: string): string | null {
+  const is = (cls: string) => `typeof(${column}) = '${cls}'`;
+  switch (prismaType) {
+    case "Int":
+    case "BigInt":
+      return `${column} IS NOT NULL AND NOT ${is("integer")}`;
+    case "Float":
+      return `${column} IS NOT NULL AND NOT ${is("real")}`;
+    case "Boolean":
+      return (
+        `${column} IS NOT NULL AND NOT ((${is("integer")} AND ${column} IN (0, 1)) OR ` +
+        `(${is("text")} AND ${column} IN ('true', 'false', 'TRUE', 'FALSE')))`
+      );
+    case "DateTime": {
+      // The fraction's digit run: from the 21st character to the first non-digit (the zone, or the end).
+      const fractionDigits = `(length(substr(${column}, 21)) - length(ltrim(substr(${column}, 21), '0123456789')))`;
+      return (
+        `${is("real")} OR (${is("text")} AND (` +
+        `NOT ${column} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' OR ` +
+        `date(substr(${column}, 1, 10)) IS NOT substr(${column}, 1, 10) OR ` +
+        `(substr(${column}, 20, 1) = '.' AND ${fractionDigits} > 3 AND ` +
+        `rtrim(substr(${column}, 24, ${fractionDigits} - 3), '0') <> '')))`
+      );
+    }
+    default:
+      return null;
+  }
+}
+
 /** What a select needs to know of a plan. */
 export interface SelectSpec {
   readonly table: { readonly name: string; readonly schema: string | null };
@@ -224,6 +280,8 @@ export interface SelectSpec {
     readonly column: string;
     readonly storage: "binary" | "base64";
     readonly sourceColumn: string | null;
+    /** The legacy column's Prisma type, for `legacyRefusedSql` (#435); null in place. */
+    readonly sourceType?: string | null;
     /** A `reindex` run's target index column, read as a stored value (PROCEDURE §13.2); null otherwise. */
     readonly indexColumn?: string | null;
     /** A `clear` run's index columns, one per declared index, read as stored values (PROCEDURE §14.1). */
@@ -245,6 +303,11 @@ export interface Row {
   readonly stored: readonly Stored[];
   /** For each target, whether its legacy source column is NULL (null when the target is in place). */
   readonly sourceNull: readonly (boolean | null)[];
+  /**
+   * For each target, whether its legacy value is stored in a way its Prisma type's ordinary read does not take exactly
+   * (`legacyRefusedSql`, #435). Always false on Postgres and in place.
+   */
+  readonly legacyRefused: readonly boolean[];
   /** The stored value of the tenant column, or null when the run has none. */
   readonly tenant: Stored | null;
   /** For each target, the stored value of its target index column (`reindex`), or null when it has none. */
@@ -323,6 +386,8 @@ async function select(
     select.push(stored(`c${String(i)}`, t.column));
     if (t.sourceColumn !== null) {
       select.push(`CASE WHEN ${quote(t.sourceColumn)} IS NULL THEN 1 ELSE 0 END AS ${quote(`s${String(i)}`)}`);
+      const refused = sqlite ? legacyRefusedSql(t.sourceType ?? null, quote(t.sourceColumn)) : null;
+      if (refused !== null) select.push(`CASE WHEN ${refused} THEN 1 ELSE 0 END AS ${quote(`r${String(i)}`)}`);
     }
     if (t.indexColumn !== undefined && t.indexColumn !== null) select.push(stored(`x${String(i)}`, t.indexColumn));
     (t.clearColumns ?? []).forEach((c, j) => select.push(stored(`z${String(i)}_${String(j)}`, c)));
@@ -352,6 +417,7 @@ async function select(
     key: encode(spec.key.kind, String(r["k"])),
     stored: spec.targets.map((_, i) => read(r, `c${String(i)}`)),
     sourceNull: spec.targets.map((t, i) => (t.sourceColumn === null ? null : Number(r[`s${String(i)}`]) === 1)),
+    legacyRefused: spec.targets.map((_, i) => Number(r[`r${String(i)}`] ?? 0) === 1),
     tenant: spec.tenant === null ? null : read(r, "tenant"),
     index: spec.targets.map((t, i) =>
       t.indexColumn === undefined || t.indexColumn === null ? null : read(r, `x${String(i)}`),
