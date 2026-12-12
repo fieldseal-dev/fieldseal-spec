@@ -96,6 +96,9 @@ record BackfillLimits(long batchSize, double rowsPerSecond, long maxFailures,
         default BackfillPlan planned(BackfillPlan plan) {
             return plan;
         }
+
+        /** After {@code verify}'s pass, before its sample reads any row again (BF-61). */
+        default void afterVerifyPass() {}
     }
 
     /** Rows per second, refilled continuously, holding at most one batch (§5.3). */

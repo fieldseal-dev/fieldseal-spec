@@ -417,6 +417,12 @@ final class BackfillState {
                 + "ORDER BY started_at, run_id", tableUuid);
     }
 
+    /** Every {@code encrypt} run on the table, the most recent {@code started_at} first (§8). */
+    static List<Run> encryptRuns(Connection c, String tableUuid) throws SQLException {
+        return runs(c, "table_uuid = ? AND job = 'encrypt' ORDER BY started_at DESC, run_id",
+                tableUuid);
+    }
+
     /** Every {@code complete} {@code reindex} run on the table, whatever it wrote (§4). */
     static List<Run> completedReindexRuns(Connection c, String tableUuid) throws SQLException {
         return runs(c, "table_uuid = ? AND job = 'reindex' AND status = 'complete' "

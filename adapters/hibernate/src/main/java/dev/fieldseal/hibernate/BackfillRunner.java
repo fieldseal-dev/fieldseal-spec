@@ -306,7 +306,10 @@ final class BackfillRunner {
     static final class Row {
         List<String> key;
         Kind[] kinds;
-        /** The in-place target's stored bytes, or a reindex target's envelope; else null. */
+        /**
+         * The in-place target's stored bytes, a reindex target's envelope, or a verify plan's
+         * current envelope; else null.
+         */
         byte[][] stored;
         /** True where a pending in-place value's column holds a value that is not bytes. */
         boolean[] notBytes;
@@ -554,6 +557,10 @@ final class BackfillRunner {
                             boolean envelope = stored instanceof byte[] b && client.isCiphertext(b);
                             if (envelope) {
                                 row.kinds[i] = Kind.CURRENT;
+                                if (plan.job.equals("verify")) {
+                                    // §8's census counts a current value by its header.
+                                    row.stored[i] = (byte[]) stored;
+                                }
                             } else if (two) {
                                 // The target holds something this tool did not put there.
                                 row.kinds[i] = Kind.ANOMALOUS;
@@ -645,7 +652,7 @@ final class BackfillRunner {
      * batch (§5.4), and any other exception is the row's {@code INTERNAL}: a bug or a
      * misconfiguration, not a bad value.
      */
-    private static void readLegacy(ResultSet rs, int at, JdbcMapping mapping,
+    static void readLegacy(ResultSet rs, int at, JdbcMapping mapping,
             SharedSessionContractImplementor s, Row row, int i) throws SQLException {
         try {
             Object jdbc = mapping.getJdbcValueExtractor().extract(rs, at, s);
