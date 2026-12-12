@@ -40,6 +40,16 @@ final class BackfillConfig {
     /** The {@code config} object for a run (§4). */
     static Map<String, Object> build(String job, String tableUuid, Integer writeSuite,
             List<CursorColumn> cursor, List<Target> targets) {
+        return build(job, tableUuid, writeSuite, null, cursor, targets);
+    }
+
+    /**
+     * The {@code config} object for a run (§4), with {@code scope}: a clear run's SHA-256 of
+     * its tenant's bytes, lowercase hex, and null for every other run and for a clear of every
+     * row (§14.2).
+     */
+    static Map<String, Object> build(String job, String tableUuid, Integer writeSuite,
+            String scope, List<CursorColumn> cursor, List<Target> targets) {
         List<Map<String, Object>> columns = new ArrayList<>();
         for (Target t : targets) {
             List<Map<String, Object>> indexes = new ArrayList<>();
@@ -69,7 +79,7 @@ final class BackfillConfig {
         doc.put("job", job);
         doc.put("table_uuid", tableUuid);
         doc.put("write_suite", writeSuite == null ? null : (long) writeSuite);
-        doc.put("scope", null);
+        doc.put("scope", scope);
         doc.put("cursor", keys);
         doc.put("columns", columns);
         return doc;
