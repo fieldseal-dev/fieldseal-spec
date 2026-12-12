@@ -362,7 +362,11 @@ final class BackfillPlan {
 
         // §13.1: a reindex run covers the columns it names a target for, one target each.
         Map<String, String> reindex = null;
-        boolean fromColumn = !job.equals("encrypt");
+        boolean verify = job.equals("verify");
+        // `verify` reads the legacy column it is told of (PROCEDURE §8); every other job but
+        // `encrypt` reads the encrypted column alone.
+        boolean fromColumn = !job.equals("encrypt") && !verify;
+        String what = verify ? "this verify" : "this run";
         if (fromColumn && (!input.sources().isEmpty() || !input.inPlace().isEmpty())) {
             throw new BackfillError("a " + job + " run reads each value from its encrypted column; it "
                     + "has no --source (PROCEDURE §4).");
@@ -400,7 +404,9 @@ final class BackfillPlan {
             names = new ArrayList<>(reindex.keySet());
         } else if (input.columns() != null) {
             names = new ArrayList<>(input.columns());
-        } else if (!sourceNames.isEmpty() || !input.inPlace().isEmpty()) {
+        } else if (!verify && (!sourceNames.isEmpty() || !input.inPlace().isEmpty())) {
+            // `verify` covers every encrypted attribute unless --columns says otherwise: --source
+            // and --in-place state shapes, they do not choose columns (PROCEDURE §8).
             names = new ArrayList<>(new LinkedHashSet<>(concat(sourceNames, input.inPlace())));
         } else {
             names = rp.columns().stream().map(c -> c.attribute).toList();
@@ -425,15 +431,16 @@ final class BackfillPlan {
             }
         }
         if (!repeated.isEmpty()) {
-            throw new BackfillError(String.join(", ", repeated) + ": named more than once in the "
-                    + "columns of this run. A column is converted once per run (PROCEDURE §3 keys "
-                    + "its counts by column).");
+            throw new BackfillError(verify ? String.join(", ", repeated) + ": named more than "
+                    + "once in --columns." : String.join(", ", repeated) + ": named more than once "
+                    + "in the columns of this run. A column is converted once per run (PROCEDURE §3 "
+                    + "keys its counts by column).");
         }
         Set<String> stray = new TreeSet<>(concat(sourceNames, input.inPlace()));
         stray.removeAll(names);
         if (!stray.isEmpty()) {
             throw new BackfillError("--source or --in-place names " + String.join(", ", stray)
-                    + ", which this run does not cover.");
+                    + ", which " + what + " does not cover.");
         }
 
         // §13.1: each column's one target index, read from the declarations.
@@ -468,12 +475,18 @@ final class BackfillPlan {
 
         // §2 item 4: the read mode fits the job.
         ReadMode mode = client.readMode();
-        if (mode == ReadMode.READONLY && !check) {
+        if (verify && mode != ReadMode.READONLY) {
+            throw new BackfillError("the client is `" + mode.name().toLowerCase(Locale.ROOT) + "`, "
+                    + "and verify runs under a `readonly` client, which cannot write (PROCEDURE §2 "
+                    + "item 4). Configure the client with ReadMode.READONLY in the setup's Bootstrap "
+                    + "for the VERIFY job.");
+        }
+        if (mode == ReadMode.READONLY && !check && !verify) {
             throw new BackfillError("the client is `readonly`, and `" + job + "` writes (PROCEDURE "
                     + "§2 item 4). Configure the client with ReadMode.STRICT or ReadMode.PERMISSIVE in "
                     + "the setup's Bootstrap for the " + job.toUpperCase(Locale.ROOT) + " job.");
         }
-        List<String> inPlace = fromColumn ? List.<String>of()
+        List<String> inPlace = fromColumn || verify ? List.<String>of()
                 : names.stream().filter(n -> !input.sources().containsKey(n)).toList();
         if (!inPlace.isEmpty() && mode != ReadMode.PERMISSIVE) {
             throw new BackfillError(String.join(", ", inPlace) + ": encrypting in place reads "
@@ -594,13 +607,18 @@ final class BackfillPlan {
         Map<String, TenantMember> members;
         if (input.members() == null) {
             if (!bound.isEmpty() && tenantColumn == null) {
-                throw new BackfillError(String.join(", ", bound) + " of " + name + " is "
+                throw new BackfillError(verify ? String.join(", ", bound) + " of " + name + " is "
+                        + "tenant-bound, and this verify names no tenant column for it. The sample "
+                        + "decrypts each value under its row's own tenant, which the procedure takes "
+                        + "from a column of the row: name it with --tenant ATTRIBUTE (PROCEDURE §5.5, "
+                        + "§8)." : String.join(", ", bound) + " of " + name + " is "
                         + "tenant-bound, and this run names no tenant column for it. A tenant-bound "
                         + "column is written under each row's own tenant, which the procedure takes "
                         + "from a column of the row: name it with --tenant ATTRIBUTE (PROCEDURE §5.5).");
             }
             if (tenantColumn != null && bound.isEmpty()) {
-                throw new BackfillError("--tenant " + input.tenant() + ": no column of this run is "
+                throw new BackfillError("--tenant " + input.tenant() + ": no column "
+                        + (verify ? "this verify covers" : "of this run") + " is "
                         + "tenant-bound, and a column that is not tenant-bound has no tenant column "
                         + "(PROCEDURE §5.5).");
             }
@@ -648,10 +666,10 @@ final class BackfillPlan {
             BasicValuedModelPart b = basic(p, n);
             String column = cat.name(checkedColumn(name, table, n, b));
             // `reindex` reads and writes its one target (PROCEDURE §4, §13.1), `rotate` none: it
-            // writes the envelope column alone (§7.3); `encrypt` and `clear` every declared index
-            // (§14.1).
+            // writes the envelope column alone (§7.3), `verify` none: it reads the envelope column
+            // and the legacy column (§8); `encrypt` and `clear` every declared index (§14.1).
             List<IndexSpec> indexes = reindex != null ? List.of(targetOf.get(n))
-                    : job.equals("rotate") ? List.of() : rp.indexesOn(spec);
+                    : job.equals("rotate") || verify ? List.of() : rp.indexesOn(spec);
             List<String> indexColumns = new ArrayList<>();
             List<ValidatedIndex> validated = new ArrayList<>();
             for (IndexSpec i : indexes) {
@@ -1166,6 +1184,22 @@ final class BackfillPlan {
                     differing.isEmpty() ? List.of("config") : differing));
         }
         return live;
+    }
+
+    /**
+     * The attribute of {@code entity} mapped to {@code column}, a column name as a run's {@code
+     * config} records it (the catalog's), or {@code column} itself where no attribute maps it now:
+     * {@code verify}'s report names attributes (PROCEDURE §8).
+     */
+    static String attributeOf(Context ctx, String entity, String column) {
+        EntityPersister p = persister(ctx.factory(), ctx.runtime(), entity);
+        for (AttributeMapping a : attributes(p)) {
+            if (a instanceof BasicValuedModelPart b && !b.isFormula()
+                    && sameName(b.getSelectionExpression(), column)) {
+                return a.getAttributeName();
+            }
+        }
+        return column;
     }
 
     static List<AttributeMapping> attributes(EntityPersister p) {

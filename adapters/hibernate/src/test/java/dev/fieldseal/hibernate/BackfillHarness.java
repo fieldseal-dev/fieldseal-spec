@@ -213,10 +213,20 @@ final class BackfillHarness implements AutoCloseable {
         }
 
         @Override
+        public void afterVerifyPass() {
+            if (afterVerifyPass != null) {
+                afterVerifyPass.run();
+            }
+        }
+
+        @Override
         public BackfillPlan planned(BackfillPlan plan) {
             return planned == null ? plan : planned.apply(plan);
         }
     };
+
+    /** Runs between verify's census pass and its sample (BF-61). */
+    Runnable afterVerifyPass;
 
     /** Use the real monotonic clock and sleep instead of the fake ones (BF-58). */
     boolean real;
