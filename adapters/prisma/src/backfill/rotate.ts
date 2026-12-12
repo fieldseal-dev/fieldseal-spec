@@ -7,8 +7,8 @@
  * bound parameter: never the model API, whose write path would encrypt the
  * envelope again and derive its indexes (§7.3, spec §5.8). The plaintext never
  * leaves the core: `rotate` decrypts and re-encrypts inside it. This is §7.3's
- * direct write, the one Django's frontend makes; D-2 in PROCEDURE §11 is open
- * on whether a frontend may write through the adapter instead (docs/13 §10.8).
+ * direct write, the one Django's frontend makes, as D-2 in PROCEDURE §11
+ * decided (2026-12-12; docs/13 §10.8).
  */
 
 import { FieldsealError, type FieldContext, readHeader } from "@fieldseal/core";
