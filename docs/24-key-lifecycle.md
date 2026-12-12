@@ -4,7 +4,7 @@
 
 **This document is informative.** Every statement below cites the section of [`docs/02-spec-v0.1.md`](02-spec-v0.1.md) that requires it. **Where this document and the specification disagree, the specification is right and this one is wrong.** The specification has not been independently reviewed, every registered suite is provisional (§4.8), and nothing here is an invitation to adopt it.
 
-**Much of the lifecycle is not built yet, and this page says which part.** The three cores implement key versions, the active version, the cache and `rotate()`. The re-encryption sweep that moves data off an old version (`tools/backfill`, designed in [`docs/15-tooling.md`](15-tooling.md) §1) has one frontend, the Django adapter's `rotate` job, and so does the census that would show an old version unused, its `verify`, which counts one table per run; no core offers a key-destruction API. The lifecycle below is what the specification requires of them when they exist; §3 lists what exists today.
+**Much of the lifecycle is not built yet, and this page says which part.** The three cores implement key versions, the active version, the cache and `rotate()`. The re-encryption sweep that moves data off an old version (`tools/backfill`, designed in [`docs/15-tooling.md`](15-tooling.md) §1) has two frontends, the Django and Prisma adapters' `rotate` jobs, and so does the census that would show an old version unused, their `verify`, which counts one table per run; no core offers a key-destruction API. The lifecycle below is what the specification requires of them when they exist; §3 lists what exists today.
 
 ---
 
@@ -48,8 +48,8 @@
 | Index-key versions, named by the index declaration (spec §5.6, #332) | In the three cores' providers and declarations; no adapter lets a declaration name a version other than 1 yet |
 | `warm()` and the §5.5 cache | In the three cores |
 | `rotate()` — one envelope to the active version | In the three cores |
-| The re-encryption sweep | In the Django adapter only: `manage.py fieldseal_backfill rotate` (2026-12-01; `docs/12` §7). [`docs/15-tooling.md`](15-tooling.md) §1 is its design and `tools/backfill/PROCEDURE.md` §7 its procedure, the `rotate` job (since 2026-09-30). No Prisma or Hibernate frontend. The census by key that would show an old version unused (`verify`, PROCEDURE §8) is in the Django adapter only: `manage.py fieldseal_backfill verify` (2026-12-01), one table per run |
-| Proving a version unreferenced | Not built as one step: `verify`'s census by key at zero in every table and column the key covers, run table by table in the Django adapter; nothing sums the tables |
+| The re-encryption sweep | In the Django and Prisma adapters: `manage.py fieldseal_backfill rotate` (2026-12-01; `docs/12` §7) and `fieldseal-prisma-backfill rotate` (2026-12-11; `docs/13` §10). [`docs/15-tooling.md`](15-tooling.md) §1 is its design and `tools/backfill/PROCEDURE.md` §7 its procedure, the `rotate` job (since 2026-09-30). No Hibernate frontend. The tenant index key is rotated by a `reindex` to a new index id, not by `rotate` (PROCEDURE §1, §13); Prisma's `reindex` cannot do it, since a Prisma declaration cannot name an index-key version (`docs/13` §10.8). The census by key that would show an old version unused (`verify`, PROCEDURE §8) is in both: `manage.py fieldseal_backfill verify` (2026-12-01) and `fieldseal-prisma-backfill verify` (2026-12-05), one table per run |
+| Proving a version unreferenced | Not built as one step: `verify`'s census by key at zero in every table and column the key covers, run table by table in the Django or Prisma adapter; nothing sums the tables |
 | Key destruction | Not offered by any core; §8.2 constrains any that is added |
 
 ## 4. How the figures are made

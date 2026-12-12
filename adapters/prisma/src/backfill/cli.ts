@@ -9,6 +9,7 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
+import { atGate, runCheck } from "./clear.ts";
 import { buildPlan, planFor, type Plan } from "./plan.ts";
 import { tableHasRows } from "./cursor.ts";
 import {
@@ -30,8 +31,7 @@ import * as state from "./state.ts";
 
 export const DEFAULT_CONFIG = "./fieldseal.backfill.ts";
 
-const NOT_BUILT = ["rotate", "clear"] as const;
-const COMMANDS = ["init", "encrypt", "reindex", "verify", "resume", "abandon", ...NOT_BUILT] as const;
+const COMMANDS = ["init", "encrypt", "rotate", "reindex", "clear", "verify", "resume", "abandon"] as const;
 type Command = (typeof COMMANDS)[number];
 
 const LIMIT_OPTIONS = {
@@ -51,6 +51,21 @@ const OPTIONS = {
     tenant: { type: "string" },
     "acknowledge-preexisting-backups": { type: "boolean" },
     "acknowledge-in-place-conversion": { type: "boolean" },
+    ...LIMIT_OPTIONS,
+  },
+  rotate: {
+    columns: { type: "string" },
+    tenant: { type: "string" },
+    ...LIMIT_OPTIONS,
+  },
+  clear: {
+    columns: { type: "string" },
+    tenant: { type: "string" },
+    scope: { type: "string" },
+    "scope-hex": { type: "string" },
+    "all-rows": { type: "boolean" },
+    "acknowledge-lookups-end": { type: "boolean" },
+    check: { type: "boolean" },
     ...LIMIT_OPTIONS,
   },
   reindex: {
@@ -73,7 +88,7 @@ const OPTIONS = {
     "batch-size": { type: "string" },
     "rows-per-second": { type: "string" },
   },
-  resume: { ...LIMIT_OPTIONS },
+  resume: { scope: { type: "string" }, "scope-hex": { type: "string" }, ...LIMIT_OPTIONS },
   abandon: {},
 } as const;
 
@@ -84,23 +99,29 @@ usage: fieldseal-prisma-backfill [--config PATH] SUBCOMMAND ...
   encrypt MODEL                start a new encrypt run over one model
       [--columns FIELD[,FIELD...]] [--source FIELD=LEGACY_FIELD]... [--in-place FIELD[,FIELD...]]...
       [--tenant FIELD] [--acknowledge-preexisting-backups] [--acknowledge-in-place-conversion]
+  rotate MODEL                 start a new rotate run: re-encrypt every envelope not under the write key (PROCEDURE §7)
+      [--columns FIELD[,FIELD...]] [--tenant FIELD]
   reindex MODEL                start a new reindex run: fill a building index over envelopes (PROCEDURE §13)
       --target FIELD=INDEX_ID... [--tenant FIELD]
       [--check [--sample N]]   instead, the sample check (§13.5): writes nothing, not even a run row
+  clear MODEL                  start a new clear run: set one scope's blind-index values to NULL (PROCEDURE §14)
+      [--columns FIELD[,FIELD...]] (--tenant FIELD (--scope VALUE | --scope-hex HEX) | --all-rows)
+      --acknowledge-lookups-end
+      [--check]                instead, the check (§14.5): counts what the scope's rows still hold; writes nothing,
+                               not even a run row, and exits non-zero unless the scope is at the gate
   verify MODEL                 count every value by class and by key, and decrypt a sample (PROCEDURE §8); reads
                                only, under a readonly client, and writes nothing, not even a run row
       [--columns FIELD[,FIELD...]] [--source FIELD=LEGACY_FIELD]... [--in-place FIELD[,FIELD...]]...
       [--tenant FIELD] [--sample N] [--gate strict]
   resume RUN_ID                continue a run from its stored cursor
+      [--scope VALUE | --scope-hex HEX]  a clear run's tenant, again; it must be the run's own (§14.2)
   abandon RUN_ID               mark a running run abandoned, releasing its table
 
-  limits (encrypt, reindex, resume): [--batch-size N] [--batch-seconds S] [--rows-per-second R]
+  limits (encrypt, rotate, reindex, clear, resume): [--batch-size N] [--batch-seconds S] [--rows-per-second R]
       [--max-failures N] [--sqlite-yield S]
   limits (verify): [--batch-size N] [--rows-per-second R]
 
-  --config PATH                the configuration module (default ${DEFAULT_CONFIG})
-
-rotate and clear are not built yet.`;
+  --config PATH                the configuration module (default ${DEFAULT_CONFIG})`;
 
 /** What a caller of `runBackfill` can replace: for a test, or for a user who cannot load a module. */
 export interface RunEnv {
@@ -195,14 +216,9 @@ function parseCommandLine(argv: readonly string[]): Parsed | "help" {
   };
   const { values, positionals } = parseArgs({ args: args.slice(1), options, allowPositionals: true, strict: true });
   if (values["help"] === true) return "help";
-  const wanted =
-    command === "encrypt" || command === "reindex" || command === "verify" || command === "resume" || command === "abandon"
-      ? 1
-      : command === "init"
-        ? 0
-        : null;
-  if (wanted !== null && positionals.length !== wanted) {
-    const what = command === "encrypt" || command === "reindex" || command === "verify" ? "a MODEL" : "a RUN_ID";
+  const wanted = command === "init" ? 0 : 1;
+  if (positionals.length !== wanted) {
+    const what = command === "resume" || command === "abandon" ? "a RUN_ID" : "a MODEL";
     throw new Error(wanted === 0 ? `${command} takes no argument` : `${command} takes ${what}`);
   }
   return { command, config, positionals, values };
@@ -259,18 +275,12 @@ function sourcesOf(items: readonly string[]): Record<string, string> {
 }
 
 async function dispatch(parsed: Parsed, env: RunEnv, out: (line: string) => void): Promise<number> {
-  if ((NOT_BUILT as readonly string[]).includes(parsed.command)) {
-    throw new BackfillError(
-      `\`${parsed.command}\` is not built yet in the Prisma frontend (docs/13 §10.6): this release has init, ` +
-        "encrypt, reindex, verify, resume and abandon.",
-    );
-  }
   const definition = env.definition ?? (await loadDefinition(parsed.config, env.cwd));
   // `init` and `abandon` need a client and no more, and serve as `encrypt`; `resume` starts from that client and
-  // builds the run's own job's when it differs (docs/13 §10.8). `verify` is given its own, so that the configuration
-  // can return `readMode: "readonly"` for it (PROCEDURE §2 item 4).
+  // builds the run's own job's when it differs (docs/13 §10.8). Every other job is given its own, so that the
+  // configuration can return the read mode and the write suite the job needs (PROCEDURE §2 item 4).
   const job: BackfillJob =
-    parsed.command === "reindex" ? "reindex" : parsed.command === "verify" ? "verify" : "encrypt";
+    parsed.command === "init" || parsed.command === "abandon" || parsed.command === "resume" ? "encrypt" : parsed.command;
   const config = await definition.build({ job });
   const client = await buildClient(config);
   try {
@@ -281,14 +291,16 @@ async function dispatch(parsed: Parsed, env: RunEnv, out: (line: string) => void
         return await abandon(client, parsed.positionals[0]!, out);
       case "encrypt":
         return await encrypt(client, parsed, env, out);
+      case "rotate":
+        return await rotate(client, parsed, env, out);
       case "reindex":
         return await reindex(client, parsed, env, out);
+      case "clear":
+        return await clear(client, parsed, env, out);
       case "verify":
         return await verify(client, parsed, env, out);
       case "resume":
         return await resume(client, definition, parsed, env, out);
-      default:
-        throw new BackfillError(`\`${parsed.command}\` is not built yet.`);
     }
   } finally {
     await client.close();
@@ -365,6 +377,70 @@ async function encrypt(
       );
     }
   }
+  const run = await newRun(client, plan, out, env.hooks);
+  return await drive(client, plan, run, limits, false, env, out);
+}
+
+async function rotate(
+  client: FrontendClient,
+  parsed: Parsed,
+  env: RunEnv,
+  out: (line: string) => void,
+): Promise<number> {
+  const v = parsed.values;
+  const limits = limitsOf(v);
+  const plan = await buildPlan(client.internals, client.db, {
+    model: parsed.positionals[0]!,
+    columns: typeof v["columns"] === "string" ? commaList(v["columns"]) : null,
+    sources: {},
+    inPlace: [],
+    tenant: typeof v["tenant"] === "string" ? v["tenant"] : null,
+    job: "rotate",
+  });
+  await state.requireTables(client.db);
+  const run = await newRun(client, plan, out, env.hooks);
+  return await drive(client, plan, run, limits, false, env, out);
+}
+
+async function clear(
+  client: FrontendClient,
+  parsed: Parsed,
+  env: RunEnv,
+  out: (line: string) => void,
+): Promise<number> {
+  const v = parsed.values;
+  const check = v["check"] === true;
+  if (typeof v["scope"] === "string" && typeof v["scope-hex"] === "string") {
+    throw new BackfillError("--scope and --scope-hex name the same tenant two ways: give one.");
+  }
+  const limits = limitsOf(v);
+  const plan = await buildPlan(client.internals, client.db, {
+    model: parsed.positionals[0]!,
+    columns: typeof v["columns"] === "string" ? commaList(v["columns"]) : null,
+    sources: {},
+    inPlace: [],
+    tenant: typeof v["tenant"] === "string" ? v["tenant"] : null,
+    job: "clear",
+    check,
+    scope: typeof v["scope"] === "string" ? v["scope"] : null,
+    scopeHex: typeof v["scope-hex"] === "string" ? v["scope-hex"] : null,
+    allRows: v["all-rows"] === true,
+  });
+  if (check) {
+    const result = await runCheck(client, plan, limits, {
+      ...(env.clock === undefined ? {} : { clock: env.clock }),
+      ...(env.sleep === undefined ? {} : { sleep: env.sleep }),
+    });
+    for (const line of report.checkLines(result)) out(line);
+    // A non-zero exit, so a script gating the shred on this check stops (PROCEDURE §14.5).
+    if (!atGate(result)) throw new BackfillError("the clear check found the scope not at the gate.");
+    return 0;
+  }
+  if (v["acknowledge-lookups-end"] !== true) {
+    out(report.CLEAR_START);
+    throw new BackfillError("refused: --acknowledge-lookups-end was not given. Nothing was written.");
+  }
+  await state.requireTables(client.db);
   const run = await newRun(client, plan, out, env.hooks);
   return await drive(client, plan, run, limits, false, env, out);
 }
@@ -474,6 +550,14 @@ async function resume(
   out: (line: string) => void,
 ): Promise<number> {
   const limits = limitsOf(parsed.values);
+  const v = parsed.values;
+  if (typeof v["scope"] === "string" && typeof v["scope-hex"] === "string") {
+    throw new BackfillError("--scope and --scope-hex name the same tenant two ways: give one.");
+  }
+  const scope = {
+    scope: typeof v["scope"] === "string" ? v["scope"] : null,
+    scopeHex: typeof v["scope-hex"] === "string" ? v["scope-hex"] : null,
+  };
   await state.requireTables(client.db);
   const runId = parsed.positionals[0]!;
   const run = await state.loadRun(client.db, runId);
@@ -485,12 +569,12 @@ async function resume(
   // its job is given, which the comparison then checks against the run's stored `config`.
   const job = JOBS.find((j) => j === run.job);
   if (job === undefined || job === "encrypt") {
-    const plan = await planFor(client.internals, client.db, run);
+    const plan = await planFor(client.internals, client.db, run, scope);
     return await drive(client, plan, run, limits, true, env, out);
   }
   const own = await buildClient(await definition.build({ job }));
   try {
-    const plan = await planFor(own.internals, own.db, run);
+    const plan = await planFor(own.internals, own.db, run, scope);
     return await drive(own, plan, run, limits, true, env, out);
   } finally {
     await own.close();
@@ -512,7 +596,10 @@ async function drive(
     ...(env.sleep === undefined ? {} : { sleep: env.sleep }),
     ...(env.hooks === undefined ? {} : { hooks: env.hooks }),
   });
-  for (const line of report.startLines(run, resumed, limits, client.overrides, { sqlite: runner.sqliteYield > 0 })) {
+  for (const line of report.startLines(run, resumed, limits, client.overrides, {
+    sqlite: runner.sqliteYield > 0,
+    prefilter: plan.prefilterLine,
+  })) {
     out(line);
   }
   const outcome = await runner.run();
