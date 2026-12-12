@@ -15,7 +15,8 @@ import jakarta.persistence.Version;
  * serving index and a building one under a new id and another normalizer; {@code code} is
  * tenant-bound and has only a building index, which refuses a value it cannot index. Legacy
  * columns let an {@code encrypt} run fill the table first. {@link ReindexedSwitched} maps the
- * same table after the switch.
+ * same table after the switch. The building indexes are 32 bits wide, so that BF-16 can look for
+ * each derived index value in the output: a 2-byte value would match any long text by chance.
  */
 @Entity
 @Table(name = "bf_reindexed")
@@ -40,8 +41,8 @@ public class Reindexed {
     public byte[] emailIndex;
 
     @BlindIndex(source = "email", id = "exact-v2", suiteId = 0xFF01, idf = Idf.HMAC_SHA512,
-            normalize = Normalizer.IDENTITY, truncateBits = 15, projectedPopulation = 100_000,
-            building = true)
+            normalize = Normalizer.IDENTITY, truncateBits = 32,
+            projectedPopulation = 10_000_000_000L, building = true)
     public byte[] emailIndexV2;
 
     public String emailLegacy;
@@ -50,8 +51,8 @@ public class Reindexed {
     public String code;
 
     @BlindIndex(source = "code", id = "exact", suiteId = 0xFF01, idf = Idf.HMAC_SHA512,
-            normalize = Normalizer.NFC_CASEFOLD_V1, truncateBits = 15,
-            projectedPopulation = 100_000, building = true)
+            normalize = Normalizer.NFC_CASEFOLD_V1, truncateBits = 32,
+            projectedPopulation = 10_000_000_000L, building = true)
     public byte[] codeIndex;
 
     public String codeLegacy;

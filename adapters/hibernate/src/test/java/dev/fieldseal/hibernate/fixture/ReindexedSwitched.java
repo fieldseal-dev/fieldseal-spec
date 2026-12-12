@@ -39,7 +39,8 @@ public class ReindexedSwitched {
     public byte[] emailIndex;
 
     @BlindIndex(source = "email", id = "exact-v2", suiteId = 0xFF01, idf = Idf.HMAC_SHA512,
-            normalize = Normalizer.IDENTITY, truncateBits = 15, projectedPopulation = 100_000)
+            normalize = Normalizer.IDENTITY, truncateBits = 32,
+            projectedPopulation = 10_000_000_000L)
     public byte[] emailIndexV2;
 
     public String emailLegacy;
@@ -48,8 +49,8 @@ public class ReindexedSwitched {
     public String code;
 
     @BlindIndex(source = "code", id = "exact", suiteId = 0xFF01, idf = Idf.HMAC_SHA512,
-            normalize = Normalizer.NFC_CASEFOLD_V1, truncateBits = 15,
-            projectedPopulation = 100_000)
+            normalize = Normalizer.NFC_CASEFOLD_V1, truncateBits = 32,
+            projectedPopulation = 10_000_000_000L)
     public byte[] codeIndex;
 
     public String codeLegacy;

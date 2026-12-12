@@ -18,7 +18,11 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.fieldseal.core.FieldContext;
+import dev.fieldseal.core.IndexDeclaration.Idf;
+import dev.fieldseal.core.IndexDeclaration.Normalizer;
+import dev.fieldseal.core.IndexDeclaration.OnUnindexable;
 import dev.fieldseal.core.ReadMode;
+import dev.fieldseal.core.ValidatedIndex;
 import dev.fieldseal.hibernate.fixture.Rebuild;
 import dev.fieldseal.hibernate.fixture.RebuildSwitched;
 import dev.fieldseal.hibernate.fixture.Reindexed;
@@ -91,11 +95,24 @@ class BackfillReindexTest {
      * run's id.
      */
     static String seeded(BackfillHarness h, long n) {
+        return seeded(h, n, List.of());
+    }
+
+    /**
+     * As {@link #seeded(BackfillHarness, long)}, but the rows in {@code current} keep the building
+     * indexes the encrypt run wrote: their targets already hold the value a reindex would derive.
+     */
+    static String seeded(BackfillHarness h, long n, List<Long> current) {
         rows(h, 1, n);
         init(h);
         BackfillHarness.Result r = h.run(h.setup(), encrypt());
         ok(r);
-        h.exec("UPDATE bf_reindexed SET emailIndexV2 = NULL, codeIndex = NULL");
+        StringBuilder where = new StringBuilder();
+        for (long id : current) {
+            where.append(where.isEmpty() ? " WHERE id NOT IN (" : ", ").append(id);
+        }
+        h.exec("UPDATE bf_reindexed SET emailIndexV2 = NULL, codeIndex = NULL" + where
+                + (where.isEmpty() ? "" : ")"));
         return r.runId();
     }
 
@@ -181,18 +198,36 @@ class BackfillReindexTest {
             assertEquals("running", h.runRow(id).get("status"));
             long first = h.runCount(id, "values_written");
             assertTrue(first > 0 && first < 24, "the first batch wrote " + first);
+            // The rows the killed run reached, with the bytes it wrote.
+            List<List<Object>> reached = new ArrayList<>();
+            for (List<Object> row : cols(h, "emailIndexV2, codeIndex")) {
+                if (row.get(1) != null) {
+                    reached.add(row);
+                }
+            }
+            assertEquals(first, 2L * reached.size());
             BackfillHarness.Result r = h.run(h.setup(), "resume", id, "--batch-size", "4");
             ok(r);
             assertTrue(r.out().get(0).contains(", resumed, "), r.all());
             assertEquals("complete", h.runRow(id).get("status"));
             assertEquals(24, h.runCount(id, "values_written"));
+            // The resume starts after the stored cursor: the run scanned each row once, and the
+            // rows reached before the kill keep their bytes.
+            assertEquals(12L, ((Number) h.runRow(id).get("rows_scanned")).longValue());
+            List<List<Object>> b = cols(h, "emailIndexV2, codeIndex");
+            for (List<Object> row : reached) {
+                assertTrue(b.contains(row), "row " + row.get(0) + " was rewritten");
+            }
             assertEquals(BackfillReport.REINDEX_END, r.out().get(r.out().size() - 2));
+            List<List<Object>> before = untouched(h);
             BackfillHarness.Result again = h.run(h.setup(), reindex());
             ok(again);
             Map<String, Object> rep = report(again);
             assertEquals(0, num(rep, "values_written"));
             assertEquals(24, num(rep, "values_current"));
             assertEquals(true, rep.get("index_complete"));
+            assertEquals(b, cols(h, "emailIndexV2, codeIndex"), "B has bytes unchanged");
+            assertEquals(before, untouched(h));
         }
     }
 
@@ -508,7 +543,8 @@ class BackfillReindexTest {
     @Test
     void bf44ColumnSumsEqualTheRunRowInsideAndAfterEveryBatch() throws Exception {
         try (BackfillHarness h = new BackfillHarness(Reindexed.class)) {
-            seeded(h, 10);
+            // Rows 1 and 2 already hold both targets: four current values.
+            seeded(h, 10, List.of(1L, 2L));
             h.exec("UPDATE bf_reindexed SET email = NULL WHERE id IN (3, 7)");
             h.exec("UPDATE bf_reindexed SET code = NULL, codeIndex = ? WHERE id = 5",
                     new byte[] {9, 9});
@@ -545,7 +581,8 @@ class BackfillReindexTest {
                     .check(problems, "after commit " + seq, id, c)));
             ok(h.run(h.setup(), "resume", id, "--batch-size", "3"));
             Map<String, Object> run = h.runRow(id);
-            assertEquals(17L, ((Number) run.get("values_written")).longValue());
+            assertEquals(13L, ((Number) run.get("values_written")).longValue());
+            assertEquals(4L, ((Number) run.get("values_current")).longValue());
             assertEquals(2L, ((Number) run.get("values_null")).longValue());
             assertEquals(1L, ((Number) run.get("values_failed")).longValue());
             assertEquals(List.of(), problems);
@@ -651,6 +688,50 @@ class BackfillReindexTest {
         }
     }
 
+    /** The source the check itself uses draws uniformly too, not only the seeded one above. */
+    @Test
+    void sampleChecksOwnRandomSourceIsUniform() {
+        int[] kept = new int[10];
+        for (int trial = 0; trial < 20_000; trial++) {
+            BackfillSample.Reservoir<Integer> res = new BackfillSample.Reservoir<>(3,
+                    BackfillSample.defaultRandom());
+            for (int i = 0; i < 10; i++) {
+                res.offer(i);
+            }
+            for (int i : res.items) {
+                kept[i]++;
+            }
+        }
+        // 6000 expected, standard deviation about 65: 600 is over nine of them.
+        for (int i = 0; i < 10; i++) {
+            assertTrue(Math.abs(kept[i] - 6000) < 600, "item " + i + " kept " + kept[i]);
+        }
+    }
+
+    /**
+     * §13.5 (#437): the check is paced as a run is, and the bucket grants one row for each row
+     * compared, before its comparison, on top of the pass's reads. The fake clock moves only
+     * when the bucket sleeps, so the time slept counts the tokens taken exactly.
+     */
+    @Test
+    void sampleCheckPacesEachComparison() {
+        try (BackfillHarness h = new BackfillHarness(Reindexed.class)) {
+            seeded(h, 9);
+            ok(h.run(h.setup(), reindex()));
+            h.rowCost = 0;
+            h.sleeps.clear();
+            BackfillHarness.Result r = h.run(h.setup(), check("--sample", "3", "--batch-size",
+                    "4", "--rows-per-second", "10"));
+            ok(r);
+            assertEquals(3, num(target(r, "email"), "sampled"));
+            assertEquals(3, num(target(r, "code"), "sampled"));
+            // The pass takes 4 rows for each of its 3 selects (4, 4 and 1 rows), the comparisons
+            // 6 more: 18 tokens, 4 of them in the full bucket, 14 slept for at 10 a second.
+            double slept = h.sleeps.stream().mapToDouble(Double::doubleValue).sum();
+            assertEquals(1.4, slept, 1e-6, "slept " + h.sleeps);
+        }
+    }
+
     /**
      * BF-66 (a value re-read between the sample's read and its derivation) does not apply: this
      * adapter derives from the bytes of {@code T} its own pass read, in the same statement's row,
@@ -688,15 +769,22 @@ class BackfillReindexTest {
                 needles.add(email(i));
                 needles.add(code(i));
             }
+            // The targets are 32 bits wide, so each derived index value is a needle of its own: a
+            // 2-byte value would be found by chance in any text this long.
+            int derived = 0;
             for (Object[] row : h.query("SELECT email, emailIndex, emailIndexV2, code, codeIndex "
                     + "FROM bf_reindexed")) {
-                for (Object v : row) {
-                    if (v instanceof byte[] b && b.length >= 4) {
+                for (int i = 0; i < row.length; i++) {
+                    if (row[i] instanceof byte[] b && b.length >= 4) {
                         needles.add(HexFormat.of().formatHex(b));
                         needles.add(Base64.getEncoder().encodeToString(b));
+                        if ((i == 2 || i == 4) && b.length == 4) {
+                            derived++;
+                        }
                     }
                 }
             }
+            assertEquals(11, derived, "every derived target value is a needle");
             for (String n : needles) {
                 assertFalse(text.toLowerCase().contains(n.toLowerCase()), "leaked: " + n);
             }
@@ -713,10 +801,22 @@ class BackfillReindexTest {
                 + "{\"column\":\"tenant_id\",\"type\":\"int\"}}],\"cursor\":[{\"name\":\"id\","
                 + "\"type\":\"int\"}],\"job\":\"reindex\",\"procedure_version\":5,\"scope\":null,"
                 + "\"table_uuid\":\"018f3c2e7a1b7c3d8e4f5a6b7c8d9e00\",\"write_suite\":null}";
-        Object parsed = BackfillJson.parse(text);
-        assertEquals(text, BackfillConfig.serialize(parsed));
+        // Built from the example's inputs, as a run builds its config, not parsed back from it.
+        // index_key_version 2 cannot come from @BlindIndex (docs/29 §11.6), so the validated
+        // index is built by hand: BackfillConfig.build reads only what the config records.
+        ValidatedIndex exact2 = new ValidatedIndex(TestSupport.hex(
+                "018f3c2e7a1b7c3d8e4f5a6b7c8d9e00"), TestSupport.hex(
+                "018f3c2e7a1b7c3d8e4f5a6b7c8d9e0f"), 0xFF02, 2, "exact2", Idf.HMAC_SHA512, null,
+                Normalizer.NFC_CASEFOLD_V1, 16, 1L << 20, false, null, OnUnindexable.BUCKET, null);
+        Map<String, Object> config = BackfillConfig.build("reindex",
+                "018f3c2e7a1b7c3d8e4f5a6b7c8d9e00", null,
+                List.of(new BackfillConfig.CursorColumn("id", "int")),
+                List.of(new BackfillConfig.Target("018f3c2e7a1b7c3d8e4f5a6b7c8d9e0f", "string",
+                        "binary", null, new BackfillConfig.TenantMember("tenant_id", "int"),
+                        List.of(exact2))));
+        assertEquals(text, BackfillConfig.serialize(config));
         assertEquals("0280141f8d4aebdd05af7a4376da081d6c47b51a504b900a6a999bc05f1c90ec",
-                BackfillConfig.digest(text));
+                BackfillConfig.digest(BackfillConfig.serialize(config)));
     }
 
     @Test

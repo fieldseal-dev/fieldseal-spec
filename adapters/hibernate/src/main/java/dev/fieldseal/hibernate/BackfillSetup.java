@@ -19,7 +19,13 @@ import java.util.Objects;
 @FunctionalInterface
 public interface BackfillSetup {
 
-    /** The frontend's jobs (PROCEDURE.md §1). {@code init}, {@code resume} and {@code abandon} build as {@link #ENCRYPT}. */
+    /**
+     * The frontend's jobs (PROCEDURE.md §1). {@code encrypt}, {@code init}, {@code resume} and
+     * {@code abandon} build as {@link #ENCRYPT}, and {@code reindex} and its check as {@link
+     * #REINDEX}. A resume of a {@code reindex} run builds {@link #REINDEX} for the run as well,
+     * while the {@link #ENCRYPT} build stays open, so a setup that resumes a {@code reindex} run
+     * must also be able to build {@link #ENCRYPT} (docs/29 §11.6).
+     */
     enum Job {
         ENCRYPT, ROTATE, REINDEX, CLEAR, VERIFY
     }

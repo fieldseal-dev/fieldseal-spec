@@ -16,7 +16,8 @@ import java.util.function.LongUnaryOperator;
  * The sample check of a {@code reindex} target (PROCEDURE.md §13.5).
  *
  * <p>Reads only: no run row, no lock, no write, under any read mode. One keyset pass over the
- * table, rate-limited as a run is (§5.3), keeps for each target a uniform random sample of {@code
+ * table, rate-limited as a run is (§5.3), with the bucket granting one more row before each
+ * comparison (§13.5, #437), keeps for each target a uniform random sample of {@code
  * N} rows among those whose value is an envelope and whose target index value is not NULL
  * (reservoir sampling, Algorithm R). For each sampled row, the target index is derived from the
  * envelope the pass read, by the run's own derivation ({@link BackfillRunner#derive}), under the
@@ -189,6 +190,9 @@ final class BackfillSample {
             BackfillPlan.Target t = plan.targets.get(i);
             TargetResult result = results.get(i);
             for (Sampled row : reservoirs.get(i).items) {
+                // A comparison decrypts, derives and may fetch the tenant's key: the bucket
+                // grants it one row, before it runs, as §13.5 (#437) and §5.3 say.
+                bucket.take(1);
                 result.sampled++;
                 String outcome = compare(plan, t, row);
                 switch (outcome) {
