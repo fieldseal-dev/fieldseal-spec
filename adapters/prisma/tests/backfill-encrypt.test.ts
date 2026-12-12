@@ -329,6 +329,7 @@ describe.skipIf(BACKEND !== "sqlite")("#420: a legacy value the client cannot re
 
   afterAll(async () => {
     await admin.$executeRawUnsafe(`DELETE FROM "verified_rows"`);
+    await admin.$executeRawUnsafe(`DELETE FROM "priced_rows"`);
   });
 
   it("fails that one value with RENDERING_REFUSED, leaves it, converts every other value and completes", async () => {
@@ -376,6 +377,33 @@ describe.skipIf(BACKEND !== "sqlite")("#420: a legacy value the client cannot re
     expect(await runBackfill(RUN, { definition: definition(), ...o })).toBe(0);
     expect(reportOf(o.out)).toMatchObject({ status: "complete", values_written: 0, values_failed: 4 });
     expect(reportOf(o.out).failures_by_code).toEqual({ RENDERING_REFUSED: 4 });
+  });
+
+  it("text in a Decimal legacy column is RENDERING_REFUSED too: decimal.js's own error is the value's, not the tool's", async () => {
+    // Prisma converts a `Decimal` with decimal.js, which refuses text with a plain `Error` ("[DecimalError] Invalid
+    // argument: …", quoting the value), not `P2023` or a `SyntaxError`. Before the #431 review it was `INTERNAL`.
+    const SECRET = "n/a-unreadable-amount-5b2d";
+    await init();
+    await admin.$executeRawUnsafe(`DELETE FROM "priced_rows"`);
+    for (const [id, amount] of [[1, "12.50"], [2, "7"], [3, "0.001"]] as const) {
+      await admin.$executeRawUnsafe(`INSERT INTO "priced_rows" ("id", "legacy_amount") VALUES (?, ?)`, id, Number(amount));
+    }
+    await admin.$executeRawUnsafe(`UPDATE "priced_rows" SET "legacy_amount" = ? WHERE "id" = 2`, SECRET);
+    const o = capture();
+    const run = ["encrypt", "Priced", "--source", "amount=legacyAmount", ...FAST, ...ACK];
+    expect(await runBackfill(run, { definition: definition(), ...o })).toBe(0);
+    expect(o.err).toEqual([]);
+    const report = reportOf(o.out);
+    expect(report).toMatchObject({ status: "complete", rows_scanned: 3, values_written: 2, values_failed: 1 });
+    expect(report.failures_by_code).toEqual({ RENDERING_REFUSED: 1 });
+    const failures = await admin.$queryRawUnsafe<Record<string, unknown>[]>(`SELECT row_key, error_code FROM fieldseal_backfill_failures`);
+    expect(failures.map((f) => `${String((JSON.parse(String(f["row_key"])) as unknown[])[0])} ${String(f["error_code"])}`)).toEqual(["2 RENDERING_REFUSED"]);
+    const rows = await admin.$queryRawUnsafe<Record<string, unknown>[]>(
+      `SELECT "id", typeof("amount") AS t, typeof("legacy_amount") AS lt FROM "priced_rows" ORDER BY "id"`,
+    );
+    expect(rows.map((r) => `${String(r["t"])}/${String(r["lt"])}`)).toEqual(["blob/real", "null/text", "blob/real"]);
+    const text = o.all();
+    for (const v of [SECRET, Buffer.from(SECRET).toString("hex")]) expect(text.toLowerCase()).not.toContain(v.toLowerCase());
   });
 });
 

@@ -95,11 +95,30 @@ describe("readLegacy (#420)", () => {
     expect([...out.keys()]).toEqual(["1"]);
   });
 
+  it("leaves out a row deleted between its field-by-field reads, with nothing of it kept", async () => {
+    const rows: Rows = { 1: { a: "x", b: 2 }, 2: { a: 3, b: 4 } };
+    const s = stub(rows, { 1: { a: p2023 } });
+    const finder = {
+      findMany: s.finder.findMany,
+      async findUnique(args: unknown) {
+        // Row 1 goes after its field `a` was read (and refused), before its field `b` is.
+        if (s.calls.at(-1) === "one 1 a") delete rows[1];
+        return await s.finder.findUnique(args);
+      },
+    };
+    const out = await readLegacy(finder, "id", keys(1, 2), ["a", "b"]);
+    expect([...out.entries()]).toEqual([["2", { id: 2, a: 3, b: 4 }]]);
+    expect(s.calls).toEqual(["many 1,2", "one 1 a,b", "one 1 a", "one 1 b", "one 2 a,b"]);
+  });
+
   it("isConversionRefusal: the client's conversion of a fetched value, and nothing the database raised", () => {
     expect(isConversionRefusal(p2023)).toBe(true);
     expect(isConversionRefusal({ name: "PrismaClientKnownRequestError", code: "P2005" })).toBe(true);
     expect(isConversionRefusal(new SyntaxError("x"))).toBe(true);
     expect(isConversionRefusal(new RangeError("x"))).toBe(true);
+    expect(isConversionRefusal(new Error("[DecimalError] Invalid argument: x"))).toBe(true);
+    expect(isConversionRefusal(new Error("Invalid argument: [DecimalError] x"))).toBe(false);
+    expect(isConversionRefusal({ message: "[DecimalError] Invalid argument: x" })).toBe(false);
     expect(isConversionRefusal({ ...p2023, meta: { driverAdapterError: { cause: { originalCode: "SQLITE_MISMATCH" } } } })).toBe(false);
     expect(isConversionRefusal(dbError)).toBe(false);
     expect(isConversionRefusal(new TypeError("x"))).toBe(false);

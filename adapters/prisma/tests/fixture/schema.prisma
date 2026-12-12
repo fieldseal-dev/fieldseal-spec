@@ -296,3 +296,16 @@ model Verified {
 
   @@map("verified_rows")
 }
+
+// #420's `Decimal` case: Prisma converts a `Decimal` with decimal.js, which refuses text a SQLite column holds with
+// its own plain `Error`, unlike the `P2023` and `SyntaxError` of the `Verified` columns. Its own table, so the
+// `Verified` runs' census is unchanged.
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-000000000106")
+model Priced {
+  id           Int      @id
+  /// @fieldseal(encrypted, as: "decimal", column_uuid: "018f3c2e-0000-7000-8000-00000000001b")
+  amount       Bytes?
+  legacyAmount Decimal? @map("legacy_amount")
+
+  @@map("priced_rows")
+}

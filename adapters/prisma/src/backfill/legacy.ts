@@ -4,9 +4,10 @@
  *
  * On SQLite a column can hold a value of another storage class than its declared type (TEXT or a BLOB in an `Int`,
  * `BigInt` or `DateTime` column). Prisma's result conversion refuses it for the whole `findMany`: `P2023` ("Expected
- * an integer in column 'x', got string: …"), or for a `BigInt` column holding text, the `SyntaxError` of `BigInt()`
- * ("Cannot convert … to a BigInt"), both raised on the client after the database returned the rows (measured, Prisma
- * 7.10.1, better-sqlite3). Both messages quote the stored value, so neither is ever printed or kept: only a code is.
+ * an integer in column 'x', got string: …"), for a `BigInt` column holding text the `SyntaxError` of `BigInt()`
+ * ("Cannot convert … to a BigInt"), and for a `Decimal` column holding text decimal.js's plain `Error` ("[DecimalError]
+ * Invalid argument: …"), all raised on the client after the database returned the rows (measured, Prisma 7.10.1,
+ * better-sqlite3). Each message quotes the stored value, so none is ever printed or kept: only a code is.
  */
 
 import { isDatabaseError } from "./encrypt.ts";
@@ -19,6 +20,9 @@ export class Unreadable {
   }
 }
 
+/** The prefix decimal.js, which Prisma's runtime bundles for `Decimal`, puts on every error it raises. */
+const DECIMAL_ERROR = "[DecimalError] ";
+
 type Finder = {
   findMany(args: unknown): Promise<Record<string, unknown>[]>;
   findUnique(args: unknown): Promise<Record<string, unknown> | null>;
@@ -27,12 +31,15 @@ type Finder = {
 /**
  * PROCEDURE §7.4's `RENDERING_REFUSED` for a read: a conversion of a fetched value made on the client, which leaves the
  * transaction usable. `P2023` (inconsistent column data) and `P2005` (a stored value invalid for the field's type)
- * without a driver code, and the `SyntaxError` and `RangeError` JavaScript's `BigInt()` and number conversions raise
- * inside the result mapper. Anything else a one-column read raises without the database is an error this frontend
- * cannot tell is a refusal of the value, and is `INTERNAL` (#418).
+ * without a driver code, the `SyntaxError` and `RangeError` JavaScript's `BigInt()` and number conversions raise
+ * inside the result mapper, and the plain `Error` decimal.js raises for a `Decimal` column holding text, known by its
+ * message's `[DecimalError] ` prefix alone (the rest quotes the value, and is never read). Anything else a one-column
+ * read raises without the database is an error this frontend cannot tell is a refusal of the value, and is `INTERNAL`
+ * (#418).
  */
 export function isConversionRefusal(e: unknown): boolean {
   if (e instanceof SyntaxError || e instanceof RangeError) return true;
+  if (e instanceof Error && e.message.startsWith(DECIMAL_ERROR)) return true;
   if (typeof e !== "object" || e === null || isDatabaseError(e)) return false;
   const code = (e as { code?: unknown }).code;
   return code === "P2023" || code === "P2005";
