@@ -57,7 +57,8 @@ const CASES: readonly Case[] = [
   ["legacyRatio", "legacy_ratio", "Float", "2", "number(2)", false],
   ["legacyRatio", "legacy_ratio", "Float", "''", "number(0)", true],
   ["legacyRatio", "legacy_ratio", "Float", "'abc'", REFUSED, true],
-  // Boolean: 0, 1 and four texts read as what they hold; every other integer, a REAL and a BLOB read as a value.
+  // Boolean: 0, 1 and four texts read as what they hold; every other integer, a REAL and a BLOB read as a value
+  // (a BLOB of only zero bytes as `false`).
   ["legacyFlag", "legacy_flag", "Boolean", "0", "boolean(false)", false],
   ["legacyFlag", "legacy_flag", "Boolean", "1", "boolean(true)", false],
   ["legacyFlag", "legacy_flag", "Boolean", "'true'", "boolean(true)", false],
@@ -72,15 +73,30 @@ const CASES: readonly Case[] = [
   ["legacyFlag", "legacy_flag", "Boolean", "12.5", "boolean(false)", true],
   ["legacyFlag", "legacy_flag", "Boolean", "x'616263'", "boolean(true)", true],
   ["legacyFlag", "legacy_flag", "Boolean", "x''", "boolean(false)", true],
+  ["legacyFlag", "legacy_flag", "Boolean", "x'0000'", "boolean(false)", true],
   ["legacyFlag", "legacy_flag", "Boolean", "'True'", REFUSED, true],
   ["legacyFlag", "legacy_flag", "Boolean", "''", REFUSED, true],
   // DateTime: Prisma writes text, and reads an integer as milliseconds since the epoch, exactly. A REAL it truncates
-  // to whole milliseconds. Text that is not a date reads as an invalid Date, which the codec refuses, and a BLOB the
-  // read refuses: neither needs the condition.
+  // to whole milliseconds. Text it parses with millisecond precision: a fraction past the millisecond is dropped (as
+  // Python and Django write a DATETIME) and a day the month lacks rolls over, so text is taken only as a real
+  // `YYYY-MM-DD` with no non-zero digit past the millisecond. Other text is refused, also where the read would refuse
+  // it (an invalid Date) or take it exactly (`2020-01`). A BLOB the read refuses.
   ["legacyAt", "legacy_at", "DateTime", "'2020-01-02T03:04:05.678+00:00'", "Date(2020-01-02T03:04:05.678Z)", false],
+  ["legacyAt", "legacy_at", "DateTime", "'2020-01-02T03:04:05Z'", "Date(2020-01-02T03:04:05.000Z)", false],
+  ["legacyAt", "legacy_at", "DateTime", "'2020-01-02 03:04:05.6'", "Date(2020-01-02T03:04:05.600Z)", false],
+  ["legacyAt", "legacy_at", "DateTime", "'2020-01-02T03:04:05.678000Z'", "Date(2020-01-02T03:04:05.678Z)", false],
+  ["legacyAt", "legacy_at", "DateTime", "'2020-01-02T03:04:05+05:30'", "Date(2020-01-01T21:34:05.000Z)", false],
+  ["legacyAt", "legacy_at", "DateTime", "'2020-02-29'", "Date(2020-02-29T00:00:00.000Z)", false],
   ["legacyAt", "legacy_at", "DateTime", "1577934245678", "Date(2020-01-02T03:04:05.678Z)", false],
   ["legacyAt", "legacy_at", "DateTime", "12.5", "Date(1970-01-01T00:00:00.012Z)", true],
-  ["legacyAt", "legacy_at", "DateTime", "'sekrit'", "Date(invalid)", false],
+  ["legacyAt", "legacy_at", "DateTime", "'2020-01-02T03:04:05.678123Z'", "Date(2020-01-02T03:04:05.678Z)", true],
+  ["legacyAt", "legacy_at", "DateTime", "'2020-01-02 03:04:05.678912'", "Date(2020-01-02T03:04:05.678Z)", true],
+  ["legacyAt", "legacy_at", "DateTime", "'2020-01-02T03:04:05.6780001+05:30'", "Date(2020-01-01T21:34:05.678Z)", true],
+  ["legacyAt", "legacy_at", "DateTime", "'2020-02-30T00:00:00Z'", "Date(2020-03-01T00:00:00.000Z)", true],
+  ["legacyAt", "legacy_at", "DateTime", "'2021-02-29'", "Date(2021-03-01T00:00:00.000Z)", true],
+  ["legacyAt", "legacy_at", "DateTime", "'2020-04-31'", "Date(2020-05-01T00:00:00.000Z)", true],
+  ["legacyAt", "legacy_at", "DateTime", "'2020-01'", "Date(2020-01-01T00:00:00.000Z)", true],
+  ["legacyAt", "legacy_at", "DateTime", "'sekrit'", "Date(invalid)", true],
   ["legacyAt", "legacy_at", "DateTime", "x'616263'", REFUSED, false],
 ];
 

@@ -369,20 +369,25 @@ describe("verify: the census and the sample (PROCEDURE §8)", () => {
   it.skipIf(BACKEND !== "sqlite")(
     "#435: a sampled legacy value the client would read as another value is a failure, not a match against that read",
     async () => {
-      const SOURCES = ["--source", "num=legacyNum", "--source", "flag=legacyFlag"];
+      const SOURCES = ["--source", "num=legacyNum", "--source", "flag=legacyFlag", "--source", "at=legacyAt"];
       for (const id of [1, 2, 3]) {
-        await admin.$executeRawUnsafe(`INSERT INTO "typed_rows" ("id", "legacy_num", "legacy_flag") VALUES (${String(id)}, 12, 0)`);
+        await admin.$executeRawUnsafe(
+          `INSERT INTO "typed_rows" ("id", "legacy_num", "legacy_flag", "legacy_at") VALUES (${String(id)}, 12, 0, '2020-01-02T03:04:05.678+00:00')`,
+        );
       }
       await encrypt("Typed", SOURCES);
       // After the pass, row 2's legacy number becomes 12.5, which Prisma reads as 12, and row 3's flag becomes 2, which
-      // it reads as `false`: each equal to what was sealed, so comparing that read would find no mismatch.
+      // it reads as `false`, and row 1's time gains microseconds, which it reads as the same millisecond: each equal to
+      // what was sealed, so comparing that read would find no mismatch.
       await admin.$executeRawUnsafe(`UPDATE "typed_rows" SET "legacy_num" = 12.5 WHERE "id" = 2`);
       await admin.$executeRawUnsafe(`UPDATE "typed_rows" SET "legacy_flag" = 2 WHERE "id" = 3`);
-      const { code, o, json } = await verify(["Typed", "--columns", "num,flag", ...SOURCES, "--sample", "100"]);
+      await admin.$executeRawUnsafe(`UPDATE "typed_rows" SET "legacy_at" = '2020-01-02T03:04:05.678123+00:00' WHERE "id" = 1`);
+      const { code, o, json } = await verify(["Typed", "--columns", "num,flag,at", ...SOURCES, "--sample", "100"]);
       expect(code).toBe(1);
-      expect(o.err.join("\n")).toContain("verify's sample found 0 mismatch(es) and 2 failure(s).");
+      expect(o.err.join("\n")).toContain("verify's sample found 0 mismatch(es) and 3 failure(s).");
       expect(column(json, "num")["sample"]).toMatchObject({ sampled: 3, decrypted: 3, compared: 2, mismatched: 0, failed_by_code: { RENDERING_REFUSED: 1 } });
       expect(column(json, "flag")["sample"]).toMatchObject({ sampled: 3, decrypted: 3, compared: 2, mismatched: 0, failed_by_code: { RENDERING_REFUSED: 1 } });
+      expect(column(json, "at")["sample"]).toMatchObject({ sampled: 3, decrypted: 3, compared: 2, mismatched: 0, failed_by_code: { RENDERING_REFUSED: 1 } });
     },
   );
 
