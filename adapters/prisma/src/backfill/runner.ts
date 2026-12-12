@@ -14,6 +14,7 @@ import type { ExtendedClient, FrontendClient, TxClient } from "./define.ts";
 import { type Row, decodeKey, encodeKey, selectBatch, tenantBytes } from "./cursor.ts";
 import { classify, errorCode, isDatabaseError, isRecordNotFound, type ValueClass } from "./encrypt.ts";
 import { classifyIndex, derive, type IndexClass, writeIndex } from "./reindex.ts";
+import { readLegacy, Unreadable } from "./legacy.ts";
 import { type Hooks, type Limits } from "./limits.ts";
 import type { Plan, TargetPlan } from "./plan.ts";
 import { BackfillError } from "./procedure.ts";
@@ -320,14 +321,10 @@ export class Runner {
     rows.forEach((row, k) => {
       if (p.targets.some((t, i) => t.source !== null && kinds[k]![i] === "pending")) keys.push(row.key);
     });
-    const out = new Map<string, Record<string, unknown>>();
-    if (names.length === 0 || keys.length === 0) return out;
-    const found = await this.#delegate(tx).findMany({
-      where: { [p.key.field]: { in: keys.map((k) => prismaKey(p.key.prismaType, k)) } },
-      select: { [p.key.field]: true, ...Object.fromEntries(names.map((f) => [f, true])) },
-    });
-    for (const record of found) out.set(String(record[p.key.field]), record);
-    return out;
+    if (names.length === 0 || keys.length === 0) return new Map();
+    // A value the client cannot convert is an `Unreadable` in its own row and field, not an error for the batch (#420).
+    const keyed = keys.map((k) => ({ text: k, value: prismaKey(p.key.prismaType, k) }));
+    return await readLegacy(this.#delegate(tx), p.key.field, keyed, names);
   }
 
   /** §6.3 for one value. Returns null, or the failure's error code. A database error aborts the batch. */
@@ -428,6 +425,8 @@ export class Runner {
       const record = legacy.get(row.key);
       if (record === undefined) return "INTERNAL";
       value = record[target.source.field];
+      // §7.4: the read refused the value on the client (#420). The row is left as it is.
+      if (value instanceof Unreadable) return value.code;
     }
     // The envelope and every declared index sibling go in this one statement; `select` names the key only, so that
     // a failed read of the result cannot count a written value as failed (docs/13 §10.4).
