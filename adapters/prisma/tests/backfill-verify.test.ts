@@ -343,6 +343,29 @@ describe("verify: the census and the sample (PROCEDURE §8)", () => {
     }
   });
 
+  it.skipIf(BACKEND !== "sqlite")(
+    "#420: a sampled row whose legacy value the client cannot read is a failure in that column, and the sample goes on",
+    async () => {
+      const SECRET = "unreadable-legacy-5d2b";
+      for (const id of [1, 2, 3]) {
+        await loose(admin)["verified"]!["create"]!({ data: { id, legacyCount: BigInt(id * 1000), legacyDay: new Date(`2001-01-0${String(id)}T00:00:00.000Z`) } });
+      }
+      await encrypt("Verified", ["--source", "count=legacyCount", "--source", "day=legacyDay"]);
+      // After the pass converted it, row 2's legacy count becomes text and row 3's legacy day a BLOB: Prisma's read of
+      // either fails on the client (a `SyntaxError` and `P2023`), and both errors quote the stored value.
+      await admin.$executeRawUnsafe(`UPDATE "verified_rows" SET "legacy_count" = ${ph(1)} WHERE "id" = 2`, SECRET);
+      await admin.$executeRawUnsafe(`UPDATE "verified_rows" SET "legacy_day" = CAST(${ph(1)} AS BLOB) WHERE "id" = 3`, SECRET);
+      const { code, o, json } = await verify(["Verified", "--source", "count=legacyCount", "--source", "day=legacyDay", "--sample", "100"]);
+      expect(code).toBe(1);
+      expect(o.err.join("\n")).toContain("verify's sample found 0 mismatch(es) and 2 failure(s).");
+      expect(column(json, "count")["sample"]).toMatchObject({ sampled: 3, decrypted: 3, compared: 2, mismatched: 0, failed_by_code: { RENDERING_REFUSED: 1 } });
+      expect(column(json, "day")["sample"]).toMatchObject({ sampled: 3, decrypted: 3, compared: 2, mismatched: 0, failed_by_code: { RENDERING_REFUSED: 1 } });
+      const text = o.all();
+      expect(text).not.toContain(SECRET);
+      expect(text.toLowerCase()).not.toContain(Buffer.from(SECRET).toString("hex"));
+    },
+  );
+
   it("BF-61: an application write to both columns of a sampled row after the pass is not a mismatch", async () => {
     await plantLedger(admin, seed(4));
     await encrypt("Ledger", ["--columns", "tag", "--source", "tag=legacyTag"]);
