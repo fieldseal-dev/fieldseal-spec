@@ -5,7 +5,7 @@
 
 import { newRunId } from "./confighash.ts";
 import type { FrontendClient } from "./define.ts";
-import { checkEarlierRuns } from "./earlier.ts";
+import { checkClearTenant, checkEarlierRuns } from "./earlier.ts";
 import type { Hooks } from "./limits.ts";
 import type { Plan } from "./plan.ts";
 import { PROCEDURE_VERSION, frontendId } from "./procedure.ts";
@@ -73,6 +73,15 @@ export async function newRun(
           plan.targets.map((t) => t.columnUuid),
         );
         await hooks.afterRunInsert?.();
+        // A `clear` run writes no value an earlier run's index declarations bear on, so only its tenant column is
+        // compared (PROCEDURE §14.6). A new `rotate` run is compared with none (§4: the comparison is for a new
+        // `encrypt` or `reindex` run). It writes no index, and a value it rotates under a tenant other than the one
+        // that wrote it fails to decrypt and is recorded, never rewritten (§7.3).
+        if (plan.job === "clear") {
+          await checkClearTenant(db, plan);
+          return [];
+        }
+        if (plan.job === "rotate") return [];
         return await checkEarlierRuns(db, plan);
       },
       { maxWait: 2000, timeout: 30_000, ...(postgres ? { isolationLevel: "ReadCommitted" } : {}) },

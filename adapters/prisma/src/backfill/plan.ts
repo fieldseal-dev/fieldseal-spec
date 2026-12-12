@@ -26,8 +26,9 @@ import {
   type TenantMember,
   unrecordedNote,
 } from "./config.ts";
-import { type KeyKind, type SelectSpec, type TenantKind } from "./cursor.ts";
-import { Db } from "./db.ts";
+import { sha256Hex } from "./confighash.ts";
+import { type KeyKind, type Row, scopeValue, type SelectSpec, type TenantKind, tenantBytes } from "./cursor.ts";
+import { Db, quote } from "./db.ts";
 import { BackfillError, PROCEDURE_VERSION } from "./procedure.ts";
 import type * as state from "./state.ts";
 
@@ -45,10 +46,12 @@ export interface TargetPlan {
   readonly tenant: TenantMember | null;
   /** A `reindex` run's target index on this column and its SQL column (PROCEDURE §13.1); null for `encrypt`. */
   readonly target: { readonly decl: IndexFieldDecl; readonly column: string } | null;
+  /** A `clear` run's indexes on this column: each declared index, serving and building, and its one SQL column (§14.1). */
+  readonly clear: readonly { readonly decl: IndexFieldDecl; readonly column: string }[];
 }
 
 /** `verify` writes nothing: its plan is the columns it reads and how (PROCEDURE §8). */
-export type PlanJob = "encrypt" | "reindex" | "verify";
+export type PlanJob = "encrypt" | "rotate" | "reindex" | "clear" | "verify";
 
 export interface Plan {
   readonly job: PlanJob;
@@ -73,6 +76,20 @@ export interface Plan {
   readonly configText: string;
   readonly configHash: string;
   readonly spec: SelectSpec;
+  /** A `clear` run's tenant, as its `tenant_id` bytes (§5.5); null for a run over every row, and for every other job (§14.2). */
+  readonly scope: Uint8Array | null;
+  /** §14.2: what a `clear` run states at start about its select's prefilter; null for every other job. */
+  readonly prefilterLine: string | null;
+}
+
+/**
+ * §14.2: whether the row is in a `clear` run's scope. Its tenant column, rendered as §5.5 says, equals the scope's
+ * tenant, byte for byte; every row, for a run over every row. The prefilter is a speed-up; membership is this test.
+ */
+export function inScope(plan: Plan, row: Row): boolean {
+  if (plan.scope === null) return true;
+  const tenant = plan.tenant === null ? null : tenantBytes(plan.tenant.kind, row.tenant);
+  return tenant !== null && Buffer.from(tenant).equals(Buffer.from(plan.scope));
 }
 
 export interface PlanInput {
@@ -98,8 +115,13 @@ export interface PlanInput {
   readonly job?: PlanJob | undefined;
   /** For `reindex`: `(FIELD, INDEX_ID)` pairs as the operator named them (PROCEDURE §13.1). */
   readonly targets?: readonly (readonly [string, string])[] | undefined;
-  /** For `reindex`: the plan is §13.5's sample check's, which writes nothing. */
+  /** For `reindex`: the plan is §13.5's sample check's, which writes nothing; for `clear`, §14.5's check's. */
   readonly check?: boolean | undefined;
+  /** For `clear`: the tenant whose rows are cleared, as text (`--scope`) or as hex for a binary column (`--scope-hex`). */
+  readonly scope?: string | null | undefined;
+  readonly scopeHex?: string | null | undefined;
+  /** For `clear`: the run clears every row, its columns being none of them tenant-bound (PROCEDURE §14.2). */
+  readonly allRows?: boolean | undefined;
 }
 
 function hex(uuid: string): string {
@@ -159,6 +181,9 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
   const what = verify ? "this verify" : "this run";
   // §13.1: a reindex run covers the columns it names a target for, one target each.
   let reindex: Map<string, string> | null = null;
+  if ((job === "rotate" || job === "clear") && (Object.keys(input.sources).length > 0 || input.inPlace.length > 0)) {
+    throw new BackfillError(`a ${job} run reads no legacy column; it has no --source (PROCEDURE §4).`);
+  }
   if (job === "reindex") {
     if (Object.keys(input.sources).length > 0 || input.inPlace.length > 0) {
       throw new BackfillError(
@@ -260,6 +285,29 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
     }
   }
 
+  // §14.1: a clear run's indexes are every index declared on each column, serving and building, each in its one
+  // column. Declared indexes only: an index whose declaration was removed and whose column still exists is not an
+  // index of the column to this adapter, and is neither cleared nor counted.
+  const clearOf = new Map<string, { decl: IndexFieldDecl; column: string }[]>();
+  if (job === "clear") {
+    for (const n of names) {
+      const declared = model.indexes.filter((i) => i.source === n);
+      const group: { decl: IndexFieldDecl; column: string }[] = [];
+      for (const indexId of [...new Set(declared.map((i) => i.indexId))]) {
+        const columns = declared.filter((i) => i.indexId === indexId);
+        if (columns.length !== 1) {
+          throw new BackfillError(
+            `${name}.${n} declares index '${indexId}', and ${name} has ${String(columns.length)} index columns ` +
+              "storing it; a clear run clears exactly one per declared index. Declare one.",
+          );
+        }
+        const decl = columns[0]!;
+        group.push({ decl, column: columnOf.get(decl.field)?.column ?? decl.field });
+      }
+      clearOf.set(n, group);
+    }
+  }
+
   // §2 item 4: the read mode fits the job.
   const mode = internals.client.readMode;
   if (verify && mode !== "readonly") {
@@ -303,6 +351,7 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
     ...[...sourceOf.values()],
     ...(tenantInfo === undefined ? [] : [{ field: input.tenant ?? "", column: tenantInfo.column }]),
     ...[...targetOf.values()].map((t) => ({ field: t.decl.field, column: t.column })),
+    ...[...clearOf.values()].flat().map((t) => ({ field: t.decl.field, column: t.column })),
   ];
   checkCatalog(name, physical.table, mapKey, catalog, needed);
   if (mapKey.length !== 1) {
@@ -358,6 +407,19 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
   }
   const anyTenant = Object.values(members).some((m) => m !== null);
 
+  // §14.2: one clear run, one kind of scope.
+  let scope: Uint8Array | null = null;
+  let where: { sql: string; params: unknown[] } | null = null;
+  if (job === "clear") {
+    const scoped = clearScope(name, names, encrypted, input);
+    if (scoped && tenantInfo !== undefined && tenantKind !== null && anyTenant) {
+      const value = scopeValue(tenantKind, input.scope ?? null, input.scopeHex ?? null, { refuseOutsideInt64: !check });
+      scope = value.bytes;
+      where = prefilter(db, tenantInfo.column, tenantKind, value.param);
+    }
+    // Scoped with no tenant column is a resume whose run recorded none: its comparison names the member.
+  }
+
   const tableUuid = hex(model.tableUuid);
   const tableBytes = Buffer.from(tableUuid, "hex");
   const targets: TargetPlan[] = names.map((n) => {
@@ -371,14 +433,17 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
       indexes: model.indexes.filter((i) => i.source === n),
       tenant: members[columnUuid] ?? null,
       target: targetOf.get(n) ?? null,
+      clear: clearOf.get(n) ?? [],
     };
   });
   const registry = internals.client.indexes;
   const document = buildConfig({
     job,
     tableUuid,
-    // `reindex` and `verify` write no envelope (PROCEDURE §4, §8).
-    writeSuite: job === "encrypt" ? internals.client.writeSuite : null,
+    // `reindex`, `clear` and `verify` write no envelope (PROCEDURE §4, §8).
+    writeSuite: job === "encrypt" || job === "rotate" ? internals.client.writeSuite : null,
+    // §4, §14.2: a clear run by tenant records the SHA-256 of the tenant's rendering, never the tenant.
+    scope: scope === null ? null : sha256Hex(scope),
     cursor: [{ name: keyField.column, type: keyKind }],
     targets: targets.map((t) => ({
       columnUuid: t.columnUuid,
@@ -386,8 +451,9 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
       storage: t.decl.storage,
       source: t.source === null ? null : t.source.column,
       tenant: t.tenant,
-      // `reindex` records its one target (PROCEDURE §4, §13.1).
-      indexes: (t.target === null ? t.indexes : [t.target.decl]).map((i): ValidatedIndex => {
+      // `reindex` records its one target (PROCEDURE §4, §13.1), `rotate` none: it writes the envelope column alone
+      // (§7.3); `encrypt` and `clear` every declared index (§14.1).
+      indexes: (job === "rotate" ? [] : t.target === null ? t.indexes : [t.target.decl]).map((i): ValidatedIndex => {
         const v = registry.get(indexRegistryKey(tableBytes, Buffer.from(t.columnUuid, "hex"), i.indexId));
         if (v === undefined) {
           throw new BackfillError(
@@ -425,11 +491,91 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
         storage: t.decl.storage,
         sourceColumn: t.source?.column ?? null,
         indexColumn: t.target?.column ?? null,
+        clearColumns: t.clear.map((c) => c.column),
       })),
       tenant: tenant === null ? null : { column: tenant.column, kind: tenant.kind },
+      where,
     },
+    scope,
+    prefilterLine:
+      job !== "clear"
+        ? null
+        : where === null
+          ? "prefilter: none (every row is in the scope)"
+          : `prefilter: an equality on ${tenant?.column ?? "?"} in the select; each selected row is then compared ` +
+            "with the scope byte for byte, and a row outside it is skipped (PROCEDURE §14.2)",
   };
   return plan;
+}
+
+/**
+ * PROCEDURE §14.2: one clear run, one kind of scope. Returns true for one tenant's rows (the caller parses the
+ * tenant), false for every row, or refuses, in Django's words.
+ */
+function clearScope(
+  name: string,
+  names: readonly string[],
+  encrypted: ReadonlyMap<string, EncryptedFieldDecl>,
+  input: PlanInput,
+): boolean {
+  const bound = names.filter((n) => encrypted.get(n)?.tenantBound === true);
+  const unbound = names.filter((n) => encrypted.get(n)?.tenantBound !== true);
+  const given = (input.scope ?? null) !== null || (input.scopeHex ?? null) !== null;
+  if (bound.length > 0 && unbound.length > 0) {
+    throw new BackfillError(
+      `refused: ${bound.join(", ")} of ${name} is tenant-bound and ${unbound.join(", ")} is not. A clear run clears ` +
+        "one kind of scope, one tenant's rows or every row, so its columns are all tenant-bound under one tenant " +
+        "column or none is: name them with --columns and run one clear for each (PROCEDURE §14.2). Nothing was " +
+        "written.",
+    );
+  }
+  if (bound.length === 0) {
+    if (given) {
+      throw new BackfillError(
+        "refused: no column of this run is tenant-bound, so its scope is every row (spec §5.2: the whole column is " +
+          "one DEK scope), and a tenant names nothing. Drop --scope and give --all-rows (PROCEDURE §14.2). Nothing " +
+          "was written.",
+      );
+    }
+    if (input.allRows !== true) {
+      throw new BackfillError(
+        "refused: no column of this run is tenant-bound, so a clear run clears every row of the table. Say so with " +
+          "--all-rows (PROCEDURE §14.2). Nothing was written.",
+      );
+    }
+    return false;
+  }
+  if (input.allRows === true) {
+    throw new BackfillError(
+      `refused: ${bound.join(", ")} of ${name} is tenant-bound, and --all-rows would clear every tenant's index ` +
+        "values. Name the tenant with --scope (or --scope-hex for a binary tenant column) (PROCEDURE §14.2). Nothing " +
+        "was written.",
+    );
+  }
+  if (!given) {
+    throw new BackfillError(
+      `refused: ${bound.join(", ")} of ${name} is tenant-bound, and this run names no tenant to clear. Name it with ` +
+        "--scope (or --scope-hex for a binary tenant column) (PROCEDURE §14.2). Nothing was written.",
+    );
+  }
+  return true;
+}
+
+/**
+ * The condition a `clear` run adds to its select (§14.2): an equality on the tenant column, the parameter cast to the
+ * column's type where the binding needs it. A speed-up only: it matches under the database's collation and type
+ * rules, so it can let rows of another tenant through (which `inScope` skips) or miss rows (which the check finds).
+ */
+function prefilter(
+  db: Db,
+  column: string,
+  kind: TenantKind,
+  param: string | Buffer,
+): { sql: string; params: unknown[] } {
+  const q = quote(column);
+  if (kind === "int") return { sql: `${q} = CAST(? AS ${db.dialect === "sqlite" ? "INTEGER" : "BIGINT"})`, params: [param] };
+  if (kind === "uuid" && db.dialect === "postgres") return { sql: `${q} = CAST(? AS UUID)`, params: [param] };
+  return { sql: `${q} = ?`, params: [param] };
 }
 
 function refusal(runId: string, members: readonly string[]): string {
@@ -449,18 +595,49 @@ export { refusal as resumeRefusal };
  * `config`; everything else is rebuilt from the live client and declarations
  * and compared (PROCEDURE §4, *On resume*).
  */
-export async function planFor(internals: ExtensionInternals, db: Db, run: state.Run): Promise<Plan> {
+export async function planFor(
+  internals: ExtensionInternals,
+  db: Db,
+  run: state.Run,
+  given: { readonly scope?: string | null; readonly scopeHex?: string | null } = {},
+): Promise<Plan> {
   if (run.procedure_version !== PROCEDURE_VERSION) {
     throw new BackfillError(
       `run ${run.run_id} was written under procedure version ${String(run.procedure_version)}. This frontend ` +
         `implements version ${String(PROCEDURE_VERSION)} and will not resume it.`,
     );
   }
-  if (run.job !== "encrypt" && run.job !== "reindex") {
-    throw new BackfillError(`run ${run.run_id} is a \`${run.job}\` job, which this frontend has not built yet.`);
+  if (run.job !== "encrypt" && run.job !== "rotate" && run.job !== "reindex" && run.job !== "clear") {
+    throw new BackfillError(`run ${run.run_id} is a \`${run.job}\` job, which this frontend does not implement.`);
   }
   const job: PlanJob = run.job;
   const stored = JSON.parse(run.config) as Doc;
+  // §14.2: a clear run by tenant stores only the digest of its tenant, so the operator names the tenant again, and
+  // the comparison refuses one whose digest differs.
+  const scope = given.scope ?? null;
+  const scopeHex = given.scopeHex ?? null;
+  const named = scope !== null || scopeHex !== null;
+  let allRows = false;
+  if (job === "clear") {
+    allRows = stored["scope"] === null || stored["scope"] === undefined;
+    if (allRows && named) {
+      throw new BackfillError(
+        `run ${run.run_id} clears every row of its table; it has no tenant, so --scope names nothing. Resume it ` +
+          "without one (PROCEDURE §14.2). Nothing was written.",
+      );
+    }
+    if (!allRows && !named) {
+      throw new BackfillError(
+        `run ${run.run_id} clears one tenant's rows, and records only a digest of that tenant. Name the tenant again ` +
+          "with --scope (or --scope-hex for a binary tenant column); a tenant other than the run's is refused " +
+          "(PROCEDURE §14.2). Nothing was written.",
+      );
+    }
+  } else if (named) {
+    throw new BackfillError(
+      `run ${run.run_id} is a \`${run.job}\` job, which has no scope; --scope is for a \`clear\` run (PROCEDURE §14.2).`,
+    );
+  }
   const model = [...internals.map.byModel.values()].find(
     (m) => m.tableUuid !== null && hex(m.tableUuid) === run.table_uuid,
   );
@@ -573,6 +750,9 @@ export async function planFor(internals: ExtensionInternals, db: Db, run: state.
     members,
     job,
     targets: job === "reindex" ? reindex : undefined,
+    scope,
+    scopeHex,
+    allRows,
   });
   const differing = [...new Set([...differences(stored, live.config), ...unplaced])].sort();
   if (differing.length > 0 || live.configHash !== run.config_hash) {

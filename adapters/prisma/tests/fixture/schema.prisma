@@ -214,8 +214,13 @@ model BinTenant {
   /// @fieldseal(index: "body", index_id: "exact", suite_id: "0xFF01", idf: "hmac-sha512",
   ///            normalize: "nfc-casefold-v1", truncate_bits: 15, projected_population: 100000)
   bodyBidx Bytes?
+  /// @fieldseal(index: "body", index_id: "exact-b", suite_id: "0xFF01", idf: "hmac-sha512",
+  ///            normalize: "identity", truncate_bits: 14, projected_population: 100000,
+  ///            building: true)
+  bodyBidxB Bytes?
 
   @@index([bodyBidx])
+  @@index([bodyBidxB])
   @@map("bin_tenant")
 }
 
