@@ -64,6 +64,8 @@ from ..fields import Encrypted
 from ..query import FieldsealQuerySet
 from . import BackfillError, cursor, state
 from .encrypt import Limits, _error_code, _tenant_field, classify
+from .legacy import Unreadable
+from .legacy import read as legacy_read
 from .ratelimit import TokenBucket
 
 #: PROCEDURE §8's default `N`.
@@ -425,12 +427,13 @@ def _legacy_values(p: VerifyPlan, keys: list[Any], names: list[str],
                    ) -> dict[Any, tuple[Any, ...]] | None:
     """The rows' legacy columns, by the ORM's ordinary read (§6.3 step 1),
     or None when no covered column names one. Not the default manager,
-    which may hide rows (a soft-delete manager) that the raw select saw."""
+    which may hide rows (a soft-delete manager) that the raw select saw. A
+    value the client cannot convert is an `Unreadable` in its own row and
+    field, as in a run (#436)."""
     if not names:
         return None
     queryset = FieldsealQuerySet(model=p.model, using=p.alias)
-    return {record[0]: record[1:] for record in
-            queryset.filter(pk__in=keys).values_list("pk", *names)}
+    return legacy_read(queryset, keys, names)
 
 
 def _sample(p: VerifyPlan, connection: Any, row: cursor.Row, i: int,
@@ -466,6 +469,11 @@ def _sample(p: VerifyPlan, connection: Any, row: cursor.Row, i: int,
         return
     result.decrypted += 1
     if source is None:
+        return
+    if isinstance(legacy, Unreadable):
+        # A legacy value the client cannot convert is a failure with its
+        # code, not a mismatch, and the sample goes on (§8, #436).
+        _fail(result, legacy.code)
         return
     if legacy is None:
         # The legacy column is NULL and the target holds a value: they
