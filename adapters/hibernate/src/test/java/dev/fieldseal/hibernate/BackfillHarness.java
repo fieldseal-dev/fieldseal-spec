@@ -14,6 +14,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import org.hibernate.SessionFactory;
 
 /**
@@ -29,6 +30,8 @@ final class BackfillHarness implements AutoCloseable {
 
     final Map<String, Object> base;
     final List<Class<?>> entities;
+    /** The keys of the application and of every run, by read mode: the shared test key by default. */
+    final Function<ReadMode, FieldsealConfigurer> keys;
     final SessionFactory app;
 
     /** The fake clock's time, in seconds. */
@@ -49,6 +52,8 @@ final class BackfillHarness implements AutoCloseable {
     SqlStep afterRunInsert;
     Consumer<Long> betweenBatches;
     Consumer<List<String>> afterRow;
+    /** A new clear run's plan, replaced before its run row (BF-50, BF-51). */
+    Function<BackfillPlan, BackfillPlan> planned;
 
     @FunctionalInterface
     interface SqlAt {
@@ -70,6 +75,12 @@ final class BackfillHarness implements AutoCloseable {
     }
 
     BackfillHarness(Class<?>... entities) {
+        this(TestSupport::configurer, entities);
+    }
+
+    /** As above, with the application and every run keyed by {@code keys} (the rotate tests). */
+    BackfillHarness(Function<ReadMode, FieldsealConfigurer> keys, Class<?>... entities) {
+        this.keys = keys;
         this.entities = List.of(entities);
         Map<String, Object> b = new HashMap<>(TestSupport.baseSettings());
         b.remove("hibernate.hbm2ddl.auto");
@@ -83,7 +94,7 @@ final class BackfillHarness implements AutoCloseable {
             dropState();
         }
         Map<String, Object> s = new HashMap<>(base);
-        FieldsealSettings.apply(s, TestSupport.configurer(ReadMode.STRICT));
+        FieldsealSettings.apply(s, keys.apply(ReadMode.STRICT));
         s.put("hibernate.hbm2ddl.auto", "create-drop");
         // An entity whose table names a schema (BackfillCatalogTest) needs the schema created.
         s.put("hibernate.hbm2ddl.create_namespaces", "true");
@@ -114,7 +125,7 @@ final class BackfillHarness implements AutoCloseable {
     /** The frontend's settings: the application's own, at {@code none}, with the client in {@code mode}. */
     Map<String, Object> settings(ReadMode mode) {
         Map<String, Object> s = new LinkedHashMap<>(base);
-        FieldsealSettings.apply(s, TestSupport.configurer(mode));
+        FieldsealSettings.apply(s, keys.apply(mode));
         s.put("hibernate.hbm2ddl.auto", "none");
         return s;
     }
@@ -200,6 +211,11 @@ final class BackfillHarness implements AutoCloseable {
                 afterRow.accept(key);
             }
         }
+
+        @Override
+        public BackfillPlan planned(BackfillPlan plan) {
+            return planned == null ? plan : planned.apply(plan);
+        }
     };
 
     /** Use the real monotonic clock and sleep instead of the fake ones (BF-58). */
@@ -265,10 +281,15 @@ final class BackfillHarness implements AutoCloseable {
         }
     }
 
+    /** A NULL bound as bytes: PostgreSQL refuses a varchar NULL in a bytea column. */
+    static final Object NULL_BYTES = new Object();
+
     private static void bind(PreparedStatement ps, Object... params) throws SQLException {
         for (int i = 0; i < params.length; i++) {
             Object p = params[i];
-            if (p == null) {
+            if (p == NULL_BYTES) {
+                ps.setNull(i + 1, java.sql.Types.BINARY);
+            } else if (p == null) {
                 ps.setNull(i + 1, java.sql.Types.VARCHAR);
             } else if (p instanceof byte[] b) {
                 ps.setBytes(i + 1, b);

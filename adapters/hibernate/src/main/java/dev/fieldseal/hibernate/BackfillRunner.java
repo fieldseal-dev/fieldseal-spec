@@ -1,6 +1,8 @@
 package dev.fieldseal.hibernate;
 
+import dev.fieldseal.core.FieldContext;
 import dev.fieldseal.core.Fieldseal;
+import dev.fieldseal.core.HeaderFields;
 import dev.fieldseal.core.errors.FieldsealError;
 import jakarta.persistence.PersistenceException;
 import java.math.BigDecimal;
@@ -11,7 +13,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.DateTimeException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Optional;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -25,9 +30,11 @@ import org.hibernate.metamodel.mapping.JdbcMapping;
 import org.hibernate.type.descriptor.java.CoercionException;
 
 /**
- * One process's work on one {@code encrypt} or {@code reindex} run (PROCEDURE.md §5.2, §5.3,
- * §5.4, §6, §13.2, §13.3): the batch loop, sizing, cutoff, rate limit and retry, and the write:
- * §11.4's for {@code encrypt}, §11.6's index-only write for {@code reindex} (docs/29).
+ * One process's work on one {@code encrypt}, {@code rotate}, {@code reindex} or {@code clear} run
+ * (PROCEDURE.md §5.2, §5.3, §5.4, §6, §7, §13.2, §13.3, §14.2, §14.3): the batch loop, sizing,
+ * cutoff, rate limit and retry, and the write: §11.4's for {@code encrypt}, and for the other
+ * three §11.6's direct write of the one column or the index columns alone, keyed by the primary
+ * key, with no {@code @Version} bump (docs/29).
  *
  * <p>One batch is one JDBC transaction ({@link BackfillDb}). It begins with a write, the claim, and
  * its select ends {@code FOR UPDATE}. A process killed at any point leaves either the whole batch,
@@ -307,6 +314,8 @@ final class BackfillRunner {
         Object[] legacy;
         /** A failure code met reading the legacy value, or null. */
         String[] readFailure;
+        /** For {@code clear}: per target, which declared index columns hold a value. */
+        boolean[][] held;
         Object tenant;
         Object version;
     }
@@ -330,6 +339,8 @@ final class BackfillRunner {
             }
             List<BackfillState.Failure> failed = new ArrayList<>();
             int processed = 0;
+            // §7.2: a rotate batch's own probes, never carried over from another batch.
+            Map<String, Object> probes = new HashMap<>();
             for (int k = 0; k < selected.size(); k++) {
                 // §5.2 step 6, the cutoff: after a row, if batch_seconds has passed since the
                 // begin and selected rows remain, no more. A batch always processes one row.
@@ -338,7 +349,17 @@ final class BackfillRunner {
                 }
                 processed = k + 1;
                 Row row = selected.get(k);
-                String[] codes = plan.reindex() ? reindex(c, row) : process(c, s, row);
+                // §14.2: a row outside a clear run's scope is processed, so the cursor passes
+                // it, and counts no value.
+                if (plan.clear() && !plan.inScope(row.tenant)) {
+                    continue;
+                }
+                String[] codes = switch (plan.job) {
+                    case "reindex" -> reindex(c, row);
+                    case "rotate" -> rotate(c, row, probes);
+                    case "clear" -> clear(c, row);
+                    default -> process(c, s, row);
+                };
                 for (int i = 0; i < plan.targets.size(); i++) {
                     BackfillPlan.Target t = plan.targets.get(i);
                     BackfillState.Counts col = columnCounts.get(t.columnUuid());
@@ -380,10 +401,6 @@ final class BackfillRunner {
 
     // --- the select (§5.2 step 4) -----------------------------------------------------------
 
-    private String keyColumns() {
-        return String.join(", ", plan.key.stream().map(BackfillPlan.KeyColumn::column).toList());
-    }
-
     private String keyMatch() {
         return String.join(" AND ", plan.key.stream().map(k -> k.column() + " = ?").toList());
     }
@@ -395,6 +412,18 @@ final class BackfillRunner {
      */
     private List<Row> select(Connection c, SharedSessionContractImplementor s, long n)
             throws SQLException {
+        return select(plan, after, c, s, n, true, true);
+    }
+
+    /**
+     * Up to {@code n} rows of {@code plan}'s table with key greater than {@code after} (null for
+     * the first), in key order, classified for the plan's job. {@code lock} ends the select
+     * {@code FOR UPDATE}; {@code prefilter} adds a clear run's equality on the tenant column
+     * (§14.2), which §14.5's check never takes.
+     */
+    static List<Row> select(BackfillPlan plan, List<String> after, Connection c,
+            SharedSessionContractImplementor s, long n, boolean lock, boolean prefilter)
+            throws SQLException {
         List<String> cols = new ArrayList<>();
         for (BackfillPlan.KeyColumn k : plan.key) {
             cols.add(k.column());
@@ -402,6 +431,7 @@ final class BackfillRunner {
         int[] targetAt = new int[plan.targets.size()];
         int[] sourceAt = new int[plan.targets.size()];
         int[] indexAt = new int[plan.targets.size()];
+        int[][] clearAt = new int[plan.targets.size()][];
         for (int i = 0; i < plan.targets.size(); i++) {
             BackfillPlan.Target t = plan.targets.get(i);
             cols.add(t.column());
@@ -410,6 +440,14 @@ final class BackfillRunner {
                 // §13.2 reads the target index beside the column.
                 cols.add(t.indexColumns().get(0));
                 indexAt[i] = cols.size();
+            }
+            if (plan.clear()) {
+                // §14.3 reads every declared index column beside the column.
+                clearAt[i] = new int[t.indexColumns().size()];
+                for (int j = 0; j < t.indexColumns().size(); j++) {
+                    cols.add(t.indexColumns().get(j));
+                    clearAt[i][j] = cols.size();
+                }
             }
             if (t.source() != null) {
                 cols.add(t.source().column());
@@ -422,29 +460,50 @@ final class BackfillRunner {
             tenantAt = cols.size();
         }
         int versionAt = 0;
-        // `reindex` bumps no @Version (docs/29 §11.6), so it does not read one.
-        if (plan.version != null && !plan.reindex()) {
+        // Only `encrypt` bumps the @Version (docs/29 §11.4, §11.6), so only it reads one.
+        if (plan.version != null && plan.job.equals("encrypt")) {
             cols.add(plan.version.column());
             versionAt = cols.size();
         }
-        StringBuilder sql = new StringBuilder("SELECT ").append(String.join(", ", cols))
-                .append(" FROM ").append(plan.table);
+        String keyColumns = String.join(", ",
+                plan.key.stream().map(BackfillPlan.KeyColumn::column).toList());
+        List<String> where = new ArrayList<>();
         if (after != null) {
             if (plan.key.size() == 1) {
-                sql.append(" WHERE ").append(plan.key.get(0).column()).append(" > ?");
+                where.add(plan.key.get(0).column() + " > ?");
             } else {
-                sql.append(" WHERE (").append(keyColumns()).append(") > (")
-                        .append(String.join(", ", plan.key.stream().map(k -> "?").toList()))
-                        .append(")");
+                where.add("(" + keyColumns + ") > ("
+                        + String.join(", ", plan.key.stream().map(k -> "?").toList()) + ")");
             }
         }
-        sql.append(" ORDER BY ").append(keyColumns()).append(" FETCH FIRST ").append(n)
-                .append(" ROWS ONLY FOR UPDATE");
+        // §14.2: a speed-up only. It matches under the database's collation and type rules, so
+        // it can let another tenant's rows through, which inScope skips.
+        boolean filtered = prefilter && plan.clear() && plan.prefilter != null;
+        if (filtered) {
+            where.add(plan.prefilterWhere);
+        }
+        StringBuilder sql = new StringBuilder("SELECT ").append(String.join(", ", cols))
+                .append(" FROM ").append(plan.table);
+        if (!where.isEmpty()) {
+            sql.append(" WHERE ").append(String.join(" AND ", where));
+        }
+        sql.append(" ORDER BY ").append(keyColumns).append(" FETCH FIRST ").append(n)
+                .append(" ROWS ONLY").append(lock ? " FOR UPDATE" : "");
         List<Row> out = new ArrayList<>();
         try (PreparedStatement ps = c.prepareStatement(sql.toString())) {
+            int at = 1;
             if (after != null) {
                 for (int i = 0; i < plan.key.size(); i++) {
-                    bindKey(ps, i + 1, plan.key.get(i).kind(), after.get(i));
+                    bindKey(ps, at++, plan.key.get(i).kind(), after.get(i));
+                }
+            }
+            if (filtered) {
+                Object v = plan.prefilter;
+                switch (plan.tenant.kind()) {
+                    case INT -> ps.setLong(at, (Long) v);
+                    case BINARY -> ps.setBytes(at, (byte[]) v);
+                    case UUID -> ps.setObject(at, v);
+                    case TEXT -> ps.setString(at, (String) v);
                 }
             }
             try (ResultSet rs = ps.executeQuery()) {
@@ -462,11 +521,31 @@ final class BackfillRunner {
                     row.notBytes = new boolean[m];
                     row.legacy = new Object[m];
                     row.readFailure = new String[m];
+                    row.held = new boolean[m][];
                     for (int i = 0; i < m; i++) {
                         BackfillPlan.Target t = plan.targets.get(i);
                         Object stored = rs.getObject(targetAt[i]);
                         if (plan.reindex()) {
                             classifyForIndex(client, stored, rs.getObject(indexAt[i]), row, i);
+                            continue;
+                        }
+                        if (plan.rotate()) {
+                            // §7.1's first two rows, from the stored bytes alone. A reserved
+                            // version (spec §3.4) is not an envelope to isCiphertext, so it is
+                            // anomalous and left as it is. Current or not is decided once the
+                            // write key id is known (§7.2).
+                            if (stored == null) {
+                                row.kinds[i] = Kind.NULL;
+                            } else if (stored instanceof byte[] b && client.isCiphertext(b)) {
+                                row.kinds[i] = Kind.PENDING;
+                                row.stored[i] = b;
+                            } else {
+                                row.kinds[i] = Kind.ANOMALOUS;
+                            }
+                            continue;
+                        }
+                        if (plan.clear()) {
+                            classifyForClear(rs, clearAt[i], stored, row, i);
                             continue;
                         }
                         boolean two = t.source() != null;
@@ -513,6 +592,29 @@ final class BackfillRunner {
             }
         }
         return out;
+    }
+
+    /**
+     * §14.3's classes, from the stored values alone: {@code PENDING} (written once cleared) when
+     * a declared index column holds a value; else {@code NULL} where the column is NULL and
+     * {@code CURRENT} where it is not. A clear has no anomalous class. The column's bytes are kept
+     * for §14.5's census: an envelope, or not.
+     */
+    private static void classifyForClear(ResultSet rs, int[] at, Object stored, Row row, int i)
+            throws SQLException {
+        boolean[] held = new boolean[at.length];
+        boolean any = false;
+        for (int j = 0; j < at.length; j++) {
+            held[j] = rs.getObject(at[j]) != null;
+            any |= held[j];
+        }
+        row.held[i] = held;
+        if (stored instanceof byte[] b) {
+            row.stored[i] = b;
+        } else if (stored != null) {
+            row.notBytes[i] = true;
+        }
+        row.kinds[i] = any ? Kind.PENDING : stored == null ? Kind.NULL : Kind.CURRENT;
     }
 
     /**
@@ -644,8 +746,9 @@ final class BackfillRunner {
                     codes[i] = "INTERNAL";
                     continue;
                 }
-                Sealing.Column sealed = Sealing.seal(plan.client, plan.runtimePlan, t.spec(),
-                        value, own, Sealing.Reuse.NONE);
+                Object o = own;
+                Sealing.Column sealed = warmOnMiss(t.spec().context(own), () -> Sealing.seal(
+                        plan.client, plan.runtimePlan, t.spec(), value, o, Sealing.Reuse.NONE));
                 sets.add(t.column() + " = ?");
                 values.add(sealed.sealed().envelope());
                 for (int x = 0; x < t.indexes().size(); x++) {
@@ -757,6 +860,209 @@ final class BackfillRunner {
         }
         if (changed != 1) {
             for (int i : derived) {
+                codes[i] = "INTERNAL";
+            }
+        }
+        return codes;
+    }
+
+    // --- §7, docs/29 §11.6: one row's rotation ----------------------------------------------------
+
+    /** §7.3 step 2's stop: the batch is rolled back, nothing is recorded, the run stays {@code running}. */
+    static String keyIdMismatch(String runId) {
+        return "run " + runId + " stopped: an envelope this run rotated carries a key id other "
+                + "than the one this batch's encryption under the same context carried (PROCEDURE "
+                + "§7.2, §7.3 step 2). The batch was rolled back and nothing was recorded for it; "
+                + "the run is still `running`. There are two causes. If a key version was "
+                + "activated while this batch ran, nothing is wrong: `resume` reads the write key "
+                + "id again and carries on. If the stop comes back on `resume` with no new version "
+                + "activated, the key provider's key id depends on something the context does not "
+                + "carry, and no run could ever find a value current: abandon the run, or resume it "
+                + "once the provider's key id depends on the context alone.";
+    }
+
+    /**
+     * docs/29 §11.6 (*`rotate` and `clear` as built*, item 7): {@code fn}, retried once after an
+     * awaited warm of {@code ctx} when it raises {@code KEY_UNAVAILABLE}, as Prisma's
+     * {@code warmOnMiss} does (docs/13 §10.8). A provider that does I/O raises it for a key it has
+     * not fetched yet, and for one that aged out, used up its budget or was evicted during the
+     * run, which a warm before the run cannot prevent. The warm covers the column's DEK and every
+     * index key declared on it. A miss after the warm, or a warm that fails, is the value's
+     * failure, with the code it raises; any other error is not retried.
+     */
+    private <T> T warmOnMiss(FieldContext ctx, java.util.function.Supplier<T> fn) {
+        try {
+            return fn.get();
+        } catch (RuntimeException e) {
+            if (isDatabaseError(e) || !"KEY_UNAVAILABLE".equals(errorCode(e))) {
+                throw e;
+            }
+        }
+        try {
+            plan.client.warm(List.of(ctx)).join();
+        } catch (java.util.concurrent.CompletionException e) {
+            if (e.getCause() instanceof RuntimeException r) {
+                throw r;
+            }
+            throw e;
+        }
+        return fn.get();
+    }
+
+    /**
+     * §7.2: the key id a write under {@code ctx} carries, from an encryption of the empty
+     * plaintext, discarded: a {@code byte[]}, or the failure's code. A database error is thrown.
+     */
+    private Object probe(FieldContext ctx) {
+        try {
+            Optional<HeaderFields> h = Fieldseal.readHeader(warmOnMiss(ctx,
+                    () -> plan.client.encrypt(new byte[0], ctx)));
+            return h.isPresent() ? h.get().keyId() : "INTERNAL";
+        } catch (RuntimeException e) {
+            if (isDatabaseError(e)) {
+                throw e;
+            }
+            return errorCode(e);
+        }
+    }
+
+    /**
+     * Rotates every pending envelope of the row (PROCEDURE §7.1 to §7.3): an envelope under the
+     * write suite and the write key id the batch's probe found for its context is {@code CURRENT}
+     * and never rewritten; any other is passed to the core's own {@link Fieldseal#rotate}, under
+     * the row's own context, and its output written to that column alone by a native {@code
+     * UPDATE} keyed by the primary key, in the batch's transaction (docs/29 §11.6). The plaintext
+     * never leaves the core. The context has no row id, so a probe is per column and tenant, at
+     * most once per batch. Returns each target's failure code, or null; a database error aborts
+     * the batch, and §7.3 step 2's mismatch stops the process.
+     */
+    private String[] rotate(Connection c, Row row, Map<String, Object> probes)
+            throws SQLException {
+        int m = plan.targets.size();
+        String[] codes = new String[m];
+        Object tenant = plan.tenant == null ? null : tenantArg(plan.tenant.kind(), row.tenant);
+        for (int i = 0; i < m; i++) {
+            if (row.kinds[i] != Kind.PENDING) {
+                continue;
+            }
+            BackfillPlan.Target t = plan.targets.get(i);
+            // The row's own tenant, from the row's own column (§5.5): never one carried over.
+            Object own = null;
+            if (t.spec().tenantBound) {
+                if (tenant == null) {
+                    codes[i] = "CONTEXT_UNAVAILABLE";
+                    continue;
+                }
+                own = tenant;
+            }
+            byte[] blob = row.stored[i];
+            Optional<HeaderFields> header = Fieldseal.readHeader(blob);
+            if (header.isEmpty()) {
+                codes[i] = "INTERNAL";
+                continue;
+            }
+            FieldContext ctx;
+            try {
+                ctx = t.spec().context(own);
+            } catch (RuntimeException e) {
+                codes[i] = errorCode(e);
+                continue;
+            }
+            byte[] tenantId = BackfillPlan.tenantBytes(own);
+            String probeKey = t.columnUuid() + ":"
+                    + (tenantId == null ? "" : BackfillPlan.hex(tenantId));
+            Object found = probes.get(probeKey);
+            if (found == null) {
+                found = probe(ctx);
+                probes.put(probeKey, found);
+            }
+            if (found instanceof String code) {
+                codes[i] = code;
+                continue;
+            }
+            byte[] writeKeyId = (byte[]) found;
+            if (header.get().suiteId() == plan.client.writeSuite()
+                    && Arrays.equals(header.get().keyId(), writeKeyId)) {
+                row.kinds[i] = Kind.CURRENT;
+                continue;
+            }
+            byte[] out;
+            try {
+                // Step 1: the core's own rotate, under the row's context.
+                FieldContext c0 = ctx;
+                out = warmOnMiss(ctx, () -> plan.client.rotate(blob, c0));
+            } catch (RuntimeException e) {
+                if (isDatabaseError(e)) {
+                    throw e;
+                }
+                codes[i] = errorCode(e);
+                continue;
+            }
+            // Step 2, through the core's header accessor.
+            Optional<HeaderFields> written = Fieldseal.readHeader(out);
+            if (written.isEmpty()) {
+                codes[i] = "INTERNAL";
+                continue;
+            }
+            if (!Arrays.equals(written.get().keyId(), writeKeyId)) {
+                throw new BackfillError(keyIdMismatch(runId));
+            }
+            // Step 3: that row and column alone, as a bound parameter, in the batch's transaction.
+            int changed;
+            try (PreparedStatement ps = c.prepareStatement("UPDATE " + plan.table + " SET "
+                    + t.column() + " = ? WHERE " + keyMatch())) {
+                ps.setBytes(1, out);
+                for (int k = 0; k < plan.key.size(); k++) {
+                    bindKey(ps, k + 2, plan.key.get(k).kind(), row.key.get(k));
+                }
+                changed = ps.executeUpdate();
+            }
+            if (changed != 1) {
+                codes[i] = "INTERNAL";
+            }
+        }
+        return codes;
+    }
+
+    // --- §14.3, docs/29 §11.6: one row's clear -----------------------------------------------------
+
+    /**
+     * §14.3 for a row in the scope: each pending target's declared index columns that hold a
+     * value, all set to NULL in one native {@code UPDATE} of those columns alone, keyed by the
+     * primary key, with no {@code @Version} bump; never the envelope column. No envelope is read
+     * and no key is used, so a value fails only if the row is gone. A database error aborts the
+     * batch.
+     */
+    private String[] clear(Connection c, Row row) throws SQLException {
+        int m = plan.targets.size();
+        String[] codes = new String[m];
+        List<String> sets = new ArrayList<>();
+        List<Integer> cleared = new ArrayList<>();
+        for (int i = 0; i < m; i++) {
+            if (row.kinds[i] != Kind.PENDING) {
+                continue;
+            }
+            BackfillPlan.Target t = plan.targets.get(i);
+            for (int j = 0; j < t.indexColumns().size(); j++) {
+                if (row.held[i][j]) {
+                    sets.add(t.indexColumns().get(j) + " = NULL");
+                }
+            }
+            cleared.add(i);
+        }
+        if (cleared.isEmpty()) {
+            return codes;
+        }
+        int changed;
+        try (PreparedStatement ps = c.prepareStatement("UPDATE " + plan.table + " SET "
+                + String.join(", ", sets) + " WHERE " + keyMatch())) {
+            for (int k = 0; k < plan.key.size(); k++) {
+                bindKey(ps, k + 1, plan.key.get(k).kind(), row.key.get(k));
+            }
+            changed = ps.executeUpdate();
+        }
+        if (changed != 1) {
+            for (int i : cleared) {
                 codes[i] = "INTERNAL";
             }
         }

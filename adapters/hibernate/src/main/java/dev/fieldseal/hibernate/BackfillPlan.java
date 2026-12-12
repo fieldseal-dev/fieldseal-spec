@@ -76,18 +76,42 @@ final class BackfillPlan {
             List<IndexSpec> indexes, List<String> indexColumns, TenantMember tenant) {}
 
     /**
+     * A {@code clear} run's scope as the operator gave it (PROCEDURE §14.2): a tenant as text
+     * ({@code --scope}) or as hex for a binary tenant column ({@code --scope-hex}), or every row
+     * ({@code --all-rows}). Null members are not given.
+     */
+    record ScopeArg(String text, String hex, boolean allRows) {
+        static final ScopeArg NONE = new ScopeArg(null, null, false);
+
+        boolean named() {
+            return text != null || hex != null;
+        }
+    }
+
+    /**
      * What {@link #build} takes. For {@code reindex}, {@code targets} maps each column's attribute
      * to its target index id, in the operator's order (PROCEDURE §13.1), and {@code check} says the
-     * plan is §13.5's sample check's, which writes nothing.
+     * plan is §13.5's sample check's, which writes nothing; for {@code clear}, {@code check} says
+     * it is §14.5's check, and {@code scope} is the run's scope.
      */
     record Input(String entity, List<String> columns, Map<String, String> sources,
             List<String> inPlace, String tenant, Map<String, TenantMember> members, String job,
-            List<String[]> targets, boolean check) {
+            List<String[]> targets, boolean check, ScopeArg scope) {
+        Input(String entity, List<String> columns, Map<String, String> sources,
+                List<String> inPlace, String tenant, Map<String, TenantMember> members, String job,
+                List<String[]> targets, boolean check) {
+            this(entity, columns, sources, inPlace, tenant, members, job, targets, check,
+                    ScopeArg.NONE);
+        }
+
         Input(String entity, List<String> columns, Map<String, String> sources,
                 List<String> inPlace, String tenant, Map<String, TenantMember> members) {
             this(entity, columns, sources, inPlace, tenant, members, "encrypt", List.of(), false);
         }
     }
+
+    /** A {@code clear} run's tenant (PROCEDURE §14.2): its §5.5 rendering, and the prefilter's parameter. */
+    record ScopeValue(byte[] bytes, Object param) {}
 
     /** What a plan is built from: the factory the frontend built, and its settings. */
     record Context(SessionFactoryImplementor factory, FieldsealRuntime runtime, BackfillDb db,
@@ -109,13 +133,25 @@ final class BackfillPlan {
     final String configHash;
     /** The {@code @TenantId} attribute, for the start text (docs/29 §11.6), or null. */
     final String tenantIdAttribute;
-    /** A {@code reindex} plan for §13.5's sample check, which writes nothing. */
+    /** A {@code reindex} plan for §13.5's sample check, or a {@code clear} plan for §14.5's; neither writes. */
     final boolean check;
+    /**
+     * A {@code clear} run by tenant: the tenant's §5.5 rendering, which a row's tenant column must
+     * equal byte for byte to be in the scope (§14.2). Null for every row, and for every other job.
+     */
+    final byte[] scope;
+    /**
+     * The parameter of the select's prefilter, an equality on the tenant column, or null for
+     * none. A speed-up only: membership is {@link #inScope}.
+     */
+    final Object prefilter;
+    /** The prefilter's condition, with one parameter, {@link #prefilter}; null with it. */
+    final String prefilterWhere;
 
     private BackfillPlan(boolean check, String job, String entityName, FieldsealRuntime.EntityPlan runtimePlan,
             Fieldseal client, String table, String tableUuid, List<KeyColumn> key,
             List<Target> targets, TenantColumn tenant, Version version, Map<String, Object> config,
-            String tenantIdAttribute) {
+            String tenantIdAttribute, byte[] scope, Object prefilter, String prefilterWhere) {
         this.job = job;
         this.entityName = entityName;
         this.runtimePlan = runtimePlan;
@@ -131,10 +167,67 @@ final class BackfillPlan {
         this.configHash = BackfillConfig.digest(configText);
         this.tenantIdAttribute = tenantIdAttribute;
         this.check = check;
+        this.scope = scope == null ? null : scope.clone();
+        this.prefilter = prefilter;
+        this.prefilterWhere = prefilter == null ? null
+                : prefilterWhere != null ? prefilterWhere : tenant.column() + " = ?";
+    }
+
+    /**
+     * This plan with another prefilter condition, of one parameter bound as the tenant column's
+     * kind: for the tests of a prefilter that lets another tenant through or misses a row of the
+     * scope (BF-50, BF-51), which no fixture's column type produces. Never used by a run.
+     */
+    BackfillPlan withPrefilter(String where, Object param) {
+        return new BackfillPlan(check, job, entityName, runtimePlan, client, table, tableUuid, key,
+                targets, tenant, version, config, tenantIdAttribute, scope, param, where);
     }
 
     boolean reindex() {
         return job.equals("reindex");
+    }
+
+    boolean rotate() {
+        return job.equals("rotate");
+    }
+
+    boolean clear() {
+        return job.equals("clear");
+    }
+
+    /**
+     * §14.2: whether a row is in a {@code clear} run's scope. Its tenant column, rendered as §5.5
+     * says, equals the scope's rendering byte for byte; every row is in a scope of every row. A
+     * row with no tenant is in no tenant's scope.
+     */
+    boolean inScope(Object storedTenant) {
+        if (scope == null) {
+            return true;
+        }
+        byte[] own = tenantBytes(tenant == null ? null
+                : BackfillRunner.tenantArg(tenant.kind(), storedTenant));
+        return own != null && java.util.Arrays.equals(own, scope);
+    }
+
+    /** The {@code tenant_id} bytes of a {@link BackfillRunner#tenantArg}, as {@link ColumnSpec#context} takes them. */
+    static byte[] tenantBytes(Object arg) {
+        if (arg instanceof byte[] b) {
+            return b;
+        }
+        return arg instanceof String s ? s.getBytes(java.nio.charset.StandardCharsets.UTF_8) : null;
+    }
+
+    /** §14.2's start line on the prefilter, for a {@code clear} run; null for every other job. */
+    String prefilterLine() {
+        if (!clear()) {
+            return null;
+        }
+        if (prefilter == null) {
+            return "prefilter: none (every row is in the scope)";
+        }
+        return "prefilter: an equality on " + tenant.column() + " in the select; each selected "
+                + "row is then compared with the scope byte for byte, and a row outside it is "
+                + "skipped (PROCEDURE §14.2)";
     }
 
     static final HexFormat HEX = HexFormat.of();
@@ -269,11 +362,12 @@ final class BackfillPlan {
 
         // §13.1: a reindex run covers the columns it names a target for, one target each.
         Map<String, String> reindex = null;
+        boolean fromColumn = !job.equals("encrypt");
+        if (fromColumn && (!input.sources().isEmpty() || !input.inPlace().isEmpty())) {
+            throw new BackfillError("a " + job + " run reads each value from its encrypted column; it "
+                    + "has no --source (PROCEDURE §4).");
+        }
         if (job.equals("reindex")) {
-            if (!input.sources().isEmpty() || !input.inPlace().isEmpty()) {
-                throw new BackfillError("a reindex run reads each value from its encrypted column; it "
-                        + "has no --source (PROCEDURE §4).");
-            }
             reindex = new LinkedHashMap<>();
             List<String> twice = new ArrayList<>();
             for (String[] t : input.targets()) {
@@ -379,7 +473,7 @@ final class BackfillPlan {
                     + "§2 item 4). Configure the client with ReadMode.STRICT or ReadMode.PERMISSIVE in "
                     + "the setup's Bootstrap for the " + job.toUpperCase(Locale.ROOT) + " job.");
         }
-        List<String> inPlace = reindex != null ? List.<String>of()
+        List<String> inPlace = fromColumn ? List.<String>of()
                 : names.stream().filter(n -> !input.sources().containsKey(n)).toList();
         if (!inPlace.isEmpty() && mode != ReadMode.PERMISSIVE) {
             throw new BackfillError(String.join(", ", inPlace) + ": encrypting in place reads "
@@ -527,6 +621,24 @@ final class BackfillPlan {
         }
         boolean anyTenant = members.values().stream().anyMatch(m -> m != null);
 
+        // §14.2: one clear run, one kind of scope.
+        byte[] scope = null;
+        Object prefilter = null;
+        if (job.equals("clear")) {
+            boolean scoped = clearScope(name, names, rp, input.scope());
+            if (scoped && tenantColumn != null && anyTenant) {
+                ScopeValue v = scopeValue(tenantColumn.kind(), input.scope().text(),
+                        input.scope().hex(), !check);
+                scope = v.bytes();
+                prefilter = v.param();
+            }
+            // Scoped with no tenant column is a resume whose run recorded none: its comparison
+            // names the member.
+        } else if (input.scope().named() || input.scope().allRows()) {
+            throw new BackfillError("--scope and --all-rows are for a `clear` run (PROCEDURE "
+                    + "§14.2); a `" + job + "` run has no scope.");
+        }
+
         String tableUuid = hex(rp.columns().get(0).tableUuid());
         List<Target> targets = new ArrayList<>();
         List<BackfillConfig.Target> configTargets = new ArrayList<>();
@@ -535,9 +647,11 @@ final class BackfillPlan {
             String uuid = hex(spec.columnUuid());
             BasicValuedModelPart b = basic(p, n);
             String column = cat.name(checkedColumn(name, table, n, b));
-            // `reindex` reads and writes its one target (PROCEDURE §4, §13.1).
+            // `reindex` reads and writes its one target (PROCEDURE §4, §13.1), `rotate` none: it
+            // writes the envelope column alone (§7.3); `encrypt` and `clear` every declared index
+            // (§14.1).
             List<IndexSpec> indexes = reindex != null ? List.of(targetOf.get(n))
-                    : rp.indexesOn(spec);
+                    : job.equals("rotate") ? List.of() : rp.indexesOn(spec);
             List<String> indexColumns = new ArrayList<>();
             List<ValidatedIndex> validated = new ArrayList<>();
             for (IndexSpec i : indexes) {
@@ -590,9 +704,12 @@ final class BackfillPlan {
 
         List<BackfillConfig.CursorColumn> cursor = key.stream()
                 .map(k -> new BackfillConfig.CursorColumn(k.column(), k.kind().id)).toList();
-        // `reindex` writes no envelope (PROCEDURE §4).
+        // `reindex` and `clear` write no envelope (PROCEDURE §4); a clear run by tenant records
+        // the SHA-256 of the tenant's rendering, never the tenant (§4, §14.2).
+        boolean envelopes = job.equals("encrypt") || job.equals("rotate");
         Map<String, Object> config = BackfillConfig.build(job, tableUuid,
-                reindex != null ? null : client.writeSuite(), cursor, configTargets);
+                envelopes ? client.writeSuite() : null,
+                scope == null ? null : BackfillConfigHash.sha256Hex(scope), cursor, configTargets);
         TenantColumn runTenant = anyTenant ? tenantColumn : null;
         String tenantId = null;
         for (AttributeMapping a : attributes(p)) {
@@ -603,11 +720,129 @@ final class BackfillPlan {
             }
         }
         return new BackfillPlan(check, job, name, rp, client, table, tableUuid, key, targets,
-                runTenant, version, config, tenantId);
+                runTenant, version, config, tenantId, scope, prefilter, null);
     }
 
     static String hex(byte[] b) {
         return HEX.formatHex(b);
+    }
+
+    /**
+     * PROCEDURE §14.2: one clear run, one kind of scope. Returns true for one tenant's rows (the
+     * caller parses the tenant), false for every row; refuses the rest, in Django's words.
+     */
+    private static boolean clearScope(String name, List<String> names,
+            FieldsealRuntime.EntityPlan rp, ScopeArg arg) {
+        List<String> bound = names.stream().filter(n -> rp.column(n).tenantBound).toList();
+        List<String> unbound = names.stream().filter(n -> !rp.column(n).tenantBound).toList();
+        if (!bound.isEmpty() && !unbound.isEmpty()) {
+            throw new BackfillError("refused: " + String.join(", ", bound) + " of " + name + " is "
+                    + "tenant-bound and " + String.join(", ", unbound) + " is not. A clear run "
+                    + "clears one kind of scope, one tenant's rows or every row, so its columns are "
+                    + "all tenant-bound under one tenant column or none is: name them with --columns "
+                    + "and run one clear for each (PROCEDURE §14.2). Nothing was written.");
+        }
+        if (bound.isEmpty()) {
+            if (arg.named()) {
+                throw new BackfillError("refused: no column of this run is tenant-bound, so its "
+                        + "scope is every row (spec §5.2: the whole column is one DEK scope), and a "
+                        + "tenant names nothing. Drop --scope and give --all-rows (PROCEDURE §14.2). "
+                        + "Nothing was written.");
+            }
+            if (!arg.allRows()) {
+                throw new BackfillError("refused: no column of this run is tenant-bound, so a clear "
+                        + "run clears every row of the table. Say so with --all-rows (PROCEDURE "
+                        + "§14.2). Nothing was written.");
+            }
+            return false;
+        }
+        if (arg.allRows()) {
+            throw new BackfillError("refused: " + String.join(", ", bound) + " of " + name + " is "
+                    + "tenant-bound, and --all-rows would clear every tenant's index values. Name "
+                    + "the tenant with --scope (or --scope-hex for a binary tenant column) "
+                    + "(PROCEDURE §14.2). Nothing was written.");
+        }
+        if (!arg.named()) {
+            throw new BackfillError("refused: " + String.join(", ", bound) + " of " + name + " is "
+                    + "tenant-bound, and this run names no tenant to clear. Name it with --scope (or "
+                    + "--scope-hex for a binary tenant column) (PROCEDURE §14.2). Nothing was "
+                    + "written.");
+        }
+        return true;
+    }
+
+    private static final Pattern INT_TEXT = Pattern.compile("-?(?:0|[1-9][0-9]*)");
+    private static final Pattern UUID_TEXT = Pattern.compile("[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-"
+            + "[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+    /** Python's {@code bytes.fromhex}: pairs of hex digits, whitespace allowed between pairs. */
+    private static final Pattern HEX_TEXT = Pattern.compile("\\s*(?:[0-9a-fA-F]{2}\\s*)*");
+
+    /**
+     * A {@code clear} run's tenant, as the operator gave it, for the tenant column's §5.5 type
+     * (PROCEDURE §14.2), with Django's refusals in Django's words: its {@code tenant_id} bytes, as
+     * a row's are rendered, and the value the prefilter binds. {@code binary} takes hex, every
+     * other type text. An {@code int} must be in §5.1's rendering, and a {@code uuid} in one of
+     * §5.5's two forms, so that what the operator typed is the tenant the rows' tenant column
+     * renders to, and not a near one. An {@code int} outside 64 bits names no row: a run refuses
+     * it ({@code refuseOutside64}), and the check, which has no prefilter, takes it and finds no
+     * row in the scope (BF-56); it binds no prefilter.
+     */
+    static ScopeValue scopeValue(TenantKind kind, String text, String hexText,
+            boolean refuseOutside64) {
+        byte[] bytes;
+        Object param;
+        if (kind == TenantKind.BINARY) {
+            if (hexText == null || text != null) {
+                throw new BackfillError("the tenant column is binary: give the tenant as hex with "
+                        + "--scope-hex, not --scope (PROCEDURE §5.5, §14.2).");
+            }
+            if (!HEX_TEXT.matcher(hexText).matches()) {
+                throw new BackfillError("--scope-hex is not hexadecimal.");
+            }
+            bytes = HexFormat.of().parseHex(hexText.replaceAll("\\s", ""));
+            param = bytes.clone();
+        } else {
+            if (text == null || hexText != null) {
+                throw new BackfillError("the tenant column is " + kind.id + ": give the tenant with "
+                        + "--scope, not --scope-hex (PROCEDURE §5.5, §14.2).");
+            }
+            switch (kind) {
+                case INT -> {
+                    if (!INT_TEXT.matcher(text).matches() || text.equals("-0")) {
+                        throw new BackfillError("--scope: the tenant column is int, and the tenant "
+                                + "must be written in decimal, with a leading - for a negative value "
+                                + "and no leading zeros or spaces (PROCEDURE §5.1, §5.5).");
+                    }
+                    java.math.BigInteger n = new java.math.BigInteger(text);
+                    boolean outside = n.bitLength() > 63;
+                    if (outside && refuseOutside64) {
+                        throw new BackfillError("--scope: the tenant column is int, and the tenant "
+                                + "is outside the 64-bit range, so no row can hold it (PROCEDURE "
+                                + "§14.2). Nothing was written.");
+                    }
+                    param = outside ? null : n.longValue();
+                    bytes = text.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                }
+                case UUID -> {
+                    if (!UUID_TEXT.matcher(text).matches()) {
+                        throw new BackfillError("--scope: the tenant column is uuid, and the tenant "
+                                + "must be 32 hex digits or the hyphenated form (PROCEDURE §5.5).");
+                    }
+                    String canonical = BackfillRunner.canonicalUuid(text);
+                    param = java.util.UUID.fromString(canonical);
+                    bytes = canonical.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                }
+                default -> {
+                    param = text;
+                    bytes = text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                }
+            }
+        }
+        if (bytes.length == 0) {
+            throw new BackfillError("the tenant is empty. A row whose tenant column is empty has no "
+                    + "tenant (PROCEDURE §5.5), so no scope is that tenant.");
+        }
+        return new ScopeValue(bytes, param);
     }
 
     private static List<String> concat(List<String> a, List<String> b) {
@@ -735,17 +970,28 @@ final class BackfillPlan {
      * column's legacy source and its tenant column are the run's own, read from its stored
      * {@code config}; everything else is rebuilt and compared (PROCEDURE.md §4, On resume).
      */
-    @SuppressWarnings("unchecked")
     static BackfillPlan forRun(Context ctx, BackfillState.Run run) {
+        return forRun(ctx, run, null, null);
+    }
+
+    /**
+     * As {@link #forRun(Context, BackfillState.Run)}, for a run whose operator named a tenant
+     * again: a {@code clear} run by tenant records only the digest of its tenant, so its resume
+     * names the tenant ({@code scope}, or {@code scopeHex} for a binary tenant column), and the
+     * comparison refuses one whose digest differs (PROCEDURE §14.2).
+     */
+    @SuppressWarnings("unchecked")
+    static BackfillPlan forRun(Context ctx, BackfillState.Run run, String scope,
+            String scopeHex) {
         if (run.procedureVersion() != BackfillConfig.PROCEDURE_VERSION) {
             throw new BackfillError("run " + run.runId() + " was written under procedure version "
                     + run.procedureVersion() + ". This frontend implements version "
                     + BackfillConfig.PROCEDURE_VERSION + " and will not resume it.");
         }
         String job = run.job();
-        if (!job.equals("encrypt") && !job.equals("reindex")) {
+        if (!List.of("encrypt", "rotate", "reindex", "clear").contains(job)) {
             throw new BackfillError("run " + run.runId() + " is a `" + job + "` job, which "
-                    + "this frontend has not built yet.");
+                    + "this frontend does not implement.");
         }
         Map<String, Object> stored;
         try {
@@ -753,6 +999,25 @@ final class BackfillPlan {
         } catch (RuntimeException e) {
             throw new BackfillError("run " + run.runId() + "'s recorded configuration cannot be "
                     + "read, so it cannot be compared with the live one (PROCEDURE §4).");
+        }
+        boolean named = scope != null || scopeHex != null;
+        boolean allRows = false;
+        if (job.equals("clear")) {
+            allRows = stored.get("scope") == null;
+            if (allRows && named) {
+                throw new BackfillError("run " + run.runId() + " clears every row of its table; it "
+                        + "has no tenant, so --scope names nothing. Resume it without one "
+                        + "(PROCEDURE §14.2). Nothing was written.");
+            }
+            if (!allRows && !named) {
+                throw new BackfillError("run " + run.runId() + " clears one tenant's rows, and "
+                        + "records only a digest of that tenant. Name the tenant again with --scope "
+                        + "(or --scope-hex for a binary tenant column); a tenant other than the "
+                        + "run's is refused (PROCEDURE §14.2). Nothing was written.");
+            }
+        } else if (named) {
+            throw new BackfillError("run " + run.runId() + " is a `" + job + "` job, which has no "
+                    + "scope; --scope is for a `clear` run (PROCEDURE §14.2).");
         }
         FieldsealRuntime.EntityPlan rp = null;
         for (FieldsealRuntime.EntityPlan candidate : ctx.runtime().plans()) {
@@ -893,7 +1158,7 @@ final class BackfillPlan {
             }
         }
         BackfillPlan live = build(ctx, new Input(rp.entityName(), columns, sources, List.of(),
-                tenantName, members, job, reindex, false));
+                tenantName, members, job, reindex, false, new ScopeArg(scope, scopeHex, allRows)));
         List<String> differing = BackfillConfig.union(
                 BackfillConfig.differences(stored, live.config, ""), unplaced);
         if (!differing.isEmpty() || !live.configHash.equals(run.configHash())) {
