@@ -25,16 +25,24 @@ and they fail alone too, as §7.4 names: "a driver's data exception raised
 while it reads a fetched result". Any other database error is not caught.
 Under psycopg2, unmeasured, every database error still aborts the batch.
 
-Not every bad legacy value raises. Text in a `DateTimeField` that has no
-date's shape reads as `None`, and a REAL in an `IntegerField` reads as a
-float: silent misreads, which this module cannot see and does not claim to
-(#445).
+Not every bad legacy value raises (#445). On SQLite, text in a
+`DateTimeField` that has no date's shape reads as `None`, a REAL in an
+`IntegerField` reads as a float (which the codec then truncated: 12.5 was
+encrypted as 12). `checked` catches these after the read: a value whose
+read is not the legacy field's type, or `None` where the database holds a
+value, is `RENDERING_REFUSED` too. On Postgres the column types are
+enforced and the check never fires. One case it cannot see: in a
+`BooleanField` column, the SQLite driver's own converter reads every value
+but 1 as `False` (text, 2, 0.5), which is a bool like any other.
 """
 
 from __future__ import annotations
 
+import datetime
+import decimal
 import importlib
 import sqlite3
+import uuid
 from collections.abc import Iterable
 from typing import Any
 
@@ -154,3 +162,55 @@ def read(queryset: Any, keys: Iterable[Any],
         else:
             out[key] = tuple(values)
     return out
+
+
+_INTS = ("IntegerField", "BigIntegerField", "SmallIntegerField",
+         "PositiveIntegerField", "PositiveBigIntegerField",
+         "PositiveSmallIntegerField", "AutoField", "BigAutoField",
+         "SmallAutoField")
+_STRS = ("CharField", "TextField", "SlugField", "FilePathField",
+         "GenericIPAddressField", "IPAddressField", "URLField", "EmailField")
+
+
+def _of_type(internal: str, value: Any) -> bool | None:
+    """Whether `value` is what the ORM's read of a field of `internal`
+    type returns, or None for a type this module does not check."""
+    if internal in _INTS:
+        return isinstance(value, int) and not isinstance(value, bool)
+    if internal == "FloatField":
+        return (isinstance(value, float | int)
+                and not isinstance(value, bool))
+    if internal == "DecimalField":
+        return isinstance(value, decimal.Decimal)
+    if internal == "BooleanField":
+        return isinstance(value, bool)
+    if internal == "DateTimeField":
+        return isinstance(value, datetime.datetime)
+    if internal == "DateField":
+        return (isinstance(value, datetime.date)
+                and not isinstance(value, datetime.datetime))
+    if internal == "TimeField":
+        return isinstance(value, datetime.time)
+    if internal in _STRS:
+        return isinstance(value, str)
+    if internal == "BinaryField":
+        return isinstance(value, bytes | bytearray | memoryview)
+    if internal == "UUIDField":
+        return isinstance(value, uuid.UUID)
+    return None
+
+
+def checked(field: Any, value: Any, stored_null: bool | None) -> Any:
+    """`value`, the ORM's read of legacy `field`, or an `Unreadable` if the
+    read changed it without raising (#445): `None` where the database holds
+    a value (`stored_null` is False), or a value that is not the field's
+    type. `stored_null` is what the raw select saw, or None if unknown. A
+    field whose type this module does not know is not checked."""
+    if isinstance(value, Unreadable):
+        return value
+    if value is None:
+        return (Unreadable("RENDERING_REFUSED") if stored_null is False
+                else value)
+    if _of_type(field.get_internal_type(), value) is False:
+        return Unreadable("RENDERING_REFUSED")
+    return value

@@ -461,3 +461,149 @@ def test_bf16_an_unreadable_legacy_value_reaches_neither_stdout_nor_stderr():
     assert "RENDERING_REFUSED" in out
     assert "Traceback" not in err
     assert_no_leak(out + err, LegacyTyped, PLAINTEXTS, COLUMNS)
+
+
+# -- #445: a value the read changes without raising -----------------------------
+
+class _Field:
+    def __init__(self, internal):
+        self.internal = internal
+
+    def get_internal_type(self):
+        return self.internal
+
+
+@pytest.mark.parametrize("internal, value, ok", [
+    ("IntegerField", 12, True),
+    ("IntegerField", 12.5, False),
+    ("IntegerField", True, False),
+    ("IntegerField", "sekrit", False),
+    ("BigIntegerField", 2**40, True),
+    ("FloatField", 1.5, True),
+    ("FloatField", 2, True),
+    ("FloatField", "sekrit", False),
+    ("DecimalField", decimal.Decimal("1.50"), True),
+    ("DecimalField", 1.5, False),
+    ("BooleanField", False, True),
+    ("BooleanField", "sekrit", False),
+    ("BooleanField", 2, False),
+    ("DateTimeField", datetime.datetime(2020, 1, 1, tzinfo=datetime.UTC), True),
+    ("DateTimeField", "sekrit", False),
+    ("DateField", datetime.date(2020, 1, 1), True),
+    ("DateField", datetime.datetime(2020, 1, 1), False),
+    ("TimeField", datetime.time(1, 2), True),
+    ("CharField", "x", True),
+    ("CharField", b"x", False),
+    ("TextField", "x", True),
+    ("BinaryField", b"x", True),
+    ("BinaryField", memoryview(b"x"), True),
+    ("BinaryField", "x", False),
+    ("JSONField", object(), True),
+])
+def test_445_a_value_not_of_the_legacy_fields_type_is_refused(
+        internal, value, ok):
+    got = legacy.checked(_Field(internal), value, False)
+    if ok:
+        assert got is value
+    else:
+        assert isinstance(got, Unreadable) and got.code == "RENDERING_REFUSED"
+
+
+def test_445_none_is_refused_only_where_the_database_holds_a_value():
+    field = _Field("DateTimeField")
+    assert legacy.checked(field, None, False).code == "RENDERING_REFUSED"
+    assert legacy.checked(field, None, True) is None
+    assert legacy.checked(field, None, None) is None
+    refused = Unreadable("INTERNAL")
+    assert legacy.checked(field, refused, False) is refused
+
+
+#: Legacy values the ORM's ordinary read changes without raising, on SQLite
+#: (measured, Django 6.1.4; #445): text and a blob without a date's shape in
+#: a `DateTimeField` read as None, a REAL in an `IntegerField` reads as a
+#: float the codec truncates, and text in an `IntegerField` reads as text.
+#: Not here: a `BooleanField`, whose SQLite driver converter reads anything
+#: but 1 as False, a bool, which no check after the read can tell apart
+#: (pinned below, as BF-68's named case).
+MISREAD = [
+    ("stamp_legacy", "zebra-secret-stamp"),
+    ("stamp_legacy", b"zebra-secret-blob"),
+    ("count_legacy", 12.5),
+    ("count_legacy", "zebra-secret-count"),
+]
+MISREAD_COLUMNS = ["stamp", "count", "note"]
+MISREAD_SOURCES = {"stamp": "stamp_legacy", "count": "count_legacy",
+                   "note": "note_legacy"}
+
+
+def seed_misread(n=8, bad=(1, 3, 4, 6)):
+    pks = [LegacyTyped.objects.create(
+        stamp_legacy=datetime.datetime(2020, 1, i + 1, tzinfo=datetime.UTC),
+        count_legacy=i, note_legacy=f"note-{i}").pk
+        for i in range(n)]
+    planted = {}
+    for k, (name, value) in zip(bad, MISREAD[:len(bad)], strict=True):
+        plant(LegacyTyped, pks[k], name, value)
+        planted[pks[k]] = name
+    return pks, planted
+
+
+@sqlite_only
+def test_445_encrypt_refuses_a_misread_value_instead_of_writing_it():
+    """BF-68's `encrypt` half. Before #445 the first three were counted as written, the
+    DateTimeField ones with the target left NULL and the REAL sealed as 12;
+    the text was already refused, by the codec."""
+    pks, planted = seed_misread()
+
+    outcome = go(LegacyTyped, columns=MISREAD_COLUMNS, sources=MISREAD_SOURCES)
+
+    assert outcome.run.status == "complete"
+    assert outcome.failures_by_code == {"RENDERING_REFUSED": len(planted)}
+    assert outcome.run.values_written == 3 * len(pks) - len(planted)
+    for pk, name in planted.items():
+        assert raw(LegacyTyped, pk, name.removesuffix("_legacy")) is None
+        assert raw(LegacyTyped, pk, "note") is not None
+    ok = LegacyTyped.objects.get(pk=pks[2])
+    assert ok.count == 2
+    assert ok.stamp == datetime.datetime(2020, 1, 3, tzinfo=datetime.UTC)
+    assert_no_leak(state_dump(), LegacyTyped, ["zebra-secret"], [])
+
+
+@sqlite_only
+def test_445_verify_counts_a_misread_legacy_value_as_a_failure():
+    """BF-68's `verify` half. A legacy value replaced after a clean run by
+    one the read changes silently: a failure, not a NULL legacy value's
+    mismatch and not a comparison against the changed value."""
+    pks, _ = seed_misread(bad=())
+    go(LegacyTyped, columns=MISREAD_COLUMNS, sources=MISREAD_SOURCES)
+    plant(LegacyTyped, pks[2], "stamp_legacy", "zebra-secret-stamp")
+    plant(LegacyTyped, pks[5], "count_legacy", 5.5)
+
+    with client():
+        p = verify.plan(LegacyTyped, MISREAD_COLUMNS, MISREAD_SOURCES, None,
+                        None)
+        t = FakeTime()
+        result = verify.run(p, 1000, FAST, rng=random.Random(7),
+                            clock=t.clock, sleep=t.sleep)
+
+    stamp, count = column(result, "stamp"), column(result, "count")
+    assert stamp.failed == {"RENDERING_REFUSED": 1} and stamp.mismatched == 0
+    assert count.failed == {"RENDERING_REFUSED": 1} and count.mismatched == 0
+    assert (stamp.compared, count.compared) == (7, 7)
+
+
+@sqlite_only
+def test_445_bf68_named_case_a_boolean_misread_is_still_sealed():
+    """BF-68's named case, pinned so that a Django that changes it is
+    noticed (`docs/12` §7): Django's SQLite converter for a `BooleanField`
+    is `b"1".__eq__`, so a stored 7 reads as False, a bool, and the check
+    after the read cannot tell it from a real False. It is sealed as False.
+    If this starts failing, the gap has closed or moved: update `docs/12`."""
+    pks = [LegacyTyped.objects.create(flag_legacy=True).pk for _ in range(2)]
+    plant(LegacyTyped, pks[1], "flag_legacy", 7)
+
+    outcome = go(LegacyTyped, columns=["flag"], sources={"flag": "flag_legacy"})
+
+    assert outcome.run.status == "complete"
+    assert outcome.failures_by_code == {}
+    assert [LegacyTyped.objects.get(pk=pk).flag for pk in pks] == [True, False]

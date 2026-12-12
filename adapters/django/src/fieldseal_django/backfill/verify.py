@@ -65,6 +65,7 @@ from ..query import FieldsealQuerySet
 from . import BackfillError, cursor, state
 from .encrypt import Limits, _error_code, _tenant_field, classify
 from .legacy import Unreadable
+from .legacy import checked as legacy_checked
 from .legacy import read as legacy_read
 from .ratelimit import TokenBucket
 
@@ -339,7 +340,9 @@ def run(p: VerifyPlan, n: int = DEFAULT_N, limits: Limits | None = None, *,
                     zip(p.targets, results, strict=True)):
                 _sample(p, connection, again, i, target, source, result,
                         None if record is None or source is None
-                        else record[names.index(source.name)],
+                        else legacy_checked(
+                            source, record[names.index(source.name)],
+                            again.source_null[i]),
                         client.is_ciphertext)
     return VerifyResult(table=p.model.__name__, n=n, method=METHOD,
                         rows_scanned=scanned, rows_sampled=len(reservoir),

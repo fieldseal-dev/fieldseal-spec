@@ -41,6 +41,7 @@ from ..query import FieldsealManager, FieldsealQuerySet
 from . import PROCEDURE_VERSION, BackfillError, config, cursor, state
 from .confighash import sha256_hex
 from .legacy import Unreadable
+from .legacy import checked as legacy_checked
 from .legacy import read as legacy_read
 from .ratelimit import TokenBucket
 
@@ -1521,7 +1522,10 @@ class Runner:
             record = legacy.get(row.key)
             if record is None:
                 return "INTERNAL"
-            value = record[names.index(source.name)]
+            # Pending in two columns means the raw select saw a legacy
+            # value (§6.2), so a None here is a misread too (#445).
+            value = legacy_checked(source, record[names.index(source.name)],
+                                   row.source_null[i])
             if isinstance(value, Unreadable):
                 # §5.2 step 6, §7.4: this value fails alone, by its code.
                 return value.code
