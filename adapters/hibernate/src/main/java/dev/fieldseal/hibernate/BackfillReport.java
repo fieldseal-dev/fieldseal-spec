@@ -47,6 +47,56 @@ final class BackfillReport {
             records no failure. A sample check should find no mismatch first. Until the
             switch the old index serves every lookup; remove it only after the switch.""";
 
+    /** §9 text 8, verbatim: printed before a new {@code clear} run without its acknowledgement. */
+    static final String CLEAR_START = """
+            This run clears the blind-index values of one scope's rows. Every equality
+            lookup in the scope stops finding its rows, with nothing raised. No tool here
+            fills a serving index again: undoing a mistaken clear needs the application to
+            write the rows again, while the scope's keys still exist. Start it only when
+            the application no longer reads or writes this scope. It clears the index
+            columns this adapter declares and nothing else: an index column whose
+            declaration was removed, and every backup, snapshot, replica and export, keep
+            the values they hold now. Re-run with --acknowledge-lookups-end to proceed.""";
+
+    /** §9 text 9, verbatim: the end of every {@code clear} run's human-readable report. */
+    static final String CLEAR_END = """
+            This run is one line of a shred's inventory, not proof that the scope is
+            shredded. The shred is complete only when the scope's data key and index key
+            are destroyed, in every version, and a clear check started after that and
+            after this run's last batch finds no index value and no value that is not an
+            envelope, in every column the scope covers. Index columns no longer declared,
+            caches, queues, replicas, exports and backups are outside that check. The
+            envelopes stay: once the keys are destroyed, delete the scope's rows or set
+            their values to NULL before reindex, rotate or verify is run on this table
+            again.""";
+
+    /** §9 item 2, verbatim: the end of every {@code rotate} run's human-readable report. */
+    static final String ROTATE_END = """
+            This run is not proof that the old key is unused. Run verify: an old key version
+            may be destroyed only when the census shows no envelope under it in any table
+            and column it covers. Backups that hold envelopes under a destroyed key become
+            undecryptable.""";
+
+    static final String NOT_ROTATED = "The table is NOT fully converted: this run left values that "
+            + "are not envelopes under the write key.";
+
+    static final String NOT_CLEARED = "The scope is NOT cleared: this run recorded failures, and a "
+            + "row it failed still holds its index values.";
+
+    /** §14.5: a check, or a complete run, that found no row of its scope. */
+    static final String NO_ROW_IN_SCOPE = "No row of the table is in this scope. That is the gate "
+            + "if the scope's rows were deleted. If they were not, the scope names no tenant in "
+            + "this table: compare the digest above with the SHA-256 of the tenant you meant, as "
+            + "the tenant column renders it (for text, UTF-8 in the normalization the rows hold; "
+            + "PROCEDURE §5.5, §14.5).";
+
+    /** §14.6: a check on a connection with no state table compared nothing. */
+    static final String NO_STATE_TABLE = "No backfill state table was found on this connection, so "
+            + "the tenant column was compared with no earlier run (PROCEDURE §14.6). That is right "
+            + "where no backfill ever ran in this database. If one did, its state tables are not "
+            + "visible here (another database, or a schema off the search path): make them visible "
+            + "and check again before the shred relies on this report.";
+
     static final String NOT_INDEXED = "The index is NOT complete: this run recorded failures. A "
             + "row it failed has no value in the target index, or, under STALE_INDEX, has one "
             + "where its column is NULL.";
@@ -134,6 +184,9 @@ final class BackfillReport {
             // §9 item 4: for `reindex`, failures alone decide; an anomaly is a value `encrypt`
             // has not converted, reported as a count only.
             doc.put("index_complete", run.status().equals("complete") && run.valuesFailed() == 0);
+        } else if (run.job().equals("clear")) {
+            // `clear` records no anomaly; failures decide (§14.3).
+            doc.put("scope_cleared", run.status().equals("complete") && run.valuesFailed() == 0);
         } else {
             doc.put("fully_converted", run.status().equals("complete") && run.valuesFailed() == 0
                     && run.valuesAnomalous() == 0);
@@ -158,12 +211,18 @@ final class BackfillReport {
         List<String> lines = new ArrayList<>();
         BackfillState.Run run = o.run();
         boolean reindex = run.job().equals("reindex");
+        boolean clear = run.job().equals("clear");
+        boolean rotate = run.job().equals("rotate");
         if (reindex) {
             if (run.valuesFailed() > 0) {
                 lines.add(NOT_INDEXED);
             }
+        } else if (clear) {
+            if (run.valuesFailed() > 0) {
+                lines.add(NOT_CLEARED);
+            }
         } else if (run.valuesFailed() > 0 || run.valuesAnomalous() > 0) {
-            lines.add(NOT_CONVERTED);
+            lines.add(rotate ? NOT_ROTATED : NOT_CONVERTED);
         }
         if (o.stoppedByMaxFailures()) {
             lines.add("Stopped: --max-failures was reached. The run is still `running` and its "
@@ -191,12 +250,29 @@ final class BackfillReport {
         }
         if (run.status().equals("complete")) {
             lines.add("`complete` means the cursor reached the end of the table, not "
-                    + (reindex ? "that every row has the index." : "that every value was converted."));
+                    + (reindex ? "that every row has the index."
+                    : clear ? "that the scope holds no index value."
+                    : rotate ? "that every value is under the write key."
+                    : "that every value was converted."));
         }
-        // §9 item 7, at the end of every `reindex` run: the last of the human-readable report,
-        // so that the JSON line stays the last line, as it is for every job.
+        if (clear && run.status().equals("complete")
+                && run.valuesWritten() + run.valuesCurrent() + run.valuesNull() == 0) {
+            // §14.5: a run that found no value of the scope says so too.
+            lines.add("This run found no value of the scope. " + NO_ROW_IN_SCOPE
+                    .substring(NO_ROW_IN_SCOPE.indexOf(". ") + 2)
+                    .replace("the digest above", "the scope digest in the run's configuration"));
+        }
+        // §9 items 7, 9 and 2, at the end of every `reindex`, `clear` and `rotate` run: the last
+        // of the human-readable report, so that the JSON line stays the last line, as it is for
+        // every job.
         if (reindex) {
             lines.add(REINDEX_END);
+        }
+        if (clear) {
+            lines.add(CLEAR_END);
+        }
+        if (rotate) {
+            lines.add(ROTATE_END);
         }
         lines.add(BackfillJson.python(doc));
         return lines;

@@ -53,7 +53,17 @@ final class BackfillStart {
                 BackfillState.insertRun(c, run,
                         plan.targets.stream().map(BackfillPlan.Target::columnUuid).toList());
                 hooks.afterRunInsert(c);
-                return BackfillEarlier.check(c, plan);
+                // §4: a new `encrypt` or `reindex` run compares index declarations and tenant
+                // columns with the earlier runs; a `clear` run the tenant column alone (§14.6);
+                // a `rotate` run nothing, since it writes no index and binds no new tenant.
+                return switch (plan.job) {
+                    case "rotate" -> List.<String>of();
+                    case "clear" -> {
+                        BackfillEarlier.checkClearTenant(c, plan);
+                        yield List.<String>of();
+                    }
+                    default -> BackfillEarlier.check(c, plan);
+                };
             });
         } catch (BackfillState.RunRowRefused e) {
             // The refusal is the database's, not a read before the insert: two starts at once
