@@ -62,11 +62,12 @@ import org.hibernate.engine.spi.SharedSessionContractImplementor;
  * index value (§9 item 5). A {@code key_id} is the header's key identifier, which §8 asks the
  * census to report by; it is not key material.
  *
- * <p><b>The third input.</b> The plaintext-read count is the strict switch's third input, and the
- * Java core has no metrics hook to count it yet ({@code docs/27} §4). {@code --gate strict} is
- * kept as §8 specifies it, over what this command can see (the maintainer, 2026-12-12), and every
- * report says that the third input cannot be measured on this core, so a Hibernate deployment
- * has no procedure-sanctioned path to {@code strict} yet (§8's flag).
+ * <p><b>The third input.</b> The plaintext-read count is the strict switch's third input. On
+ * this core it is the client's metrics hook ({@code FieldsealMetrics.plaintextRead()},
+ * {@code docs/27} §4), client-wide, which a deployment passes through
+ * {@code FieldsealConfigurer}; it is per process, so verify cannot see it, and every report says
+ * so (§8's flag). {@code --gate strict} is kept as §8 specifies it, over what this command can
+ * see (the maintainer, 2026-12-12).
  */
 final class BackfillVerify {
     private BackfillVerify() {}
@@ -85,16 +86,17 @@ final class BackfillVerify {
             + "column that key or suite covers, and nothing here sees backups.";
 
     /**
-     * §8: the third input of the strict-switch row, said with every report, with §8's flag for
-     * this core.
+     * §8: the third input of the strict-switch row, said with every report, with what §8's flag
+     * says of this core.
      */
     static final String PLAINTEXT_READS = "The plaintext-read count is the strict switch's third "
             + "input: the adapter's count, summed over every process that reads these columns, at "
             + "zero over a window you choose. It is per process, and verify cannot see it "
-            + "(PROCEDURE §8). On Hibernate it cannot be measured yet: the Java core has no "
-            + "metrics hook (docs/27 §4), so this adapter counts no plaintext read, and until the "
-            + "hook lands a Hibernate deployment has no procedure-sanctioned path to strict and "
-            + "none to dropping the legacy column, whatever verify reports (PROCEDURE §8's flag).";
+            + "(PROCEDURE §8). On Hibernate it is the client's count, client-wide: the Java "
+            + "core's metrics hook (FieldsealMetrics.plaintextRead(), docs/27 §4), passed "
+            + "through FieldsealConfigurer. A hook failure reported through onWarning by any "
+            + "process during the window means the count does not meet the requirement, and the "
+            + "window starts again once the hook works (PROCEDURE §8's flag).";
 
     /** §8, where none of the state tables exists (after §14.6). */
     static final String NO_STATE_TABLES = "No backfill state table exists in this database, so no "
@@ -167,7 +169,7 @@ final class BackfillVerify {
          * Every requirement of §8's strict-switch row this command can see, in every covered
          * column: zero {@code pending} and zero {@code anomalous}, a clean sample, and a shape
          * stated and not contradicted. The third input, the plaintext-read count, is not among
-         * them, and on this core it cannot be measured at all ({@link #PLAINTEXT_READS}).
+         * them: it is per process, and the report says where it comes from ({@link #PLAINTEXT_READS}).
          */
         boolean strictGate() {
             return sampleClean() && columns.stream().allMatch(c -> c.censusClean()
@@ -448,8 +450,8 @@ final class BackfillVerify {
     static String verdict(Result r, boolean strict) {
         if (strict) {
             // §8's strict-gate mode: non-zero unless every requirement of the strict-switch row
-            // verify can see holds. The plaintext-read count, the third input, is not among them,
-            // and the report says it cannot be measured on this core.
+            // verify can see holds. The plaintext-read count, the third input, is not among them:
+            // it is per process, and the report says where it comes from.
             return r.strictGate() ? null : "verify --gate strict: the strict switch's "
                     + "requirements that verify can see do not hold (PROCEDURE §8).";
         }
@@ -538,8 +540,7 @@ final class BackfillVerify {
                     + "failure or mismatch in the sample (PROCEDURE §8). Switching to strict "
                     + "(docs/04 §11 step 4) also needs the same result for every encrypted column "
                     + "the client reads, in every table, and the plaintext-read count at zero: the "
-                    + "read mode is the client's, not a table's or a column's. On Hibernate that "
-                    + "count cannot be measured yet (below), so the switch is not sanctioned.");
+                    + "read mode is the client's, not a table's or a column's.");
         } else {
             List<String> unknown = r.columns().stream().filter(c -> !c.shapeKnown())
                     .map(c -> c.column).toList();
@@ -565,8 +566,6 @@ final class BackfillVerify {
         doc.put("sample", sample);
         doc.put("sample_clean", r.sampleClean());
         doc.put("strict_gate", r.strictGate());
-        // §8's flag, for a script: the third input cannot be measured on the Java core yet.
-        doc.put("plaintext_reads_measurable", false);
         doc.put("columns", columns);
         lines.add(BackfillJson.python(doc));
         return lines;

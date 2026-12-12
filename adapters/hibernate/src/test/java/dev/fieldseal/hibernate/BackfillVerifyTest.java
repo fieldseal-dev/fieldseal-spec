@@ -114,10 +114,14 @@ class BackfillVerifyTest {
                 r.all());
     }
 
-    /** §8's flag on this core, in every report: the third input cannot be measured. */
-    static void saysTheThirdInputCannotBeMeasured(BackfillHarness.Result r) {
+    /**
+     * §8's third input on this core, in every report: the client's metrics hook, per process,
+     * which verify cannot see; the JSON document has no member for it, as on Prisma.
+     */
+    static void saysWhereTheThirdInputComesFrom(BackfillHarness.Result r) {
         assertTrue(r.out().contains(BackfillVerify.PLAINTEXT_READS), r.all());
-        assertEquals(false, doc(r).get("plaintext_reads_measurable"));
+        assertTrue(BackfillVerify.PLAINTEXT_READS.contains("FieldsealMetrics.plaintextRead()"));
+        assertFalse(doc(r).containsKey("plaintext_reads_measurable"), r.all());
     }
 
     static boolean stateTableExists(BackfillHarness h, String table) {
@@ -159,8 +163,8 @@ class BackfillVerifyTest {
             }
             assertEquals(true, d.get("sample_clean"));
             assertEquals(true, d.get("strict_gate"));
-            assertTrue(r.all().contains("so the switch is not sanctioned"), r.all());
-            saysTheThirdInputCannotBeMeasured(r);
+            assertTrue(r.all().contains("the plaintext-read count at zero"), r.all());
+            saysWhereTheThirdInputComesFrom(r);
             assertEquals(before, h.snapshot("bf_ledger"), "verify writes nothing");
             assertEquals(state, h.stateCounts(), "nor any state");
 
@@ -426,7 +430,7 @@ class BackfillVerifyTest {
             ok(ledger(h, TWO));
             BackfillHarness.Result s = ledger(h, strict);
             ok(s);
-            saysTheThirdInputCannotBeMeasured(s);
+            saysWhereTheThirdInputComesFrom(s);
 
             // Pending in the census: the default exit stays 0, the gate does not.
             legacy(h, 4, 4);
