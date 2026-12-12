@@ -13,6 +13,8 @@ import dev.fieldseal.core.errors.FieldsealError;
 import dev.fieldseal.core.internal.envelope.BufferLimits;
 import dev.fieldseal.core.internal.envelope.SyntheticOperand;
 import dev.fieldseal.core.internal.registry.Registry;
+import dev.fieldseal.core.keyprovider.KeyMaterial;
+import dev.fieldseal.core.keyprovider.KeyRequest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -21,6 +23,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
@@ -224,6 +227,25 @@ class MetricsHookTest {
         Fieldseal readonly = builder(p).readMode(ReadMode.READONLY).metrics(r).build();
         expect("MODE_VIOLATION", () -> readonly.rotate(env, ctx()));
         assertTrue(r.take().isEmpty());
+
+        // The re-encrypt half: the envelope opened, so a key that cannot be had to seal the
+        // new one is KEY_UNAVAILABLE out of rotate, and still not a decrypt error.
+        AtomicBoolean sealBroken = new AtomicBoolean();
+        Fixtures.SpyProvider sealFails = new Fixtures.SpyProvider() {
+            @Override
+            public KeyMaterial encryptionKey(KeyRequest request) {
+                if (sealBroken.get()) {
+                    throw new IllegalStateException("no key to seal with");
+                }
+                return super.encryptionKey(request);
+            }
+        };
+        byte[] sealable = envelope(sealFails);
+        Recorder sealRecorder = new Recorder();
+        Fieldseal fs = builder(sealFails).metrics(sealRecorder).build();
+        sealBroken.set(true);
+        expect("KEY_UNAVAILABLE", () -> fs.rotate(sealable, ctx()));
+        assertTrue(sealRecorder.take().isEmpty(), "a failure to seal is not a decrypt error");
     }
 
     /** encrypt and blindIndex are not decrypts: their refusals are never counted. */
@@ -302,13 +324,23 @@ class MetricsHookTest {
     void aThrowingSinkOnTheValuePathChangesNoOutcome() {
         Fixtures.SpyProvider p = new Fixtures.SpyProvider();
         byte[] env = envelope(p);
-        Fieldseal fs = builder(p).onWarning(w -> {
-            throw new IllegalStateException("escalate");
+        // Armed after build: permissive warns once at construction, where a throwing sink
+        // fails the build by design (Builder.onWarning).
+        AtomicBoolean armed = new AtomicBoolean();
+        AtomicLong reports = new AtomicLong();
+        Fieldseal fs = builder(p).readMode(ReadMode.PERMISSIVE).onWarning(w -> {
+            if (armed.get()) {
+                reports.incrementAndGet();
+                throw new IllegalStateException("escalate");
+            }
         }).metrics(new Broken()).build();
+        armed.set(true);
         FieldContext other = ctx().withRow("row-2".getBytes(
                 java.nio.charset.StandardCharsets.US_ASCII));
+        // Each method's first failure reaches the sink, which throws; neither outcome changes.
         expect("COMMITMENT_INVALID", () -> fs.decrypt(env, other));
-        expect("NOT_CIPHERTEXT", () -> fs.decrypt(LEGACY, ctx()));
+        assertSame(LEGACY, fs.decrypt(LEGACY, ctx()));
+        assertEquals(2, reports.get(), "both methods' failures reached the throwing sink");
     }
 
     /** An Error is not a hook failure to contain: it propagates, as it would anywhere else. */

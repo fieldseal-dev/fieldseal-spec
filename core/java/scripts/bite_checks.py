@@ -914,6 +914,12 @@ MUTATIONS = [
      "        } catch (RuntimeException ignored) {\n            // The outcome stands",
      "        } catch (ArithmeticException ignored) {\n            // The outcome stands",
      [CORE + "*MetricsHookTest"], "red"),
+    ("metrics client: rotate's re-encrypt failure counted", M / "Fieldseal.java",
+     "            return seal(plaintext, ctx, csprng);\n",
+     "            try {\n                return seal(plaintext, ctx, csprng);\n"
+     "            } catch (FieldsealError e) {\n                countDecryptError(e);\n"
+     "                throw e;\n            }\n",
+     [CORE + "*MetricsHookTest"], "red"),
 ]
 
 RED, GREEN, BROKEN = 1, 0, 2

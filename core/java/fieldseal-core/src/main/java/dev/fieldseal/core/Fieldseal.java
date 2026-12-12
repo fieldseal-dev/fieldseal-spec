@@ -345,9 +345,11 @@ public final class Fieldseal {
                         throw new NotCiphertextError("not a recognizable envelope, in strict"
                                 + " mode (spec §3.4, §10.3)");
                     }
-                    // spec §10.3's plaintext read: the one place it is counted.
+                    // spec §10.3's plaintext read: the one place it is counted, once the value
+                    // to return is in hand.
+                    byte[] passedThrough = bytes(envelope);
                     countPlaintextRead();
-                    yield bytes(envelope);
+                    yield passedThrough;
                 }
                 case DecryptFront.Ready r -> open(r.envelope(), envelope, ctx);
             };
