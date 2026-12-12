@@ -407,6 +407,99 @@ describe.skipIf(BACKEND !== "sqlite")("#420: a legacy value the client cannot re
   });
 });
 
+describe.skipIf(BACKEND !== "sqlite")("#435: a legacy value the client reads as another value, in the two-column shape", () => {
+  // SQLite keeps whatever storage class a value was written in, and for some Prisma reads a value of the wrong one as a
+  // different value with no error: a REAL in an `Int` column as its integer part, an integer other than 0 or 1 in a
+  // `Boolean` one as `false`. Sealed, it would decrypt cleanly to the wrong value. The batch's select finds them, and
+  // each is RENDERING_REFUSED in its own row and column. `backfill-storage-class.test.ts` pins the cases one by one.
+  const RUN = [
+    "encrypt", "Typed",
+    "--source", "num=legacyNum", "--source", "big=legacyBig", "--source", "flag=legacyFlag",
+    "--source", "ratio=legacyRatio", "--source", "at=legacyAt",
+    ...FAST, ...ACK,
+  ];
+  const COLUMNS = ["num", "big", "flag", "ratio", "at"] as const;
+  const AT = "'2020-01-02T03:04:05.678+00:00'";
+
+  async function plant(): Promise<void> {
+    await admin.$executeRawUnsafe(`DELETE FROM "typed_rows"`);
+    // [id, legacy_num, legacy_big, legacy_flag, legacy_ratio, legacy_at], as SQL literals.
+    const rows: readonly (readonly [number, string, string, string, string, string])[] = [
+      [1, "12", "1152921504606846976", "1", "1.5", AT], // every value of its type's own class
+      [2, "12.5", "12.5", "2", "''", "12.5"], // every value one the read takes as another
+      [3, "''", "'0x10'", "0.5", "2", "1577934245678"], // three wrong, then a whole REAL and milliseconds, both exact
+      [4, "-1", "0", "'true'", "-0.25", AT], // every value exact, the Boolean as text
+      [5, "NULL", "NULL", "x'616263'", "NULL", "NULL"],
+      [6, "NULL", "NULL", "'FALSE'", "NULL", "NULL"],
+      [7, "NULL", "NULL", "-1", "NULL", "NULL"],
+    ];
+    for (const r of rows) {
+      await admin.$executeRawUnsafe(
+        `INSERT INTO "typed_rows" ("id", "legacy_num", "legacy_big", "legacy_flag", "legacy_ratio", "legacy_at") VALUES (${r.join(", ")})`,
+      );
+    }
+  }
+
+  const REFUSED = ["2 at", "2 big", "2 flag", "2 num", "2 ratio", "3 big", "3 flag", "3 num", "5 flag", "7 flag"];
+
+  async function pinned(): Promise<string[]> {
+    const failures = await admin.$queryRawUnsafe<Record<string, unknown>[]>(
+      `SELECT row_key, column_uuid, error_code FROM fieldseal_backfill_failures`,
+    );
+    const name = new Map(COLUMNS.map((c) => [columnHex(fieldsealFieldMap, "Typed", c), c]));
+    return failures
+      .map((f) => `${String((JSON.parse(String(f["row_key"])) as unknown[])[0])} ${name.get(String(f["column_uuid"])) ?? "?"} ${String(f["error_code"])}`)
+      .sort();
+  }
+
+  afterAll(async () => {
+    await admin.$executeRawUnsafe(`DELETE FROM "typed_rows"`);
+  });
+
+  it("fails each such value with RENDERING_REFUSED, leaves it, and converts every value its type reads exactly", async () => {
+    await init();
+    await plant();
+    const o = capture();
+    expect(await runBackfill(RUN, { definition: definition(), ...o })).toBe(0);
+    expect(o.err).toEqual([]);
+    const report = reportOf(o.out);
+    // 7 rows by 5 columns: 13 written, 10 refused, 12 NULL.
+    expect(report).toMatchObject({ status: "complete", rows_scanned: 7, values_written: 13, values_failed: 10, values_null: 12, fully_converted: false });
+    expect(report.failures_by_code).toEqual({ RENDERING_REFUSED: 10 });
+    expect(await pinned()).toEqual(REFUSED.map((r) => `${r} RENDERING_REFUSED`));
+
+    // A refused value's target is left NULL and its legacy value as it was; every other value was written.
+    const stored = await admin.$queryRawUnsafe<Record<string, unknown>[]>(
+      `SELECT "id", ${COLUMNS.map((c) => `typeof("${c}") AS "${c}", typeof("legacy_${c}") AS "l_${c}"`).join(", ")} FROM "typed_rows" ORDER BY "id"`,
+    );
+    for (const r of stored) {
+      for (const c of COLUMNS) {
+        const id = Number(r["id"]);
+        const want = REFUSED.includes(`${String(id)} ${c}`) ? "null" : r[`l_${c}`] === "null" ? "null" : "blob";
+        expect(`${String(id)} ${c} ${String(r[c])}`).toBe(`${String(id)} ${c} ${want}`);
+      }
+    }
+    expect(stored.find((r) => Number(r["id"]) === 2)).toMatchObject({ l_num: "real", l_big: "real", l_flag: "integer", l_ratio: "text", l_at: "real" });
+
+    // The values written decrypt to what the legacy column holds.
+    const read = async (id: number) => (await app["typed"]!["findUnique"]!({ where: { id } }))!;
+    expect(await read(1)).toMatchObject({ num: 12, big: 1152921504606846976n, flag: true, ratio: 1.5, at: new Date("2020-01-02T03:04:05.678Z") });
+    expect(await read(3)).toMatchObject({ num: null, big: null, flag: null, ratio: 2, at: new Date("2020-01-02T03:04:05.678Z") });
+    expect(await read(4)).toMatchObject({ num: -1, big: 0, flag: true, ratio: -0.25 });
+    expect(await read(6)).toMatchObject({ flag: false });
+  });
+
+  it("finds nothing more to do on a second run: the refused values stay failures", async () => {
+    await init();
+    await plant();
+    expect(await runBackfill(RUN, { definition: definition(), ...capture() })).toBe(0);
+    const o = capture();
+    expect(await runBackfill(RUN, { definition: definition(), ...o })).toBe(0);
+    expect(reportOf(o.out)).toMatchObject({ status: "complete", values_written: 0, values_failed: 10 });
+    expect(reportOf(o.out).failures_by_code).toEqual({ RENDERING_REFUSED: 10 });
+  });
+});
+
 describe("start refusals", () => {
   it("BF-10: a populated table without the acknowledgement prints the text and writes nothing", async () => {
     await init();
