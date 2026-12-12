@@ -377,8 +377,10 @@ every row's with `--all-rows` where no column is tenant-bound, and with
 resume of a tenant `clear` names its tenant again. The limits are
 `--batch-size`, `--batch-seconds`, `--rows-per-second`, `--max-failures` and,
 on SQLite, `--sqlite-yield`; `verify` takes `--batch-size` and
-`--rows-per-second` only. `rotate` cannot rotate the tenant index key:
-every index derives under index-key version 1 (*Limits*). A tenant-bound column needs `--tenant FIELD`, the
+`--rows-per-second` only. `rotate` re-encrypts under the data key only and
+never touches an index column. Rotating the tenant index key is a `reindex` to
+a new index id, which no Prisma declaration can name: every index derives
+under index-key version 1 (*Limits*). A tenant-bound column needs `--tenant FIELD`, the
 model field that holds each row's tenant.
 
 **Changing a `String` field to `Bytes` for `--in-place`: edit the migration.**

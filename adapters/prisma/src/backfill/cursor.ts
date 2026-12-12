@@ -74,6 +74,8 @@ export function storedBytes(stored: Stored, storage: "binary" | "base64"): Uint8
 }
 
 const UUID_TEXT = /^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
+/** The largest value a 64-bit signed integer column holds: SQLite's INTEGER, Postgres's BIGINT. */
+const INT64_MAX = 2n ** 63n - 1n;
 
 /** A UUID in §5.1's rendering: lowercase, hyphenated, 36 characters. */
 function canonicalUuid(text: string): string {
@@ -144,6 +146,16 @@ export function scopeValue(
         throw new BackfillError(
           "--scope: the tenant column is int, and the tenant must be written in decimal, with a leading - for a " +
             "negative value and no leading zeros or spaces (PROCEDURE §5.1, §5.5).",
+        );
+      }
+      // No row holds an integer outside 64 bits, so no row is in such a scope. Refused here, before the run row: past
+      // it, SQLite's CAST clamps the value to the nearest 64-bit integer, so the prefilter lets another tenant through,
+      // and Postgres's CAST to BIGINT raises on every batch's select (docs/13 §10.8).
+      const n = BigInt(text);
+      if (n > INT64_MAX || n < -INT64_MAX - 1n) {
+        throw new BackfillError(
+          "--scope: the tenant column is int, and the tenant is outside the 64-bit range, so no row can hold it " +
+            "(PROCEDURE §14.2). Nothing was written.",
         );
       }
       stored = { cls: "integer", bytes: Buffer.from(text, "ascii") };

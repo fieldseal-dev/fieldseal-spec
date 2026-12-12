@@ -5,8 +5,14 @@
  * Rows are written through an application client, so each holds envelopes and
  * its index values, and then cleared by scope: `Ledger.memo` is tenant-bound
  * under the integer `orgId`, `Rebuild` has no tenant-bound column and is cleared
- * by `--all-rows`, `BinTenant` has a binary tenant named in hex, and `TextKeyed`
- * has two text tenant columns, for §14.6.
+ * by `--all-rows`, `BinTenant` has a binary tenant named in hex and a serving
+ * and a building index on its tenant-bound column, and `TextKeyed` has two text
+ * tenant columns, for §14.6.
+ *
+ * BF-50 and BF-51 need a prefilter that lets another tenant through, or misses a
+ * row of the scope. None of the fixture's tenant columns has a collation or type
+ * that makes the equality do either, so those two tests replace the plan's
+ * prefilter, as Django's do, and drive the run below the command line.
  */
 
 import { readFileSync } from "node:fs";
@@ -14,14 +20,22 @@ import { join } from "node:path";
 
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 
+import type { Db } from "../src/backfill/db.ts";
+import { buildClient } from "../src/backfill/define.ts";
 import { runBackfill } from "../src/backfill/index.ts";
+import { limits } from "../src/backfill/limits.ts";
+import { buildPlan } from "../src/backfill/plan.ts";
 import { CLEAR_END, CLEAR_START, NO_ROW_IN_SCOPE, NO_STATE_TABLE } from "../src/backfill/report.ts";
+import { Runner } from "../src/backfill/runner.ts";
+import { newRun } from "../src/backfill/start.ts";
+import * as state from "../src/backfill/state.ts";
 import { tenantScope } from "../src/index.ts";
 import {
   baseClient,
   capture,
   columnHex,
   definition,
+  dbOf,
   dropStateTables,
   Kill,
   liveConfig,
@@ -31,7 +45,7 @@ import {
   runIdOf,
 } from "./backfill-helpers.ts";
 import { fieldsealFieldMap as MAP } from "./fixture/generated/fieldseal-map.ts";
-import { loose, makeClient } from "./helpers.ts";
+import { BACKEND, loose, makeClient, ph } from "./helpers.ts";
 
 const admin = baseClient();
 const { base, prisma } = makeClient({ readMode: "permissive" });
@@ -85,6 +99,67 @@ async function run(args: readonly string[], extra: Record<string, unknown> = {})
 async function runCount(): Promise<number> {
   const rows = await admin.$queryRawUnsafe<unknown[]>(`SELECT 1 FROM fieldseal_backfill_runs`);
   return rows.length;
+}
+
+const INT = BACKEND === "sqlite" ? "INTEGER" : "BIGINT";
+
+/**
+ * A `clear Ledger --columns memo --tenant orgId --scope <scope>` run whose prefilter is `where` instead of the plan's,
+ * driven to its end through the runner the command line drives.
+ */
+async function withPrefilter(scope: string, where: { sql: string; params: unknown[] }) {
+  const client = await buildClient(await definition().build({ job: "clear" }));
+  try {
+    const plan = await buildPlan(client.internals, client.db, {
+      model: "Ledger",
+      columns: ["memo"],
+      sources: {},
+      inPlace: [],
+      tenant: "orgId",
+      job: "clear",
+      scope,
+      scopeHex: null,
+      allRows: false,
+    });
+    expect(plan.spec.where).not.toBeNull();
+    const replaced = { ...plan, spec: { ...plan.spec, where } };
+    await state.requireTables(client.db);
+    const started = await newRun(client, replaced, () => {});
+    return await new Runner(client, replaced, started, limits({ rowsPerSecond: 1_000_000, sqliteYield: 0.1 })).run();
+  } finally {
+    await client.close();
+  }
+}
+
+type BinRow = { id: number; tenant: string | null; body: string | null; a: string | null; b: string | null };
+
+async function binRows(): Promise<Map<number, BinRow>> {
+  const rows = await admin.$queryRawUnsafe<Record<string, unknown>[]>(
+    `SELECT "id", "tenant", "body", "bodyBidx" AS a, "bodyBidxB" AS b FROM "bin_tenant" ORDER BY "id"`,
+  );
+  const hex = (v: unknown): string | null => (v === null ? null : Buffer.from(v as Uint8Array).toString("hex"));
+  return new Map(
+    rows.map((r) => [Number(r["id"]), { id: Number(r["id"]), tenant: hex(r["tenant"]), body: hex(r["body"]), a: hex(r["a"]), b: hex(r["b"]) }]),
+  );
+}
+
+async function plantBin(id: number, tenant: Buffer | null, body: Buffer | null, a: Buffer | null, b: Buffer | null): Promise<void> {
+  await admin.$executeRawUnsafe(
+    `INSERT INTO "bin_tenant" ("id", "tenant", "body", "bodyBidx", "bodyBidxB") VALUES (${ph(1)}, ${ph(2)}, ${ph(3)}, ${ph(4)}, ${ph(5)})`,
+    id, tenant, body, a, b,
+  );
+}
+
+/** The run row's five counts equal the sums over its column rows (BF-30's invariant), read through `d`. */
+async function sumsHold(d: Pick<Db, "query">, runId?: string): Promise<Record<string, unknown>> {
+  const runRow = (await d.query(
+    runId === undefined ? `SELECT * FROM ${state.RUNS}` : `SELECT * FROM ${state.RUNS} WHERE run_id = ?`,
+    runId === undefined ? [] : [runId],
+  ))[0]!;
+  const cols = await d.query(`SELECT * FROM ${state.COLUMNS} WHERE run_id = ?`, [String(runRow["run_id"])]);
+  expect(cols).toHaveLength(2);
+  for (const k of state.VALUE_COUNTS) expect(cols.reduce((a, c) => a + Number(c[k]), 0)).toBe(Number(runRow[k]));
+  return runRow;
 }
 
 describe("clear", () => {
@@ -154,6 +229,54 @@ describe("clear", () => {
     expect(reportOf(again.o.out)).toMatchObject({ values_written: 0, values_current: 5, values_null: 1, scope_cleared: true });
   });
 
+  it("BF-46: over a serving and a building index, two tenants, a NULL value and rows with no tenant, then the lookups", async () => {
+    const SCOPE = Buffer.from("0a0b", "hex");
+    const OTHER = Buffer.from("0c0d", "hex");
+    for (const [id, tenant] of [[1, SCOPE], [2, OTHER], [3, SCOPE], [4, OTHER]] as const) {
+      await tenantScope(tenant, async () => {
+        await app["binTenant"]!["create"]!({ data: { id, tenant, body: `b${String(id)}@example.com` } });
+      });
+    }
+    // A NULL value of the scope; rows whose tenant is NULL and empty, with index bytes of their own.
+    await plantBin(5, SCOPE, null, null, null);
+    await plantBin(6, null, Buffer.from("no tenant"), Buffer.from("aa", "hex"), Buffer.from("bb", "hex"));
+    await plantBin(7, Buffer.alloc(0), Buffer.from("empty tenant"), Buffer.from("cc", "hex"), Buffer.from("dd", "hex"));
+    const before = await binRows();
+    // The application wrote both indexes, serving A and building B.
+    for (const id of [1, 2, 3, 4]) expect([before.get(id)!.a, before.get(id)!.b]).not.toContain(null);
+
+    const { o, code } = await run(["clear", "BinTenant", "--tenant", "tenant", "--scope-hex", "0a0b", ...ACK, ...FAST]);
+    expect(o.err).toEqual([]);
+    expect(code).toBe(0);
+    expect(reportOf(o.out)).toMatchObject({
+      status: "complete",
+      rows_scanned: 3,
+      values_written: 2,
+      values_current: 0,
+      values_null: 1,
+      values_failed: 0,
+      scope_cleared: true,
+    });
+    const after = await binRows();
+    for (const [id, b] of before) {
+      const a = after.get(id)!;
+      expect(a.body, String(id)).toBe(b.body);
+      expect(a.tenant, String(id)).toBe(b.tenant);
+      if (b.tenant === "0a0b") expect([a.a, a.b], String(id)).toEqual([null, null]);
+      else expect([a.a, a.b], String(id)).toEqual([b.a, b.b]);
+    }
+    // An equality lookup under the scope's tenant finds none of its rows; under the other tenant, each of its rows.
+    await tenantScope(SCOPE, async () => {
+      for (const id of [1, 3]) expect(await app["binTenant"]!["findMany"]!({ where: { body: `b${String(id)}@example.com` } })).toHaveLength(0);
+    });
+    await tenantScope(OTHER, async () => {
+      for (const id of [2, 4]) {
+        const found = (await app["binTenant"]!["findMany"]!({ where: { body: `b${String(id)}@example.com` } })) as { id: number }[];
+        expect(found.map((r) => r.id)).toEqual([id]);
+      }
+    });
+  });
+
   it("says when a run found no value of its scope", async () => {
     await ledger(4);
     const { o, code } = await run([...TENANT, "--scope", "999", ...ACK]);
@@ -164,6 +287,10 @@ describe("clear", () => {
 
   it("BF-47: --all-rows clears every declared index of a table with no tenant-bound column", async () => {
     for (let i = 0; i < 5; i += 1) await app["rebuild"]!["create"]!({ data: { email: `p${String(i)}@example.com`, handle: `h${String(i)}` } });
+    const envelopes = async () =>
+      (await admin.$queryRawUnsafe<{ id: string; e: Uint8Array; h: Uint8Array }[]>(`SELECT "id", "email" AS e, "handle" AS h FROM "Rebuild" ORDER BY "id"`))
+        .map((r) => [r.id, Buffer.from(r.e).toString("hex"), Buffer.from(r.h).toString("hex")]);
+    const before = await envelopes();
     const { o, code } = await run(["clear", "Rebuild", "--all-rows", ...ACK, ...FAST]);
     expect(o.err).toEqual([]);
     expect(code).toBe(0);
@@ -172,6 +299,8 @@ describe("clear", () => {
       `SELECT 1 FROM "Rebuild" WHERE "emailBidx" IS NOT NULL OR "emailBidxV2" IS NOT NULL OR "handleBidx" IS NOT NULL`,
     );
     expect(left).toHaveLength(0);
+    // Every envelope has bytes unchanged.
+    expect(await envelopes()).toEqual(before);
     const config = JSON.parse(o.out.find((l) => l.startsWith("config: "))!.slice("config: ".length)) as Record<string, unknown>;
     expect(config["scope"]).toBeNull();
     const email = (config["columns"] as { column_uuid: string; indexes: { index_id: string }[] }[]).find(
@@ -214,6 +343,55 @@ describe("clear", () => {
       await runBackfill([...TENANT, "--scope", "100", "--check"], { definition: definition({ readMode: "readonly" }), ...c }),
     ).toBe(1);
     expect(c.out.join("\n")).toContain("NOT at the gate");
+  });
+
+  it("refuses an int scope no 64-bit column can hold, before any run row", async () => {
+    await ledger(2);
+    const before = await ledgerRows();
+    for (const scope of ["9223372036854775808", "-9223372036854775809", "99999999999999999999"]) {
+      for (const extra of [ACK, ["--check"]]) {
+        // `=`: a value that begins with - would otherwise be read as an option.
+        const { o, code } = await run([...TENANT, `--scope=${scope}`, ...extra]);
+        expect(code, scope).toBe(1);
+        expect(o.err.join("\n"), scope).toMatch(/outside the 64-bit range, so no row can hold it/);
+      }
+    }
+    // The ends of the range are tenants like any other.
+    for (const scope of ["9223372036854775807", "-9223372036854775808"]) {
+      expect((await run([...TENANT, `--scope=${scope}`, ...ACK])).code, scope).toBe(0);
+    }
+    expect(await ledgerRows()).toEqual(before);
+    expect(await runCount()).toBe(2);
+  });
+
+  it("BF-50: rows of another tenant that the prefilter lets through are compared byte for byte and skipped", async () => {
+    await ledger(6);
+    const before = await ledgerRows();
+    // A prefilter that lets both tenants through, as a case-insensitive or clamping comparison would.
+    const outcome = await withPrefilter("100", { sql: `"org_id" IN (CAST(? AS ${INT}), CAST(? AS ${INT}))`, params: ["100", "101"] });
+    expect(outcome.run).toMatchObject({ status: "complete", rows_scanned: 6, values_written: 3, values_current: 0, values_null: 0, values_failed: 0 });
+    // No count includes the other tenant's rows.
+    const column = Object.values(outcome.columnCounts)[0]!;
+    expect(column.values_written + column.values_current + column.values_null + column.values_failed).toBe(3);
+    const after = await ledgerRows();
+    for (const [seq, b] of before) {
+      const a = after.get(seq)!;
+      expect(a.memo).toBe(b.memo);
+      expect(a.bidx).toBe(b.org === 100 ? null : b.bidx);
+    }
+  });
+
+  it("BF-51: a row of the scope the prefilter misses keeps its index value, and the check finds it", async () => {
+    await ledger(6);
+    // Rows 2, 4 and 6 are tenant 100; the prefilter misses row 4.
+    const outcome = await withPrefilter("100", { sql: `"org_id" = CAST(? AS ${INT}) AND "seq" <> 4`, params: ["100"] });
+    expect(outcome.run).toMatchObject({ status: "complete", values_written: 2 });
+    expect((await ledgerRows()).get(4)!.bidx).not.toBeNull();
+    const check = await run([...TENANT, "--scope", "100", "--check"]);
+    expect(check.code).toBe(1);
+    const doc = reportOf(check.o.out);
+    expect(doc).toMatchObject({ at_gate: false, rows_in_scope: 3 });
+    expect(doc["columns"][0]).toMatchObject({ index_values: { exact: 1 }, not_envelopes: 0, at_gate: false });
   });
 
   it("clears a binary tenant named in hex", async () => {
@@ -270,23 +448,64 @@ describe("clear", () => {
     expect((await run(["resume", runId, ...FAST])).code).toBe(0);
   });
 
-  it("BF-54: two columns, killed and resumed, keep their per-column sums", async () => {
+  it("BF-54: two columns with written, current and null values, killed between batches and before a commit, keep their per-column sums", async () => {
     for (let i = 0; i < 9; i += 1) await app["rebuild"]!["create"]!({ data: { email: `p${String(i)}@example.com`, handle: `h${String(i)}` } });
+    const ids = (await admin.$queryRawUnsafe<{ id: string }[]>(`SELECT "id" FROM "Rebuild" ORDER BY "id"`)).map((r) => r.id);
+    // Two NULL handles, and one email whose index values are already NULL (current).
+    for (const id of [ids[1]!, ids[6]!]) {
+      await admin.$executeRawUnsafe(`UPDATE "Rebuild" SET "handle" = NULL, "handleBidx" = NULL WHERE "id" = ${ph(1)}`, id);
+    }
+    await admin.$executeRawUnsafe(`UPDATE "Rebuild" SET "emailBidx" = NULL, "emailBidxV2" = NULL WHERE "id" = ${ph(1)}`, ids[3]!);
+    const args = ["clear", "Rebuild", "--all-rows", "--batch-size", "2", ...ACK, ...FAST];
+    const inside: number[] = [];
+    const checkInside = async (seq: number, d: Db): Promise<void> => {
+      await sumsHold(d);
+      inside.push(seq);
+    };
+
     const o = capture();
+    let runId = "";
     await expect(
-      runBackfill(["clear", "Rebuild", "--all-rows", "--batch-size", "2", ...ACK, ...FAST], {
+      runBackfill(args, {
         definition: definition(),
-        hooks: { betweenBatches: (seq: number) => { if (seq === 3) throw new Kill(); } },
+        hooks: {
+          beforeCommit: checkInside,
+          betweenBatches: async (seq: number) => {
+            runId = runIdOf(o.out);
+            await sumsHold(dbOf(admin), runId);
+            if (seq === 2) throw new Kill();
+          },
+        },
         ...o,
       }),
     ).rejects.toBeInstanceOf(Kill);
-    const resumed = await run(["resume", runIdOf(o.out), ...FAST]);
-    expect(resumed.code).toBe(0);
-    const report = reportOf(resumed.o.out);
-    expect(report).toMatchObject({ status: "complete", rows_scanned: 9, values_written: 18, scope_cleared: true });
-    const columns = report["columns"] as Record<string, { values_written: number }>;
-    expect(columns[columnHex(MAP, "Rebuild", "email")]!.values_written).toBe(9);
-    expect(columns[columnHex(MAP, "Rebuild", "handle")]!.values_written).toBe(9);
+    expect(inside).toEqual([1, 2]);
+    const atKill = await sumsHold(dbOf(admin), runId);
+
+    // A batch killed before its commit moves none of the counts.
+    await expect(
+      runBackfill(["resume", runId, ...FAST], {
+        definition: definition(),
+        hooks: { beforeCommit: async (seq: number, d: Db) => { await checkInside(seq, d); throw new Kill(); } },
+        ...capture(),
+      }),
+    ).rejects.toBeInstanceOf(Kill);
+    expect(await sumsHold(dbOf(admin), runId)).toEqual(atKill);
+
+    const resumed = capture();
+    expect(
+      await runBackfill(["resume", runId, "--batch-size", "2", ...FAST], {
+        definition: definition(),
+        hooks: { beforeCommit: checkInside, betweenBatches: async () => { await sumsHold(dbOf(admin), runId); } },
+        ...resumed,
+      }),
+    ).toBe(0);
+    await sumsHold(dbOf(admin), runId);
+    const report = reportOf(resumed.out);
+    expect(report).toMatchObject({ status: "complete", rows_scanned: 9, values_written: 15, values_current: 1, values_null: 2, scope_cleared: true });
+    const columns = report["columns"] as Record<string, Record<string, number>>;
+    expect(columns[columnHex(MAP, "Rebuild", "email")]).toMatchObject({ values_written: 8, values_current: 1, values_null: 0 });
+    expect(columns[columnHex(MAP, "Rebuild", "handle")]).toMatchObject({ values_written: 7, values_current: 0, values_null: 2 });
   });
 
   it("BF-52: the check counts the scope's index values before a run, and is at its gate after", async () => {
@@ -313,6 +532,22 @@ describe("clear", () => {
     expect((await run([...TENANT, "--scope", "100", "--check"])).code).toBe(1);
   });
 
+  it("BF-52: a value of the scope that is not an envelope keeps the scope from its gate", async () => {
+    await ledger(6);
+    expect((await run([...TENANT, "--scope", "100", ...ACK])).code).toBe(0);
+    // Row 2 is tenant 100: plaintext with its index value NULL. Row 1 is tenant 101's, not this scope's.
+    for (const seq of [2, 1]) {
+      await admin.$executeRawUnsafe(`UPDATE "ledger_rows" SET "memo" = ${ph(1)}, "memoBidx" = NULL WHERE "seq" = ${String(seq)}`, Buffer.from("plain@example.com"));
+    }
+    const check = await run([...TENANT, "--scope", "100", "--check"]);
+    expect(check.code).toBe(1);
+    expect(check.o.out.join("\n")).toContain("NOT at the gate");
+    const doc = reportOf(check.o.out);
+    expect(doc).toMatchObject({ at_gate: false, rows_in_scope: 3 });
+    expect(doc["columns"][0]).toMatchObject({ values: 3, envelopes: 2, not_envelopes: 1, index_values: { exact: 0 }, at_gate: false });
+    expect(check.o.out.join("\n")).not.toContain("plain@");
+  });
+
   it("BF-55, BF-56: the check says when there are no state tables, and when no row is in the scope", async () => {
     await ledger(2);
     await dropStateTables(admin);
@@ -322,20 +557,94 @@ describe("clear", () => {
     expect(text).toContain(NO_STATE_TABLE);
     expect(text).toContain(NO_ROW_IN_SCOPE);
     expect(reportOf(bare.o.out)).toMatchObject({ earlier_runs_compared: false, rows_in_scope: 0, at_gate: true });
+    // The scope is still counted, and no table is created.
+    const counted = await run([...TENANT, "--scope", "100", "--check"]);
+    expect(reportOf(counted.o.out)).toMatchObject({ earlier_runs_compared: false, rows_in_scope: 1 });
+    expect(await state.hasNoTables(dbOf(admin))).toBe(true);
+  });
+
+  it("BF-55: with one state table missing, the run and the check are refused naming init", async () => {
+    await ledger(2);
+    await admin.$executeRawUnsafe(`DROP TABLE "${state.FAILURES}"`);
+    for (const extra of [ACK, ["--check"]]) {
+      const { o, code } = await run([...TENANT, "--scope", "100", ...extra]);
+      expect(code).toBe(1);
+      expect(o.err.join("\n")).toMatch(/fieldseal_backfill_failures does not exist .* `fieldseal-prisma-backfill init`/);
+    }
+    expect(await runCount()).toBe(0);
+  });
+
+  it.skipIf(BACKEND !== "postgres")("BF-55: state tables the check cannot see are as none: the scope counted, no table created", async () => {
+    await ledger(2);
+    await admin.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "fs_hidden" CASCADE`);
+    await admin.$executeRawUnsafe(`CREATE SCHEMA "fs_hidden"`);
+    try {
+      for (const t of [state.RUNS, state.FAILURES, state.COLUMNS]) await admin.$executeRawUnsafe(`ALTER TABLE "${t}" SET SCHEMA "fs_hidden"`);
+      const { o, code } = await run([...TENANT, "--scope", "100", "--check"]);
+      expect(code).toBe(1); // tenant 100's row still holds its index value
+      expect(o.out.join("\n")).toContain(NO_STATE_TABLE);
+      expect(reportOf(o.out)).toMatchObject({ earlier_runs_compared: false, rows_in_scope: 1 });
+      expect(await state.hasNoTables(dbOf(admin))).toBe(true);
+    } finally {
+      await admin.$executeRawUnsafe(`DROP SCHEMA "fs_hidden" CASCADE`);
+      expect(await runBackfill(["init"], { definition: definition(), ...capture() })).toBe(0);
+    }
+  });
+
+  it("BF-56: a text tenant given in another Unicode normalization than its rows hold is a scope no row is in", async () => {
+    const nfc = "caf\u00e9";
+    const nfd = "cafe\u0301";
+    await admin.$executeRawUnsafe(`INSERT INTO "text_keyed" ("id", "region") VALUES ('a', ${ph(1)})`, nfc);
+    const other = await run(["clear", "TextKeyed", "--columns", "body", "--tenant", "region", "--scope", nfd, "--check"]);
+    expect(other.code).toBe(0);
+    expect(other.o.out.join("\n")).toContain(NO_ROW_IN_SCOPE);
+    expect(reportOf(other.o.out)).toMatchObject({ rows_in_scope: 0, at_gate: true });
+    const same = await run(["clear", "TextKeyed", "--columns", "body", "--tenant", "region", "--scope", nfc, "--check"]);
+    expect(reportOf(same.o.out)).toMatchObject({ rows_in_scope: 1 });
   });
 
   it("BF-55: refuses a tenant column other than the one an earlier run bound its values to", async () => {
     const body = columnHex(MAP, "TextKeyed", "body");
+    await admin.$executeRawUnsafe(
+      `INSERT INTO "text_keyed" ("id", "region", "site", "body", "bodyBidx") VALUES ('t', 'eu', 'eu', ${ph(1)}, ${ph(2)})`,
+      Buffer.from("planted"), Buffer.from("beef", "hex"),
+    );
     const doc = await liveConfig(definition(), { model: "TextKeyed", columns: ["body"], tenant: "region", sources: { body: "legacyBody" } });
     await plantRun(admin, doc, { [body]: 3 });
     const { o, code } = await run(["clear", "TextKeyed", "--columns", "body", "--tenant", "site", "--scope", "eu", ...ACK, ...FAST]);
     expect(code).toBe(1);
-    expect(o.err.join("\n")).toMatch(/bound to a tenant column other than the one named here/);
+    expect(o.err.join("\n")).toMatch(/bound to a tenant column other than the one named here.*Differs: columns\[[0-9a-f]+\]\.tenant/s);
+    // Nothing written, and no run row beside the planted one.
+    expect(await runCount()).toBe(1);
+    const left = await admin.$queryRawUnsafe<{ b: Uint8Array }[]>(`SELECT "bodyBidx" AS b FROM "text_keyed"`);
+    expect(Buffer.from(left[0]!.b).toString("hex")).toBe("beef");
     // The check refuses it too.
     const check = await run(["clear", "TextKeyed", "--columns", "body", "--tenant", "site", "--scope", "eu", "--check"]);
     expect(check.code).toBe(1);
     expect(check.o.err.join("\n")).toMatch(/bound to a tenant column other than the one named here/);
     // The tenant column that run recorded is accepted.
     expect((await run(["clear", "TextKeyed", "--columns", "body", "--tenant", "region", "--scope", "eu", ...ACK, ...FAST])).code).toBe(0);
+  });
+
+  it("BF-55: a version-1 run, and a run that covered the column and wrote none of it, are not compared", async () => {
+    const body = columnHex(MAP, "TextKeyed", "body");
+    const note = columnHex(MAP, "TextKeyed", "note");
+    const doc = await liveConfig(definition(), {
+      model: "TextKeyed",
+      columns: ["note", "body"],
+      tenant: "region",
+      sources: { body: "legacyBody" },
+      inPlace: ["note"],
+    });
+    const v1 = await plantRun(admin, doc, { [body]: 3 }, { version: 1 });
+    const site = ["clear", "TextKeyed", "--columns", "body", "--tenant", "site", "--scope", "eu"];
+    expect((await run([...site, "--check"])).code).toBe(0);
+    expect((await run([...site, ...ACK, ...FAST])).code).toBe(0);
+    await admin.$executeRawUnsafe(`DELETE FROM ${state.COLUMNS} WHERE run_id <> ${ph(1)}`, v1);
+    await admin.$executeRawUnsafe(`DELETE FROM ${state.RUNS} WHERE run_id <> ${ph(1)}`, v1);
+    // A version-5 run that covered body under region and wrote only note bound nothing of body.
+    await plantRun(admin, doc, { [note]: 3, [body]: 0 });
+    expect((await run([...site, "--check"])).code).toBe(0);
+    expect((await run([...site, ...ACK, ...FAST])).code).toBe(0);
   });
 });

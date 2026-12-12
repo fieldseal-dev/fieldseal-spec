@@ -226,6 +226,40 @@ describe("rotate", () => {
     expect(reportOf(again.o.out)).toMatchObject({ values_written: 0, values_current: 30, values_anomalous: 2 });
   });
 
+  it("BF-11: a stale-suite envelope under the write key is rotated, not current, and a reserved-version value is anomalous", async () => {
+    // One suite can be written here (0xFF02 is registered and unbuilt), so the stale-suite envelope is a write-key
+    // envelope whose header names 0xFF02, as verify's BF-15k builds it. Its key id is the probe's, so only the suite
+    // tells it from a current one; rotating it fails at the decrypt, as any value whose header was altered does.
+    await seed(2, NEW);
+    const rows = await rawLedger(admin);
+    const stored = Buffer.from(bytesOf(rows.get("1")!["memo"]));
+    const staleSuite = Buffer.concat([stored.subarray(0, 1), Buffer.from([0xff, 0x02]), stored.subarray(3)]);
+    expect(readHeader(staleSuite)).toMatchObject({ suiteId: 0xff02 });
+    expect(hex(readHeader(staleSuite)!.keyId)).toBe(hex(NEW));
+    await admin.$executeRawUnsafe(`UPDATE "ledger_rows" SET "memo" = ${ph(1)} WHERE "seq" = 1`, staleSuite);
+    // §6.2's reserved version: fmt_ver 0x02, 111 bytes or more, is not an envelope this version reads.
+    const reserved = Buffer.concat([Buffer.from([0x02]), Buffer.alloc(120, 9)]);
+    await plantRaw(3n, 101, reserved, Buffer.concat([Buffer.from([0x02]), Buffer.alloc(115, 7)]).toString("base64"));
+    const before = await rawLedger(admin);
+    keys.active = NEW;
+
+    const { o, done } = rotate();
+    expect(await done).toBe(0);
+    expect(reportOf(o.out)).toMatchObject({
+      status: "complete",
+      rows_scanned: 3,
+      values_written: 0,
+      values_current: 3,
+      values_null: 0,
+      values_anomalous: 2,
+      values_failed: 1,
+    });
+    const after = await rawLedger(admin);
+    for (const [k, row] of before) expect(sameStored(row, after.get(k))).toBe(true);
+    const failed = await admin.$queryRawUnsafe<{ k: string }[]>(`SELECT "row_key" AS k FROM fieldseal_backfill_failures`);
+    expect(failed.map((f) => f.k)).toEqual(['["1"]']);
+  });
+
   it("BF-11: the rotated envelope decrypts to the same plaintext bytes", async () => {
     await seed(4, OLD);
     keys.active = NEWER;
@@ -300,9 +334,12 @@ describe("rotate", () => {
     for (const [k, row] of mid) if (keyIdOf(row["tag"]) === hex(NEW)) expect(sameStored(row, end.get(k))).toBe(true);
     for (const row of end.values()) expect(keyIdOf(row["memo"])).toBe(hex(NEW));
 
+    // BF-04's half: the new run writes nothing, and every envelope keeps its bytes.
     const again = rotate();
     expect(await again.done).toBe(0);
     expect(reportOf(again.o.out)).toMatchObject({ values_written: 0, values_current: 20 });
+    const last = await rawLedger(admin);
+    for (const [k, row] of end) expect(sameStored(row, last.get(k))).toBe(true);
   });
 
   it("BF-13: an envelope that cannot be decrypted, and one under a destroyed key, fail alone", async () => {
@@ -320,10 +357,26 @@ describe("rotate", () => {
     expect(await done).toBe(0);
     const report = reportOf(o.out);
     expect(report).toMatchObject({ status: "complete", values_failed: 3, values_written: 9, fully_converted: false });
-    expect(Object.keys(report["failures_by_code"] as object).sort()).toEqual(
-      expect.arrayContaining(["KEY_UNAVAILABLE"]),
+    // Each failure under the spec §9 code its cause has: the changed byte fails authentication, which this suite
+    // reports as one of the two codes below depending on which check meets it first; the destroyed key is
+    // KEY_UNAVAILABLE for both of row 6's values.
+    const codes = report["failures_by_code"] as Record<string, number>;
+    expect(codes["KEY_UNAVAILABLE"]).toBe(2);
+    const tampered = Object.entries(codes).filter(([c]) => c !== "KEY_UNAVAILABLE");
+    expect(tampered).toHaveLength(1);
+    expect(tampered[0]![0]).toMatch(/^(TAG_INVALID|COMMITMENT_INVALID)$/);
+    expect(tampered[0]![1]).toBe(1);
+    const failures = await admin.$queryRawUnsafe<{ k: string; c: string }[]>(
+      `SELECT "row_key" AS k, "error_code" AS c FROM fieldseal_backfill_failures ORDER BY "row_key", "error_code"`,
     );
-    expect(Object.values(report["failures_by_code"] as Record<string, number>).reduce((a, b) => a + b, 0)).toBe(3);
+    expect(failures.map((f) => [f.k, f.c])).toEqual([
+      ['["2"]', tampered[0]![0]],
+      ['["6"]', "KEY_UNAVAILABLE"],
+      ['["6"]', "KEY_UNAVAILABLE"],
+    ]);
+    // §9 item 4: the report's first line says the table is not fully converted.
+    const status = o.out.findIndex((l) => /^run \S+: status complete/.test(l));
+    expect(o.out[status - 1]).toBe(NOT_ROTATED);
     const after = await rawLedger(admin);
     expect(hex(bytesOf(after.get("2")!["memo"]))).toBe(hex(broken));
     expect(o.out.join("\n")).not.toContain(hex(broken));
