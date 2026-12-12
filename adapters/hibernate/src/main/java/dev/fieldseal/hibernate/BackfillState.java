@@ -274,6 +274,21 @@ final class BackfillState {
         });
     }
 
+    /**
+     * True when none of §3's state tables exists on this connection: no backfill ever ran here,
+     * so a clear check has no earlier run to compare (PROCEDURE §14.6).
+     */
+    static boolean hasNoTables(BackfillDb db) {
+        return db.inTransaction((c, s) -> {
+            for (String t : DDL.keySet()) {
+                if (exists(c, t)) {
+                    return false;
+                }
+            }
+            return true;
+        });
+    }
+
     /** Refuses to run when a table is missing or lacks a column (§3). */
     static void requireTables(BackfillDb db) {
         String refusal = db.inTransaction((c, s) -> {
