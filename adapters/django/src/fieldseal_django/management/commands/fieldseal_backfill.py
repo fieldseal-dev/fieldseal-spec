@@ -225,12 +225,25 @@ class Command(BaseCommand):  # type: ignore[misc]
         abandon.add_argument("--database", default="default")
 
     def handle(self, *args: Any, **options: Any) -> None:
+        from django.db import Error as DatabaseError
+
         from ...backfill import BackfillError
 
         try:
             getattr(self, f"_{options['subcommand']}")(options)
         except BackfillError as e:
             raise CommandError(str(e)) from None
+        except DatabaseError as e:
+            # A driver's message can quote a stored value (review of #446:
+            # SQLite's "Could not decode to UTF-8 column … with text …"),
+            # so only the error's type is printed, as `encrypt`'s own
+            # handler does (PROCEDURE §9, BF-16). The chain is dropped too,
+            # so that --traceback cannot print it either.
+            raise CommandError(
+                f"{options['subcommand']} stopped on a database error, a "
+                f"{type(e).__name__}. Nothing more is printed of it, "
+                "because a driver's message can quote a stored value."
+            ) from None
 
     # -- subcommands --------------------------------------------------------
 
