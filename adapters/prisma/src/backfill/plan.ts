@@ -38,8 +38,11 @@ export interface TargetPlan {
   readonly columnUuid: string;
   /** The SQL name of the encrypted column. */
   readonly column: string;
-  /** The legacy plaintext column, for the two-column shape; null in place (§6.1). */
-  readonly source: { readonly field: string; readonly column: string } | null;
+  /**
+   * The legacy plaintext column, for the two-column shape; null in place (§6.1). `type` is its Prisma type, which on
+   * SQLite decides which stored values its ordinary read takes exactly (#435).
+   */
+  readonly source: { readonly field: string; readonly column: string; readonly type: string } | null;
   /** Every index declared on the column, serving and building. */
   readonly indexes: readonly IndexFieldDecl[];
   /** §4's `tenant` member for this column, or null where it is not tenant-bound. */
@@ -243,13 +246,13 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
 
   // The legacy source columns: plaintext columns of the model, never an encrypted or index column.
   const reserved = new Set([...model.encrypted.map((e) => e.field), ...model.indexes.map((i) => i.field)]);
-  const sourceOf = new Map<string, { field: string; column: string }>();
+  const sourceOf = new Map<string, { field: string; column: string; type: string }>();
   for (const [field, legacy] of Object.entries(input.sources)) {
     const info = columnOf.get(legacy);
     if (info === undefined || reserved.has(legacy)) {
       throw new BackfillError(`--source ${field}=${legacy}: ${legacy} is not a plaintext column of ${name}.`);
     }
-    sourceOf.set(field, { field: legacy, column: info.column });
+    sourceOf.set(field, { field: legacy, column: info.column, type: info.type });
   }
 
   // §13.1: each column's one target index, read from the declarations.
@@ -490,6 +493,7 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
         column: t.column,
         storage: t.decl.storage,
         sourceColumn: t.source?.column ?? null,
+        sourceType: t.source?.type ?? null,
         indexColumn: t.target?.column ?? null,
         clearColumns: t.clear.map((c) => c.column),
       })),
