@@ -681,3 +681,30 @@ class PacedArgon(models.Model):
     touched = models.IntegerField(default=0)
 
     fieldseal = FieldsealMeta(table_uuid=TABLE_PACED_ARGON)
+
+
+TABLE_LEGACY_TYPED = "018f3c2e-0000-7000-8000-000000436001"
+COL_LEGACY_TYPED_AMOUNT = "018f3c2e-0000-7000-8000-000000436002"
+COL_LEGACY_TYPED_STAMP = "018f3c2e-0000-7000-8000-000000436003"
+COL_LEGACY_TYPED_NOTE = "018f3c2e-0000-7000-8000-000000436004"
+
+
+class LegacyTyped(models.Model):
+    """The two-column shape over legacy columns the client converts on the
+    read (#436): a `DecimalField` and a `DateTimeField`, which on SQLite can
+    hold text the ORM's ordinary read raises on, and a `CharField` that
+    always reads. Postgres enforces the column types, so only SQLite can
+    hold such a value."""
+
+    amount_legacy = models.DecimalField(max_digits=12, decimal_places=2,
+                                        null=True)
+    amount = Encrypted(models.DecimalField(max_digits=12, decimal_places=2),
+                       column_uuid=COL_LEGACY_TYPED_AMOUNT, null=True)
+    stamp_legacy = models.DateTimeField(null=True)
+    stamp = Encrypted(models.DateTimeField(),
+                      column_uuid=COL_LEGACY_TYPED_STAMP, null=True)
+    note_legacy = models.CharField(max_length=100, null=True)
+    note = Encrypted(models.CharField(max_length=100),
+                     column_uuid=COL_LEGACY_TYPED_NOTE, null=True)
+
+    fieldseal = FieldsealMeta(table_uuid=TABLE_LEGACY_TYPED)
