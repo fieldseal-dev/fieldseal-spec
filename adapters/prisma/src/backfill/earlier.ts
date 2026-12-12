@@ -252,3 +252,68 @@ export async function checkEarlierRuns(db: Db, p: Plan): Promise<string[]> {
   lines.push(...declaredAgain(history, live, names));
   return lines;
 }
+
+/**
+ * PROCEDURE §14.6: refuse a `clear` scope read through a tenant column other than the one an earlier `encrypt` or
+ * `reindex` run recorded for a column it wrote.
+ *
+ * The scope is a tenant's rows, so a wrong tenant column names other rows: `--tenant region --scope 7` would clear
+ * every row whose region is 7, whatever tenant it belongs to. The earlier runs recorded which column their values were
+ * bound to, and that is the scope's column. Index declarations are not compared: `clear` writes no index value. A
+ * version-1 run recorded no tenant and is skipped; a version this frontend cannot read refuses, as it does for the
+ * other jobs (§4). Called by `newRun`, inside its transaction, and by the check (§14.5), which reads the same scope.
+ */
+export async function checkClearTenant(db: Db, p: Plan): Promise<void> {
+  const live = new Map<string, Doc>((p.config["columns"] as Doc[]).map((c) => [String(c["column_uuid"]), c]));
+  for (const run of await state.convertingRuns(db, p.tableUuid)) {
+    if (!COMPARABLE.includes(run.procedure_version)) {
+      throw new BackfillError(
+        `refused: run ${run.run_id} (${run.status}) wrote ${String(run.values_written)} values of this table under ` +
+          `procedure version ${String(run.procedure_version)}. This frontend implements version ` +
+          `${String(PROCEDURE_VERSION)} and cannot read which tenant column that run bound its values to, so it ` +
+          "cannot tell whether the scope names that tenant's rows (PROCEDURE §4, §14.6). Nothing was written.",
+      );
+    }
+    if (run.procedure_version === 1) continue;
+    let recorded: Map<string, Doc>;
+    try {
+      const columns = (JSON.parse(run.config) as Doc)["columns"] as Doc[];
+      recorded = new Map(columns.map((c) => [String(c["column_uuid"]), c]));
+    } catch {
+      throw new BackfillError(
+        `refused: run ${run.run_id} wrote values of this table and its recorded configuration cannot be read, so ` +
+          "whether the scope's tenant column is the one that run bound its values to cannot be checked (PROCEDURE " +
+          "§14.6). Nothing was written.",
+      );
+    }
+    let written: Map<string, number> | null = null;
+    if (run.procedure_version >= 3) {
+      const perColumn = await state.loadColumnCounts(db, run.run_id);
+      if (Object.values(perColumn).reduce((a, c) => a + c.values_written, 0) === run.values_written) {
+        written = new Map(Object.entries(perColumn).map(([u, c]) => [u, c.values_written]));
+      }
+    }
+    const members: string[] = [];
+    for (const [uuidHex, column] of recorded) {
+      const liveColumn = live.get(uuidHex);
+      if (liveColumn === undefined) continue;
+      if (written !== null && (written.get(uuidHex) ?? 0) === 0) continue; // covered, never written: it bound nothing (§4)
+      members.push(
+        ...differences(
+          "tenant" in column ? { tenant: column["tenant"] } : {},
+          { tenant: liveColumn["tenant"] },
+          `columns[${uuidHex}]`,
+        ),
+      );
+    }
+    if (members.length > 0) {
+      throw new BackfillError(
+        `refused: run ${run.run_id} (${run.status}), a ${run.job} run, wrote ${String(run.values_written)} values of ` +
+          "this table bound to a tenant column other than the one named here. The scope is read through that " +
+          "column, so this run would clear the index values of rows that are not the tenant's, and leave the " +
+          "tenant's own (PROCEDURE §14.6). Name the tenant column that run recorded. " +
+          `Differs: ${members.join(", ")}. Nothing was written.`,
+      );
+    }
+  }
+}

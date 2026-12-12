@@ -1,6 +1,7 @@
 /**
- * One process's work on one `encrypt` or `reindex` run (PROCEDURE §5.2, §5.3,
- * §5.4, §13): the batch loop, sizing, cutoff, rate limit, yield and retry.
+ * One process's work on one `encrypt`, `rotate`, `reindex` or `clear` run
+ * (PROCEDURE §5.2, §5.3, §5.4, §7, §13, §14): the batch loop, sizing, cutoff,
+ * rate limit, yield and retry.
  *
  * One batch is one interactive `$transaction` on the frontend's extended
  * client, every statement on the transaction client its callback receives
@@ -11,13 +12,16 @@
 
 import { tenantScope } from "../context.ts";
 import type { ExtendedClient, FrontendClient, TxClient } from "./define.ts";
+import { clearBatch } from "./clear.ts";
 import { type Row, decodeKey, encodeKey, selectBatch, tenantBytes } from "./cursor.ts";
 import { classify, errorCode, isDatabaseError, isRecordNotFound, type ValueClass } from "./encrypt.ts";
 import { classifyIndex, derive, type IndexClass, writeIndex } from "./reindex.ts";
+import { readLegacy, Unreadable } from "./legacy.ts";
 import { type Hooks, type Limits } from "./limits.ts";
-import type { Plan, TargetPlan } from "./plan.ts";
+import { inScope, type Plan, type TargetPlan } from "./plan.ts";
 import { BackfillError } from "./procedure.ts";
 import { type Clock, monotonicClock, realSleep, type Sleep, TokenBucket } from "./ratelimit.ts";
+import { rotateBatch, type ValueResult } from "./rotate.ts";
 import * as state from "./state.ts";
 
 /** PROCEDURE §5.4: consecutive database errors before the process exits. */
@@ -248,6 +252,7 @@ export class Runner {
     processed: number;
   }> {
     const p = this.plan;
+    if (p.job === "rotate" || p.job === "clear") return await this.#eachValue(tx, rows, begun);
     const counts = state.zeroCounts();
     // The same five counts per column (§3): every value counted below is counted once in each, so the sums agree at
     // the commit.
@@ -300,6 +305,52 @@ export class Runner {
     return { counts, columnCounts, failures, processed };
   }
 
+  /**
+   * `rotate` (§7) and `clear` (§14.3): each processed row's values, one at a time, each to its class or a failure's
+   * code. The per-value logic is `rotate.ts`'s and `clear.ts`'s; a `rotate` batch has probes of its own (§7.2). A
+   * `clear` row outside the scope is processed, so the cursor passes it, and counts no value (§14.2).
+   */
+  async #eachValue(
+    tx: TxClient,
+    rows: readonly Row[],
+    begun: number,
+  ): Promise<{
+    counts: state.Counts;
+    columnCounts: Record<string, state.ColumnCounts>;
+    failures: state.FailureRow[];
+    processed: number;
+  }> {
+    const p = this.plan;
+    const counts = state.zeroCounts();
+    const columnCounts = Object.fromEntries(p.targets.map((t) => [t.columnUuid, state.zeroColumnCounts()]));
+    const failures: state.FailureRow[] = [];
+    const db = this.#client.db.over(tx);
+    const value: (row: Row, i: number, target: TargetPlan) => Promise<ValueResult> =
+      p.job === "rotate" ? rotateBatch(this.#client, db, p, this.#runId) : clearBatch(db, p);
+    let processed = 0;
+    for (const [k, row] of rows.entries()) {
+      // §5.2 step 6, the cutoff, as above.
+      if (k > 0 && this.#clock() - begun >= this.limits.batchSeconds) break;
+      processed = k + 1;
+      if (p.job === "clear" && !inScope(p, row)) continue;
+      for (const [i, target] of p.targets.entries()) {
+        const column = columnCounts[target.columnUuid]!;
+        const result = await value(row, i, target);
+        if (typeof result === "string") {
+          counts[`values_${result}`] += 1;
+          column[`values_${result}`] += 1;
+        } else {
+          counts.values_failed += 1;
+          column.values_failed += 1;
+          failures.push([encodeKey(p.key.kind, row.key), target.columnUuid, result.failed]);
+        }
+      }
+      await this.#hooks.afterRow?.(row);
+    }
+    counts.rows_scanned = processed;
+    return { counts, columnCounts, failures, processed };
+  }
+
   #delegate(tx: TxClient): Delegate {
     const d = tx[delegateName(this.plan.modelName)];
     if (d === undefined || d === null) {
@@ -320,14 +371,10 @@ export class Runner {
     rows.forEach((row, k) => {
       if (p.targets.some((t, i) => t.source !== null && kinds[k]![i] === "pending")) keys.push(row.key);
     });
-    const out = new Map<string, Record<string, unknown>>();
-    if (names.length === 0 || keys.length === 0) return out;
-    const found = await this.#delegate(tx).findMany({
-      where: { [p.key.field]: { in: keys.map((k) => prismaKey(p.key.prismaType, k)) } },
-      select: { [p.key.field]: true, ...Object.fromEntries(names.map((f) => [f, true])) },
-    });
-    for (const record of found) out.set(String(record[p.key.field]), record);
-    return out;
+    if (names.length === 0 || keys.length === 0) return new Map();
+    // A value the client cannot convert is an `Unreadable` in its own row and field, not an error for the batch (#420).
+    const keyed = keys.map((k) => ({ text: k, value: prismaKey(p.key.prismaType, k) }));
+    return await readLegacy(this.#delegate(tx), p.key.field, keyed, names);
   }
 
   /** §6.3 for one value. Returns null, or the failure's error code. A database error aborts the batch. */
@@ -428,6 +475,8 @@ export class Runner {
       const record = legacy.get(row.key);
       if (record === undefined) return "INTERNAL";
       value = record[target.source.field];
+      // §7.4: the read refused the value on the client (#420). The row is left as it is.
+      if (value instanceof Unreadable) return value.code;
     }
     // The envelope and every declared index sibling go in this one statement; `select` names the key only, so that
     // a failed read of the result cannot count a written value as failed (docs/13 §10.4).

@@ -75,9 +75,19 @@ final class BackfillPlan {
     record Target(ColumnSpec spec, String columnUuid, String column, Source source,
             List<IndexSpec> indexes, List<String> indexColumns, TenantMember tenant) {}
 
-    /** What {@link #build} takes. */
+    /**
+     * What {@link #build} takes. For {@code reindex}, {@code targets} maps each column's attribute
+     * to its target index id, in the operator's order (PROCEDURE §13.1), and {@code check} says the
+     * plan is §13.5's sample check's, which writes nothing.
+     */
     record Input(String entity, List<String> columns, Map<String, String> sources,
-            List<String> inPlace, String tenant, Map<String, TenantMember> members) {}
+            List<String> inPlace, String tenant, Map<String, TenantMember> members, String job,
+            List<String[]> targets, boolean check) {
+        Input(String entity, List<String> columns, Map<String, String> sources,
+                List<String> inPlace, String tenant, Map<String, TenantMember> members) {
+            this(entity, columns, sources, inPlace, tenant, members, "encrypt", List.of(), false);
+        }
+    }
 
     /** What a plan is built from: the factory the frontend built, and its settings. */
     record Context(SessionFactoryImplementor factory, FieldsealRuntime runtime, BackfillDb db,
@@ -99,8 +109,10 @@ final class BackfillPlan {
     final String configHash;
     /** The {@code @TenantId} attribute, for the start text (docs/29 §11.6), or null. */
     final String tenantIdAttribute;
+    /** A {@code reindex} plan for §13.5's sample check, which writes nothing. */
+    final boolean check;
 
-    private BackfillPlan(String job, String entityName, FieldsealRuntime.EntityPlan runtimePlan,
+    private BackfillPlan(boolean check, String job, String entityName, FieldsealRuntime.EntityPlan runtimePlan,
             Fieldseal client, String table, String tableUuid, List<KeyColumn> key,
             List<Target> targets, TenantColumn tenant, Version version, Map<String, Object> config,
             String tenantIdAttribute) {
@@ -118,6 +130,11 @@ final class BackfillPlan {
         this.configText = BackfillConfig.serialize(config);
         this.configHash = BackfillConfig.digest(configText);
         this.tenantIdAttribute = tenantIdAttribute;
+        this.check = check;
+    }
+
+    boolean reindex() {
+        return job.equals("reindex");
     }
 
     static final HexFormat HEX = HexFormat.of();
@@ -247,6 +264,36 @@ final class BackfillPlan {
             throw new BackfillError(name + " declares no encrypted attribute.");
         }
         Fieldseal client = ctx.runtime().client;
+        String job = input.job();
+        boolean check = input.check();
+
+        // §13.1: a reindex run covers the columns it names a target for, one target each.
+        Map<String, String> reindex = null;
+        if (job.equals("reindex")) {
+            if (!input.sources().isEmpty() || !input.inPlace().isEmpty()) {
+                throw new BackfillError("a reindex run reads each value from its encrypted column; it "
+                        + "has no --source (PROCEDURE §4).");
+            }
+            reindex = new LinkedHashMap<>();
+            List<String> twice = new ArrayList<>();
+            for (String[] t : input.targets()) {
+                String seen = reindex.get(t[0]);
+                if (seen != null) {
+                    twice.add(t[0] + " ('" + seen + "' and '" + t[1] + "')");
+                } else {
+                    reindex.put(t[0], t[1]);
+                }
+            }
+            if (!twice.isEmpty()) {
+                throw new BackfillError(String.join(", ", twice) + ": two targets on one column. A "
+                        + "reindex run fills one index per column (PROCEDURE §13.1); run them one after "
+                        + "the other.");
+            }
+            if (reindex.isEmpty()) {
+                throw new BackfillError("a reindex run needs a target: --target FIELD=INDEX_ID "
+                        + "(PROCEDURE §13.1).");
+            }
+        }
 
         List<String> sourceNames = new ArrayList<>(input.sources().keySet());
         List<String> both = input.inPlace().stream().filter(sourceNames::contains).toList();
@@ -255,7 +302,9 @@ final class BackfillPlan {
                     + "with --in-place. A column is in one shape or the other (PROCEDURE §6.1).");
         }
         List<String> names;
-        if (input.columns() != null) {
+        if (reindex != null) {
+            names = new ArrayList<>(reindex.keySet());
+        } else if (input.columns() != null) {
             names = new ArrayList<>(input.columns());
         } else if (!sourceNames.isEmpty() || !input.inPlace().isEmpty()) {
             names = new ArrayList<>(new LinkedHashSet<>(concat(sourceNames, input.inPlace())));
@@ -293,14 +342,45 @@ final class BackfillPlan {
                     + ", which this run does not cover.");
         }
 
+        // §13.1: each column's one target index, read from the declarations.
+        Map<String, IndexSpec> targetOf = new LinkedHashMap<>();
+        if (reindex != null) {
+            for (Map.Entry<String, String> e : reindex.entrySet()) {
+                String field = e.getKey();
+                String indexId = e.getValue();
+                List<IndexSpec> declared = rp.indexesOn(rp.column(field));
+                IndexSpec ix = declared.stream().filter(i -> i.indexId.equals(indexId)).findFirst()
+                        .orElse(null);
+                if (ix == null) {
+                    throw new BackfillError("--target " + field + "=" + indexId + ": " + name + "."
+                            + field + " declares no index '" + indexId + "' (it declares "
+                            + (declared.isEmpty() ? "none" : String.join(", ", declared.stream()
+                                    .map(i -> "'" + i.indexId + "'").toList()))
+                            + "). The target is a building index declared beside the serving one: "
+                            + "a @BlindIndex attribute whose source is this attribute and which has "
+                            + "building = true (PROCEDURE §13.1, docs/29 §2.3).");
+                }
+                if (!check && !ix.building) {
+                    throw new BackfillError("--target " + field + "=" + indexId + ": '" + indexId
+                            + "' serves " + name + "." + field + "'s lookups (its @BlindIndex has no "
+                            + "building = true). A reindex target must not serve lookups: until every "
+                            + "row has it, a lookup through it misses every row the run has not "
+                            + "reached, with nothing raised (PROCEDURE §13.1). Declare the new index "
+                            + "with building = true and switch to it after the run (PROCEDURE §13.4).");
+                }
+                targetOf.put(field, ix);
+            }
+        }
+
         // §2 item 4: the read mode fits the job.
         ReadMode mode = client.readMode();
-        if (mode == ReadMode.READONLY) {
-            throw new BackfillError("the client is `readonly`, and `encrypt` writes (PROCEDURE §2 "
-                    + "item 4). Configure the client with ReadMode.STRICT or ReadMode.PERMISSIVE in "
-                    + "the setup's Bootstrap for the ENCRYPT job.");
+        if (mode == ReadMode.READONLY && !check) {
+            throw new BackfillError("the client is `readonly`, and `" + job + "` writes (PROCEDURE "
+                    + "§2 item 4). Configure the client with ReadMode.STRICT or ReadMode.PERMISSIVE in "
+                    + "the setup's Bootstrap for the " + job.toUpperCase(Locale.ROOT) + " job.");
         }
-        List<String> inPlace = names.stream().filter(n -> !input.sources().containsKey(n)).toList();
+        List<String> inPlace = reindex != null ? List.<String>of()
+                : names.stream().filter(n -> !input.sources().containsKey(n)).toList();
         if (!inPlace.isEmpty() && mode != ReadMode.PERMISSIVE) {
             throw new BackfillError(String.join(", ", inPlace) + ": encrypting in place reads "
                     + "the legacy value through the adapter, and in `strict` that read raises "
@@ -455,7 +535,9 @@ final class BackfillPlan {
             String uuid = hex(spec.columnUuid());
             BasicValuedModelPart b = basic(p, n);
             String column = cat.name(checkedColumn(name, table, n, b));
-            List<IndexSpec> indexes = rp.indexesOn(spec);
+            // `reindex` reads and writes its one target (PROCEDURE §4, §13.1).
+            List<IndexSpec> indexes = reindex != null ? List.of(targetOf.get(n))
+                    : rp.indexesOn(spec);
             List<String> indexColumns = new ArrayList<>();
             List<ValidatedIndex> validated = new ArrayList<>();
             for (IndexSpec i : indexes) {
@@ -508,8 +590,9 @@ final class BackfillPlan {
 
         List<BackfillConfig.CursorColumn> cursor = key.stream()
                 .map(k -> new BackfillConfig.CursorColumn(k.column(), k.kind().id)).toList();
-        Map<String, Object> config = BackfillConfig.build("encrypt", tableUuid,
-                client.writeSuite(), cursor, configTargets);
+        // `reindex` writes no envelope (PROCEDURE §4).
+        Map<String, Object> config = BackfillConfig.build(job, tableUuid,
+                reindex != null ? null : client.writeSuite(), cursor, configTargets);
         TenantColumn runTenant = anyTenant ? tenantColumn : null;
         String tenantId = null;
         for (AttributeMapping a : attributes(p)) {
@@ -519,7 +602,7 @@ final class BackfillPlan {
                 tenantId = a.getAttributeName();
             }
         }
-        return new BackfillPlan("encrypt", name, rp, client, table, tableUuid, key, targets,
+        return new BackfillPlan(check, job, name, rp, client, table, tableUuid, key, targets,
                 runTenant, version, config, tenantId);
     }
 
@@ -659,8 +742,9 @@ final class BackfillPlan {
                     + run.procedureVersion() + ". This frontend implements version "
                     + BackfillConfig.PROCEDURE_VERSION + " and will not resume it.");
         }
-        if (!run.job().equals("encrypt")) {
-            throw new BackfillError("run " + run.runId() + " is a `" + run.job() + "` job, which "
+        String job = run.job();
+        if (!job.equals("encrypt") && !job.equals("reindex")) {
+            throw new BackfillError("run " + run.runId() + " is a `" + job + "` job, which "
                     + "this frontend has not built yet.");
         }
         Map<String, Object> stored;
@@ -696,6 +780,7 @@ final class BackfillPlan {
         List<String> gone = new ArrayList<>();
         List<Object[]> entries = new ArrayList<>(); // {ColumnSpec, TenantMember own}
         String tenantName = null;
+        List<String[]> reindex = new ArrayList<>();
         for (Object o : (List<Object>) stored.getOrDefault("columns", List.of())) {
             Map<String, Object> entry = (Map<String, Object>) o;
             String uuid = String.valueOf(entry.get("column_uuid"));
@@ -703,6 +788,36 @@ final class BackfillPlan {
             if (spec == null) {
                 gone.add("columns[" + uuid + "]");
                 continue;
+            }
+            if (job.equals("reindex")) {
+                // The targets are the run's own, from its stored `config` (PROCEDURE §13.1),
+                // checked against the live declarations.
+                List<String> ids = new ArrayList<>();
+                for (Object i : (List<Object>) entry.getOrDefault("indexes", List.of())) {
+                    ids.add(String.valueOf(((Map<String, Object>) i).get("index_id")));
+                }
+                if (ids.size() != 1) {
+                    gone.add("columns[" + uuid + "].indexes");
+                    continue;
+                }
+                String indexId = ids.get(0);
+                IndexSpec ix = rp.indexesOn(spec).stream().filter(i -> i.indexId.equals(indexId))
+                        .findFirst().orElse(null);
+                if (ix == null) {
+                    gone.add("columns[" + uuid + "].indexes[" + indexId + "]"
+                            + BackfillConfig.REMOVED);
+                    continue;
+                }
+                if (!ix.building) {
+                    throw new BackfillError("run " + run.runId() + " cannot be resumed: its target "
+                            + "index '" + indexId + "' on " + spec.label + " serves lookups now "
+                            + "(its @BlindIndex has no building = true). A lookup through it misses "
+                            + "every row the run has not reached, with nothing raised; the switch "
+                            + "comes after a complete run (PROCEDURE §13.1, §13.4). Declare it "
+                            + "building = true again and resume, or abandon the run. Nothing was "
+                            + "written.");
+                }
+                reindex.add(new String[] {spec.attribute, indexId});
             }
             columns.add(spec.attribute);
             Object src = entry.get("source");
@@ -778,7 +893,7 @@ final class BackfillPlan {
             }
         }
         BackfillPlan live = build(ctx, new Input(rp.entityName(), columns, sources, List.of(),
-                tenantName, members));
+                tenantName, members, job, reindex, false));
         List<String> differing = BackfillConfig.union(
                 BackfillConfig.differences(stored, live.config, ""), unplaced);
         if (!differing.isEmpty() || !live.configHash.equals(run.configHash())) {

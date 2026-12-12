@@ -39,6 +39,18 @@ final class BackfillReport {
             its adapter's documentation says keeps the value, then re-run with
             --acknowledge-in-place-conversion to proceed.""";
 
+    /** §9 item 7, verbatim: the end of every {@code reindex} run's human-readable report. */
+    static final String REINDEX_END = """
+            This run is not proof that every row has the new index. Switch lookups to it
+            only when this run recorded no failure in the column, every writer derived the
+            index before this run started, and a new reindex run of it writes no value and
+            records no failure. A sample check should find no mismatch first. Until the
+            switch the old index serves every lookup; remove it only after the switch.""";
+
+    static final String NOT_INDEXED = "The index is NOT complete: this run recorded failures. A "
+            + "row it failed has no value in the target index, or, under STALE_INDEX, has one "
+            + "where its column is NULL.";
+
     static final String NOT_CONVERTED =
             "The table is NOT fully converted: this run left values it did not encrypt.";
 
@@ -118,8 +130,14 @@ final class BackfillReport {
         whole.put("seconds", runSeconds);
         whole.put("rows_per_second", rate(run.rowsScanned(), runSeconds));
         doc.put("run", whole);
-        doc.put("fully_converted", run.status().equals("complete") && run.valuesFailed() == 0
-                && run.valuesAnomalous() == 0);
+        if (run.job().equals("reindex")) {
+            // §9 item 4: for `reindex`, failures alone decide; an anomaly is a value `encrypt`
+            // has not converted, reported as a count only.
+            doc.put("index_complete", run.status().equals("complete") && run.valuesFailed() == 0);
+        } else {
+            doc.put("fully_converted", run.status().equals("complete") && run.valuesFailed() == 0
+                    && run.valuesAnomalous() == 0);
+        }
         return doc;
     }
 
@@ -139,7 +157,12 @@ final class BackfillReport {
         Map<String, Object> doc = fin(o);
         List<String> lines = new ArrayList<>();
         BackfillState.Run run = o.run();
-        if (run.valuesFailed() > 0 || run.valuesAnomalous() > 0) {
+        boolean reindex = run.job().equals("reindex");
+        if (reindex) {
+            if (run.valuesFailed() > 0) {
+                lines.add(NOT_INDEXED);
+            }
+        } else if (run.valuesFailed() > 0 || run.valuesAnomalous() > 0) {
             lines.add(NOT_CONVERTED);
         }
         if (o.stoppedByMaxFailures()) {
@@ -167,8 +190,13 @@ final class BackfillReport {
                     + " rows, longest hold " + num(round3(o.maxBatchSeconds())) + " s");
         }
         if (run.status().equals("complete")) {
-            lines.add("`complete` means the cursor reached the end of the table, not that every "
-                    + "value was converted.");
+            lines.add("`complete` means the cursor reached the end of the table, not "
+                    + (reindex ? "that every row has the index." : "that every value was converted."));
+        }
+        // §9 item 7, at the end of every `reindex` run: the last of the human-readable report,
+        // so that the JSON line stays the last line, as it is for every job.
+        if (reindex) {
+            lines.add(REINDEX_END);
         }
         lines.add(BackfillJson.python(doc));
         return lines;

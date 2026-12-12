@@ -74,6 +74,8 @@ export function storedBytes(stored: Stored, storage: "binary" | "base64"): Uint8
 }
 
 const UUID_TEXT = /^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
+/** The largest value a 64-bit signed integer column holds: SQLite's INTEGER, Postgres's BIGINT. */
+const INT64_MAX = 2n ** 63n - 1n;
 
 /** A UUID in §5.1's rendering: lowercase, hyphenated, 36 characters. */
 function canonicalUuid(text: string): string {
@@ -104,6 +106,82 @@ export function tenantBytes(kind: TenantKind, stored: Stored | null): Uint8Array
       return UUID_TEXT.test(text) ? Buffer.from(canonicalUuid(text), "ascii") : null;
     }
   }
+}
+
+/**
+ * A `clear` run's tenant, as the operator gave it, for the tenant column's §5.5 type (PROCEDURE §14.2), with Django's
+ * refusals in Django's words. Returns the tenant's `tenant_id` bytes, as `tenantBytes` renders a row's, and the value
+ * the prefilter binds.
+ *
+ * `binary` takes hex (`--scope-hex`), every other type text (`--scope`). An `int` must be in §5.1's rendering, and a
+ * `uuid` in one of the two forms §5.5 takes, so that what the operator typed is the tenant the rows' tenant column
+ * renders to, and not a near one.
+ */
+export function scopeValue(
+  kind: TenantKind,
+  text: string | null,
+  hexText: string | null,
+  options: { readonly refuseOutsideInt64?: boolean } = {},
+): { readonly bytes: Uint8Array; readonly param: string | Buffer } {
+  let stored: Stored;
+  let param: string | Buffer;
+  if (kind === "binary") {
+    if (hexText === null || text !== null) {
+      throw new BackfillError(
+        "the tenant column is binary: give the tenant as hex with --scope-hex, not --scope (PROCEDURE §5.5, §14.2).",
+      );
+    }
+    // Python's `bytes.fromhex`, as Django's reads it: pairs of hex digits, with whitespace allowed between pairs.
+    if (!/^\s*(?:[0-9a-fA-F]{2}\s*)*$/.test(hexText)) throw new BackfillError("--scope-hex is not hexadecimal.");
+    param = Buffer.from(hexText.replace(/\s/g, ""), "hex");
+    stored = { cls: "blob", bytes: param };
+  } else {
+    if (text === null || hexText !== null) {
+      throw new BackfillError(
+        `the tenant column is ${kind}: give the tenant with --scope, not --scope-hex (PROCEDURE §5.5, §14.2).`,
+      );
+    }
+    param = text;
+    if (kind === "int") {
+      if (!/^-?(?:0|[1-9][0-9]*)$/.test(text) || text === "-0") {
+        throw new BackfillError(
+          "--scope: the tenant column is int, and the tenant must be written in decimal, with a leading - for a " +
+            "negative value and no leading zeros or spaces (PROCEDURE §5.1, §5.5).",
+        );
+      }
+      // No row holds an integer outside 64 bits, so no row is in such a scope. A run is refused here, before its run
+      // row: past it, SQLite's CAST clamps the value to the nearest 64-bit integer, so the prefilter lets another tenant
+      // through, and Postgres's CAST to BIGINT raises on every batch's select (docs/13 §10.8). The check takes no
+      // prefilter, so it reaches no CAST, and reports that no row is in the scope (PROCEDURE §14.5, BF-56).
+      const n = BigInt(text);
+      if (options.refuseOutsideInt64 === true && (n > INT64_MAX || n < -INT64_MAX - 1n)) {
+        throw new BackfillError(
+          "--scope: the tenant column is int, and the tenant is outside the 64-bit range, so no row can hold it " +
+            "(PROCEDURE §14.2). Nothing was written.",
+        );
+      }
+      stored = { cls: "integer", bytes: Buffer.from(text, "ascii") };
+    } else if (kind === "uuid") {
+      if (!UUID_TEXT.test(text)) {
+        throw new BackfillError(
+          "--scope: the tenant column is uuid, and the tenant must be 32 hex digits or the hyphenated form " +
+            "(PROCEDURE §5.5).",
+        );
+      }
+      param = canonicalUuid(text);
+      stored = { cls: "text", bytes: Buffer.from(param, "ascii") };
+    } else {
+      stored = { cls: "text", bytes: Buffer.from(text, "utf8") };
+    }
+  }
+  const bytes = tenantBytes(kind, stored);
+  if (bytes === null) {
+    throw new BackfillError(
+      "the tenant is empty. A row whose tenant column is empty has no tenant (PROCEDURE §5.5), so no scope is that " +
+        "tenant.",
+    );
+  }
+  return { bytes, param };
 }
 
 /** One key value in §5.1's encoding, from the database's text rendering of it. */
@@ -148,8 +226,16 @@ export interface SelectSpec {
     readonly sourceColumn: string | null;
     /** A `reindex` run's target index column, read as a stored value (PROCEDURE §13.2); null otherwise. */
     readonly indexColumn?: string | null;
+    /** A `clear` run's index columns, one per declared index, read as stored values (PROCEDURE §14.1). */
+    readonly clearColumns?: readonly string[];
   }[];
   readonly tenant: { readonly column: string; readonly kind: TenantKind } | null;
+  /**
+   * A `clear` run's prefilter (PROCEDURE §14.2): a condition on the tenant column, with its one parameter, that the
+   * batch's select adds. A speed-up only: membership is `inScope`'s byte comparison. Null for every other job, and for
+   * a `clear` run over every row.
+   */
+  readonly where?: { readonly sql: string; readonly params: readonly unknown[] } | null;
 }
 
 export interface Row {
@@ -163,6 +249,8 @@ export interface Row {
   readonly tenant: Stored | null;
   /** For each target, the stored value of its target index column (`reindex`), or null when it has none. */
   readonly index: readonly (Stored | null)[];
+  /** For each target, the stored values of its `clear` index columns, in `clearColumns`' order; empty otherwise. */
+  readonly cleared: readonly (readonly Stored[])[];
 }
 
 /** The key as a parameter of the select's `key > ?`, and of an `UPDATE`'s `key = ?`. A string, never a `number` (docs/13 §10.4). */
@@ -183,7 +271,13 @@ export function keyParam(db: Db, spec: SelectSpec): string {
 export async function selectBatch(
   db: Db,
   spec: SelectSpec,
-  options: { readonly after: string | null; readonly limit: number; readonly lock: boolean },
+  options: {
+    readonly after: string | null;
+    readonly limit: number;
+    readonly lock: boolean;
+    /** Add the spec's prefilter, where it has one (default). `clear --check` selects without it (§14.5). */
+    readonly prefilter?: boolean;
+  },
 ): Promise<Row[]> {
   return await select(db, spec, { ...options, only: null });
 }
@@ -213,6 +307,7 @@ async function select(
     readonly limit: number;
     readonly lock: boolean;
     readonly only: readonly string[] | null;
+    readonly prefilter?: boolean;
   },
 ): Promise<Row[]> {
   const sqlite = db.dialect === "sqlite";
@@ -230,17 +325,25 @@ async function select(
       select.push(`CASE WHEN ${quote(t.sourceColumn)} IS NULL THEN 1 ELSE 0 END AS ${quote(`s${String(i)}`)}`);
     }
     if (t.indexColumn !== undefined && t.indexColumn !== null) select.push(stored(`x${String(i)}`, t.indexColumn));
+    (t.clearColumns ?? []).forEach((c, j) => select.push(stored(`z${String(i)}_${String(j)}`, c)));
   });
   if (spec.tenant !== null) select.push(stored("tenant", spec.tenant.column));
   let sql = `SELECT ${select.join(", ")} FROM ${quoteTable(spec.table)}`;
   const params: unknown[] = [];
+  const conditions: string[] = [];
   if (options.only !== null) {
-    sql += ` WHERE ${keyColumn} IN (${options.only.map(() => keyParam(db, spec)).join(", ")})`;
+    conditions.push(`${keyColumn} IN (${options.only.map(() => keyParam(db, spec)).join(", ")})`);
     params.push(...options.only);
   } else if (options.after !== null) {
-    sql += ` WHERE ${keyColumn} > ${keyParam(db, spec)}`;
+    conditions.push(`${keyColumn} > ${keyParam(db, spec)}`);
     params.push(options.after);
   }
+  const where = options.prefilter === false ? null : (spec.where ?? null);
+  if (where !== null) {
+    conditions.push(`(${where.sql})`);
+    params.push(...where.params);
+  }
+  if (conditions.length > 0) sql += ` WHERE ${conditions.join(" AND ")}`;
   sql += ` ORDER BY ${keyColumn} LIMIT ${String(Math.trunc(options.limit))}`;
   if (options.lock && db.dialect === "postgres") sql += " FOR UPDATE";
   const read = (r: Record<string, unknown>, alias: string): Stored =>
@@ -253,6 +356,7 @@ async function select(
     index: spec.targets.map((t, i) =>
       t.indexColumn === undefined || t.indexColumn === null ? null : read(r, `x${String(i)}`),
     ),
+    cleared: spec.targets.map((t, i) => (t.clearColumns ?? []).map((_, j) => read(r, `z${String(i)}_${String(j)}`))),
   }));
 }
 

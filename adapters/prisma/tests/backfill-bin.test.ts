@@ -133,7 +133,7 @@ describe.skipIf(BACKEND !== "sqlite")("fieldseal-prisma-backfill", () => {
     expect(r.err).toContain("second client");
   });
 
-  it("refuses a module that does not export a definition, an unknown subcommand and the jobs not built", () => {
+  it("refuses a module that does not export a definition and an unknown subcommand, and lists every job", () => {
     writeFileSync(join(dir, "plain.ts"), `export default 1;\n`);
     expect(bin(["--config", join(dir, "plain.ts"), "init"]).err).toMatch(/does not export a backfill definition/);
     const unknown = bin(["frobnicate"]);
@@ -141,10 +141,45 @@ describe.skipIf(BACKEND !== "sqlite")("fieldseal-prisma-backfill", () => {
     expect(unknown.err).toContain("unknown subcommand");
     const help = bin(["--help"]);
     expect(help.code).toBe(0);
-    expect(help.out).toContain("rotate and clear are not built yet");
-    const clear = bin(["--config", join(dir, "fieldseal.backfill.ts"), "clear", "Ledger"]);
-    expect(clear.code).toBe(1);
-    expect(clear.err).toContain("`clear` is not built yet");
+    expect(help.out).not.toContain("not built yet");
+    expect(help.out).toContain("rotate MODEL");
+    expect(help.out).toContain("clear MODEL");
     expect(bin(["encrypt", "Ledger", "--frobnicate"]).code).toBe(2);
+  });
+
+  it("#420, BF-16: a legacy value the client cannot read reaches neither stdout nor stderr, in encrypt or verify", async () => {
+    // Prisma's errors for these values quote them (`got string: …`, `Cannot convert … to a BigInt`), and the bin
+    // prints any error nobody anticipated with its stack. Before #420 the run ended on one, and printed it.
+    const SECRET = "bin-unreadable-legacy-61f0";
+    await dropStateTables(admin);
+    await admin.$executeRawUnsafe(`DELETE FROM "verified_rows"`);
+    for (const id of [1, 2, 3]) {
+      await admin.$executeRawUnsafe(`INSERT INTO "verified_rows" ("id", "legacy_count") VALUES (?, ?)`, id, id * 1000);
+    }
+    await admin.$executeRawUnsafe(`UPDATE "verified_rows" SET "legacy_count" = ? WHERE "id" = 2`, SECRET);
+    await admin.$executeRawUnsafe(`UPDATE "verified_rows" SET "legacy_count" = CAST(? AS BLOB) WHERE "id" = 3`, SECRET);
+    const config = join(dir, "fieldseal.backfill.ts");
+    expect(bin(["--config", config, "init"]).code).toBe(0);
+    const runs = [
+      bin([
+        "encrypt", "Verified", "--config", config, "--source", "count=legacyCount", "--acknowledge-preexisting-backups",
+        "--rows-per-second", "100000", "--sqlite-yield", "0.1",
+      ]),
+      bin(["verify", "Verified", "--config", config, "--source", "count=legacyCount", "--sample", "100"]),
+    ];
+    for (const r of runs) {
+      for (const stream of [r.out, r.err]) {
+        expect(stream).not.toContain(SECRET);
+        expect(stream.toLowerCase()).not.toContain(Buffer.from(SECRET).toString("hex"));
+      }
+      expect(r.err).not.toMatch(/\n\s+at /); // no stack: nothing escaped as an unexpected error
+    }
+    expect(runs[0]!.code).toBe(0);
+    const report = JSON.parse(runs[0]!.out.trim().split("\n").at(-1)!) as Record<string, unknown>;
+    expect(report).toMatchObject({ status: "complete", values_written: 1, values_failed: 2, failures_by_code: { RENDERING_REFUSED: 2 } });
+    // Row 1 is the only one converted; the census counts it, and the sample has nothing to compare it against wrongly.
+    expect(runs[1]!.code).toBe(0);
+    await admin.$executeRawUnsafe(`DELETE FROM "verified_rows"`);
+    await dropStateTables(admin);
   });
 });
