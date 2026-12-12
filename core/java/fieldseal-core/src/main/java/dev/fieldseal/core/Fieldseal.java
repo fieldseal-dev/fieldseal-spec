@@ -3,6 +3,7 @@ package dev.fieldseal.core;
 import dev.fieldseal.core.errors.CommitmentInvalidError;
 import dev.fieldseal.core.errors.ConfigurationError;
 import dev.fieldseal.core.errors.ContextLengthExceededError;
+import dev.fieldseal.core.errors.FieldsealError;
 import dev.fieldseal.core.errors.InvalidArgumentError;
 import dev.fieldseal.core.errors.KeyUnavailableError;
 import dev.fieldseal.core.errors.ModeViolationError;
@@ -48,6 +49,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -85,6 +87,11 @@ import java.util.function.Function;
  * version ({@code KEY_UNAVAILABLE}; spec §5.6, §8), then normalization (a refused value is {@code
  * INVALID_ARGUMENT}, or the reserved marker under {@code bucket}). Neither the read mode nor the
  * spec §4.8 arming gates it: an index computed for a query is not a write (spec §10.3).
+ *
+ * <p><b>Metrics</b> (docs/09 §2): a {@link FieldsealMetrics} given to the builder is told of
+ * every plaintext read on {@code decrypt} and of every spec §9 error {@code decrypt} raises, and
+ * {@code rotate}'s decrypt half from the allow-list on. A hook that throws never changes an
+ * outcome. See {@link FieldsealMetrics}.
  */
 public final class Fieldseal {
 
@@ -130,6 +137,12 @@ public final class Fieldseal {
     private final RecordKeys recordKeys;
     /** By {@link #indexRegistryKey}; unmodifiable, and the values are immutable. */
     private final Map<String, ValidatedIndex> indexes;
+    /** docs/09 §2's metrics hook, or null when the builder was given none. */
+    private final FieldsealMetrics metrics;
+    /** Where a failing metrics hook is reported: the builder's warning sink, or the logger. */
+    private final Consumer<String> warn;
+    private final AtomicBoolean plaintextReadFailureReported = new AtomicBoolean();
+    private final AtomicBoolean decryptErrorFailureReported = new AtomicBoolean();
     private final SecureRandom random = new SecureRandom();
     private final Entropy csprng = (msgSeed, nonce) -> {
         random.nextBytes(msgSeed);
@@ -137,7 +150,7 @@ public final class Fieldseal {
     };
 
     private Fieldseal(Builder b, KeyProvider provider, Suite writeSuite, AllowList allowed,
-            boolean armed, Map<String, ValidatedIndex> indexes) {
+            boolean armed, Map<String, ValidatedIndex> indexes, Consumer<String> warn) {
         this.provider = provider;
         this.readMode = b.readMode;
         this.writeSuite = writeSuite;
@@ -145,6 +158,8 @@ public final class Fieldseal {
         this.armed = armed;
         this.recordKeys = b.recordKeys;
         this.indexes = Collections.unmodifiableMap(indexes);
+        this.metrics = b.metrics;
+        this.warn = warn;
     }
 
     public static Builder builder() {
@@ -319,20 +334,27 @@ public final class Fieldseal {
     }
 
     byte[] decrypt(Operand envelope, FieldContext ctx) {
-        if (envelope == null) {
-            throw new InvalidArgumentError("the envelope is null");
-        }
-        return switch (EnvelopeCodec.frontOfDecrypt(envelope)) {
-            case DecryptFront.ReservedVersion r -> throw reservedVersion();
-            case DecryptFront.NonEnvelope n -> {
-                if (readMode == ReadMode.STRICT) {
-                    throw new NotCiphertextError("not a recognizable envelope, in strict mode"
-                            + " (spec §3.4, §10.3)");
-                }
-                yield bytes(envelope);
+        try {
+            if (envelope == null) {
+                throw new InvalidArgumentError("the envelope is null");
             }
-            case DecryptFront.Ready r -> open(r.envelope(), envelope, ctx);
-        };
+            return switch (EnvelopeCodec.frontOfDecrypt(envelope)) {
+                case DecryptFront.ReservedVersion r -> throw reservedVersion();
+                case DecryptFront.NonEnvelope n -> {
+                    if (readMode == ReadMode.STRICT) {
+                        throw new NotCiphertextError("not a recognizable envelope, in strict"
+                                + " mode (spec §3.4, §10.3)");
+                    }
+                    // spec §10.3's plaintext read: the one place it is counted.
+                    countPlaintextRead();
+                    yield bytes(envelope);
+                }
+                case DecryptFront.Ready r -> open(r.envelope(), envelope, ctx);
+            };
+        } catch (FieldsealError e) {
+            countDecryptError(e);
+            throw e;
+        }
     }
 
     byte[] rotate(Operand envelope, FieldContext ctx) {
@@ -345,7 +367,7 @@ public final class Fieldseal {
             case DecryptFront.ReservedVersion r -> throw reservedVersion();
             case DecryptFront.NonEnvelope n -> throw new NotCiphertextError("rotate takes an"
                     + " envelope in every read mode (spec §11.1)");
-            case DecryptFront.Ready r -> open(r.envelope(), envelope, ctx);
+            case DecryptFront.Ready r -> openCounted(r.envelope(), envelope, ctx);
         };
         try {
             BufferLimits.requirePlaintextWithinBound(Operand.of(plaintext));
@@ -353,6 +375,67 @@ public final class Fieldseal {
         } finally {
             // An intermediate plaintext the core produced and the caller never sees (docs/09 §3).
             Arrays.fill(plaintext, (byte) 0);
+        }
+    }
+
+    /**
+     * {@code rotate}'s decrypt half, counted as {@code decrypt} is: a stored envelope that fails
+     * to open is the same fact about the data whichever operation met it. {@code rotate}'s own
+     * refusals before this point are not decrypt errors and are not counted.
+     */
+    private byte[] openCounted(ParsedEnvelope p, Operand operand, FieldContext ctx) {
+        try {
+            return open(p, operand, ctx);
+        } catch (FieldsealError e) {
+            countDecryptError(e);
+            throw e;
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // docs/09 §2's metrics hook. Called once the outcome is fixed; a hook that throws is
+    // contained, so it can neither turn a read into a failure nor replace a spec §9 code.
+
+    private void countPlaintextRead() {
+        FieldsealMetrics m = metrics;
+        if (m == null) {
+            return;
+        }
+        try {
+            m.plaintextRead();
+        } catch (RuntimeException e) {
+            hookFailed("plaintextRead", e, plaintextReadFailureReported);
+        }
+    }
+
+    private void countDecryptError(FieldsealError e) {
+        FieldsealMetrics m = metrics;
+        if (m == null || e instanceof InvalidArgumentError || e instanceof ConfigurationError) {
+            return;
+        }
+        try {
+            m.decryptError(e.code());
+        } catch (RuntimeException failure) {
+            hookFailed("decryptError", failure, decryptErrorFailureReported);
+        }
+    }
+
+    /**
+     * Reports a failing hook once per method per client, by the exception's class only (its
+     * message is the embedder's text). The report itself is contained too: it never replaces
+     * the outcome it was reporting on.
+     */
+    private void hookFailed(String method, RuntimeException e, AtomicBoolean reported) {
+        if (!reported.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            warn.accept("Fieldseal metrics hook " + method + "() threw "
+                    + e.getClass().getName() + "; the operation's outcome is unchanged, and"
+                    + " further failures of this method on this client are not reported. The"
+                    + " count it feeds is now short (docs/09 §2)");
+        } catch (RuntimeException ignored) {
+            // The outcome stands; a sink that throws loses only this report.
         }
     }
 
@@ -777,6 +860,7 @@ public final class Fieldseal {
         private ReadMode readMode = ReadMode.STRICT;
         private boolean armProvisionalSuites;
         private Consumer<String> onWarning;
+        private FieldsealMetrics metrics;
         private Function<String, String> environment = System::getenv;
         private RecordKeys recordKeys = KeyDerivation::recordKey;
         private List<IndexDeclaration> indexes = List.of();
@@ -831,10 +915,23 @@ public final class Fieldseal {
 
         /**
          * Where warnings go (docs/09 §2): a permissive or readonly client, and the static provider
-         * outside test configuration. By default, {@link System.Logger} at {@code WARNING}.
+         * outside test configuration, at construction; and, on the value path, the first failure
+         * of each {@link #metrics} hook method. By default, {@link System.Logger} at {@code
+         * WARNING}. A sink that throws at construction fails {@link #build}; on the value path
+         * what it throws is contained, so it never changes an operation's outcome.
          */
         public Builder onWarning(Consumer<String> sink) {
             this.onWarning = sink;
+            return this;
+        }
+
+        /**
+         * docs/09 §2's metrics hook: plaintext reads and decrypt errors by code (see {@link
+         * FieldsealMetrics} for exactly what is counted). Optional; null, the default, counts
+         * nothing. The cache's counters are the key provider's, not this hook's (docs/09 §8.3).
+         */
+        public Builder metrics(FieldsealMetrics hook) {
+            this.metrics = hook;
             return this;
         }
 
@@ -889,7 +986,7 @@ public final class Fieldseal {
                         + " configuration: it is for tests and development only (spec §8)");
             }
             Map<String, ValidatedIndex> registry = registry(warn);
-            return new Fieldseal(this, keyProvider, write, allow, armed, registry);
+            return new Fieldseal(this, keyProvider, write, allow, armed, registry, warn);
         }
 
         private Map<String, ValidatedIndex> registry(Consumer<String> warn) {

@@ -885,6 +885,35 @@ MUTATIONS = [
     ("241 header: equality by the array's identity", M / "HeaderFields.java",
      "                && Arrays.equals(keyId, h.keyId);", "                && keyId == h.keyId;",
      [CORE + "*ReadHeaderTest"], "red"),
+    # ---- docs/09 §2: the metrics hook (2026-12-12) ------------------------------------------
+    ("metrics client: the plaintext read is not counted", M / "Fieldseal.java",
+     "                    countPlaintextRead();\n", "",
+     [CORE + "*MetricsHookTest"], "red"),
+    ("metrics client: decrypt errors are not counted", M / "Fieldseal.java",
+     "        } catch (FieldsealError e) {\n            countDecryptError(e);\n            throw e;\n"
+     "        }\n    }\n\n    byte[] rotate(",
+     "        } catch (FieldsealError e) {\n            throw e;\n        }\n    }\n\n"
+     "    byte[] rotate(",
+     [CORE + "*MetricsHookTest"], "red"),
+    ("metrics client: rotate's decrypt half is not counted", M / "Fieldseal.java",
+     "            case DecryptFront.Ready r -> openCounted(", "            case DecryptFront.Ready r -> open(",
+     [CORE + "*MetricsHookTest"], "red"),
+    ("metrics client: INVALID_ARGUMENT counted", M / "Fieldseal.java",
+     "if (m == null || e instanceof InvalidArgumentError || e instanceof ConfigurationError) {",
+     "if (m == null || e instanceof ConfigurationError) {",
+     [CORE + "*MetricsHookTest"], "red"),
+    ("metrics client: a throwing plaintextRead escapes", M / "Fieldseal.java",
+     '            hookFailed("plaintextRead", e, plaintextReadFailureReported);',
+     "            throw e;",
+     [CORE + "*MetricsHookTest"], "red"),
+    ("metrics client: every hook failure reported", M / "Fieldseal.java",
+     "        if (!reported.compareAndSet(false, true)) {",
+     "        if (reported.get() && !reported.get()) {",
+     [CORE + "*MetricsHookTest"], "red"),
+    ("metrics client: a throwing warning sink escapes on the value path", M / "Fieldseal.java",
+     "        } catch (RuntimeException ignored) {\n            // The outcome stands",
+     "        } catch (ArithmeticException ignored) {\n            // The outcome stands",
+     [CORE + "*MetricsHookTest"], "red"),
 ]
 
 RED, GREEN, BROKEN = 1, 0, 2
