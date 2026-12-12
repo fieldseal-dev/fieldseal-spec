@@ -4,9 +4,12 @@
 neither stdout nor stderr (BF-16).
 
 On SQLite a column keeps whatever storage class a value was written in, so
-the values below are planted with raw SQL. Postgres enforces its column
-types and cannot hold them: those tests run on SQLite only, and the read's
-fallback is also tested against a stub that runs on both.
+the values below are planted with raw SQL, and those tests run on SQLite
+only. Postgres enforces its column types, so it cannot hold them; it can
+hold a `timestamptz` the client cannot load (`infinity`, a year past 9999),
+which psycopg 3 refuses as a driver error on the client (review of #446),
+tested on Postgres only. The read's fallback is also tested against a stub
+that runs on both.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import json
 import os
 import pathlib
 import random
+import sqlite3
 import subprocess
 import sys
 
@@ -46,7 +50,10 @@ pytestmark = [
 
 sqlite_only = pytest.mark.skipif(
     os.environ.get("FIELDSEAL_TEST_DB") == "postgres",
-    reason="Postgres enforces its column types: no such value can be stored")
+    reason="Postgres enforces its column types: this value cannot be stored")
+postgres_only = pytest.mark.skipif(
+    os.environ.get("FIELDSEAL_TEST_DB") != "postgres",
+    reason="a timestamptz psycopg 3 cannot load needs Postgres")
 
 ADAPTER = pathlib.Path(__file__).resolve().parents[1]
 COLUMNS = ["amount", "stamp", "note"]
@@ -80,7 +87,7 @@ def seed(n=10, bad=(2, 5, 6, 8)):
     planted ones."""
     pks = [LegacyTyped.objects.create(**good(i)).pk for i in range(n)]
     planted = {}
-    for k, (name, value) in zip(bad, UNREADABLE, strict=True):
+    for k, (name, value) in zip(bad, UNREADABLE[:len(bad)], strict=True):
         plant(LegacyTyped, pks[k], name, value)
         planted[pks[k]] = name
     return pks, planted
@@ -90,12 +97,16 @@ def seed(n=10, bad=(2, 5, 6, 8)):
 
 class Stub:
     """A queryset whose `values_list` raises when it would return a value
-    in `bad` (`{(key, name): error}`), as the client's conversion does, and
-    `error` for any read at all when set (a database error)."""
+    in `bad` (`{(key, name): error}`), as the client's conversion does,
+    `error` for any read at all when set (a database error), and `at[level]`
+    for every read of that level: `batch` (the one read, by `pk__in`), `row`
+    (one row's fields) or `field` (one field, flat)."""
 
-    def __init__(self, rows, bad=None, error=None):
+    def __init__(self, rows, bad=None, error=None, at=None):
         self.rows, self.bad, self.error = rows, bad or {}, error
+        self.at = at or {}
         self.reads = []
+        self.before = {}  # level -> a callable run before a read of it
 
     def filter(self, *, pk=None, pk__in=None):
         return _Rows(self, [pk] if pk__in is None else list(pk__in))
@@ -106,9 +117,14 @@ class _Rows:
         self.stub, self.keys = stub, keys
 
     def values_list(self, *names, flat=False):
+        level = "batch" if "pk" in names else "field" if flat else "row"
         self.stub.reads.append((tuple(self.keys), names))
+        if level in self.stub.before:
+            self.stub.before[level]()
         if self.stub.error is not None:
             raise self.stub.error
+        if level in self.stub.at:
+            raise self.stub.at[level]
         out = []
         for key in self.keys:
             if key not in self.stub.rows:
@@ -153,14 +169,81 @@ def test_the_code_is_rendering_refused_for_a_conversion_only(error, code):
     assert legacy.read(stub, [1], ["a"])[1][0].code == code
 
 
+def sqlite_error(*, client):
+    """Django's error as it wraps an SQLite one: its decoding of a fetched
+    text value carries no SQLite error code, the library's own errors do."""
+    e, cause = OperationalError("x"), sqlite3.OperationalError("x")
+    if not client:
+        cause.sqlite_errorcode = 1
+    e.__cause__ = cause
+    return e
+
+
 def test_a_database_error_is_not_caught():
     """It aborts the batch (§5.4), whichever read raises it."""
     stub = Stub({1: {"a": 1}}, error=OperationalError("x"))
     with pytest.raises(OperationalError):
         legacy.read(stub, [1], ["a"])
-    stub = Stub({1: {"a": 1}}, bad={(1, "a"): OperationalError("x")})
+    stub = Stub({1: {"a": 1}}, bad={(1, "a"): sqlite_error(client=False)})
     with pytest.raises(OperationalError):
         legacy.read(stub, [1], ["a"])
+
+
+@pytest.mark.parametrize("level", ["row", "field"])
+def test_a_database_error_at_a_later_read_is_not_caught(level):
+    """Review of #446: the per-row and per-field reads re-raise it too. On
+    Postgres a caught one would leave an `Unreadable` in a transaction the
+    server has already aborted."""
+    bad = {(1, "b"): ValueError()} if level == "field" else {}
+    at = {"batch": ValueError(), level: sqlite_error(client=False)}
+    stub = Stub({1: {"a": 1, "b": 2}}, bad=bad, at=at)
+    with pytest.raises(OperationalError):
+        legacy.read(stub, [1], ["a", "b"])
+
+
+@pytest.mark.parametrize("level", ["batch", "row", "field"])
+def test_a_drivers_refusal_of_a_fetched_value_fails_alone(level):
+    """Review of #446: a driver error raised on the client while it reads
+    a fetched value (SQLite's UTF-8 decoding) is `RENDERING_REFUSED` in its
+    own row and field, whichever read meets it first."""
+    stub = Stub({1: {"a": 1, "b": 2}, 2: {"a": 3, "b": 4}},
+                bad={(1, "b"): sqlite_error(client=True)})
+    if level != "batch":
+        stub.at["batch"] = ValueError()
+    if level == "field":
+        stub.at["row"] = ValueError()
+    found = legacy.read(stub, [1, 2], ["a", "b"])
+    assert found[2] == (3, 4)
+    assert found[1][0] == 1 and found[1][1].code == "RENDERING_REFUSED"
+
+
+def test_psycopgs_refusal_is_client_side_and_the_servers_is_not():
+    """psycopg 3's loader refuses `infinity` in a `timestamptz` as a
+    `DataError` with no SQLSTATE (measured, psycopg 3.3.10); one the server
+    raises carries its SQLSTATE."""
+    psycopg = pytest.importorskip("psycopg")
+    from django.db import DataError
+
+    def wrapped(cause):
+        e = DataError("x")
+        e.__cause__ = cause
+        return e
+
+    assert legacy.client_side(wrapped(psycopg.DataError("x")))
+    assert not legacy.client_side(
+        wrapped(psycopg.errors.InvalidDatetimeFormat("x")))
+    assert not legacy.client_side(wrapped(psycopg.OperationalError("x")))
+    assert not legacy.client_side(OperationalError("x"))
+
+
+def test_a_row_gone_before_its_one_field_reads_is_absent():
+    """Review of #446: the one-field reads find no row, as the one read
+    would not have."""
+    stub = Stub({1: {"a": 1}, 2: {"a": 2}}, at={"batch": ValueError(),
+                                                 "row": ValueError()})
+    stub.before["field"] = lambda: stub.rows.pop(2, None)
+    found = legacy.read(stub, [1, 2], ["a"])
+    assert found == {1: (1,)}
 
 
 def test_a_row_gone_between_the_reads_is_absent():
@@ -243,10 +326,93 @@ def test_verify_counts_an_unreadable_legacy_value_as_a_failure_and_goes_on():
     assert not result.sample_clean
 
 
+#: "zebra-secret-" then a byte that is not UTF-8: SQLite stores it as text,
+#: and the driver's error on reading it quotes it (review of #446).
+UNDECODABLE = "CAST(X'7a656272612d7365637265742dff' AS TEXT)"
+
+
+def plant_undecodable(pk, name):
+    q = connection.ops.quote_name
+    with connection.cursor() as cur:
+        cur.execute(
+            f"UPDATE {q(LegacyTyped._meta.db_table)} SET {q(name)} = "
+            f"{UNDECODABLE} WHERE {q(LegacyTyped._meta.pk.column)} = %s",
+            [pk])
+
+
+@sqlite_only
+def test_encrypt_fails_a_value_the_driver_cannot_decode_alone():
+    """Review of #446: SQLite's driver raises a database error, with no
+    SQLite error code, on text that is not UTF-8. Before, it ended the run
+    after eight retries of the same batch."""
+    pks, _ = seed(bad=())
+    plant_undecodable(pks[3], "note_legacy")
+
+    outcome = go(LegacyTyped, columns=COLUMNS, sources=SOURCES)
+
+    assert outcome.run.status == "complete"
+    assert outcome.failures_by_code == {"RENDERING_REFUSED": 1}
+    assert raw(LegacyTyped, pks[3], "note") is None
+    assert raw(LegacyTyped, pks[3], "amount") is not None
+    assert LegacyTyped.objects.get(pk=pks[4]).note == "note-4"
+    assert_no_leak(state_dump(), LegacyTyped, ["zebra-secret"], [])
+
+
+@postgres_only
+def test_a_timestamp_psycopg_cannot_load_fails_alone_on_postgres():
+    """Review of #446, measured on psycopg 3.3.10: a `timestamptz` holding
+    `infinity`, or a year past 9999, is refused by the client's loader as a
+    `DataError` with no SQLSTATE, in a transaction that stays usable. It
+    fails alone in `encrypt`, and in `verify`'s sample."""
+    pks = [LegacyTyped.objects.create(**good(i)).pk for i in range(6)]
+    plant(LegacyTyped, pks[1], "stamp_legacy", "infinity")
+
+    outcome = go(LegacyTyped, columns=COLUMNS, sources=SOURCES)
+
+    assert outcome.run.status == "complete"
+    assert outcome.failures_by_code == {"RENDERING_REFUSED": 1}
+    assert raw(LegacyTyped, pks[1], "stamp") is None
+    assert LegacyTyped.objects.get(pk=pks[2]).stamp == good(2)["stamp_legacy"]
+
+    plant(LegacyTyped, pks[4], "stamp_legacy", "12345-06-07 08:09:10+00")
+    with client():
+        p = verify.plan(LegacyTyped, COLUMNS, SOURCES, None, None)
+        t = FakeTime()
+        result = verify.run(p, 1000, FAST, rng=random.Random(7),
+                            clock=t.clock, sleep=t.sleep)
+    stamp = column(result, "stamp")
+    assert stamp.failed == {"RENDERING_REFUSED": 1} and stamp.mismatched == 0
+    assert stamp.compared == 4
+
+
+def test_the_command_prints_only_a_database_errors_type(monkeypatch):
+    """Review of #446: `verify` had no handler of its own, so a driver's
+    message, which can quote a stored value, reached stderr with its stack.
+    Every subcommand now prints only the error's type."""
+    from django.core.management import CommandError, call_command
+
+    from fieldseal_django.management.commands import fieldseal_backfill
+
+    def fails(self, options):
+        raise OperationalError("Could not decode … with text 'zebra-secret'")
+
+    monkeypatch.setattr(fieldseal_backfill.Command, "_verify", fails)
+    with pytest.raises(CommandError) as caught:
+        call_command("fieldseal_backfill", "verify", "tests.LegacyTyped")
+    assert "OperationalError" in str(caught.value)
+    assert "zebra" not in str(caught.value)
+    assert caught.value.__suppress_context__
+
+
 # -- the command, in its own process (SQLite; BF-16) ---------------------------
 
 def _command(*args, read_mode=None):
-    env = dict(os.environ, PYTHONPATH=str(ADAPTER), PYTHONIOENCODING="utf-8",
+    # The branch's own `src` first, then the adapter (for `tests`), then
+    # whatever the parent had: in a worktree an installed `fieldseal_django`
+    # would otherwise be imported in its place (review of #446).
+    path = [str(ADAPTER / "src"), str(ADAPTER), os.environ.get("PYTHONPATH")]
+    env = dict(os.environ, PYTHONIOENCODING="utf-8",
+               PYTHONPATH=os.pathsep.join(p for p in path if p),
                FIELDSEAL_COMMAND_DB=connection.settings_dict["NAME"])
     if read_mode:
         env["FIELDSEAL_COMMAND_READ_MODE"] = read_mode
@@ -280,6 +446,10 @@ def test_bf16_an_unreadable_legacy_value_reaches_neither_stdout_nor_stderr():
     # cannot read: `verify` decrypts the target and cannot read the value
     # it compares with.
     plant(LegacyTyped, pks[0], "amount_legacy", "zebra-secret-later")
+    # And one the driver cannot decode, whose database error quotes it: on
+    # this branch before the review of #446, `verify` exited with it on
+    # stderr.
+    plant_undecodable(pks[1], "note_legacy")
     code, out, err = _command(
         "verify", "tests.LegacyTyped", "--columns", ",".join(COLUMNS),
         "--rows-per-second", "100000", *sources, read_mode="readonly")
@@ -287,7 +457,7 @@ def test_bf16_an_unreadable_legacy_value_reaches_neither_stdout_nor_stderr():
     # §8's default exit: non-zero for the sample's one failure, reported as
     # a count and a code by the command, not as the client's error.
     assert code == 1, err
-    assert "0 mismatch(es) and 1 failure(s)" in err
+    assert "0 mismatch(es) and 2 failure(s)" in err
     assert "RENDERING_REFUSED" in out
     assert "Traceback" not in err
     assert_no_leak(out + err, LegacyTyped, PLAINTEXTS, COLUMNS)

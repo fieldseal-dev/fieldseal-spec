@@ -694,7 +694,8 @@ class LegacyTyped(models.Model):
     read (#436): a `DecimalField` and a `DateTimeField`, which on SQLite can
     hold text the ORM's ordinary read raises on, and a `CharField` that
     always reads. Postgres enforces the column types, so only SQLite can
-    hold such a value."""
+    hold those; Postgres can hold a `timestamptz` the client cannot load
+    (`infinity`, a year past 9999; review of #446)."""
 
     amount_legacy = models.DecimalField(max_digits=12, decimal_places=2,
                                         null=True)
