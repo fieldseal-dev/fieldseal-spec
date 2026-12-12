@@ -61,7 +61,10 @@ adapters/
   hibernate/              the first Phase 2 adapter (WS-N, docs/29): L1+L2(a)+L3 over
                           the Java core, on H2 and Postgres in CI; a cross producer;
                           zero cryptographic code, asserted by a CI grep
-  sqlalchemy/  efcore/  gorm/  typeorm/   README placeholders (Phase 1+)
+  sqlalchemy/             docs/31's first increment: the value path (sealed in an engine
+                          hook) and the startup checks, on SQLite and Postgres in CI; no
+                          lookups or lockfile yet; zero cryptographic code, asserted by a CI grep
+  efcore/  gorm/  typeorm/   README placeholders (Phase 1+)
 tools/
   vector-gen/             the vector generator (standalone; imports neither core)
   ucd-gen/                generates the vendored Unicode tables for both cores and
@@ -310,6 +313,8 @@ The test-vector suite is the single source of truth for interoperability. If a v
 **When implementations arrive:** Each language will have its own build and test setup (Makefile, pyproject.toml, package.json, etc.). Adapters will be integrated into the same test suite and MUST demonstrate coverage through a documented matrix (spec §10.2).
 
 ---
+
+**SQLAlchemy adapter** (`adapters/sqlalchemy`): install the core from this checkout, then `pip install -e "./adapters/sqlalchemy[dev]"` (and `psycopg[binary] asyncpg` for Postgres); `python -m pytest tests -q` from `adapters/sqlalchemy`, with `FIELDSEAL_TEST_DB=sqlite|postgres`. CI runs both, plus `ruff check src tests` and `mypy --strict src/fieldseal_sqlalchemy`. `tests/test_sqlalchemy_behaviour.py` pins the undocumented SQLAlchemy attributes the engine hook reads.
 
 ## Reading Large Files
 

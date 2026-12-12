@@ -1,0 +1,318 @@
+"""The declaration surface and the column types (`docs/31` §2, §2.1).
+
+`Encrypted` and `IndexColumn` are `TypeDecorator`s over `LargeBinary`, and
+neither encrypts or derives anything. `docs/31` §1 measured why: a type's
+`process_bind_param` runs for a WHERE parameter exactly as for a write, so a
+type that encrypted there would turn `where(P.email == v)` into a silent miss.
+The engine hook (`hook.py`) seals values on write; the types only
+
+- bind what the hook sealed (`Sealed`, `IndexValue`) or `None`, and refuse
+  anything else, below every entry point (§2.1 items 2 and 3);
+- refuse `literal_binds` rendering, which `LargeBinary` would otherwise do
+  inline for valid UTF-8 bytes (§1);
+- decrypt on read (§2.1 item 4).
+
+**`cache_ok = True` is honest.** SQLAlchemy builds a type's cache key from the
+attributes named by its `__init__` parameters (`docs/31` §1, confirmed in
+source). Those are the declaration only: hashable, stable, and never a key, a
+tenant or a client. What `install()` attaches (`_slot`) is not an
+`__init__` parameter, and the tenant is read at bind and result time, so one
+cached statement serves every tenant.
+
+**Lookups are not built yet.** The equality rewrite onto the serving index and
+its re-verification (`docs/31` §3) are the next increment. Until then each
+comparator refuses every operator but the NULL tests, when the expression is
+built: an `==` that reached the database would compare envelope bytes and
+return nothing, which spec §10.2 forbids.
+"""
+
+from __future__ import annotations
+
+import uuid as _uuid
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
+
+from fieldseal.blindindex import CardinalityOverride
+from sqlalchemy.sql import operators
+from sqlalchemy.sql.elements import Null
+from sqlalchemy.types import LargeBinary, TypeDecorator
+
+from . import codec
+from .errors import FieldsealConfigurationError, FieldsealNotSupported
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from sqlalchemy.engine import Dialect
+
+    from .binding import ColumnBinding, IndexBinding
+
+#: The recorded act that relaxes a default-deny gate (spec §7.6, docs/09
+#: §7.2): `Override(reason=..., approved_by=..., date=...)`. The core's own
+#: class, so what is declared is what the core validates.
+Override = CardinalityOverride
+
+TABLE_INFO_KEY = "fieldseal_table"
+
+_B = TypeVar("_B")
+
+
+def fieldseal_table(table_uuid: str | _uuid.UUID) -> dict[str, str]:
+    """The `info` a table with encrypted columns must carry (`docs/31` §2).
+
+    `__table_args__ = {"info": fieldseal_table("018f…")}`, or
+    `Table(..., info=fieldseal_table("018f…"))`. The UUID is a literal in
+    code (spec §6.1): never derived from a class, table or column name, which
+    a rename would change, leaving every stored value undecryptable. It is
+    checked at `install()` (FS-S001), with every other finding.
+    """
+    return {TABLE_INFO_KEY: str(table_uuid)}
+
+
+def _is_null(other: tuple[Any, ...]) -> bool:
+    return len(other) == 1 and (other[0] is None or isinstance(other[0], Null))
+
+
+#: The operators a comparator lets through unchanged: the NULL tests, which
+#: compile to `IS [NOT] NULL` on the stored column and are exact under spec
+#: §10.2's NULL-preservation invariant.
+_NULL_OPS = (operators.is_, operators.is_not, operators.eq, operators.ne)
+
+
+def _refuse_operator(label: str, op: Any) -> FieldsealNotSupported:
+    name = getattr(op, "__name__", repr(op))
+    return FieldsealNotSupported(
+        f"`{name}` on {label}: a column holding envelopes cannot be compared, "
+        "ordered, grouped or passed to a function in SQL, because the "
+        "database sees only ciphertext under a fresh nonce (spec §10.2). "
+        "`== None`, `is_(None)` and `is_not(None)` are served. Equality "
+        "lookups through the blind index (docs/31 §3) are not built in this "
+        "version of the adapter.")
+
+
+class _GuardedComparator(TypeDecorator.Comparator[Any]):
+    """Lets the NULL tests through and refuses every other operator."""
+
+    def _label(self) -> str:
+        t = self.type
+        slot = getattr(t, "_slot", None)
+        binding = getattr(slot, "binding", None)
+        if binding is not None:
+            return str(binding.label)
+        return f"an {type(t).__name__} column"
+
+    def operate(self, op: Any, *other: Any, **kwargs: Any) -> Any:
+        if op in _NULL_OPS and _is_null(other):
+            return super().operate(op, *other, **kwargs)
+        raise _refuse_operator(self._label(), op)
+
+    def reverse_operate(self, op: Any, other: Any, **kwargs: Any) -> Any:
+        if op in _NULL_OPS and _is_null((other,)):
+            return super().reverse_operate(op, other, **kwargs)
+        raise _refuse_operator(self._label(), op)
+
+
+class _Slot(Generic[_B]):
+    """Where `install()` puts a column's binding.
+
+    A holder, not an attribute, because SQLAlchemy copies a `TypeDecorator`
+    (`dialect_impl`, `Column._copy`) by its `__dict__`, and memoizes the
+    per-dialect copy whose bind processor runs. A copy made before `install()`
+    would otherwise keep `None` for good; every copy shares the one slot.
+    """
+
+    __slots__ = ("binding",)
+
+    def __init__(self) -> None:
+        self.binding: _B | None = None
+
+
+class Sealed:
+    """What the hook puts in place of a plaintext: the envelope, and the
+    binding of the one column it was sealed for. Its `repr` shows neither."""
+
+    __slots__ = ("envelope", "binding")
+
+    def __init__(self, envelope: bytes, binding: ColumnBinding) -> None:
+        self.envelope = envelope
+        self.binding = binding
+
+    def __repr__(self) -> str:
+        return "<fieldseal sealed value>"
+
+
+class IndexValue:
+    """An index value the hook derived, for one sibling column only."""
+
+    __slots__ = ("value", "binding")
+
+    def __init__(self, value: bytes, binding: IndexBinding) -> None:
+        self.value = value
+        self.binding = binding
+
+    def __repr__(self) -> str:
+        return "<fieldseal index value>"
+
+
+class Encrypted(TypeDecorator[Any]):
+    """An encrypted column (`docs/31` §2): `Encrypted(str, column="<uuid>")`.
+
+    `value_type` (a Python type) fixes the spec §3.6 logical type (§2.2); an
+    unmapped one is refused here, at declaration (FS-S005). `column` is the
+    column's surrogate UUID, a literal (spec §6.1). `tenant_bound=True` binds
+    every value to the tenant set through `set_tenant` (§4).
+    """
+
+    impl = LargeBinary
+    cache_ok = True
+    comparator_factory = _GuardedComparator
+
+    def __init__(self, value_type: type[Any], column: str,
+                 tenant_bound: bool = False) -> None:
+        kind = codec.logical_type_of(value_type)
+        if kind is None:
+            msg = codec.unmapped_message(value_type)
+            raise FieldsealConfigurationError(
+                f"FS-S005: {msg}", findings=(("FS-S005", msg),))
+        if not isinstance(tenant_bound, bool):
+            raise FieldsealConfigurationError(
+                "tenant_bound must be True or False")
+        super().__init__()
+        self.value_type = value_type
+        self.column = column
+        self.tenant_bound = tenant_bound
+        self.logical_type = kind
+        #: Set by `install()`: the client and the column's context. Not an
+        #: `__init__` parameter, so never part of the statement cache key.
+        self._slot: _Slot[ColumnBinding] = _Slot()
+
+    @property
+    def python_type(self) -> type[Any]:
+        return self.value_type
+
+    def process_bind_param(self, value: Any, dialect: Dialect) -> Any:
+        if value is None:
+            return None
+        binding = self._slot.binding
+        if isinstance(value, Sealed) and binding is not None \
+                and value.binding is binding:
+            return value.envelope
+        label = binding.label if binding is not None else "an Encrypted column"
+        if binding is None:
+            reason = (
+                "fieldseal_sqlalchemy.install() has not bound this column, so "
+                "no value is ever sealed for it: install() the metadata that "
+                "holds its table on the engine that runs the statement")
+        else:
+            reason = (
+                "a plain value reached the encrypted column's bind processor, "
+                "so the engine hook did not seal it: the statement ran on an "
+                "engine install() never touched, or bound the column through "
+                "a path the hook does not see (a text() with a typed bind "
+                "parameter, a bindparam under another name, or a query "
+                "parameter)")
+        raise FieldsealNotSupported(
+            f"{label}: {reason}. Nothing was written (docs/31 §2.1).")
+
+    def process_literal_param(self, value: Any, dialect: Dialect) -> str:
+        raise FieldsealNotSupported(
+            "an encrypted value cannot be rendered inline with literal_binds: "
+            "LargeBinary would print valid UTF-8 bytes into the SQL text "
+            "(docs/31 §1, §2.1)")
+
+    def process_result_value(self, value: Any, dialect: Dialect) -> Any:
+        if value is None:
+            return None
+        binding = self._slot.binding
+        if binding is None:
+            raise FieldsealNotSupported(
+                "an Encrypted column was read before "
+                "fieldseal_sqlalchemy.install() bound it, so there is no "
+                "client to decrypt it with (docs/31 §4.1)")
+        return binding.decrypt(bytes(value))
+
+
+@dataclass(frozen=True, kw_only=True)
+class BlindIndex:
+    """An index declaration (`docs/31` §2, §2.3), carried by `IndexColumn`.
+
+    Every argument is keyword-only. `source` names the encrypted column of the
+    same table the index is derived from, by its column key. `suite_id` is
+    required and has no default (spec §7.2, #213): it is handed to the core's
+    `IndexDeclaration` unchanged, never filled in from the client's write
+    suite, and it is fixed for the life of the index (spec §7.8).
+    `building=True` makes the index building: derived on every write of its
+    source, never queried (§2.3).
+
+    Validation is the core's: `install()` hands each declaration to
+    `validate_index_declaration` and reports its refusal as FS-S003. Nothing
+    here re-checks the §7.4 band or the §7.6 gate, so there is one answer to
+    each question.
+    """
+
+    source: str
+    suite_id: int
+    index_id: str = "exact"
+    idf: str = "argon2id"
+    normalize: str = "nfc-casefold-v1"
+    truncate_bits: int = 15
+    projected_population: int | None = None
+    time_cost: int | None = None
+    memory_kib: int | None = None
+    cardinality_override: CardinalityOverride | None = None
+    skewed: bool = False
+    on_unindexable: str = "refuse"
+    unindexable_override: CardinalityOverride | None = None
+    index_key_version: int = 1
+    building: bool = False
+
+    def __post_init__(self) -> None:
+        if self.on_unindexable not in ("refuse", "bucket"):
+            raise FieldsealConfigurationError(
+                f"on_unindexable must be 'refuse' or 'bucket', got "
+                f"{self.on_unindexable!r} (docs/09 §7.2)")
+        if not isinstance(self.building, bool):
+            raise FieldsealConfigurationError("building must be True or False")
+
+
+class IndexColumn(TypeDecorator[Any]):
+    """The blind-index sibling of an encrypted column (`docs/31` §2): an
+    explicit column holding spec §7.11's raw bytes, `ceil(b/8)` long.
+
+    It binds only what the hook derived, so an application cannot assign index
+    bytes and no write can set a sibling without its source.
+    """
+
+    impl = LargeBinary
+    cache_ok = True
+    comparator_factory = _GuardedComparator
+
+    def __init__(self, declaration: BlindIndex) -> None:
+        if not isinstance(declaration, BlindIndex):
+            raise FieldsealConfigurationError(
+                "IndexColumn takes a BlindIndex(...) declaration, got "
+                f"{type(declaration).__name__}")
+        super().__init__()
+        self.declaration = declaration
+        self._slot: _Slot[IndexBinding] = _Slot()
+
+    def process_bind_param(self, value: Any, dialect: Dialect) -> Any:
+        if value is None:
+            return None
+        binding = self._slot.binding
+        if isinstance(value, IndexValue) and binding is not None \
+                and value.binding is binding:
+            return value.value
+        label = binding.label if binding is not None else "an IndexColumn"
+        raise FieldsealNotSupported(
+            f"{label}: an index column binds only the value the engine hook "
+            "derived from its source in the same statement. An application "
+            "cannot assign index bytes, and no write can set an index without "
+            "its source (docs/31 §2.1). Nothing was written.")
+
+    def process_literal_param(self, value: Any, dialect: Dialect) -> str:
+        raise FieldsealNotSupported(
+            "an index value cannot be rendered inline with literal_binds: a "
+            "short index value is often valid UTF-8, and LargeBinary would "
+            "print it into the SQL text (docs/31 §2.1)")
+
+    def process_result_value(self, value: Any, dialect: Dialect) -> Any:
+        return None if value is None else bytes(value)

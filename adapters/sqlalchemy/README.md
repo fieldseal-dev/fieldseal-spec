@@ -1,3 +1,96 @@
-# sqlalchemy
+# fieldseal-sqlalchemy
 
-Not yet implemented. See `docs/01-prd.md` for phasing.
+> **EXPERIMENTAL, NOT INDEPENDENTLY REVIEWED, NOT FOR PRODUCTION DATA.** The
+> format may change before 1.0, and data may need re-encrypting. This version
+> is the first increment of [`docs/31`](../../docs/31-adapter-sqlalchemy.md):
+> it encrypts and decrypts, but **encrypted columns cannot be queried yet**,
+> and the lockfile that guards declarations against silent change is not
+> built. It is not published.
+
+Field-level encryption for SQLAlchemy 2.1 (2.1 only), on the Python core
+`fieldseal`. This package contains no cryptography (spec §11.3, AD-1): every
+encryption, decryption and blind-index derivation is a call into the core.
+
+## Use
+
+```python
+from sqlalchemy import create_engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from fieldseal_sqlalchemy import (
+    BlindIndex, Encrypted, IndexColumn, fieldseal_table, install, tenant_scope)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Patient(Base):
+    __tablename__ = "patient"
+    __table_args__ = {"info": fieldseal_table("018f6c2e-6a40-7a1e-9a3b-6c1d2e3f4a50")}
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str | None] = mapped_column(
+        Encrypted(str, column="018f6c2e-6a40-7a1e-9a3b-6c1d2e3f4a51"))
+    email_bidx: Mapped[bytes | None] = mapped_column(IndexColumn(BlindIndex(
+        source="email", suite_id=0xFF01, truncate_bits=15,
+        projected_population=100_000)))
+
+
+engine = create_engine(url, hide_parameters=True)  # required (FS-S011)
+client = install(engine, metadata=Base.metadata, client=dict(
+    key_provider=keys, allowed_suites={0xFF01}, write_suite=0xFF01,
+    read_mode="strict"))
+```
+
+`install()` runs the startup checks (`docs/31` §5), builds the core client
+with the declared indexes, binds every encrypted and index column, and
+registers the engine hook. A misconfiguration raises one
+`FieldsealConfigurationError` listing every finding by its FS-S id.
+
+`Encrypted(value_type, column=..., tenant_bound=False)` takes `str`, `bytes`,
+`int`, `decimal.Decimal`, `float`, `bool`, `datetime.date` or an aware
+`datetime.datetime`, and nothing is coerced: an `int` column takes an `int`.
+A `tenant_bound=True` column reads the tenant from `set_tenant` /
+`tenant_scope`, on write and on read, and fails closed without one.
+
+## What is built
+
+| Path | Behaviour |
+|---|---|
+| flush insert and update, `merge`, cascades | ✅ encrypts; indexes derived |
+| ORM bulk insert, bulk update by primary key | ✅ encrypts; indexes derived |
+| Core `connection.execute(insert/update(t), rows)` | ✅ encrypts; indexes derived |
+| upsert `set_` copying `excluded` for the source and every index | ✅ |
+| inline `.values()`, or another upsert `set_`, naming an encrypted or index column | 🛑 refused |
+| `INSERT … SELECT` naming an encrypted or index column | 🛑 refused |
+| an index column given a value, or set without its source | 🛑 refused |
+| entity loads, projections, Core result rows | ✅ decrypts |
+| `AsyncSession`, `AsyncConnection` | ✅ |
+| `E == None`, `E.is_(None)`, `E.is_not(None)` | ✅ served exactly |
+| any other operator on an encrypted or index column (`==`, `in_`, ordering) | 🛑 refused: lookups (`docs/31` §3) are not built |
+| `literal_binds` with an encrypted or index value | 🛑 refused |
+| a refusal's message | ✅ no row values: raised in the hook, and `hide_parameters=True` is required |
+
+Not built: the lockfile and its command (§2.4, FS-S010), equality lookups and
+their re-verification (§3), `contexts()` and warm-up (§7), the backfill
+frontend, the cross producer, and the coverage report (§6).
+
+## Hazards
+
+- **Create every engine that maps encrypted columns with
+  `hide_parameters=True`.** `install()` refuses an engine without it; an
+  engine `install()` never saw gets no such check, and a refusal raised in a
+  bind processor would carry the row's parameters, plaintext included.
+- **`connection.exec_driver_sql()`, an untyped `text()` and
+  `literal_column()` cannot be intercepted**: they store what they are given.
+- **The identity map holds plaintext**, as does any result cache the
+  application adds (spec §10.2).
+
+## Develop
+
+```
+pip install -e "../../core/python[argon2]"
+pip install -e ".[dev]" "psycopg[binary]" asyncpg
+FIELDSEAL_TEST_DB=sqlite python -m pytest tests -q
+FIELDSEAL_TEST_DB=postgres PGHOST=localhost PGUSER=postgres python -m pytest tests -q
+```

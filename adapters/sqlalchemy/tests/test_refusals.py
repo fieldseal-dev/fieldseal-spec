@@ -1,0 +1,255 @@
+"""Every 🛑 write row of `docs/31` §6 in this version, and the guards.
+
+A hook refusal is asserted as `FieldsealNotSupported` itself (not wrapped),
+with no plaintext in its message (§2.1, §8). A guard refusal is a
+`StatementError` whose `.orig` is `FieldsealNotSupported`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+from fieldseal import Fieldseal
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import CompileError, StatementError
+
+from fieldseal_sqlalchemy import (
+    FieldsealNotSupported,
+    FieldsealUnindexable,
+)
+
+from .conftest import DB
+
+Patients = tuple[Engine, sa.Table, Fieldseal]
+SECRET = "SECRET-7f3a@x.com"
+
+
+def _refused(engine: Engine, stmt: Any, params: Any = None,
+             match: str | None = None) -> FieldsealNotSupported:
+    with pytest.raises(FieldsealNotSupported, match=match) as e:
+        with engine.begin() as c:
+            if params is None:
+                c.execute(stmt)
+            else:
+                c.execute(stmt, params)
+    assert "SECRET" not in str(e.value)
+    assert e.value.__cause__ is None
+    return e.value
+
+
+def _count(engine: Engine) -> int:
+    with engine.connect() as c:
+        return int(c.execute(sa.text("SELECT count(*) FROM fs_patient")
+                             ).scalar_one())
+
+
+# -- inline values --------------------------------------------------------
+
+
+def test_inline_insert_values_are_refused(patients: Patients) -> None:
+    engine, t, _ = patients
+    _refused(engine, t.insert().values(id=1, email=SECRET), match="inline")
+    _refused(engine, t.insert().values([{"id": 1, "email": SECRET}]),
+             match="inline")
+    _refused(engine, t.insert().values([(1, SECRET, None, None, "p")]),
+             match="inline")
+    assert _count(engine) == 0
+
+
+def test_inline_update_values_are_refused(patients: Patients) -> None:
+    engine, t, _ = patients
+    with engine.begin() as c:
+        c.execute(t.insert(), {"id": 1, "email": "a@x.com"})
+    _refused(engine, t.update().values(email=SECRET), match="inline")
+    # None too: it would leave the old index in place.
+    _refused(engine, t.update().values(email=None), match="inline")
+    _refused(engine, t.update().values({t.c.email: sa.func.lower(t.c.plain)}),
+             match="inline")
+    _refused(engine, t.update().ordered_values((t.c.email, SECRET)),
+             match="inline")
+    # The classic executemany spelling: still inline, a bind of another name.
+    _refused(engine, t.update().values(email=sa.bindparam("new")),
+             [{"new": SECRET}], match="inline")
+
+
+def test_inline_values_of_other_columns_are_served(patients: Patients) -> None:
+    engine, t, _ = patients
+    with engine.begin() as c:
+        c.execute(t.insert().values(id=1, plain="p"))
+        c.execute(t.update().values(plain="q"))
+        assert c.execute(sa.select(t.c.plain)).scalar_one() == "q"
+
+
+def test_index_column_given_a_value_is_refused(patients: Patients) -> None:
+    engine, t, _ = patients
+    _refused(engine, t.insert(), {"id": 1, "email": "a@x.com",
+                                  "email_bidx": b"\x00\x01"},
+             match="given a value")
+    _refused(engine, t.insert(), {"id": 1, "email_bidx": b"\x00\x01"},
+             match="given a value")
+
+
+def test_index_set_without_its_source_on_update_is_refused(
+        patients: Patients) -> None:
+    engine, t, _ = patients
+    with engine.begin() as c:
+        c.execute(t.insert(), {"id": 1, "email": "a@x.com"})
+    _refused(engine, t.update().where(t.c.id == 1), {"email_bidx": None},
+             match="without its source")
+
+
+# -- INSERT ... SELECT ----------------------------------------------------
+
+
+def test_insert_from_select_naming_an_encrypted_column_is_refused(
+        patients: Patients) -> None:
+    engine, t, _ = patients
+    src = sa.select(sa.literal(1), sa.literal(SECRET))
+    _refused(engine, t.insert().from_select(["id", "email"], src),
+             match="INSERT ... SELECT")
+    _refused(engine, t.insert().from_select([t.c.id, t.c.email], src),
+             match="INSERT ... SELECT")
+    assert _count(engine) == 0
+
+
+def test_insert_from_select_of_other_columns_is_served(
+        patients: Patients) -> None:
+    engine, t, _ = patients
+    with engine.begin() as c:
+        c.execute(t.insert().from_select(
+            ["id", "plain"], sa.select(sa.literal(1), sa.literal("p"))))
+    assert _count(engine) == 1
+
+
+# -- upserts --------------------------------------------------------------
+
+
+def _dialect_insert(t: sa.Table) -> Any:
+    return (postgresql.insert(t) if DB == "postgres" else sqlite.insert(t))
+
+
+def test_upsert_copying_source_and_index_from_excluded_is_served(
+        patients: Patients) -> None:
+    engine, t, client = patients
+    with engine.begin() as c:
+        c.execute(t.insert(), {"id": 1, "email": "old@x.com"})
+        stmt = _dialect_insert(t)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[t.c.id],
+            set_={"email": stmt.excluded.email,
+                  "email_bidx": stmt.excluded.email_bidx})
+        c.execute(stmt, {"id": 1, "email": "new@x.com"})
+    with engine.connect() as c:
+        row = c.execute(sa.select(t.c.email, t.c.email_bidx)).one()
+    from .test_value_path import _expected_index
+    assert row.email == "new@x.com"
+    assert row.email_bidx == _expected_index(client, "new@x.com")
+
+
+@pytest.mark.parametrize("which", ["source-only", "index-only", "literal",
+                                   "swapped", "column-keys-literal"])
+def test_other_upsert_set_is_refused(patients: Patients, which: str) -> None:
+    engine, t, _ = patients
+    stmt = _dialect_insert(t)
+    ex = stmt.excluded
+    set_: dict[Any, Any] = {
+        "source-only": {"email": ex.email},
+        "index-only": {"email_bidx": ex.email_bidx},
+        "literal": {"email": SECRET, "email_bidx": ex.email_bidx},
+        "swapped": {"email": ex.note, "email_bidx": ex.email_bidx},
+        "column-keys-literal": {t.c.email: sa.literal(SECRET),
+                                t.c.email_bidx: ex.email_bidx},
+    }[which]
+    stmt = stmt.on_conflict_do_update(index_elements=[t.c.id], set_=set_)
+    _refused(engine, stmt, {"id": 1, "email": "a@x.com"}, match="upsert")
+
+
+def test_upsert_do_nothing_is_served(patients: Patients) -> None:
+    engine, t, _ = patients
+    stmt = _dialect_insert(t).on_conflict_do_nothing(index_elements=[t.c.id])
+    with engine.begin() as c:
+        c.execute(stmt, {"id": 1, "email": "a@x.com"})
+        c.execute(stmt, {"id": 1, "email": "b@x.com"})
+        assert c.execute(sa.select(t.c.email)).scalar_one() == "a@x.com"
+
+
+# -- refusals of the seal itself ------------------------------------------
+
+
+def test_wrong_python_type_is_refused_in_the_hook(patients: Patients) -> None:
+    engine, t, _ = patients
+    _refused(engine, t.insert(), {"id": 1, "email": b"SECRET"})
+
+
+def test_unindexable_value_is_refused_in_the_hook(patients: Patients) -> None:
+    """`docs/31` §10: U+0378 is unassigned in the core's pinned Unicode."""
+    engine, t, _ = patients
+    with pytest.raises(FieldsealUnindexable) as e:
+        with engine.begin() as c:
+            c.execute(t.insert(), {"id": 1, "email": "SECRET͸@x.com"})
+    assert "U+0378" in str(e.value) and "SECRET" not in str(e.value)
+    assert "7th character" in e.value.user_message
+    assert e.value.__cause__ is None and e.value.__context__ is None
+    assert _count(engine) == 0
+
+
+# -- the guards (defence in depth) ----------------------------------------
+
+
+def test_a_plain_value_at_the_bind_processor_is_refused(
+        patients: Patients, make_engine: Callable[..., Engine]) -> None:
+    """A statement on an engine `install()` never touched: the hook does not
+    run, so the guard refuses (§2.1 item 2)."""
+    _, t, _ = patients
+    other = make_engine()
+    with pytest.raises(StatementError) as e:
+        with other.begin() as c:
+            c.execute(t.insert(), {"id": 1, "email": SECRET})
+    assert isinstance(e.value.orig, FieldsealNotSupported)
+    assert "SECRET" not in str(e.value)  # hide_parameters=True
+
+
+def test_a_typed_text_bind_is_refused(patients: Patients) -> None:
+    engine, t, _ = patients
+    stmt = sa.text("INSERT INTO fs_patient (id, email) VALUES (1, :e)"
+                   ).bindparams(sa.bindparam("e", type_=t.c.email.type))
+    with pytest.raises(StatementError) as e:
+        with engine.begin() as c:
+            c.execute(stmt, {"e": SECRET})
+    assert isinstance(e.value.orig, FieldsealNotSupported)
+    assert "SECRET" not in str(e.value)
+
+
+@pytest.mark.parametrize("col", ["email", "email_bidx"])
+def test_literal_binds_are_refused(patients: Patients, col: str) -> None:
+    """Necessary, not cosmetic: `LargeBinary` renders valid UTF-8 bytes
+    inline (§1). SQLAlchemy wraps the refusal in `CompileError`, whose own
+    message quotes the value it was given; that is SQLAlchemy's text."""
+    _, t, _ = patients
+    stmt = sa.select(t.c.id).add_columns(
+        sa.bindparam("x", b"abc", type_=t.c[col].type))
+    with pytest.raises(CompileError) as e:
+        stmt.compile(compile_kwargs={"literal_binds": True})
+    assert isinstance(e.value.__cause__, FieldsealNotSupported)
+
+
+@pytest.mark.parametrize("expr", [
+    lambda c: c == "a@x.com",
+    lambda c: c.in_(["a@x.com"]),
+    lambda c: c.like("a%"),
+    lambda c: c.desc(),
+    lambda c: c > "a",
+    lambda c: "a@x.com" == c,
+], ids=["eq", "in", "like", "desc", "gt", "reverse-eq"])
+@pytest.mark.parametrize("col", ["email", "email_bidx"])
+def test_operators_other_than_null_tests_are_refused(
+        patients: Patients, col: str, expr: Callable[[Any], Any]) -> None:
+    """Lookups (`docs/31` §3) are not built in this version, so the
+    comparator refuses everything but the NULL tests."""
+    _, t, _ = patients
+    with pytest.raises(FieldsealNotSupported, match="not built"):
+        expr(t.c[col])

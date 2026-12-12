@@ -1,0 +1,533 @@
+"""`install()`: the startup checks, the client, the bindings and the engine
+hook (`docs/31` §4.1, §5).
+
+Every check runs before anything is bound or registered, and every finding is
+reported at once, in one `FieldsealConfigurationError` that names each by its
+FS-S id: a deployment fixes its configuration in one pass, not one restart per
+mistake. FS-S010 (the lockfile, §2.4) is not in this version; see the README.
+"""
+
+from __future__ import annotations
+
+import uuid as _uuid
+import weakref
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+from fieldseal import (
+    Argon2Params,
+    CardinalityOverride,
+    Fieldseal,
+    IndexDeclaration,
+    validate_index_declaration,
+)
+from sqlalchemy import Column, MetaData, Table, UniqueConstraint, event
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import configure_mappers
+from sqlalchemy.sql import visitors
+from sqlalchemy.sql.elements import Label
+
+from . import codec
+from .binding import ColumnBinding, IndexBinding
+from .errors import FieldsealConfigurationError
+from .hook import Installation, TableState
+from .types import TABLE_INFO_KEY, BlindIndex, Encrypted, IndexColumn
+
+#: The `MetaData` objects already installed, with the client they were bound
+#: to and their hook. One metadata may be installed on several engines (a
+#: writer and a reader), always with that one client.
+_by_metadata: weakref.WeakKeyDictionary[
+    MetaData, tuple[Fieldseal, Installation]] = weakref.WeakKeyDictionary()
+_by_engine: weakref.WeakKeyDictionary[Engine, MetaData] = (
+    weakref.WeakKeyDictionary())
+
+
+@dataclass
+class _Findings:
+    items: list[tuple[str, str]] = field(default_factory=list)
+
+    def add(self, code: str, message: str) -> None:
+        if (code, message) not in self.items:
+            self.items.append((code, message))
+
+    def raise_if_any(self) -> None:
+        if not self.items:
+            return
+        lines = "\n".join(f"  {code}: {msg}" for code, msg in self.items)
+        raise FieldsealConfigurationError(
+            "fieldseal_sqlalchemy.install() refused the configuration "
+            f"({len(self.items)} finding{'s' if len(self.items) > 1 else ''}"
+            f"; docs/31 §5):\n{lines}",
+            findings=tuple(self.items))
+
+
+def install(engine: Any, *, metadata: MetaData,
+            client: Mapping[str, Any] | Fieldseal) -> Fieldseal:
+    """Check the declarations, build or check the client, bind every
+    encrypted and index column of `metadata`, and register the engine hook.
+
+    `engine` is an `Engine` or an `AsyncEngine` (the hook goes on its
+    `sync_engine`), created with `hide_parameters=True` (FS-S011). `client` is
+    the keyword arguments for `Fieldseal(...)` without `indexes`, which the
+    adapter supplies from the declarations, or a prebuilt `Fieldseal` whose
+    registry equals the declared one exactly (FS-S004). Returns the client;
+    installing the same `metadata` on a second engine takes that client.
+    """
+    sync = getattr(engine, "sync_engine", engine)
+    if not isinstance(sync, Engine):
+        raise FieldsealConfigurationError(
+            "install() takes an Engine or an AsyncEngine, got "
+            f"{type(engine).__name__}")
+    if not isinstance(metadata, MetaData):
+        raise FieldsealConfigurationError(
+            "install() takes metadata=<the MetaData holding every Table with "
+            f"encrypted columns>, got {type(metadata).__name__}")
+    if sync in _by_engine:
+        raise FieldsealConfigurationError(
+            "install() was already called on this engine; its hook is "
+            "registered once. Put every table with encrypted columns in the "
+            "one MetaData you install.")
+
+    previous = _by_metadata.get(metadata)
+    if previous is not None:
+        prev_client, inst = previous
+        if client is not prev_client:
+            raise FieldsealConfigurationError(
+                "this MetaData is already installed with another client. "
+                "Install it on a further engine with client=<the Fieldseal "
+                "the first install() returned>: two clients for one column "
+                "would each seal what the other cannot verify.")
+        if not sync.hide_parameters:
+            _Findings([("FS-S011", _S011)]).raise_if_any()
+        _register(sync, metadata, inst)
+        return prev_client
+
+    findings = _Findings()
+    if not sync.hide_parameters:
+        findings.add("FS-S011", _S011)
+    if not isinstance(client, (Mapping, Fieldseal)):
+        raise FieldsealConfigurationError(
+            "client= must be a dict of Fieldseal(...) keyword arguments or a "
+            f"Fieldseal instance, got {type(client).__name__}")
+    if isinstance(client, Mapping) and "indexes" in client:
+        raise FieldsealConfigurationError(
+            "client= must not carry 'indexes': the adapter builds the index "
+            "registry from the IndexColumn declarations, so the core's "
+            "construction-time gates run against what is declared "
+            "(docs/31 §4.1). Pass a prebuilt Fieldseal to own the wiring.")
+
+    configure_mappers()
+    orm = _OrmView(metadata)
+    plan = _plan(metadata, orm, findings)
+
+    declared: dict[Any, Any] = {}
+    for tp in plan:
+        for ip in tp.indexes:
+            if ip.declaration is None:
+                continue
+            try:
+                v = validate_index_declaration(ip.declaration)
+            except Exception as e:  # noqa: BLE001 - any refusal is FS-S003
+                findings.add("FS-S003", f"{ip.label}: the core refused the "
+                             f"index declaration: {e}")
+                continue
+            if v.key in declared:
+                findings.add("FS-S003", f"{ip.label}: declares the same index "
+                             f"as {declared[v.key][0]} ({v.key})")
+                continue
+            declared[v.key] = (ip.label, v)
+
+    if isinstance(client, Fieldseal):
+        _check_client_registry(client, {k: v for k, (_, v) in
+                                        declared.items()}, findings)
+    findings.raise_if_any()
+
+    if isinstance(client, Fieldseal):
+        built = client
+    else:
+        built = Fieldseal(**dict(client), indexes=[
+            ip.declaration for tp in plan for ip in tp.indexes
+            if ip.declaration is not None])
+
+    inst = Installation(_bind(plan, built))
+    _by_metadata[metadata] = (built, inst)
+    _register(sync, metadata, inst)
+    return built
+
+
+_S011 = (
+    "the engine was created without hide_parameters=True. A refusal that "
+    "reaches a bind processor is wrapped in StatementError, whose message "
+    "lists every parameter of the row, plaintext included (docs/31 §1, "
+    "§2.1). Create it with create_engine(url, hide_parameters=True).")
+
+
+def _register(sync: Engine, metadata: MetaData, inst: Installation) -> None:
+    event.listen(sync, "before_execute", inst.before_execute, retval=True)
+    _by_engine[sync] = metadata
+
+
+# -- what the ORM says about the tables -----------------------------------
+
+
+class _OrmView:
+    """Labels and ORM-level findings for the mapped columns of `metadata`."""
+
+    def __init__(self, metadata: MetaData) -> None:
+        from sqlalchemy.orm.mapper import _all_registries
+
+        self.labels: dict[tuple[str, str], str] = {}
+        self.mappers: list[Any] = []
+        for registry in list(_all_registries()):
+            for mapper in registry.mappers:
+                tables = [t for t in mapper.tables
+                          if isinstance(t, Table) and t.metadata is metadata]
+                if not tables:
+                    continue
+                self.mappers.append(mapper)
+                for prop in mapper.column_attrs:
+                    for col in prop.columns:
+                        if isinstance(col, Column) and col.table in tables:
+                            self.labels.setdefault(
+                                (col.table.fullname, col.name),
+                                f"{mapper.class_.__name__}.{prop.key}")
+
+    def label(self, col: Column[Any]) -> str:
+        return self.labels.get((col.table.fullname, col.name),
+                               f"{col.table.fullname}.{col.name}")
+
+
+def _guarded(col: Any) -> bool:
+    return isinstance(col, Column) and isinstance(
+        col.type, (Encrypted, IndexColumn))
+
+
+def _reads(expr: Any) -> Iterable[Column[Any]]:
+    for el in visitors.iterate(expr):
+        if isinstance(el, Column) and _guarded(el):
+            yield el
+
+
+# -- the plan: every check, before anything is bound ----------------------
+
+
+@dataclass
+class _IndexPlan:
+    column: Column[Any]
+    label: str
+    spec: BlindIndex
+    declaration: IndexDeclaration | None
+
+
+@dataclass
+class _TablePlan:
+    table: Table
+    table_uuid: bytes
+    encrypted: list[tuple[Column[Any], str, bytes]]
+    indexes: list[_IndexPlan]
+
+
+def _uuid_bytes(value: Any) -> bytes | None:
+    try:
+        return _uuid.UUID(str(value)).bytes
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _plan(metadata: MetaData, orm: _OrmView,
+          findings: _Findings) -> list[_TablePlan]:
+    plans: list[_TablePlan] = []
+    slots: dict[int, str] = {}
+    fk_targets = _fk_targets(metadata)
+    version_cols = {id(m.version_id_col) for m in orm.mappers
+                    if m.version_id_col is not None}
+
+    for table in metadata.tables.values():
+        cols = [c for c in table.columns if _guarded(c)]
+        if not cols:
+            continue
+        tinfo = table.info.get(TABLE_INFO_KEY)
+        table_uuid = _uuid_bytes(tinfo)
+        if table_uuid is None:
+            findings.add("FS-S001", (
+                f"table {table.fullname} has encrypted or index columns but "
+                f"no valid fieldseal_table(...) in its info (got {tinfo!r}). "
+                "Give it info=fieldseal_table('<uuid>'), a literal UUID "
+                "fixed for the life of the table (spec §6.1)."))
+        enc: list[tuple[Column[Any], str, bytes]] = []
+        uuids: dict[bytes, str] = {}
+        for col in cols:
+            label = orm.label(col)
+            typ = col.type
+            assert isinstance(typ, (Encrypted, IndexColumn))
+            other = slots.setdefault(id(typ._slot), label)
+            if other != label:
+                findings.add("FS-S001", (
+                    f"{label} and {other} share one {type(col.type).__name__}"
+                    "(...) instance; give each column its own, so each binds "
+                    "to its own context."))
+            if typ._slot.binding is not None:
+                findings.add("FS-S001", (
+                    f"{label}: its type is already bound by another "
+                    "install() (a copied Table or a shared type instance)."))
+            _check_column(col, label, fk_targets, version_cols, findings)
+            if not isinstance(col.type, Encrypted):
+                continue
+            if codec.logical_type_of(col.type.value_type) is None:
+                findings.add("FS-S005",
+                             f"{label}: {codec.unmapped_message(col.type.value_type)}")
+            cu = _uuid_bytes(col.type.column)
+            if cu is None:
+                findings.add("FS-S001", (
+                    f"{label}: Encrypted(column={col.type.column!r}) is not a "
+                    "UUID. Give each encrypted column a literal UUID fixed "
+                    "for its life (spec §6.1)."))
+                continue
+            if cu in uuids:
+                findings.add("FS-S001", (
+                    f"{label} and {uuids[cu]} declare the same column UUID; "
+                    "two columns under one context could swap values "
+                    "undetected (spec §6.1)."))
+            uuids[cu] = label
+            enc.append((col, label, cu))
+
+        idx_plans = _plan_indexes(table, table_uuid, orm, findings)
+        plans.append(_TablePlan(table, table_uuid or b"", enc, idx_plans))
+
+    for mapper in orm.mappers:
+        _check_mapper(mapper, orm, findings)
+    return plans
+
+
+def _plan_indexes(table: Table, table_uuid: bytes | None, orm: _OrmView,
+                  findings: _Findings) -> list[_IndexPlan]:
+    out: list[_IndexPlan] = []
+    serving: dict[str, str] = {}
+    ids: dict[tuple[str, str], str] = {}
+    for col in table.columns:
+        if not isinstance(col.type, IndexColumn):
+            continue
+        label = orm.label(col)
+        spec = col.type.declaration
+        source = table.c.get(spec.source)
+        if source is None or not isinstance(source.type, Encrypted):
+            findings.add("FS-S003", (
+                f"{label}: BlindIndex(source={spec.source!r}) does not name "
+                f"an Encrypted column of {table.fullname} by its column key."))
+            out.append(_IndexPlan(col, label, spec, None))
+            continue
+        if not spec.building:
+            if spec.source in serving:
+                findings.add("FS-S003", (
+                    f"{label} and {serving[spec.source]} are both serving "
+                    f"indexes over {orm.label(source)}; one is served, any "
+                    "other is building=True (docs/31 §2.3)."))
+            serving.setdefault(spec.source, label)
+        key = (spec.source, spec.index_id)
+        if key in ids:
+            findings.add("FS-S003", (
+                f"{label} and {ids[key]} use index_id {spec.index_id!r} over "
+                f"one source; spec §7.2 derives each index's key under its "
+                "id, so the two would share a key."))
+        ids.setdefault(key, label)
+        decl = None
+        source_uuid = _uuid_bytes(source.type.column)
+        if table_uuid is not None and source_uuid is not None:
+            decl = _declaration(spec, table_uuid, source_uuid, label, findings)
+        out.append(_IndexPlan(col, label, spec, decl))
+    return out
+
+
+def _declaration(spec: BlindIndex, table_uuid: bytes, column_uuid: bytes,
+                 label: str, findings: _Findings) -> IndexDeclaration | None:
+    if spec.projected_population is None:
+        findings.add("FS-S003", (
+            f"{label}: BlindIndex has no projected_population. Spec §7.4 "
+            "sizes the truncation band from the number of distinct values "
+            "the column will hold, so there is no defensible default."))
+        return None
+    argon2 = None
+    if spec.time_cost is not None or spec.memory_kib is not None:
+        if spec.time_cost is None or spec.memory_kib is None:
+            findings.add("FS-S003", (
+                f"{label}: time_cost and memory_kib are given together when "
+                "raising the spec §7.3 Argon2id cost above the minimum."))
+            return None
+        argon2 = Argon2Params(time_cost=spec.time_cost,
+                              memory_kib=spec.memory_kib)
+    for name in ("cardinality_override", "unindexable_override"):
+        o = getattr(spec, name)
+        if o is not None and not isinstance(o, CardinalityOverride):
+            findings.add("FS-S003", (
+                f"{label}: {name} takes Override(reason=..., approved_by=..., "
+                f"date=...), got {type(o).__name__}."))
+            return None
+    try:
+        return IndexDeclaration(
+            table_uuid=table_uuid,
+            column_uuid=column_uuid,
+            suite_id=spec.suite_id,
+            index_id=spec.index_id,
+            idf=spec.idf,
+            normalize=spec.normalize,
+            truncate_bits=spec.truncate_bits,
+            projected_population=spec.projected_population,
+            argon2=argon2,
+            cardinality_override=spec.cardinality_override,
+            skewed=spec.skewed,
+            on_unindexable=spec.on_unindexable,
+            unindexable_override=spec.unindexable_override,
+            index_key_version=spec.index_key_version,
+        )
+    except Exception as e:  # noqa: BLE001 - any refusal is FS-S003
+        findings.add("FS-S003",
+                     f"{label}: the core refused the index declaration: {e}")
+        return None
+
+
+def _fk_targets(metadata: MetaData) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for t in metadata.tables.values():
+        for fk in t.foreign_keys:
+            try:
+                target = fk.column
+            except Exception:  # noqa: BLE001 - unresolvable: not ours to report
+                continue
+            out[id(target)] = f"{t.fullname}.{fk.parent.name}"
+    return out
+
+
+def _holds(columns: Iterable[Any], col: Column[Any]) -> bool:
+    return any(c is col for c in columns)
+
+
+def _check_column(col: Column[Any], label: str, fk_targets: dict[int, str],
+                  version_cols: set[int], findings: _Findings) -> None:
+    why = []
+    if col.primary_key:
+        why.append("a primary key")
+    if col.unique:
+        why.append("unique=True")
+    table = col.table
+    for c in table.constraints:
+        if isinstance(c, UniqueConstraint) and _holds(c.columns, col):
+            why.append(f"in UniqueConstraint {c.name or '(unnamed)'}")
+    for ix in table.indexes:
+        if ix.unique and _holds(ix.columns, col):
+            why.append(f"in unique Index {ix.name}")
+    if col.foreign_keys:
+        why.append("a foreign key")
+    if id(col) in fk_targets:
+        why.append(f"the target of foreign key {fk_targets[id(col)]}")
+    if id(col) in version_cols:
+        why.append("a mapper's version_id_col")
+    if why:
+        findings.add("FS-S002", (
+            f"{label} is {', '.join(why)}. An encrypted value is fresh "
+            "ciphertext on every write and an index value collides by "
+            "design, so neither can carry identity or uniqueness (spec "
+            "§7.10, G12)."))
+    gen = [name for name in ("default", "onupdate", "server_default",
+                             "server_onupdate", "computed", "identity")
+           if getattr(col, name, None) is not None]
+    if gen:
+        findings.add("FS-S006", (
+            f"{label} has {', '.join(gen)}. A value the column generates "
+            "itself never passes through the engine hook, so it would be "
+            "stored unsealed or unindexed (docs/31 §2.1). Set the value "
+            "in the application instead."))
+
+
+def _check_mapper(mapper: Any, orm: _OrmView, findings: _Findings) -> None:
+    name = mapper.class_.__name__
+    has = any(_guarded(c) for t in mapper.tables for c in t.columns)
+    if has and (mapper.inherits is not None
+                or len(list(mapper._inheriting_mappers)) > 0):
+        findings.add("FS-S008", (
+            f"{name} maps encrypted or index columns in an inheritance "
+            "hierarchy, which this version does not support (docs/31 §9)."))
+    for comp in mapper.composites:
+        cols = [c for p in comp.props for c in p.columns]
+        for c in cols:
+            if _guarded(c):
+                findings.add("FS-S008", (
+                    f"{name}.{comp.key} is a composite() over "
+                    f"{orm.label(c)}, which this version does not support "
+                    "(docs/31 §9)."))
+    for prop in mapper.column_attrs:
+        for expr in prop.columns:
+            bare = expr
+            while isinstance(bare, Label):
+                bare = bare.element
+            if isinstance(bare, Column):
+                continue
+            for c in _reads(expr):
+                findings.add("FS-S009", (
+                    f"{name}.{prop.key} is an expression that reads "
+                    f"{orm.label(c)}; the database sees only ciphertext, so "
+                    "any SQL over it is wrong without an error (docs/31 §3)."))
+    for rel in mapper.relationships:
+        for expr in rel.order_by or ():
+            for c in _reads(expr):
+                findings.add("FS-S007", (
+                    f"{name}.{rel.key} orders by {orm.label(c)}; ordering "
+                    "by ciphertext returns rows in an order unrelated to the "
+                    "values (docs/31 §3.2)."))
+
+
+def _check_client_registry(client: Fieldseal, declared: Mapping[Any, Any],
+                           findings: _Findings) -> None:
+    actual = dict(client.indexes)
+    missing = sorted(map(str, set(declared) - set(actual)))
+    extra = sorted(map(str, set(actual) - set(declared)))
+    differing = sorted(str(k) for k in set(declared) & set(actual)
+                       if declared[k] != actual[k])
+    parts = []
+    if missing:
+        parts.append(f"declared but absent from the client: {missing}")
+    if extra:
+        parts.append(f"in the client but declared on no column: {extra}")
+    if differing:
+        parts.append(f"declared in both with different parameters: {differing}")
+    if parts:
+        findings.add("FS-S004", (
+            "the client's index registry does not equal the declared one -- "
+            + "; ".join(parts) + ". A missing index fails loudly; an extra "
+            "one derives values under rules no column states, silently "
+            "(docs/31 §4.1)."))
+
+
+# -- binding ---------------------------------------------------------------
+
+
+def _bind(plan: list[_TablePlan], client: Fieldseal) -> dict[str, TableState]:
+    tables: dict[str, TableState] = {}
+    for tp in plan:
+        state = TableState(tp.table.fullname)
+        by_key: dict[str, ColumnBinding] = {}
+        for col, label, cu in tp.encrypted:
+            t = col.type
+            assert isinstance(t, Encrypted)
+            b = ColumnBinding(client=client, table_uuid=tp.table_uuid,
+                              column_uuid=cu, tenant_bound=t.tenant_bound,
+                              kind=t.logical_type, label=label)
+            t._slot.binding = b
+            state.encrypted[col.key] = b
+            by_key[col.key] = b
+        for ip in tp.indexes:
+            source_col = tp.table.c[ip.spec.source]
+            src = by_key[source_col.key]
+            ib = IndexBinding(source=src, index_id=ip.spec.index_id,
+                              normalize=ip.spec.normalize,
+                              building=ip.spec.building, label=ip.label)
+            src.indexes.append(ib)
+            t = ip.column.type
+            assert isinstance(t, IndexColumn)
+            t._slot.binding = ib
+            state.indexes[ip.column.key] = ib
+            state.siblings.setdefault(source_col.key, []).append(
+                (ip.column.key, ib))
+            state.source_of[ip.column.key] = source_col.key
+        tables[tp.table.fullname] = state
+    return tables
