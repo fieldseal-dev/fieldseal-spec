@@ -200,17 +200,18 @@ def test_unindexable_value_is_refused_in_the_hook(patients: Patients) -> None:
 # -- the guards (defence in depth) ----------------------------------------
 
 
-def test_a_plain_value_at_the_bind_processor_is_refused(
+def test_a_plain_value_on_an_uninstalled_engine_is_refused(
         patients: Patients, make_engine: Callable[..., Engine]) -> None:
-    """A statement on an engine `install()` never touched: the hook does not
-    run, so the guard refuses (§2.1 item 2)."""
+    """A statement on an engine `install()` never touched: the `Engine`-class
+    listener refuses it before the guard would (the guard itself is pinned by
+    `test_a_typed_text_bind_is_refused`)."""
     _, t, _ = patients
     other = make_engine()
-    with pytest.raises(StatementError) as e:
+    with pytest.raises(FieldsealNotSupported, match="not passed to install") \
+            as e:
         with other.begin() as c:
             c.execute(t.insert(), {"id": 1, "email": SECRET})
-    assert isinstance(e.value.orig, FieldsealNotSupported)
-    assert "SECRET" not in str(e.value)  # hide_parameters=True
+    assert "SECRET" not in str(e.value)
 
 
 def test_a_typed_text_bind_is_refused(patients: Patients) -> None:
@@ -326,3 +327,37 @@ def test_mysql_on_duplicate_key_update_is_checked(
     else:
         with pytest.raises(FieldsealNotSupported, match="upsert"):
             inst._check_statement(stmt, state, True)
+
+
+# -- an engine install() never saw (re-review of #448) ---------------------
+
+
+@pytest.mark.parametrize("echo", [False, "debug"])
+def test_an_engine_that_was_not_installed_is_refused(
+        patients: Any, echo: Any) -> None:
+    """The binding lives on the type, so a second engine decrypts too, but
+    with no hook and no startup checks: at DEBUG it logged decrypted rows."""
+    engine, t, _ = patients
+    with engine.begin() as c:
+        c.execute(t.insert(), {"id": 1, "email": "SECRET-second@x.com"})
+    second = sa.create_engine(engine.url, echo=echo, hide_parameters=True)
+    with second.connect() as c:
+        with pytest.raises(FieldsealNotSupported, match="not passed to install"):
+            c.execute(sa.select(t.c.email))
+        with pytest.raises(FieldsealNotSupported, match="not passed to install"):
+            c.execute(sa.select(t))
+        # what touches no bound column is served
+        assert c.execute(sa.text("SELECT count(*) FROM fs_patient")
+                         ).scalar_one() == 1
+        assert c.execute(sa.select(sa.func.count()).select_from(
+            sa.table("fs_patient"))).scalar_one() == 1
+    second.dispose()
+
+
+def test_an_execution_options_copy_of_an_installed_engine_is_served(
+        patients: Any) -> None:
+    engine, t, _ = patients
+    copy = engine.execution_options(isolation_level="AUTOCOMMIT")
+    with copy.connect() as c:
+        c.execute(t.insert(), {"id": 1, "email": "a@x.com"})
+        assert c.execute(sa.select(t.c.email)).scalar_one() == "a@x.com"

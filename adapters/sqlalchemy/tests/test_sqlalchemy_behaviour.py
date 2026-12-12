@@ -5,6 +5,7 @@ would otherwise bypass sealing."""
 
 from __future__ import annotations
 
+import pytest
 import sqlalchemy as sa
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, aliased, mapped_column
@@ -257,3 +258,36 @@ def test_a_flush_update_carries_only_the_changed_columns() -> None:
     rows = params if isinstance(params, list) else [params]
     assert all(set(row) == {"b", "f_id"} for row in rows), rows
     Base.registry.dispose()
+
+
+def test_upsert_set_unmatched_key_rendered_verbatim() -> None:
+    """An upsert `set_` key that matches no column key is rendered as given,
+    with only a warning: the hook resolves every `set_` key itself and
+    refuses one it cannot match exactly (`hook._set_key`, `docs/31` §2.1)."""
+    md = sa.MetaData()
+    t = sa.Table("t", md, sa.Column("id", sa.Integer, primary_key=True),
+                 sa.Column("e", sa.LargeBinary))
+    for mod in (sqlite, postgresql):
+        stmt = mod.insert(t)
+        up = stmt.on_conflict_do_update(
+            index_elements=["id"],
+            set_={"E": stmt.excluded.e, sa.literal_column("E2"): None})
+        with pytest.warns(sa.exc.SAWarning, match="Additional column names"):
+            sql = str(up.compile(dialect=mod.dialect()))
+        # SQLite matches "E" to e even quoted; Postgres folds unquoted E2
+        assert 'SET "E" = excluded.e, E2 = ' in sql
+
+
+def test_a_data_modifying_cte_is_reached_by_iterate() -> None:
+    """`visitors.iterate` reaches an `INSERT`/`UPDATE` inside a CTE, also one
+    added with `add_cte()`, which `hook._check_nested` relies on."""
+    from sqlalchemy.sql import visitors
+    from sqlalchemy.sql.dml import Update
+    md = sa.MetaData()
+    t = sa.Table("t", md, sa.Column("id", sa.Integer, primary_key=True))
+    o = sa.table("o", sa.column("id"))
+    cte = sa.update(t).values(id=1).returning(t.c.id).cte()
+    for stmt in (sa.select(cte), sa.select(o).add_cte(cte),
+                 sa.select(o).add_cte(cte, nest_here=True),
+                 sa.insert(o).from_select(["id"], sa.select(cte.c.id))):
+        assert any(isinstance(x, Update) for x in visitors.iterate(stmt))

@@ -24,13 +24,14 @@ from fieldseal import (
 )
 from sqlalchemy import Column, MetaData, Table, UniqueConstraint, event
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import configure_mappers
+from sqlalchemy.orm import Mapper, configure_mappers
 from sqlalchemy.sql import visitors
 from sqlalchemy.sql.elements import Label
+from sqlalchemy.sql.selectable import FromClause
 
 from . import codec, unitofwork
 from .binding import ColumnBinding, IndexBinding
-from .errors import FieldsealConfigurationError
+from .errors import FieldsealConfigurationError, FieldsealNotSupported
 from .hook import ROW_LOGGING, Installation, TableState, logs_rows
 from .types import TABLE_INFO_KEY, BlindIndex, Encrypted, IndexColumn
 
@@ -176,17 +177,71 @@ def _watch_tenants(orm: _OrmView) -> None:
     """Record the tenant at each assignment to a mapped `tenant_bound`
     attribute, so a flush under another tenant is refused (`unitofwork`)."""
     for mapper in orm.mappers:
-        for prop in mapper.column_attrs:
-            if any(isinstance(c, Column) and isinstance(c.type, Encrypted)
-                   and c.type.tenant_bound for c in prop.columns):
-                unitofwork.watch(
-                    getattr(mapper.class_, prop.key),
-                    f"{mapper.class_.__name__}.{prop.key}")
+        _watch_mapper(mapper)
+
+
+def _watch_mapper(mapper: Any) -> None:
+    for prop in mapper.column_attrs:
+        if any(isinstance(c, Column) and isinstance(c.type, Encrypted)
+               and c.type.tenant_bound for c in prop.columns):
+            unitofwork.watch(getattr(mapper.class_, prop.key),
+                             f"{mapper.class_.__name__}.{prop.key}")
 
 
 def _register(sync: Engine, metadata: MetaData, inst: Installation) -> None:
     event.listen(sync, "before_execute", inst.before_execute, retval=True)
     _by_engine[sync] = metadata
+    if not event.contains(Engine, "before_execute", _uninstalled_engine):
+        event.listen(Engine, "before_execute", _uninstalled_engine)
+    if not event.contains(Mapper, "mapper_configured", _late_mapper):
+        event.listen(Mapper, "mapper_configured", _late_mapper)
+
+
+NOT_INSTALLED = (
+    "this engine was not passed to install(), and the statement reads or "
+    "writes an installed encrypted or index column. The binding lives on the "
+    "column's type, so such an engine still decrypts, but without the hook "
+    "and the startup checks: writes would not be sealed and checked, and an "
+    "engine logging at DEBUG would log decrypted rows (docs/31 §5). Call "
+    "install(engine, metadata=..., client=<the installed client>) on every "
+    "engine that touches these tables. Nothing was executed.")
+
+
+def _root_engine(engine: Any) -> Any:
+    """The engine an `execution_options()` copy was made from."""
+    while getattr(engine, "_proxied", None) is not None:
+        engine = engine._proxied
+    return engine
+
+
+def _uninstalled_engine(conn: Any, clauseelement: Any, multiparams: Any,
+                        params: Any, execution_options: Any) -> None:
+    """Registered on the `Engine` class once anything is installed: refuse a
+    statement that reaches a bound encrypted or index column through an
+    engine `install()` never saw."""
+    if _root_engine(conn.engine) in _by_engine:
+        return
+    for el in visitors.iterate(clauseelement):
+        # a FROM's columns are not children of it in the traversal, and
+        # `select(t)` names only the table
+        cols = el.c if isinstance(el, FromClause) else (el,)
+        if any(_bound(getattr(c, "type", None)) for c in cols):
+            raise FieldsealNotSupported(NOT_INSTALLED)
+
+
+def _bound(t: Any) -> bool:
+    return isinstance(t, (Encrypted, IndexColumn)) \
+        and t._slot.binding is not None
+
+
+def _late_mapper(mapper: Any, class_: Any) -> None:
+    """Watch the `tenant_bound` attributes of a class mapped to an installed
+    table after `install()` ran (`unitofwork`)."""
+    installed = [md for md in list(_by_metadata.keys())]
+    if not any(isinstance(t, Table) and t.metadata in installed
+               for t in mapper.tables):
+        return
+    _watch_mapper(mapper)
 
 
 # -- what the ORM says about the tables -----------------------------------
@@ -526,7 +581,6 @@ def _bind(plan: list[_TablePlan], client: Fieldseal) -> dict[str, TableState]:
     tables: dict[str, TableState] = {}
     for tp in plan:
         state = TableState(tp.table.fullname, tp.table)
-        keys = set(tp.table.c.keys())
         by_key: dict[str, ColumnBinding] = {}
         for col, label, cu in tp.encrypted:
             t = col.type
@@ -536,8 +590,6 @@ def _bind(plan: list[_TablePlan], client: Fieldseal) -> dict[str, TableState]:
                               kind=t.logical_type, label=label)
             t._slot.binding = b
             state.encrypted[col.key] = b
-            if col.name != col.key and col.name not in keys:
-                state.keys_by_name[col.name] = col.key
             by_key[col.key] = b
         for ip in tp.indexes:
             source_col = tp.table.c[ip.spec.source]
@@ -550,8 +602,6 @@ def _bind(plan: list[_TablePlan], client: Fieldseal) -> dict[str, TableState]:
             assert isinstance(t, IndexColumn)
             t._slot.binding = ib
             state.indexes[ip.column.key] = ib
-            if ip.column.name != ip.column.key and ip.column.name not in keys:
-                state.keys_by_name[ip.column.name] = ip.column.key
             state.siblings.setdefault(source_col.key, []).append(
                 (ip.column.key, ib))
             state.source_of[ip.column.key] = source_col.key

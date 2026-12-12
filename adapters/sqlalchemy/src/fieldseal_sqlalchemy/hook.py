@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from sqlalchemy import Table
+from sqlalchemy.sql import visitors
 from sqlalchemy.sql.dml import Insert, Update, ValuesBase
 from sqlalchemy.sql.selectable import Alias
 from sqlalchemy.sql.util import find_tables
@@ -65,9 +66,15 @@ class TableState:
         default_factory=dict)
     #: sibling key -> source key
     source_of: dict[str, str] = field(default_factory=dict)
-    #: physical name -> key, for the guarded columns whose name differs from
-    #: their key and is no other column's key
+    #: physical name -> key, for every column whose name differs from its
+    #: key and is no other column's key
     keys_by_name: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.table is not None:
+            keys = set(self.table.c.keys())
+            self.keys_by_name = {c.name: c.key for c in self.table.c
+                                 if c.name != c.key and c.name not in keys}
 
     def guarded(self, key: str) -> bool:
         return key in self.encrypted or key in self.indexes
@@ -79,6 +86,13 @@ class TableState:
         must be checked as that column (`docs/31` §2.1)."""
         return self.keys_by_name.get(name, name)
 
+    def exact_key(self, name: str) -> str | None:
+        """The key of the column `name` spells exactly, by key or by
+        physical name, or None: no case folding and no quoting, which is how
+        SQLAlchemy matches a parameter to a column."""
+        key = self.resolve(name)
+        return key if self.table is not None and key in self.table.c else None
+
     def label(self, key: str) -> str:
         b = self.encrypted.get(key) or self.indexes.get(key)
         return b.label if b is not None else f"{self.fullname}.{key}"
@@ -87,6 +101,16 @@ class TableState:
 def _fullname(table: Any) -> str | None:
     name = getattr(table, "fullname", None)
     return name if isinstance(name, str) else None
+
+
+def fold(name: str) -> str:
+    """A table name as a database may read it: without quotes, its last
+    dotted segment, case-folded. SQLite matches identifiers case-insensitively
+    even when quoted, and a `quoted_name(..., False)` reaches the database
+    unquoted, so an exact compare would let `"RR_P"` or `public.rr_p` past
+    the write-target check (`docs/31` §2.1)."""
+    bare = name.rsplit(".", 1)[-1]
+    return bare.strip('"`[]').lower()
 
 
 def _unaliased(target: Any) -> Any:
@@ -102,8 +126,23 @@ class Installation:
 
     def __init__(self, tables: Mapping[str, TableState]) -> None:
         self.tables = dict(tables)
-        #: bare table name -> installed fullname
-        self.names = {s.table.name: s.fullname for s in self.tables.values()}
+        #: folded table name -> installed fullname
+        self.names = {fold(s.table.name): s.fullname
+                      for s in self.tables.values()}
+
+    def named_like_installed(self, table: Any) -> str | None:
+        """The installed fullname a table's name folds to, or None."""
+        name = getattr(_unaliased(table), "name", None)
+        return self.names.get(fold(name)) if isinstance(name, str) else None
+
+    def installed_state(self, table: Any) -> TableState | None:
+        """The installed table this is, through any alias, or None."""
+        target = _unaliased(table)
+        if isinstance(target, Table):
+            state = self.tables.get(target.fullname)
+            if state is not None and target._deannotate() is state.table:
+                return state
+        return None
 
     def _target(self, stmt: ValuesBase) -> TableState | None:
         """The installed table a write goes to, or None for any other table.
@@ -115,21 +154,20 @@ class Installation:
         through untyped columns, so the hook could neither find nor seal its
         values (`docs/31` §2.1).
         """
+        state = self.installed_state(stmt.table)
+        if state is not None:
+            return state
         target = _unaliased(stmt.table)
-        if isinstance(target, Table):
-            state = self.tables.get(target.fullname)
-            if state is not None and target._deannotate() is state.table:
-                return state
         hit = next((t for t in find_tables(target, include_aliases=True)
-                    if getattr(_unaliased(t), "name", None) in self.names),
-                   None)
+                    if self.named_like_installed(t) is not None), None)
         if hit is None:
             return None
         name = getattr(_unaliased(hit), "name", "?")
         raise FieldsealNotSupported(
             f"a write to {name!r} that does not go through the installed "
-            f"Table {self.names[name]!r} or an alias of it: a `sa.table()` "
-            "stand-in, a Table of another MetaData or schema, or a join binds "
+            f"Table {self.named_like_installed(hit)!r} or an alias of it: a "
+            "`sa.table()` stand-in, a Table of another MetaData or schema, a "
+            "name that differs only in case or quoting, or a join binds "
             "through columns that are not the adapter's, so its values would "
             "be stored unsealed and its indexes left stale. Write through the "
             "installed Table or the mapped class (docs/31 §2.1). Nothing was "
@@ -142,9 +180,11 @@ class Installation:
                        execution_options: Any) -> tuple[Any, Any, Any]:
         if logs_rows(conn.engine):
             raise FieldsealNotSupported(ROW_LOGGING)
+        self._check_nested(clauseelement)
         if not isinstance(clauseelement, (Insert, Update)):
             return clauseelement, multiparams, params
         state = self._target(clauseelement)
+        self._check_other_tables(clauseelement, state)
         if state is None:
             return clauseelement, multiparams, params
         is_insert = isinstance(clauseelement, Insert)
@@ -155,6 +195,55 @@ class Installation:
         if params:
             params = self._seal_row(state, params, is_insert)
         return clauseelement, multiparams, params
+
+    def _check_nested(self, stmt: Any) -> None:
+        """Refuse an `INSERT` or `UPDATE` inside the statement, a
+        data-modifying CTE above all, whose target is an installed table:
+        its values are inline or bound without a row the hook could seal, and
+        when the statement executed is a `SELECT` nothing else would look at
+        it (`docs/31` §2.1)."""
+        for el in visitors.iterate(stmt):
+            if el is stmt or not isinstance(el, (Insert, Update)):
+                continue
+            state = self._target(el)
+            if state is not None:
+                raise FieldsealNotSupported(
+                    f"an {type(el).__name__.upper()} on {state.fullname} "
+                    "inside another statement (a data-modifying CTE, or one "
+                    "added with add_cte()): its values bind with no row the "
+                    "adapter could seal, so plaintext would be stored or an "
+                    "index left stale. Execute the write on its own, with "
+                    "its values as parameters (docs/31 §2.1). Nothing was "
+                    "written.")
+
+    def _check_other_tables(self, stmt: Any,
+                            state: TableState | None) -> None:
+        """Refuse a value keyed by a column of an installed table other than
+        the statement's own target: a multi-table `UPDATE` (MySQL's
+        `UPDATE a, b SET b.x = …`) writes it, inline and unsealed."""
+        values = getattr(stmt, "_values", None) or {}
+        multi = getattr(stmt, "_multi_values", None) or ()
+        keys = list(values)
+        for group in multi:
+            for entry in group:
+                if isinstance(entry, Mapping):
+                    keys += list(entry)
+        for k in keys:
+            table = getattr(k, "table", None)
+            if isinstance(k, str) or table is None:
+                continue
+            other = self.installed_state(table)
+            if other is not None and other is state:
+                continue
+            if other is None and self.named_like_installed(table) is None:
+                continue
+            raise FieldsealNotSupported(
+                f"a write to {stmt.table} sets a column of "
+                f"{other.fullname if other else _unaliased(table)} (a "
+                "multi-table UPDATE), which the adapter cannot seal: the "
+                "value is inline and binds through no hook. Write each table "
+                "on its own, with its values as parameters (docs/31 §2.1). "
+                "Nothing was written.")
 
     # -- sealing ----------------------------------------------------------
 
@@ -242,6 +331,41 @@ class Installation:
                 out.append(key)
         return out
 
+    def _set_key(self, state: TableState, k: Any) -> str:
+        """The column key an upsert `set_` key names, exactly, or a refusal.
+
+        SQLAlchemy renders a `set_` key it cannot match to a column exactly
+        as given, with only a warning (pinned by
+        `test_upsert_set_unmatched_key_rendered_verbatim`), so any spelling
+        the adapter does not resolve itself, a case or quoting variant, a
+        `literal_column()`, a column of another table, could write a guarded
+        column unchecked (`docs/31` §2.1).
+        """
+        key: str | None = None
+        if isinstance(k, str):
+            key = state.exact_key(k)
+        else:
+            table = getattr(k, "table", None)
+            if table is None:
+                name = getattr(k, "name", None)
+                quoted = getattr(name, "quote", None)
+                if isinstance(name, str) and not quoted \
+                        and not getattr(k, "is_literal", False):
+                    key = state.exact_key(name)
+            elif self.installed_state(table) is state:
+                ck = getattr(k, "key", None)
+                key = ck if isinstance(ck, str) and ck in state.table.c \
+                    else None
+        if key is None:
+            raise FieldsealNotSupported(
+                f"the upsert's set_ on {state.fullname} has a key that names "
+                f"no column of it exactly ({k!r}). SQLAlchemy would render it "
+                "as given, so the adapter could not tell whether it writes "
+                "an encrypted or index column. Key set_ by the column's key, "
+                "its exact name, or the Column itself (docs/31 §2.1). Nothing "
+                "was written.")
+        return key
+
     def _check_from_select(self, stmt: Any, state: TableState) -> None:
         if getattr(stmt, "select", None) is None:
             return
@@ -276,12 +400,11 @@ class Installation:
             return
         if not isinstance(raw, Mapping):
             raise _cannot_inspect(state, "the upsert's set_ mapping")
-        pairs = list(raw.items())
         named: dict[str, Any] = {}
-        for k, v in pairs:
-            keys = self._keys(state, {k: None})
-            if keys and state.guarded(keys[0]):
-                named[keys[0]] = v
+        for k, v in raw.items():
+            key = self._set_key(state, k)
+            if state.guarded(key):
+                named[key] = v
         if not named:
             return
         for key, value in named.items():
@@ -304,8 +427,9 @@ class Installation:
 
 
 ROW_LOGGING = (
-    "the engine's logger is at DEBUG (echo=\"debug\", or the "
-    "sqlalchemy.engine logger set to DEBUG), where SQLAlchemy logs every "
+    "the engine's logger is enabled for DEBUG (echo=\"debug\", or the "
+    "sqlalchemy.engine logger or a parent of it, the root logger included, "
+    "at DEBUG), where SQLAlchemy logs every "
     "result row, decrypted values included; hide_parameters hides only bind "
     "parameters (spec §2.3, docs/31 §5). Set the logger to INFO or above. "
     "Nothing was executed.")

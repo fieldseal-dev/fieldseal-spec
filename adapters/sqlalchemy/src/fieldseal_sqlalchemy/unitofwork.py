@@ -29,12 +29,19 @@ from .errors import FieldsealNotSupported
 _INFO_KEY = "fieldseal_assigned_tenant"
 
 _listening = False
+#: the attributes already watched, so a mapper seen by `install()` and again
+#: by the late-mapper listener is not watched twice
+_watched: set[tuple[Any, str]] = set()
 
 
 def watch(class_attribute: Any, label: str) -> None:
     """Record the tenant at each assignment to one `tenant_bound` attribute,
     and make sure the flush check is listening."""
     global _listening
+    ident = (class_attribute.class_, class_attribute.key)
+    if ident in _watched:
+        return
+    _watched.add(ident)
 
     def remember(target: Any, value: Any, oldvalue: Any,
                  initiator: Any) -> None:

@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, registry
 
 from fieldseal_sqlalchemy import (
     Encrypted,
@@ -123,3 +123,41 @@ def test_one_session_per_tenant_loop_is_served(
         for i, tenant in enumerate(("A", "B", "C")):
             with tenant_scope(tenant):
                 assert s.get(Note, i).note == f"note {tenant}"  # type: ignore[union-attr]
+
+
+def test_a_class_mapped_after_install_is_watched(
+        make_engine: Callable[..., Engine]) -> None:
+    """From the re-review of #448: a class mapped to an installed table
+    after `install()` ran was never watched."""
+    md = sa.MetaData()
+    t = sa.Table("fs_note", md,
+                 sa.Column("id", sa.Integer, primary_key=True,
+                           autoincrement=False),
+                 sa.Column("note", Encrypted(str, column=C_NOTE,
+                                             tenant_bound=True)),
+                 sa.Column("plain", sa.String(20)),
+                 info=fieldseal_table(T_PATIENT))
+    engine = make_engine()
+    md.drop_all(engine)
+    md.create_all(engine)
+    install(engine, metadata=md, client=client_kwargs())
+    reg = registry()
+
+    class Late:
+        id: int
+        note: str | None
+
+    reg.map_imperatively(Late, t)
+    try:
+        with Session(engine) as s:
+            with tenant_scope("A"):
+                late = Late()
+                late.id, late.note = 1, "tenant A secret"
+                s.add(late)
+            with tenant_scope("B"), pytest.raises(
+                    FieldsealNotSupported, match="assigned under one tenant"):
+                s.commit()
+        assert _count(engine) == 0
+    finally:
+        reg.dispose()
+        md.drop_all(engine)

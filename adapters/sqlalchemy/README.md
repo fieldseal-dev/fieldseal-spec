@@ -54,6 +54,7 @@ A `tenant_bound=True` column reads the tenant from `set_tenant` /
 `tenant_scope`, on write and on read, and fails closed without one. The ORM
 seals at flush, so a value assigned under one tenant and flushed under another
 is refused: flush before leaving the scope, or use one `Session` per tenant.
+`Session.merge()` is the exception (see Hazards).
 
 ## What is built
 
@@ -65,8 +66,11 @@ is refused: flush before leaving the scope, or use one `Session` per tenant.
 | the same through an alias (`t.alias()`, `aliased(P)`) | ✅ encrypts; indexes derived |
 | upsert `set_` copying `excluded` for the source and every index | ✅ |
 | inline `.values()`, or another upsert `set_`, naming an encrypted or index column by key or physical name | 🛑 refused |
-| a write to a table named like an installed one that is not that `Table` or an alias of it (`sa.table()`, another `MetaData` or schema, a join) | 🛑 refused |
-| a pending change assigned under one tenant and flushed under another | 🛑 refused |
+| an upsert `set_` key that names no column of the table exactly (a case or quoting variant, a `literal_column()`, another table's column) | 🛑 refused |
+| a write to a table named like an installed one that is not that `Table` or an alias of it (`sa.table()`, another `MetaData` or schema, a name differing only in case or quoting, a join) | 🛑 refused |
+| an `INSERT` or `UPDATE` on an installed table inside another statement (a data-modifying CTE, `add_cte()`) | 🛑 refused |
+| a multi-table `UPDATE` setting a column of an installed table | 🛑 refused |
+| a pending change assigned under one tenant and flushed under another, including on a class mapped after `install()` | 🛑 refused, except through `merge()` |
 | `INSERT … SELECT` naming an encrypted or index column | 🛑 refused |
 | an index column given a value, or set without its source | 🛑 refused |
 | entity loads, projections, Core result rows | ✅ decrypts |
@@ -77,6 +81,7 @@ is refused: flush before leaving the scope, or use one `Session` per tenant.
 | `literal_binds` with an encrypted or index value | 🛑 refused |
 | a refusal's message | ✅ no row values: raised in the hook, and `hide_parameters=True` is required |
 | an engine whose logger is at DEBUG (`echo="debug"`), which logs result rows | 🛑 refused at `install()` and at every statement |
+| a statement on an engine `install()` never saw that reaches an installed encrypted or index column | 🛑 refused |
 
 Not built: the lockfile and its command (§2.4, FS-S010), equality lookups and
 their re-verification (§3), `contexts()` and warm-up (§7), the backfill
@@ -84,24 +89,31 @@ frontend, the cross producer, and the coverage report (§6).
 
 ## Hazards
 
-- **Create every engine that maps encrypted columns with
-  `hide_parameters=True`.** `install()` refuses an engine without it; an
-  engine `install()` never saw gets no such check, and a refusal raised in a
-  bind processor would carry the row's parameters, plaintext included.
+- **Install every engine that reaches encrypted columns.** A statement on
+  an engine `install()` never saw is refused only when it reaches a column
+  through its typed `Table` or class; an untyped `text()` on such an engine
+  is served with no hook and no startup checks.
 - **`connection.exec_driver_sql()`, an untyped `text()` and
   `literal_column()` cannot be intercepted**: they store what they are given.
 - **Some SQL over an encrypted column runs silently**, because the statement
   check of `docs/31` §3.3 is not built: a bare `order_by(E)`,
   `select(...).distinct()` over it, `func.lower(E)`, and a comparison built
-  from the other side, `literal(v) == E` or `P.id == E`, which sends `v` as a
-  query parameter and matches nothing. None of these writes; each returns
-  envelope order or no rows.
+  from the other side or through a wrapper, `literal(v) == E`, `P.id == E`,
+  `cast(E, String) == v`, `type_coerce(E, ...) == v`,
+  `tuple_(P.id, E) == tuple_(...)` and `plain.in_(select(E))`, each of which
+  sends `v` as a query parameter and matches nothing. None of these writes;
+  each returns envelope order or no rows.
 - **Row logging is checked, other logging is not.** At DEBUG SQLAlchemy logs
   every decrypted result row; the adapter refuses that, but an application
   that logs the values it reads logs plaintext (spec §2.3).
 - **`bulk_save_objects` seals at once, under the tenant bound when it is
   called**, not when each object was built; it does not flush, so the
   tenant check above does not see it.
+- **`Session.merge()` sets the merged object's attributes under the tenant
+  bound when it is called**, not the one the source object was built under,
+  so an object built under one tenant and merged under another is sealed
+  under the second, as a plain assignment under it would be. Merge inside
+  the tenant scope the object was built in.
 - **The identity map holds plaintext**, as does any result cache the
   application adds (spec §10.2).
 

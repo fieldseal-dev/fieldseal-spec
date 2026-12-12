@@ -219,3 +219,148 @@ def test_unrelated_tables_are_served(patients: Patients) -> None:
             assert c.execute(sa.select(u.c.v)).scalar_one() == "b"
     finally:
         other.drop_all(engine)
+
+
+# -- from the re-review of #448 -------------------------------------------
+
+
+@pytest.mark.parametrize("key", [
+    "EMAIL", '"email"', "email ",
+    sa.column("EMAIL"), sa.literal_column("EMAIL"),
+    sa.literal_column('"email"'), sa.literal_column("email"),
+    sa.column("email", is_literal=True)])
+def test_upsert_set_keys_that_name_no_column_exactly_are_refused(
+        patients: Patients, key: Any) -> None:
+    """SQLAlchemy renders a `set_` key it cannot match as given, so a case
+    or quoting variant would write the column unchecked (SQLite matches
+    identifiers case-insensitively, even quoted)."""
+    engine, t, client = patients
+    _seed(engine, t)
+    stmt = _upsert(t)
+    bad = stmt.on_conflict_do_update(index_elements=["id"],
+                                     set_={key: stmt.excluded.plain})
+    _refused(engine, bad, {"id": 1, "email": "z@x.com", "plain": SECRET},
+             match="names no column of it exactly")
+    assert _raw(engine, 1).email_bidx == _expected_index(client, "old@x.com")
+
+
+@pytest.mark.filterwarnings("ignore:Additional column names")
+def test_upsert_set_keyed_by_a_bare_column_is_checked(
+        renamed: tuple[Engine, Fieldseal, Any]) -> None:
+    engine, client, _Renamed = renamed
+    t = _Renamed.__table__
+    assert isinstance(t, sa.Table)
+    stmt = _upsert(t)
+    for key in (sa.column("email_enc"), sa.column("email")):
+        _refused(engine, stmt.on_conflict_do_update(
+            index_elements=["id"], set_={key: stmt.excluded.plain}),
+            {"id": 1, "email": "z@x.com", "plain": SECRET}, match="upsert")
+    with engine.begin() as c:
+        c.execute(stmt.on_conflict_do_update(
+            index_elements=["id"],
+            set_={sa.column("email_enc"): stmt.excluded.email,
+                  t.c.email_bidx: stmt.excluded.email_bidx}),
+            {"id": 1, "email": "z@x.com"})
+    assert _renamed_raw(engine).email_bidx_col == _expected_index(
+        client, "z@x.com")
+
+
+def test_upsert_set_keyed_by_a_column_of_another_table_is_refused(
+        patients: Patients) -> None:
+    engine, t, _ = patients
+    other = sa.table("y", sa.column("email"))
+    stmt = _upsert(t)
+    _refused(engine, stmt.on_conflict_do_update(
+        index_elements=["id"], set_={other.c.email: stmt.excluded.plain}),
+        {"id": 1, "email": "z@x.com", "plain": SECRET},
+        match="names no column of it exactly")
+
+
+def _write_cte(t: sa.Table, which: str) -> Any:
+    if which == "insert":
+        return sa.insert(t).values(
+            id=2, email=sa.literal(SECRET.encode(), sa.LargeBinary)
+        ).returning(t.c.id).cte()
+    if which == "plaintext":
+        return sa.update(t).values(
+            email=sa.literal(SECRET.encode(), sa.LargeBinary)
+        ).returning(t.c.id).cte()
+    return sa.update(t).values(email=None).returning(t.c.id).cte()
+
+
+@pytest.mark.parametrize("which", ["null", "plaintext", "insert"])
+@pytest.mark.parametrize("shape", ["select", "insert-from-select",
+                                   "add_cte", "add_cte-nest-here", "exists"])
+def test_a_data_modifying_cte_on_an_installed_table_is_refused(
+        patients: Patients, which: str, shape: str) -> None:
+    engine, t, client = patients
+    _seed(engine, t)
+    cte = _write_cte(t, which)
+    o = sa.table("fs_other", sa.column("id"))
+    if shape == "select":
+        stmt: Any = sa.select(cte)
+    elif shape == "insert-from-select":
+        stmt = sa.insert(o).from_select(["id"], sa.select(cte.c.id))
+    elif shape == "add_cte":
+        stmt = sa.select(o).add_cte(cte)
+    elif shape == "add_cte-nest-here":
+        stmt = sa.select(o).add_cte(cte, nest_here=True)
+    else:
+        stmt = sa.select(sa.exists(sa.select(cte.c.id)))
+    _refused(engine, stmt, match="inside another statement")
+    raw = _raw(engine, 1)
+    assert raw.email_bidx == _expected_index(client, "old@x.com")
+
+
+def test_a_read_only_cte_over_an_installed_table_is_served(
+        patients: Patients) -> None:
+    engine, t, _ = patients
+    _seed(engine, t)
+    cte = sa.select(t.c.id, t.c.email).cte()
+    with engine.connect() as c:
+        assert c.execute(sa.select(cte.c.email)).scalar_one() == "old@x.com"
+
+
+@pytest.mark.parametrize("which", ["upper", "mixed-table", "unquoted",
+                                   "dotted", "unquoted-null"])
+def test_case_and_quoting_variants_of_an_installed_name_are_refused(
+        patients: Patients, which: str) -> None:
+    engine, t, client = patients
+    _seed(engine, t)
+    qn = sa.sql.quoted_name
+    if which == "upper":
+        stmt = sa.update(sa.table("FS_PATIENT", sa.column("email"))).values(
+            email=SECRET)
+    elif which == "mixed-table":
+        stmt = sa.update(sa.Table(
+            "Fs_Patient", sa.MetaData(), sa.Column("id", sa.Integer),
+            sa.Column("email", sa.String(50)))).values(email=SECRET)
+    elif which == "unquoted":
+        stmt = sa.update(sa.table(qn("FS_PATIENT", False),
+                                  sa.column("email"))).values(email=SECRET)
+    elif which == "dotted":
+        stmt = sa.update(sa.table(qn("public.fs_patient", False),
+                                  sa.column("email"))).values(email=SECRET)
+    else:
+        stmt = sa.update(sa.table(qn("FS_PATIENT", False),
+                                  sa.column("email"))).values(email=None)
+    _refused(engine, stmt, match="installed Table")
+    assert _raw(engine, 1).email_bidx == _expected_index(client, "old@x.com")
+
+
+@pytest.mark.parametrize("dialect", ["mysql", "default"])
+def test_a_multi_table_update_setting_an_installed_column_is_refused(
+        patients: Patients, dialect: str) -> None:
+    """`UPDATE o, t SET t.email = o.plain` (MySQL). Refused at the hook,
+    whichever table the statement targets."""
+    engine, t, _ = patients
+    o = sa.table("fs_other", sa.column("id"), sa.column("plain"))
+    stmt = sa.update(o).where(o.c.id == t.c.id).values({t.c.email: o.c.plain})
+    if dialect == "mysql":
+        from sqlalchemy.dialects import mysql
+        assert "SET fs_patient.email=fs_other.plain" in str(
+            stmt.compile(dialect=mysql.dialect()))
+    _refused(engine, stmt, match="multi-table UPDATE")
+    a = t.alias("pp")
+    _refused(engine, sa.update(o).where(o.c.id == a.c.id).values(
+        {a.c.email_bidx: None}), match="multi-table UPDATE")
