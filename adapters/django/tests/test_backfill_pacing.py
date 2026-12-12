@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any
 
 import pytest
 from django.db import connection
@@ -127,9 +126,9 @@ def test_bf58_an_application_write_waits_about_one_batch():
 
 # -- BF-64: a batch is cut off at `batch_seconds` ----------------------------
 
-#: The statements between the cutoff's check of a row and the start of that
-#: row's value: the generator resuming the batch's loop and the loop over the
-#: row's targets. Microseconds; this is room for a shared machine.
+#: The statements between the cutoff's check of a row and the moment the spy
+#: records it: the runner's generator yielding the row. Microseconds; this is
+#: room for a shared machine.
 SLACK = 0.05
 
 #: Django's SQLite busy timeout. #370's failure was a batch that held its locks
@@ -139,16 +138,15 @@ BUSY_TIMEOUT = 5.0
 
 def _spy_batches(monkeypatch):
     """The size each batch asked for, the rows it processed and its hold, and,
-    for each value, the index of its row in the batch and how long after the
-    batch began the value started, on the runner's own clock."""
+    for each row a batch took, its index in the batch and how long after the
+    batch began it was taken: as the runner's `_each` yields it, right after
+    the cutoff's check of it, on the runner's own clock."""
     asked: list[int] = []
     sizes: list[int] = []
     holds: list[float] = []
-    starts: list[tuple[int, float]] = []
-    batch: dict[str, Any] = {}
+    taken: list[tuple[int, float]] = []
     real_batch = encrypt.Runner._batch
     real_each = encrypt.Runner._each
-    real_encrypt = encrypt.Runner._encrypt
 
     def spy(self, n):
         done, hold, processed = real_batch(self, n)
@@ -159,33 +157,27 @@ def _spy_batches(monkeypatch):
         return done, hold, processed
 
     def each(self, rows, begun):
-        batch["begun"] = begun
         for k, row in enumerate(real_each(self, rows, begun)):
-            batch["k"] = k
+            taken.append((k, self._clock() - begun))
             yield row
-
-    def timed(self, *args):
-        starts.append((batch["k"], self._clock() - batch["begun"]))
-        return real_encrypt(self, *args)
 
     monkeypatch.setattr(encrypt.Runner, "_batch", spy)
     monkeypatch.setattr(encrypt.Runner, "_each", each)
-    monkeypatch.setattr(encrypt.Runner, "_encrypt", timed)
-    return asked, sizes, holds, starts
+    return asked, sizes, holds, taken
 
 
-def _assert_cut_off(target, starts, holds):
+def _assert_cut_off(target, taken, holds):
     """§5.2 step 6, as this machine ran it: a batch takes its first row
     whenever it began, and every later row only while fewer than
-    `batch_seconds` have passed since it began, so no value after a batch's
-    first row starts later than that. Time the batch spends outside its values
-    (the claim, the select, the legacy read, the record, the commit) is not the
-    cutoff's to bound, and a shared machine can stall there for most of a
-    second (#440), so the hold itself is bounded only by #370's failure: no
-    batch holds its locks as long as the busy timeout. The fake-clock tests in
-    `test_backfill_sizing.py` pin the cutoff exactly; this checks it on a real
-    clock, with real Argon2id costs."""
-    late = [(k, since) for k, since in starts if k > 0 and since >= target + SLACK]
+    `batch_seconds` have passed since it began. The rule is per row, so it is
+    checked per row, however many values a row holds. Time the batch spends
+    outside its values (the claim, the select, the legacy read, the record,
+    the commit) is not the cutoff's to bound, and a shared machine can stall
+    there for most of a second (#440), so the hold itself is bounded only by
+    #370's failure: no batch holds its locks as long as the busy timeout. The
+    fake-clock tests in `test_backfill_sizing.py` pin the cutoff exactly; this
+    checks it on a real clock, with real Argon2id costs."""
+    late = [(k, since) for k, since in taken if k > 0 and since >= target + SLACK]
     assert late == [], (late, target)
     assert max(holds) < BUSY_TIMEOUT, holds
 
@@ -193,9 +185,11 @@ def _assert_cut_off(target, starts, holds):
 def test_bf64_a_batch_holds_its_locks_about_batch_seconds(monkeypatch):
     """#370 item 3: at the defaults a 200-row batch over an Argon2id column
     held its locks for 6.3 s, past Django's 5 s busy timeout. A batch now
-    stops once `batch_seconds` have passed, so no value after its first starts
-    later than that, and the next batch is sized from the cost per row this
-    one processed."""
+    stops once `batch_seconds` have passed, so it takes no row after its
+    first later than that, and the next batch is sized from the cost per row
+    this one processed. On this uniform table the sizing alone keeps batches
+    near the target, so this test passes with the cutoff disabled; the
+    stretch in the next one is where the cutoff has to act."""
     rows = 80
     _seed_paced(rows)
     p, run = begin(PacedArgon, columns=["email"],
@@ -205,7 +199,7 @@ def test_bf64_a_batch_holds_its_locks_about_batch_seconds(monkeypatch):
     # the run short; the rate never binds.
     limits = encrypt.Limits(rows_per_second=100_000, batch_seconds=target)
     assert limits.batch_size == 200
-    asked, sizes, holds, starts = _spy_batches(monkeypatch)
+    asked, sizes, holds, taken = _spy_batches(monkeypatch)
 
     outcome = encrypt.Runner(p, run, limits).run()
 
@@ -216,8 +210,8 @@ def test_bf64_a_batch_holds_its_locks_about_batch_seconds(monkeypatch):
     assert sum(sizes) == rows
     assert asked[0] == 1
     assert all(b <= 2 * a for a, b in zip(asked, asked[1:], strict=False))
-    assert len(starts) == rows
-    _assert_cut_off(target, starts, holds)
+    assert len(taken) == rows
+    _assert_cut_off(target, taken, holds)
     # The sizing left one row, and the cap was never the bound.
     assert max(sizes) > 1
     assert max(sizes) < limits.batch_size
@@ -253,7 +247,7 @@ def test_bf64_most_rows_already_encrypted_the_batches_grow(monkeypatch):
                    sources={"email": "email_legacy"})
     target = 0.2
     limits = encrypt.Limits(rows_per_second=100_000, batch_seconds=target)
-    asked, sizes, holds, starts = _spy_batches(monkeypatch)
+    asked, sizes, holds, taken = _spy_batches(monkeypatch)
 
     outcome = encrypt.Runner(p, run, limits).run()
 
@@ -266,12 +260,12 @@ def test_bf64_most_rows_already_encrypted_the_batches_grow(monkeypatch):
     assert asked[0] == 1
     assert all(b <= 2 * a for a, b in zip(asked, asked[1:], strict=False))
     assert max(sizes) > 8
-    assert len(starts) == len(pending) + len(stretch)
+    assert len(taken) == 230
     # The stretch did not go in the batch that reached it: a batch ended with
     # fewer rows than it selected before the run ran dry.
     cut = [size < n for n, size in zip(asked[:-1], sizes[:-1], strict=True)]
     assert any(cut), (asked, sizes)
-    _assert_cut_off(target, starts, holds)
+    _assert_cut_off(target, taken, holds)
 
 
 # -- the yield itself ------------------------------------------------------
