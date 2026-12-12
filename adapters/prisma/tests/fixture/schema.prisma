@@ -314,3 +314,29 @@ model Priced {
 
   @@map("priced_rows")
 }
+
+// #435's cases: on SQLite a legacy value of another storage class than its Prisma type's that the client reads as a
+// different value, with no error (a REAL in an `Int` column as its integer part, an integer other than 0 or 1 in a
+// `Boolean` one as `false`). One legacy column of each type the frontend checks; its own table, so the other models'
+// runs and census are unchanged.
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-000000000107")
+model Typed {
+  id          Int       @id
+  /// @fieldseal(encrypted, as: "int", column_uuid: "018f3c2e-0000-7000-8000-00000000001c")
+  num         Bytes?
+  legacyNum   Int?      @map("legacy_num")
+  /// @fieldseal(encrypted, as: "int", column_uuid: "018f3c2e-0000-7000-8000-00000000001d")
+  big         Bytes?
+  legacyBig   BigInt?   @map("legacy_big")
+  /// @fieldseal(encrypted, as: "boolean", column_uuid: "018f3c2e-0000-7000-8000-00000000001e")
+  flag        Bytes?
+  legacyFlag  Boolean?  @map("legacy_flag")
+  /// @fieldseal(encrypted, as: "float", column_uuid: "018f3c2e-0000-7000-8000-00000000001f")
+  ratio       Bytes?
+  legacyRatio Float?    @map("legacy_ratio")
+  /// @fieldseal(encrypted, as: "datetime", column_uuid: "018f3c2e-0000-7000-8000-000000000020")
+  at          Bytes?
+  legacyAt    DateTime? @map("legacy_at")
+
+  @@map("typed_rows")
+}

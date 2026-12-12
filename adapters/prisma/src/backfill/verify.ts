@@ -423,6 +423,12 @@ async function sampleValue(
   }
   result.decrypted += 1;
   if (target.source === null || record === null) return;
+  // §8: a legacy value the read would take as another value is a failure, as `encrypt` records it, and not compared
+  // (#435): the comparison would be against the same wrong read the run sealed.
+  if (row.legacyRefused[i] === true) {
+    fail(result, "RENDERING_REFUSED");
+    return;
+  }
   const legacyValue = record[target.source.field];
   // §8: a legacy value the conversion refuses is a failure with its code, not a mismatch (#420).
   if (legacyValue instanceof Unreadable) {
