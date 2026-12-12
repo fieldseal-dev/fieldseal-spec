@@ -213,7 +213,7 @@ final class BackfillVerify {
         for (;;) {
             bucket.take(limits.batchSize());
             List<String> from = after;
-            List<BackfillRunner.Row> rows = db.inTransaction((c, s) -> BackfillRunner.select(plan,
+            List<BackfillRunner.Row> rows = db.inReadOnlyTransaction((c, s) -> BackfillRunner.select(plan,
                     from, c, s, limits.batchSize(), false, false));
             for (BackfillRunner.Row row : rows) {
                 for (int i = 0; i < plan.targets.size(); i++) {
@@ -232,7 +232,7 @@ final class BackfillVerify {
         long gone = 0;
         for (List<String> key : reservoir.items) {
             bucket.take(1);
-            boolean wasGone = db.inTransaction((c, s) -> sampleRow(c, s, plan, key, columns));
+            boolean wasGone = db.inReadOnlyTransaction((c, s) -> sampleRow(c, s, plan, key, columns));
             if (wasGone) {
                 gone++;
             }
@@ -257,7 +257,7 @@ final class BackfillVerify {
             return false;
         }
         BackfillState.requireTables(db);
-        List<BackfillState.Run> runs = db.inTransaction((c, s) ->
+        List<BackfillState.Run> runs = db.inReadOnlyTransaction((c, s) ->
                 BackfillState.encryptRuns(c, plan.tableUuid));
         // Per column_uuid: the latest started_at covering it, and the sources every run at that
         // started_at recorded. Newest first, so a column's first run is its latest.

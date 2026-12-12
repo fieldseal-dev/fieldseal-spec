@@ -344,6 +344,10 @@ public final class FieldsealBackfill {
                 throw new BackfillError("--source takes ATTRIBUTE=LEGACY_ATTRIBUTE, not \"" + item
                         + "\".");
             }
+            if (out.containsKey(target)) {
+                throw new BackfillError("--source names " + target + " twice; name each "
+                        + "attribute's legacy attribute once.");
+            }
             out.put(target, legacy);
         }
         return out;

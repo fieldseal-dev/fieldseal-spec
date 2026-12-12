@@ -43,22 +43,39 @@ final class BackfillDb {
      * thrown as it is.
      */
     <T> T inTransaction(Work<T> work) {
+        return inTransaction(work, false);
+    }
+
+    /**
+     * As {@link #inTransaction(Work)}, with the connection marked read-only for the transaction
+     * ({@link Connection#setReadOnly}), for work that only selects, such as {@code verify}'s.
+     */
+    <T> T inReadOnlyTransaction(Work<T> work) {
+        return inTransaction(work, true);
+    }
+
+    private <T> T inTransaction(Work<T> work, boolean readOnly) {
         try (Session session = open()) {
             SharedSessionContractImplementor s = (SharedSessionContractImplementor) session;
-            return session.doReturningWork(c -> run(c, s, work));
+            return session.doReturningWork(c -> run(c, s, work, readOnly));
         }
     }
 
-    private static <T> T run(Connection c, SharedSessionContractImplementor s, Work<T> work) {
+    private static <T> T run(Connection c, SharedSessionContractImplementor s, Work<T> work,
+            boolean readOnly) {
         boolean autoCommit;
         int isolation;
+        boolean wasReadOnly;
         try {
             autoCommit = c.getAutoCommit();
             isolation = c.getTransactionIsolation();
+            wasReadOnly = c.isReadOnly();
             if (!autoCommit) {
                 // Whatever the pool left open is not ours to keep.
                 c.rollback();
             }
+            // Set while no transaction is open, which pgjdbc requires.
+            c.setReadOnly(readOnly);
             c.setAutoCommit(false);
             c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
         } catch (SQLException e) {
@@ -79,6 +96,7 @@ final class BackfillDb {
                 }
                 c.setTransactionIsolation(isolation);
                 c.setAutoCommit(autoCommit);
+                c.setReadOnly(wasReadOnly);
             } catch (SQLException e) {
                 if (done) {
                     // The commit stands, and its result is returned: a reset that fails after it

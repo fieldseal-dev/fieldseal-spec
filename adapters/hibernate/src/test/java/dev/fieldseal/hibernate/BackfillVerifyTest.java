@@ -17,6 +17,7 @@ import static dev.fieldseal.hibernate.BackfillRotateTest.seed;
 import static dev.fieldseal.hibernate.BackfillStartTest.refused;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -530,6 +531,92 @@ class BackfillVerifyTest {
                     startedA, b);
             BackfillHarness.Result tie = ledger(h, "--columns", "email", "--in-place", "email");
             assertEquals("emailLegacy", part(doc(tie), "email", "shape").get("recorded_source"));
+
+            // The same tie with the two runs' sources swapped, so that whichever of the two the
+            // run_id order puts first, one of the two cases has the source-less run first.
+            Object[] source = new Object[1];
+            h.rewriteConfig(a, d -> source[0] = BackfillHarness.columnOf(d,
+                    BackfillEncryptTest.EMAIL).put("source", null));
+            assertNotNull(source[0]);
+            h.rewriteConfig(b, d -> BackfillHarness.columnOf(d, BackfillEncryptTest.EMAIL)
+                    .put("source", source[0]));
+            BackfillHarness.Result swapped = ledger(h, "--columns", "email", "--in-place", "email");
+            assertEquals("emailLegacy",
+                    part(doc(swapped), "email", "shape").get("recorded_source"), swapped.all());
+        }
+    }
+
+    // --- pacing (§5.3) ------------------------------------------------------------------------
+
+    @Test
+    void theCensusIsPacedByRowsPerSecond() {
+        try (BackfillHarness h = new BackfillHarness(Ledger.class)) {
+            legacy(h, 1, 30);
+            init(h);
+            ok(h.run(h.setup(), two()));
+            double start = h.now;
+            BackfillHarness.Result r = ledger(h, BackfillHarness.with(TWO, "--sample", "1",
+                    "--rows-per-second", "10", "--batch-size", "5"));
+            ok(r);
+            assertEquals(30L, ((Number) doc(r).get("rows_scanned")).longValue());
+            // Seven selects of five rows' tokens each, one batch of burst: 30 rows at 10 a second.
+            // The one sampled row's token adds a tenth of a second.
+            double elapsed = h.now - start;
+            assertTrue(elapsed >= 3.0 - 1e-6 && elapsed <= 3.1 + 1e-6, "elapsed " + elapsed);
+        }
+    }
+
+    @Test
+    void eachSampledRowIsPacedByRowsPerSecond() {
+        try (BackfillHarness h = new BackfillHarness(Ledger.class)) {
+            legacy(h, 1, 30);
+            init(h);
+            ok(h.run(h.setup(), two()));
+            double start = h.now;
+            // One select of the census takes the whole burst; the 30 sampled rows then take one
+            // token each, at 10 a second.
+            BackfillHarness.Result r = ledger(h, BackfillHarness.with(TWO, "--sample", "30",
+                    "--rows-per-second", "10", "--batch-size", "100"));
+            ok(r);
+            assertEquals(30, sample(doc(r), "email", "decrypted"));
+            double elapsed = h.now - start;
+            assertTrue(elapsed >= 3.0 - 1e-6 && elapsed <= 3.1 + 1e-6, "elapsed " + elapsed);
+        }
+    }
+
+    @Test
+    void verifysTransactionsAreMarkedReadOnlyAndARunsAreNot() {
+        try (BackfillHarness h = new BackfillHarness(Ledger.class)) {
+            boolean postgres = TestSupport.db().equals("postgres");
+            BackfillDb db = new BackfillDb(h.app, null, postgres);
+            assertEquals(false, db.inTransaction((c, s) -> c.isReadOnly()));
+            if (!postgres) {
+                return; // H2 takes setReadOnly as a hint and reports false.
+            }
+            assertEquals(true, db.inReadOnlyTransaction((c, s) -> c.isReadOnly()));
+            // A write inside one is refused by the database (SQLState 25006), and the next
+            // transaction on the pool's connection is no longer read-only.
+            BackfillDbError e = org.junit.jupiter.api.Assertions.assertThrows(
+                    BackfillDbError.class, () -> db.inReadOnlyTransaction((c, s) -> {
+                        try (var st = c.createStatement()) {
+                            return st.executeUpdate("UPDATE bf_ledger SET id = id");
+                        }
+                    }));
+            assertEquals("25006", e.sqlState());
+            assertEquals(false, db.inTransaction((c, s) -> c.isReadOnly()));
+        }
+    }
+
+    @Test
+    void aSourceNamedTwiceForOneAttributeIsRefused() {
+        try (BackfillHarness h = new BackfillHarness(Ledger.class)) {
+            legacy(h, 1, 2);
+            init(h);
+            refused(ledger(h, "--source", "email=emailLegacy", "--source", "email=ageLegacy"),
+                    "--source names email twice");
+            refused(h.run(h.setup(), "encrypt", "Ledger", "--source", "email=emailLegacy",
+                    "--source", "email=emailLegacy"), "--source names email twice");
+            assertEquals(0, h.runs());
         }
     }
 
