@@ -51,7 +51,9 @@ registers the engine hook. A misconfiguration raises one
 `int`, `decimal.Decimal`, `float`, `bool`, `datetime.date` or an aware
 `datetime.datetime`, and nothing is coerced: an `int` column takes an `int`.
 A `tenant_bound=True` column reads the tenant from `set_tenant` /
-`tenant_scope`, on write and on read, and fails closed without one.
+`tenant_scope`, on write and on read, and fails closed without one. The ORM
+seals at flush, so a value assigned under one tenant and flushed under another
+is refused: flush before leaving the scope, or use one `Session` per tenant.
 
 ## What is built
 
@@ -60,16 +62,21 @@ A `tenant_bound=True` column reads the tenant from `set_tenant` /
 | flush insert and update, `merge`, cascades | ✅ encrypts; indexes derived |
 | ORM bulk insert, bulk update by primary key | ✅ encrypts; indexes derived |
 | Core `connection.execute(insert/update(t), rows)` | ✅ encrypts; indexes derived |
+| the same through an alias (`t.alias()`, `aliased(P)`) | ✅ encrypts; indexes derived |
 | upsert `set_` copying `excluded` for the source and every index | ✅ |
-| inline `.values()`, or another upsert `set_`, naming an encrypted or index column | 🛑 refused |
+| inline `.values()`, or another upsert `set_`, naming an encrypted or index column by key or physical name | 🛑 refused |
+| a write to a table named like an installed one that is not that `Table` or an alias of it (`sa.table()`, another `MetaData` or schema, a join) | 🛑 refused |
+| a pending change assigned under one tenant and flushed under another | 🛑 refused |
 | `INSERT … SELECT` naming an encrypted or index column | 🛑 refused |
 | an index column given a value, or set without its source | 🛑 refused |
 | entity loads, projections, Core result rows | ✅ decrypts |
 | `AsyncSession`, `AsyncConnection` | ✅ |
 | `E == None`, `E.is_(None)`, `E.is_not(None)` | ✅ served exactly |
-| any other operator on an encrypted or index column (`==`, `in_`, ordering) | 🛑 refused: lookups (`docs/31` §3) are not built |
+| `E == value`, `E.in_(...)`, `E > value`, `E.like(...)`, `E.desc()` | 🛑 refused when built: lookups (`docs/31` §3) are not built |
+| `E == other_column` in SQL | 🛑 refused when compiled |
 | `literal_binds` with an encrypted or index value | 🛑 refused |
 | a refusal's message | ✅ no row values: raised in the hook, and `hide_parameters=True` is required |
+| an engine whose logger is at DEBUG (`echo="debug"`), which logs result rows | 🛑 refused at `install()` and at every statement |
 
 Not built: the lockfile and its command (§2.4, FS-S010), equality lookups and
 their re-verification (§3), `contexts()` and warm-up (§7), the backfill
@@ -83,6 +90,18 @@ frontend, the cross producer, and the coverage report (§6).
   bind processor would carry the row's parameters, plaintext included.
 - **`connection.exec_driver_sql()`, an untyped `text()` and
   `literal_column()` cannot be intercepted**: they store what they are given.
+- **Some SQL over an encrypted column runs silently**, because the statement
+  check of `docs/31` §3.3 is not built: a bare `order_by(E)`,
+  `select(...).distinct()` over it, `func.lower(E)`, and a comparison built
+  from the other side, `literal(v) == E` or `P.id == E`, which sends `v` as a
+  query parameter and matches nothing. None of these writes; each returns
+  envelope order or no rows.
+- **Row logging is checked, other logging is not.** At DEBUG SQLAlchemy logs
+  every decrypted result row; the adapter refuses that, but an application
+  that logs the values it reads logs plaintext (spec §2.3).
+- **`bulk_save_objects` seals at once, under the tenant bound when it is
+  called**, not when each object was built; it does not flush, so the
+  tenant check above does not see it.
 - **The identity map holds plaintext**, as does any result cache the
   application adds (spec §10.2).
 

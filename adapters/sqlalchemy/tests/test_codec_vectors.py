@@ -130,7 +130,9 @@ def test_a_str_subclass_is_refused() -> None:
 
 
 @pytest.mark.parametrize(("kind", "value"), [
-    ("int", "42"), ("int", True), ("int", 4.0), ("decimal", 0.1),
+    ("int", "42"), ("int", True), ("int", 4.0),
+    ("int", __import__("enum").IntEnum("Answer", {"YES": 1}).YES),
+    ("decimal", 0.1),
     ("decimal", "1.5"), ("float", 1), ("float", Decimal("1.5")),
     ("boolean", 1), ("date", dt.datetime(2026, 1, 1, tzinfo=dt.UTC)),
     ("datetime", dt.datetime(2026, 1, 1)), ("string", b"x"), ("bytes", "x"),

@@ -337,3 +337,49 @@ def test_sealed_values_never_show_their_contents(patients: Patients) -> None:
     flat = [v for p in captured[0] for v in p.values()]
     sealed = [v for v in flat if isinstance(v, (Sealed, IndexValue))]
     assert sealed and all("SECRET" not in repr(v) for v in sealed)
+
+
+# -- paths SQLAlchemy serves through column comparisons (review of #448) ----
+
+
+def test_an_orm_projection_on_a_connection_runs_again(orm: Any) -> None:
+    """The second run hits the compiled cache, whose result keymap compares
+    columns with `==` (`CursorResult._adapt_to_context`)."""
+    engine, Patient, _ = orm
+    with Session(engine) as s:
+        s.add(Patient(id=1, email="a@x.com"))
+        s.commit()
+    stmt = sa.select(Patient.id, Patient.email)
+    with engine.connect() as c:
+        for _ in range(3):
+            assert c.execute(stmt).all() == [(1, "a@x.com")]
+            assert c.execute(sa.select(Patient.id, Patient.email)).all() == [
+                (1, "a@x.com")]
+
+
+def test_orm_insert_and_upsert_returning_the_entity(orm: Any) -> None:
+    """`RETURNING`'s column scan asks `c not in implicit_returning`
+    (`crud._scan_cols`)."""
+    from sqlalchemy.dialects import postgresql, sqlite
+
+    from .conftest import DB
+
+    engine, Patient, client = orm
+    with Session(engine) as s:
+        got = s.scalars(sa.insert(Patient).returning(Patient),
+                        [{"id": 1, "email": "a@x.com"}]).all()
+        assert [(p.email, p.email_bidx) for p in got] == [
+            ("a@x.com", _expected_index(client, "a@x.com"))]
+        ins = (postgresql.insert(Patient) if DB == "postgres"
+               else sqlite.insert(Patient))
+        ins = ins.on_conflict_do_update(
+            index_elements=["id"],
+            set_={"email": ins.excluded.email,
+                  "email_bidx": ins.excluded.email_bidx}).returning(Patient)
+        got = s.scalars(ins, [{"id": 1, "email": "b@x.com"}]).all()
+        s.commit()
+        assert [p.email for p in got] == ["b@x.com"]
+    with Session(engine) as s:
+        p = s.get(Patient, 1)
+        assert p is not None
+        assert p.email_bidx == _expected_index(client, "b@x.com")

@@ -9,7 +9,7 @@ AD-1 (spec §11.3): this package contains no cryptography. Every value-path
 operation is a call into `fieldseal`, made in `binding.py`.
 """
 
-from .context import get_tenant, set_tenant, tenant_scope
+from .context import get_tenant, require_tenant, set_tenant, tenant_scope
 from .errors import (
     FieldsealAdapterError,
     FieldsealConfigurationError,
@@ -31,6 +31,7 @@ __all__ = [
     "fieldseal_table",
     "get_tenant",
     "install",
+    "require_tenant",
     "set_tenant",
     "tenant_scope",
 ]

@@ -444,6 +444,14 @@ def test_s011_engine_without_hide_parameters(
         "FS-S011"]
 
 
+def test_s011_engine_that_logs_result_rows(
+        make_engine: Callable[..., Engine], md: sa.MetaData) -> None:
+    """At DEBUG, SQLAlchemy logs every result row, decrypted values
+    included, whatever hide_parameters says (review of #448)."""
+    patient_table(md)
+    assert _ids(_findings(make_engine(echo="debug"), md)) == ["FS-S011"]
+
+
 def test_one_metadata_on_two_engines_takes_the_one_client(
         make_engine: Callable[..., Engine], md: sa.MetaData) -> None:
     patient_table(md)

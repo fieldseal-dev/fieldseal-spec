@@ -33,8 +33,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from fieldseal.blindindex import CardinalityOverride
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import operators
-from sqlalchemy.sql.elements import Null
+from sqlalchemy.sql.elements import (
+    BinaryExpression,
+    BindParameter,
+    ColumnClause,
+    Null,
+)
 from sqlalchemy.types import LargeBinary, TypeDecorator
 
 from . import codec
@@ -88,25 +94,67 @@ def _refuse_operator(label: str, op: Any) -> FieldsealNotSupported:
         "version of the adapter.")
 
 
+class _ColumnComparison(BinaryExpression[Any]):
+    """`==` or `!=` between a guarded column and another column, refused when
+    it is compiled rather than when it is built.
+
+    SQLAlchemy compares columns with `==` internally and asks the result for
+    its truth value: a result row's key lookup on a cached statement
+    (`CursorResult`'s `_adapt_to_context`) and `RETURNING`'s column scan
+    (`crud._scan_cols`, `c not in implicit_returning`). That truth value is
+    `BinaryExpression`'s own, column identity, which this keeps, so those
+    paths are served. In SQL the comparison would set two envelopes side by
+    side, which never match, so compiling it is refused.
+    """
+
+    __visit_name__ = "fieldseal_column_comparison"
+    inherit_cache = True
+
+
+@compiles(_ColumnComparison)
+def _refuse_column_comparison(element: _ColumnComparison, compiler: Any,
+                              **kw: Any) -> str:
+    label = next((_label_of(side.type) for side in (element.left,
+                  element.right) if hasattr(side.type, "_slot")),
+                 "an encrypted column")
+    raise FieldsealNotSupported(
+        f"a comparison of {label} with another column: each holds envelopes "
+        "under a fresh nonce, so the two never match and the query would "
+        "return nothing with no error (spec §10.2). Joining or comparing on "
+        "encrypted columns is not served (docs/31 §3).")
+
+
+def _label_of(t: Any) -> str:
+    binding = getattr(getattr(t, "_slot", None), "binding", None)
+    if binding is not None:
+        return str(binding.label)
+    return f"an {type(t).__name__} column"
+
+
+def _is_column(other: tuple[Any, ...]) -> bool:
+    return (len(other) == 1 and isinstance(other[0], ColumnClause)
+            and not isinstance(other[0], BindParameter))
+
+
 class _GuardedComparator(TypeDecorator.Comparator[Any]):
-    """Lets the NULL tests through and refuses every other operator."""
+    """Lets the NULL tests through, defers a column-to-column `==`/`!=` to
+    compile time (`_ColumnComparison`), and refuses every other operator."""
 
     def _label(self) -> str:
-        t = self.type
-        slot = getattr(t, "_slot", None)
-        binding = getattr(slot, "binding", None)
-        if binding is not None:
-            return str(binding.label)
-        return f"an {type(t).__name__} column"
+        return _label_of(self.type)
 
     def operate(self, op: Any, *other: Any, **kwargs: Any) -> Any:
         if op in _NULL_OPS and _is_null(other):
             return super().operate(op, *other, **kwargs)
+        if op in (operators.eq, operators.ne) and _is_column(other):
+            return _ColumnComparison(self.expr, other[0], op)
         raise _refuse_operator(self._label(), op)
 
     def reverse_operate(self, op: Any, other: Any, **kwargs: Any) -> Any:
         if op in _NULL_OPS and _is_null((other,)):
             return super().reverse_operate(op, other, **kwargs)
+        if op in (operators.eq, operators.ne) and _is_column((other,)):
+            return _ColumnComparison(other, self.expr, op)
         raise _refuse_operator(self._label(), op)
 
 

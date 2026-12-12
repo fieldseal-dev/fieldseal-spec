@@ -28,10 +28,10 @@ from sqlalchemy.orm import configure_mappers
 from sqlalchemy.sql import visitors
 from sqlalchemy.sql.elements import Label
 
-from . import codec
+from . import codec, unitofwork
 from .binding import ColumnBinding, IndexBinding
 from .errors import FieldsealConfigurationError
-from .hook import Installation, TableState
+from .hook import ROW_LOGGING, Installation, TableState, logs_rows
 from .types import TABLE_INFO_KEY, BlindIndex, Encrypted, IndexColumn
 
 #: The `MetaData` objects already installed, with the client they were bound
@@ -98,14 +98,14 @@ def install(engine: Any, *, metadata: MetaData,
                 "Install it on a further engine with client=<the Fieldseal "
                 "the first install() returned>: two clients for one column "
                 "would each seal what the other cannot verify.")
-        if not sync.hide_parameters:
-            _Findings([("FS-S011", _S011)]).raise_if_any()
+        again = _Findings()
+        _check_logging(sync, again)
+        again.raise_if_any()
         _register(sync, metadata, inst)
         return prev_client
 
     findings = _Findings()
-    if not sync.hide_parameters:
-        findings.add("FS-S011", _S011)
+    _check_logging(sync, findings)
     if not isinstance(client, (Mapping, Fieldseal)):
         raise FieldsealConfigurationError(
             "client= must be a dict of Fieldseal(...) keyword arguments or a "
@@ -151,6 +151,7 @@ def install(engine: Any, *, metadata: MetaData,
             if ip.declaration is not None])
 
     inst = Installation(_bind(plan, built))
+    _watch_tenants(orm)
     _by_metadata[metadata] = (built, inst)
     _register(sync, metadata, inst)
     return built
@@ -161,6 +162,26 @@ _S011 = (
     "reaches a bind processor is wrapped in StatementError, whose message "
     "lists every parameter of the row, plaintext included (docs/31 §1, "
     "§2.1). Create it with create_engine(url, hide_parameters=True).")
+
+
+def _check_logging(sync: Engine, findings: _Findings) -> None:
+    if not sync.hide_parameters:
+        findings.add("FS-S011", _S011)
+    if logs_rows(sync):
+        findings.add("FS-S011", ROW_LOGGING.replace(" Nothing was executed.",
+                                                    ""))
+
+
+def _watch_tenants(orm: _OrmView) -> None:
+    """Record the tenant at each assignment to a mapped `tenant_bound`
+    attribute, so a flush under another tenant is refused (`unitofwork`)."""
+    for mapper in orm.mappers:
+        for prop in mapper.column_attrs:
+            if any(isinstance(c, Column) and isinstance(c.type, Encrypted)
+                   and c.type.tenant_bound for c in prop.columns):
+                unitofwork.watch(
+                    getattr(mapper.class_, prop.key),
+                    f"{mapper.class_.__name__}.{prop.key}")
 
 
 def _register(sync: Engine, metadata: MetaData, inst: Installation) -> None:
@@ -504,7 +525,8 @@ def _check_client_registry(client: Fieldseal, declared: Mapping[Any, Any],
 def _bind(plan: list[_TablePlan], client: Fieldseal) -> dict[str, TableState]:
     tables: dict[str, TableState] = {}
     for tp in plan:
-        state = TableState(tp.table.fullname)
+        state = TableState(tp.table.fullname, tp.table)
+        keys = set(tp.table.c.keys())
         by_key: dict[str, ColumnBinding] = {}
         for col, label, cu in tp.encrypted:
             t = col.type
@@ -514,6 +536,8 @@ def _bind(plan: list[_TablePlan], client: Fieldseal) -> dict[str, TableState]:
                               kind=t.logical_type, label=label)
             t._slot.binding = b
             state.encrypted[col.key] = b
+            if col.name != col.key and col.name not in keys:
+                state.keys_by_name[col.name] = col.key
             by_key[col.key] = b
         for ip in tp.indexes:
             source_col = tp.table.c[ip.spec.source]
@@ -526,6 +550,8 @@ def _bind(plan: list[_TablePlan], client: Fieldseal) -> dict[str, TableState]:
             assert isinstance(t, IndexColumn)
             t._slot.binding = ib
             state.indexes[ip.column.key] = ib
+            if ip.column.name != ip.column.key and ip.column.name not in keys:
+                state.keys_by_name[ip.column.name] = ip.column.key
             state.siblings.setdefault(source_col.key, []).append(
                 (ip.column.key, ib))
             state.source_of[ip.column.key] = source_col.key

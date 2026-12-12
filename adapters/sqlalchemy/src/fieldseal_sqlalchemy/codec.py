@@ -106,9 +106,9 @@ def _render_bytes(value: Any) -> bytes:
 
 
 def _render_int(value: Any) -> bytes:
-    if not isinstance(value, int) or isinstance(value, bool):
-        raise _wrong_type("int", value, "int (not bool)")
-    return str(int(value)).encode("ascii")
+    if type(value) is not int:  # as fieldseal_django: no bool, no subclass
+        raise _wrong_type("int", value, "int (not bool or a subclass)")
+    return str(value).encode("ascii")
 
 
 def _render_decimal(value: Any) -> bytes:

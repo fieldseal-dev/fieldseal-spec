@@ -35,11 +35,15 @@ holds what this module expects, so an upgrade that moves one goes red.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from sqlalchemy import Table
 from sqlalchemy.sql.dml import Insert, Update, ValuesBase
+from sqlalchemy.sql.selectable import Alias
+from sqlalchemy.sql.util import find_tables
 
 from .binding import ColumnBinding, IndexBinding
 from .errors import FieldsealNotSupported
@@ -53,6 +57,7 @@ class TableState:
     """One installed table: its encrypted and index columns by column key."""
 
     fullname: str
+    table: Any = None
     encrypted: dict[str, ColumnBinding] = field(default_factory=dict)
     indexes: dict[str, IndexBinding] = field(default_factory=dict)
     #: source key -> [(sibling key, binding)], every index, serving or building
@@ -60,9 +65,19 @@ class TableState:
         default_factory=dict)
     #: sibling key -> source key
     source_of: dict[str, str] = field(default_factory=dict)
+    #: physical name -> key, for the guarded columns whose name differs from
+    #: their key and is no other column's key
+    keys_by_name: dict[str, str] = field(default_factory=dict)
 
     def guarded(self, key: str) -> bool:
         return key in self.encrypted or key in self.indexes
+
+    def resolve(self, name: str) -> str:
+        """A string naming a column, as a key: SQLAlchemy accepts a column's
+        physical name where it means its key in an upsert's `set_` and
+        renders it as given, so a guarded column named by its physical name
+        must be checked as that column (`docs/31` §2.1)."""
+        return self.keys_by_name.get(name, name)
 
     def label(self, key: str) -> str:
         b = self.encrypted.get(key) or self.indexes.get(key)
@@ -74,20 +89,62 @@ def _fullname(table: Any) -> str | None:
     return name if isinstance(name, str) else None
 
 
+def _unaliased(target: Any) -> Any:
+    """The selectable an alias stands for: DML on `t.alias()` or on an ORM
+    `aliased(P)` writes `t` (`docs/31` §2.1)."""
+    while isinstance(target, Alias):
+        target = target.element
+    return target
+
+
 class Installation:
     """The installed tables of one `install()`, and the engine hook."""
 
     def __init__(self, tables: Mapping[str, TableState]) -> None:
         self.tables = dict(tables)
+        #: bare table name -> installed fullname
+        self.names = {s.table.name: s.fullname for s in self.tables.values()}
+
+    def _target(self, stmt: ValuesBase) -> TableState | None:
+        """The installed table a write goes to, or None for any other table.
+
+        A write is matched to an installed table only through that `Table`
+        or an alias of it. Any other spelling of a target whose name is an
+        installed table's, a `sa.table()` stand-in, a `Table` of another
+        `MetaData` or schema, or a join over one, is refused: it would bind
+        through untyped columns, so the hook could neither find nor seal its
+        values (`docs/31` §2.1).
+        """
+        target = _unaliased(stmt.table)
+        if isinstance(target, Table):
+            state = self.tables.get(target.fullname)
+            if state is not None and target._deannotate() is state.table:
+                return state
+        hit = next((t for t in find_tables(target, include_aliases=True)
+                    if getattr(_unaliased(t), "name", None) in self.names),
+                   None)
+        if hit is None:
+            return None
+        name = getattr(_unaliased(hit), "name", "?")
+        raise FieldsealNotSupported(
+            f"a write to {name!r} that does not go through the installed "
+            f"Table {self.names[name]!r} or an alias of it: a `sa.table()` "
+            "stand-in, a Table of another MetaData or schema, or a join binds "
+            "through columns that are not the adapter's, so its values would "
+            "be stored unsealed and its indexes left stale. Write through the "
+            "installed Table or the mapped class (docs/31 §2.1). Nothing was "
+            "written.")
 
     # -- the hook ---------------------------------------------------------
 
     def before_execute(self, conn: Any, clauseelement: Any,
                        multiparams: Any, params: Any,
                        execution_options: Any) -> tuple[Any, Any, Any]:
+        if logs_rows(conn.engine):
+            raise FieldsealNotSupported(ROW_LOGGING)
         if not isinstance(clauseelement, (Insert, Update)):
             return clauseelement, multiparams, params
-        state = self.tables.get(_fullname(clauseelement.table) or "")
+        state = self._target(clauseelement)
         if state is None:
             return clauseelement, multiparams, params
         is_insert = isinstance(clauseelement, Insert)
@@ -177,9 +234,9 @@ class Installation:
         out = []
         for k in values:
             if isinstance(k, str):
-                out.append(k)
+                out.append(state.resolve(k))
                 continue
-            table = _fullname(getattr(k, "table", None))
+            table = _fullname(_unaliased(getattr(k, "table", None)))
             key = getattr(k, "key", None)
             if isinstance(key, str) and (table is None or table == state.fullname):
                 out.append(key)
@@ -191,7 +248,8 @@ class Installation:
         names = getattr(stmt, "_select_names", _MISSING)
         if names is _MISSING or names is None:
             raise _cannot_inspect(state, "_select_names")
-        hit = [n for n in names if isinstance(n, str) and state.guarded(n)]
+        hit = [state.resolve(n) for n in names
+               if isinstance(n, str) and state.guarded(state.resolve(n))]
         if hit:
             raise FieldsealNotSupported(
                 f"INSERT ... SELECT into {state.label(hit[0])}: the selected "
@@ -243,6 +301,23 @@ class Installation:
                     "\"email_bidx\": stmt.excluded.email_bidx}: the proposed "
                     "row came through the adapter, so the copy is sealed and "
                     "indexed (docs/31 §2.1). Nothing was written.")
+
+
+ROW_LOGGING = (
+    "the engine's logger is at DEBUG (echo=\"debug\", or the "
+    "sqlalchemy.engine logger set to DEBUG), where SQLAlchemy logs every "
+    "result row, decrypted values included; hide_parameters hides only bind "
+    "parameters (spec §2.3, docs/31 §5). Set the logger to INFO or above. "
+    "Nothing was executed.")
+
+
+def logs_rows(engine: Any) -> bool:
+    """Whether SQLAlchemy would log this engine's result rows: it does when
+    its logger is enabled for DEBUG (`docs/31` §5, pinned by
+    `test_engine_logs_rows_at_debug`). Read at every statement, because a
+    logger's level can change after `install()`."""
+    logger = getattr(engine, "logger", None)
+    return bool(logger is not None and logger.isEnabledFor(logging.DEBUG))
 
 
 def _cannot_inspect(state: TableState, attr: str) -> FieldsealNotSupported:

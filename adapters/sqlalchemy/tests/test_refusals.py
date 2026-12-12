@@ -253,3 +253,76 @@ def test_operators_other_than_null_tests_are_refused(
     _, t, _ = patients
     with pytest.raises(FieldsealNotSupported, match="not built"):
         expr(t.c[col])
+
+
+@pytest.mark.parametrize("expr", [
+    lambda t: t.c.email == t.c.email,
+    lambda t: t.c.email != t.c.note,
+    lambda t: t.c.email_bidx == t.alias().c.email_bidx,
+], ids=["same", "ne-other", "alias"])
+def test_a_column_comparison_is_refused_when_compiled(
+        patients: Patients, expr: Callable[[Any], Any]) -> None:
+    """SQLAlchemy compares columns with `==` internally and reads the
+    result's truth value (result keymaps, `RETURNING`'s column scan), so the
+    comparator builds the expression and refuses it only if it reaches SQL
+    (`types._ColumnComparison`). From the review of #448."""
+    engine, t, _ = patients
+    built = expr(t)
+    with pytest.raises(FieldsealNotSupported, match="another column"):
+        with engine.connect() as c:
+            c.execute(sa.select(t.c.id).where(built))
+
+
+def test_a_column_comparison_keeps_its_truth_value(patients: Patients) -> None:
+    _, t, _ = patients
+    assert bool(t.c.email == t.c.email)
+    assert not bool(t.c.email == t.c.note)
+    assert t.c.email in [t.c.id, t.c.email]
+    assert t.c.email not in [t.c.id, t.c.note]
+
+
+def test_row_logging_turned_on_after_install_is_refused(
+        patients: Patients) -> None:
+    """`install()` refuses an engine that logs rows (FS-S011), but a logger's
+    level can change later, so the hook checks it at every statement."""
+    import logging
+
+    engine, t, _ = patients
+    with engine.begin() as c:
+        c.execute(t.insert(), {"id": 1, "email": SECRET})
+    logger = logging.getLogger("sqlalchemy.engine")
+    level = logger.level
+    logger.setLevel(logging.DEBUG)
+    try:
+        with pytest.raises(FieldsealNotSupported, match="DEBUG"):
+            with engine.connect() as c:
+                c.execute(sa.select(t.c.email)).all()
+    finally:
+        logger.setLevel(level)
+    with engine.connect() as c:
+        assert c.execute(sa.select(t.c.email)).scalar_one() == SECRET
+
+
+@pytest.mark.parametrize("good", [True, False], ids=["copies", "literal"])
+def test_mysql_on_duplicate_key_update_is_checked(
+        patients: Patients, good: bool) -> None:
+    """The MySQL branch of the upsert check, at the statement: no MySQL in CI
+    (`docs/31` §8), so this pins only that the hook reads `inserted` and
+    `.update` as it does `excluded` and `update_values_to_set`."""
+    from sqlalchemy.dialects import mysql
+
+    from fieldseal_sqlalchemy.install import _by_metadata
+
+    _, t, _ = patients
+    inst = _by_metadata[t.metadata][1]
+    state = inst.tables["fs_patient"]
+    stmt = mysql.insert(t)
+    ins = stmt.inserted
+    stmt = stmt.on_duplicate_key_update(
+        email=ins.email if good else sa.literal(SECRET),
+        email_bidx=ins.email_bidx)
+    if good:
+        inst._check_statement(stmt, state, True)
+    else:
+        with pytest.raises(FieldsealNotSupported, match="upsert"):
+            inst._check_statement(stmt, state, True)
