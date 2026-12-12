@@ -172,6 +172,20 @@ class BackfillClearTest {
         assertEquals(4182L, v.param());
     }
 
+    @Test
+    void aUuidScopeIsCanonicalizedBeforeItIsHashedAndBound() {
+        // §5.5: a uuid tenant renders as lowercase hyphenated text, whatever form it was typed in,
+        // so `scope` and the prefilter's parameter do not depend on the operator's typing.
+        String canonical = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+        for (String typed : List.of(canonical, "0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0",
+                "0f1e2d3c4b5a69788796a5b4c3d2e1f0", "0F1E2D3C4B5A69788796A5B4C3D2E1F0")) {
+            BackfillPlan.ScopeValue v = BackfillPlan.scopeValue(BackfillPlan.TenantKind.UUID,
+                    typed, null, true);
+            assertEquals(sha256(canonical), BackfillConfigHash.sha256Hex(v.bytes()), typed);
+            assertEquals(java.util.UUID.fromString(canonical), v.param(), typed);
+        }
+    }
+
     // --- BF-46 ----------------------------------------------------------------------------------
 
     @Test
@@ -659,6 +673,15 @@ class BackfillClearTest {
             }
             BackfillHarness.Result late = h.run(h.setup(), tenant("--scope", "t2", "--check"));
             assertEquals(1, late.exit(), late.all());
+            Map<String, Object> lateDoc = report(late);
+            assertEquals(false, lateDoc.get("at_gate"));
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> lateColumns = (List<Map<String, Object>>) lateDoc.get("columns");
+            Map<String, Object> lateBody = lateColumns.stream()
+                    .filter(c -> c.get("column").equals("body")).findFirst().orElseThrow();
+            // One value per declared index: the late write derived both again.
+            assertEquals(Map.of("exact", 1L, "exact-v2", 1L), lateBody.get("index_values"));
+            assertEquals(false, lateBody.get("at_gate"));
         }
     }
 
@@ -688,6 +711,89 @@ class BackfillClearTest {
             assertEquals(Map.of("exact", 0L, "exact-v2", 0L), body.get("index_values"));
             assertEquals(false, body.get("at_gate"));
             assertFalse(check.all().contains("plain@"));
+        }
+    }
+
+    @Test
+    void theCheckIsPacedByRowsPerSecond() {
+        try (BackfillHarness h = harness()) {
+            seed(h, 1, 30);
+            double start = h.now;
+            BackfillHarness.Result r = h.run(h.setup(), tenant("--scope", "t2", "--check",
+                    "--rows-per-second", "10", "--batch-size", "5"));
+            assertEquals(30, num(report(r), "rows_scanned"), r.all());
+            double elapsed = h.now - start;
+            // At most the limit, beyond one batch of burst (the bucket starts full).
+            assertTrue((30 - 5) / elapsed <= 10 + 1e-6, "elapsed " + elapsed);
+            assertFalse(h.sleeps.isEmpty());
+        }
+    }
+
+    /**
+     * A clear value fails only when its row is gone between the select and the {@code UPDATE},
+     * which the batch's row lock prevents, so no run reaches it: the report is checked directly.
+     */
+    @Test
+    void aClearRunWithFailuresSaysTheScopeIsNotCleared() {
+        for (long failed : new long[] {0, 1}) {
+            BackfillState.Run run = new BackfillState.Run("r", 5, "clear", "t", null, "bf_cleared",
+                    "h", "{}", "complete", 1, null, 2, 2 - failed, 0, 0, 0, failed,
+                    "2026-12-12T00:00:00Z", "2026-12-12T00:00:01Z", "2026-12-12T00:00:01Z",
+                    "hibernate");
+            BackfillRunner.Outcome o = new BackfillRunner.Outcome(run, false, false, 2, 1.0, 2L,
+                    2L, 0.5, failed == 0 ? Map.of() : Map.of("INTERNAL", 1L), Map.of());
+            List<String> lines = BackfillReport.finalLines(o);
+            assertEquals(failed > 0, lines.contains(BackfillReport.NOT_CLEARED), lines.toString());
+            assertTrue(String.join("\n", lines).contains("\"scope_cleared\": " + (failed == 0)),
+                    lines.toString());
+        }
+    }
+
+    // --- BF-53 ---------------------------------------------------------------------------------
+
+    /** A clear run over body that wrote values, bound to the tenant column {@code site}. */
+    static String clearBodyBySite(BackfillHarness h) {
+        plant(h, 1, "eu", null, new byte[] {1, 2});
+        BackfillHarness.Result r = h.run(h.setup(), "clear", "Cleared", "--columns", "body",
+                "--tenant", "site", "--scope", "eu", ACK);
+        ok(r);
+        assertTrue(num(report(r), "values_written") > 0, r.all());
+        return r.runId();
+    }
+
+    @Test
+    void bf53NewEncryptAndReindexRunsAfterAClearRunUnderOtherDeclarationsAndTenantAreNotRefused() {
+        try (BackfillHarness h = harness()) {
+            String clear = clearBodyBySite(h);
+            // The clear run's index declarations differ from the ones below, and its tenant
+            // column (site) from theirs (tenant): neither is compared (§4, §14.6).
+            h.rewriteConfig(clear, d -> {
+                BackfillHarness.indexOf(d, BODY, "exact").put("truncate_bits", 16L);
+                BackfillHarness.indexOf(d, BODY, "exact-v2").put("truncate_bits", 16L);
+            });
+            encryptBody(h);
+            BackfillHarness.Result re = h.run(h.setup(), "reindex", "Cleared", "--target",
+                    "body=exact-v2", "--tenant", "tenant");
+            ok(re);
+            assertFalse(re.all().contains("run " + clear), re.all());
+            // encrypt derived exact-v2 for row 100 already; the run completes with it current.
+            assertEquals("complete", report(re).get("status"), re.all());
+            assertEquals(1, num(report(re), "values_current"), re.all());
+            assertEquals(3, h.runs());
+        }
+    }
+
+    @Test
+    void bf53ANewClearRunAfterAnEncryptRunUnderOtherDeclarationsIsNotRefused() {
+        try (BackfillHarness h = harness()) {
+            String enc = encryptBody(h);
+            h.rewriteConfig(enc, d -> BackfillHarness.indexOf(d, BODY, "exact")
+                    .put("truncate_bits", 16L));
+            BackfillHarness.Result r = h.run(h.setup(), "clear", "Cleared", "--columns", "body",
+                    "--tenant", "tenant", "--scope", "eu", ACK);
+            ok(r);
+            assertFalse(r.all().contains("run " + enc), r.all());
+            assertTrue(num(report(r), "values_written") > 0, r.all());
         }
     }
 
