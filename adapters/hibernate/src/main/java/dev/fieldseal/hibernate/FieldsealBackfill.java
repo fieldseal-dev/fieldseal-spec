@@ -25,8 +25,7 @@ import org.hibernate.engine.spi.SessionFactoryImplementor;
 /**
  * The Hibernate backfill frontend of {@code tools/backfill/PROCEDURE.md} version 5 (docs/29 §11):
  * {@code init}, {@code encrypt}, {@code rotate}, {@code reindex} with its sample check, {@code
- * clear} with its check, {@code resume} and {@code abandon}. {@code verify} is refused as not
- * built yet (docs/29 §11.9).
+ * clear} with its check, {@code verify}, {@code resume} and {@code abandon}.
  *
  * <p>{@code java -cp "<the application's class path>" dev.fieldseal.hibernate.FieldsealBackfill
  * encrypt --setup com.acme.AcmeBackfill Patient --source email=emailLegacy}, or {@link
@@ -63,6 +62,12 @@ public final class FieldsealBackfill {
                   [--check]                instead, the check (§14.5): counts what the scope's rows
                                            still hold; writes nothing, not even a run row, and exits
                                            non-zero unless the scope is at the gate
+              verify ENTITY                count every value by class and by key, and decrypt a
+                                           sample (PROCEDURE §8); reads only, under a readonly
+                                           client, and writes nothing, not even a run row
+                  [--columns ATTRIBUTE[,ATTRIBUTE...]] [--source ATTRIBUTE=LEGACY_ATTRIBUTE]...
+                  [--in-place ATTRIBUTE[,ATTRIBUTE...]]... [--tenant ATTRIBUTE] [--sample N]
+                  [--gate strict]
               resume RUN_ID                continue a run from its stored cursor
                   [--scope VALUE | --scope-hex HEX]  a clear run's tenant, again; it must be the
                                            run's own (§14.2)
@@ -70,11 +75,10 @@ public final class FieldsealBackfill {
 
               limits (encrypt, rotate, reindex, clear, resume): [--batch-size N] [--batch-seconds S]
                   [--rows-per-second R] [--max-failures N]
+              limits (verify): [--batch-size N] [--rows-per-second R]
 
               --setup CLASS                a class implementing dev.fieldseal.hibernate.BackfillSetup,
-                                           with a public no-argument constructor (docs/29 §11.3)
-
-            verify is not built yet.""";
+                                           with a public no-argument constructor (docs/29 §11.3)""";
 
     /** What a test replaces. */
     record Env(Consumer<String> out, Consumer<String> err, BackfillLimits.Clock clock,
@@ -151,11 +155,11 @@ public final class FieldsealBackfill {
         }
     }
 
-    private static final List<String> NOT_BUILT = List.of("verify");
     private static final List<String> BUILT = List.of("init", "encrypt", "rotate", "reindex",
-            "clear", "resume", "abandon");
+            "clear", "verify", "resume", "abandon");
     /** The subcommands that take an ENTITY. */
-    private static final List<String> ON_ENTITY = List.of("encrypt", "rotate", "reindex", "clear");
+    private static final List<String> ON_ENTITY = List.of("encrypt", "rotate", "reindex", "clear",
+            "verify");
     private static final List<String> LIMITS = List.of("--batch-size", "--batch-seconds",
             "--rows-per-second", "--max-failures");
     private static final List<String> FLAGS = List.of("--acknowledge-preexisting-backups",
@@ -187,6 +191,8 @@ public final class FieldsealBackfill {
                 o.addAll(LIMITS);
                 yield o;
             }
+            case "verify" -> List.of("--columns", "--source", "--in-place", "--tenant", "--sample",
+                    "--gate", "--batch-size", "--rows-per-second");
             case "resume" -> {
                 List<String> o = new ArrayList<>(LIMITS);
                 o.addAll(List.of("--scope", "--scope-hex"));
@@ -226,7 +232,7 @@ public final class FieldsealBackfill {
                 return null;
             }
             p.command = args.get(0);
-            if (!BUILT.contains(p.command) && !NOT_BUILT.contains(p.command)) {
+            if (!BUILT.contains(p.command)) {
                 throw new UsageError("unknown subcommand \"" + p.command + "\"");
             }
             List<String> options = optionsOf(p.command);
@@ -249,7 +255,7 @@ public final class FieldsealBackfill {
                     p.flags.add(name);
                     continue;
                 }
-                if (!options.contains(name) && !NOT_BUILT.contains(p.command)) {
+                if (!options.contains(name)) {
                     throw new UsageError("unknown option " + name + " for " + p.command);
                 }
                 String value;
@@ -262,16 +268,13 @@ public final class FieldsealBackfill {
                 }
                 p.values.computeIfAbsent(name, k -> new ArrayList<>()).add(value);
             }
-            if (NOT_BUILT.contains(p.command)) {
-                return p;
-            }
             int wanted = p.command.equals("init") ? 0 : 1;
             if (p.positionals.size() != wanted) {
                 String what = ON_ENTITY.contains(p.command) ? "an ENTITY" : "a RUN_ID";
                 throw new UsageError(wanted == 0 ? p.command + " takes no argument"
                         : p.command + " takes " + what);
             }
-            for (String single : List.of("--columns", "--tenant", "--sample", "--scope",
+            for (String single : List.of("--columns", "--tenant", "--sample", "--gate", "--scope",
                     "--scope-hex", "--batch-size", "--batch-seconds", "--rows-per-second",
                     "--max-failures")) {
                 if (p.values.getOrDefault(single, List.of()).size() > 1) {
@@ -340,6 +343,10 @@ public final class FieldsealBackfill {
             if (target.isEmpty() || legacy.isEmpty()) {
                 throw new BackfillError("--source takes ATTRIBUTE=LEGACY_ATTRIBUTE, not \"" + item
                         + "\".");
+            }
+            if (out.containsKey(target)) {
+                throw new BackfillError("--source names " + target + " twice; name each "
+                        + "attribute's legacy attribute once.");
             }
             out.put(target, legacy);
         }
@@ -518,15 +525,11 @@ public final class FieldsealBackfill {
     // --- the subcommands ---------------------------------------------------------------------
 
     private static int dispatch(Parsed p, BackfillSetup setup, Env env) {
-        if (NOT_BUILT.contains(p.command)) {
-            throw new BackfillError("`" + p.command + "` is not built yet in the Hibernate "
-                    + "frontend (docs/29 §11.9): this release has init, encrypt, rotate, reindex, "
-                    + "clear, resume and abandon.");
-        }
         BackfillSetup.Job job = switch (p.command) {
             case "rotate" -> BackfillSetup.Job.ROTATE;
             case "reindex" -> BackfillSetup.Job.REINDEX;
             case "clear" -> BackfillSetup.Job.CLEAR;
+            case "verify" -> BackfillSetup.Job.VERIFY;
             default -> BackfillSetup.Job.ENCRYPT;
         };
         try (Built built = build(setup, job)) {
@@ -537,8 +540,9 @@ public final class FieldsealBackfill {
                 case "rotate" -> rotate(built, p, env);
                 case "reindex" -> reindex(built, p, env);
                 case "clear" -> clear(built, p, env);
+                case "verify" -> verify(built, p, env);
                 case "resume" -> resume(built, setup, p, env);
-                default -> throw new BackfillError("`" + p.command + "` is not built yet.");
+                default -> throw new IllegalStateException(p.command);
             };
         }
     }
@@ -694,6 +698,49 @@ public final class FieldsealBackfill {
         plan = env.hooks().planned(plan);
         BackfillState.Run run = BackfillStart.newRun(b.db(), plan, env.out(), env.hooks());
         return drive(b, plan, run, limits, false, env);
+    }
+
+    private static int verify(Built b, Parsed p, Env env) {
+        String gate = p.one("--gate");
+        if (gate != null && !gate.equals("strict")) {
+            throw new BackfillError("--gate takes `strict`, not '" + gate + "' (PROCEDURE §8). "
+                    + "Nothing was read.");
+        }
+        // Decimal digits only: parseInt alone would take "+7". An explicit 0 is refused, never
+        // replaced with the default (§8).
+        String given = p.one("--sample");
+        if (given != null && !given.matches("[0-9]+")) {
+            throw new BackfillError("--sample must be a whole number of rows, at least 1 "
+                    + "(PROCEDURE §8); got '" + given + "'.");
+        }
+        int n;
+        try {
+            n = given == null ? BackfillVerify.DEFAULT_N : Integer.parseInt(given);
+        } catch (NumberFormatException e) {
+            throw new BackfillError("--sample must be a whole number of rows, at most "
+                    + Integer.MAX_VALUE + " (PROCEDURE §8); got '" + given + "'.");
+        }
+        if (n < 1) {
+            throw new BackfillError("--sample must be at least 1 (PROCEDURE §8).");
+        }
+        BackfillLimits limits = limitsOf(p);
+        List<String> columns = p.values.containsKey("--columns") ? p.commaList("--columns") : null;
+        List<String> inPlace = p.commaList("--in-place");
+        BackfillPlan.Context ctx = context(b);
+        BackfillPlan plan = BackfillPlan.build(ctx, new BackfillPlan.Input(p.positionals.get(0),
+                columns, sourcesOf(p.all("--source")), inPlace, p.one("--tenant"), null, "verify",
+                List.of(), false));
+        b.lines().forEach(env.out());
+        BackfillVerify.Result result = BackfillVerify.run(b.db(), plan, inPlace, n, limits,
+                env.clock(), env.sleep(), BackfillSample.defaultRandom(),
+                column -> BackfillPlan.attributeOf(ctx, plan.entityName, column),
+                env.hooks()::afterVerifyPass);
+        BackfillVerify.lines(result).forEach(env.out());
+        String verdict = BackfillVerify.verdict(result, gate != null);
+        if (verdict != null) {
+            throw new BackfillError(verdict);
+        }
+        return 0;
     }
 
     /**
