@@ -38,6 +38,7 @@ import {
   reportOf,
   resetFixture,
   stateCounts,
+  typedLeaks,
 } from "./backfill-helpers.ts";
 import { fieldsealFieldMap as MAP } from "./fixture/generated/fieldseal-map.ts";
 import { BACKEND, DEK, keyProvider, KEY_ID, loose, makeClient, ph } from "./helpers.ts";
@@ -367,7 +368,7 @@ describe("verify: the census and the sample (PROCEDURE §8)", () => {
   );
 
   it.skipIf(BACKEND !== "sqlite")(
-    "#435: a sampled legacy value the client would read as another value is a failure, not a match against that read",
+    "BF-68 (#435, #447): a sampled legacy value the client would read as another value is a failure, not a match against that read, and no value appears in any output or state table",
     async () => {
       const SOURCES = ["--source", "num=legacyNum", "--source", "flag=legacyFlag", "--source", "at=legacyAt"];
       for (const id of [1, 2, 3]) {
@@ -388,6 +389,10 @@ describe("verify: the census and the sample (PROCEDURE §8)", () => {
       expect(column(json, "num")["sample"]).toMatchObject({ sampled: 3, decrypted: 3, compared: 2, mismatched: 0, failed_by_code: { RENDERING_REFUSED: 1 } });
       expect(column(json, "flag")["sample"]).toMatchObject({ sampled: 3, decrypted: 3, compared: 2, mismatched: 0, failed_by_code: { RENDERING_REFUSED: 1 } });
       expect(column(json, "at")["sample"]).toMatchObject({ sampled: 3, decrypted: 3, compared: 2, mismatched: 0, failed_by_code: { RENDERING_REFUSED: 1 } });
+      // BF-16: neither the planted values nor the sealed ones, nor an envelope, appear in stdout, stderr or a state table.
+      const plain = ["678123", "2020-01-02", "03:04:05"];
+      expect(await typedLeaks(admin, o.all(), plain)).toEqual([]);
+      expect(await typedLeaks(admin, `read 2020-01-02T03:04:05.678123+00:00`, plain)).toEqual(plain);
     },
   );
 

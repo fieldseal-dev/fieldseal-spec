@@ -1525,7 +1525,9 @@ class Runner:
             # Pending in two columns means the raw select saw a legacy
             # value (§6.2), so a None here is a misread too (#445).
             value = legacy_checked(source, record[names.index(source.name)],
-                                   row.source_null[i])
+                                   row.source_null[i],
+                                   bool(row.source_misread)
+                                   and row.source_misread[i])
             if isinstance(value, Unreadable):
                 # §5.2 step 6, §7.4: this value fails alone, by its code.
                 return value.code

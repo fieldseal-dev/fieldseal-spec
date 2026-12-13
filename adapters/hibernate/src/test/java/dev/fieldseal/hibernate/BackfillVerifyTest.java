@@ -390,6 +390,43 @@ class BackfillVerifyTest {
         }
     }
 
+    // --- BF-68: a legacy value the read could change -----------------------------------------
+
+    /**
+     * BF-68's verify half, on H2 (PROCEDURE §6.3 step 1, §8; #445, review of #452). After a clean
+     * run, text with a fraction planted in a sampled row's ageLegacy, an Integer attribute over a
+     * varchar column, is refused by H2's read with SQLState 22018: the sample counts it as a
+     * RENDERING_REFUSED failure, compares the other rows, and finds no mismatch. On Postgres the
+     * same read returns the integer part with no error and the sample agrees with it, so the
+     * scenario is open there against #454 and this test does not run.
+     */
+    @Test
+    void bf68ALegacyValueTheReadCouldChangePlantedInTheSampleIsAFailureNotAComparison() {
+        org.junit.jupiter.api.Assumptions.assumeFalse(BackfillEncryptTest.PG,
+                BackfillEncryptTest.BF68_OPEN_ON_POSTGRES);
+        try (BackfillHarness h = new BackfillHarness(Ledger.class)) {
+            String planted = BackfillEncryptTest.FRACTION;
+            legacy(h, 1, 4);
+            init(h);
+            ok(h.run(h.setup(), two()));
+            String[] age = {"--source", "age=ageLegacy", "--columns", "age"};
+            BackfillHarness.Result clean = ledger(h, age);
+            ok(clean);
+            assertEquals(4, sample(doc(clean), "age", "compared"));
+
+            h.exec("UPDATE bf_ledger SET ageLegacy = ? WHERE id = 3", planted);
+            assertEquals("22018", BackfillEncryptTest.ageLegacyReadState(h, 3));
+            BackfillHarness.Result f = ledger(h, age);
+            failsWith(f, "verify's sample found 0 mismatch(es) and 1 failure(s).");
+            Map<String, Object> d = doc(f);
+            assertEquals(Map.of("RENDERING_REFUSED", 1L), failed(d, "age"));
+            assertEquals(0, sample(d, "age", "mismatched"), "a failure, not a mismatch");
+            assertEquals(3, sample(d, "age", "compared"), "the planted value is not compared");
+            assertFalse(f.all().contains(planted), "BF-16: the value appears in no output");
+            assertFalse(clean.all().contains(planted));
+        }
+    }
+
     // --- BF-61: the sample reads a row after the pass, in one statement ---------------------
 
     @Test

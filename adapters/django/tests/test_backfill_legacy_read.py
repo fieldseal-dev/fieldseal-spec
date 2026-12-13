@@ -5,11 +5,11 @@ neither stdout nor stderr (BF-16).
 
 On SQLite a column keeps whatever storage class a value was written in, so
 the values below are planted with raw SQL, and those tests run on SQLite
-only. Postgres enforces its column types, so it cannot hold them; it can
-hold a `timestamptz` the client cannot load (`infinity`, a year past 9999),
-which psycopg 3 refuses as a driver error on the client (review of #446),
-tested on Postgres only. The read's fallback is also tested against a stub
-that runs on both.
+only. Postgres enforces these columns' types, each its field's own, so it
+cannot hold them; it can hold a `timestamptz` the client cannot load
+(`infinity`, a year past 9999), which psycopg 3 refuses as a driver error on
+the client (review of #446), tested on Postgres only. The read's fallback is
+also tested against a stub that runs on both.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ import subprocess
 import sys
 
 import pytest
-from django.db import OperationalError, connection
+from django.db import DataError, OperationalError, connection, models, transaction
 
 from fieldseal_django.backfill import legacy, state, verify
 from fieldseal_django.backfill.legacy import Unreadable
@@ -429,6 +429,9 @@ def test_bf16_an_unreadable_legacy_value_reaches_neither_stdout_nor_stderr():
     nobody anticipated with its stack. Before #436 the run ended on such a
     value, with the client's error on stderr and exit status 1."""
     pks, planted = seed()
+    # And one the read would change without an error (#445, BF-68): text
+    # in a `DateTimeField`, read as NULL, refused after the read.
+    plant(LegacyTyped, pks[3], "stamp_legacy", "zebra-secret-misread")
     sources = [f"--source={k}={v}" for k, v in SOURCES.items()]
 
     code, out, err = _command(
@@ -439,7 +442,7 @@ def test_bf16_an_unreadable_legacy_value_reaches_neither_stdout_nor_stderr():
     assert code == 0, err
     report = json.loads(out.strip().splitlines()[-1])
     assert report["status"] == "complete"
-    assert report["values_failed"] == len(planted)
+    assert report["values_failed"] == len(planted) + 1
     assert_no_leak(out + err, LegacyTyped, PLAINTEXTS, COLUMNS)
 
     # A written row whose legacy value is then replaced by one the client
@@ -450,6 +453,8 @@ def test_bf16_an_unreadable_legacy_value_reaches_neither_stdout_nor_stderr():
     # this branch before the review of #446, `verify` exited with it on
     # stderr.
     plant_undecodable(pks[1], "note_legacy")
+    # And one the read would change: a REAL the field's places round.
+    plant(LegacyTyped, pks[4], "amount_legacy", 12.345)
     code, out, err = _command(
         "verify", "tests.LegacyTyped", "--columns", ",".join(COLUMNS),
         "--rows-per-second", "100000", *sources, read_mode="readonly")
@@ -457,7 +462,7 @@ def test_bf16_an_unreadable_legacy_value_reaches_neither_stdout_nor_stderr():
     # §8's default exit: non-zero for the sample's one failure, reported as
     # a count and a code by the command, not as the client's error.
     assert code == 1, err
-    assert "0 mismatch(es) and 2 failure(s)" in err
+    assert "0 mismatch(es) and 3 failure(s)" in err
     assert "RENDERING_REFUSED" in out
     assert "Traceback" not in err
     assert_no_leak(out + err, LegacyTyped, PLAINTEXTS, COLUMNS)
@@ -549,10 +554,11 @@ def seed_misread(n=8, bad=(1, 3, 4, 6)):
 
 
 @sqlite_only
-def test_445_encrypt_refuses_a_misread_value_instead_of_writing_it():
-    """BF-68's `encrypt` half. Before #445 the first three were counted as written, the
-    DateTimeField ones with the target left NULL and the REAL sealed as 12;
-    the text was already refused, by the codec."""
+def test_bf68_encrypt_refuses_a_misread_value_instead_of_writing_it():
+    """BF-68's `encrypt` half (#445). Before #445 the first three were
+    counted as written, the DateTimeField ones with the target left NULL
+    and the REAL sealed as 12; the text was already refused, by the
+    codec."""
     pks, planted = seed_misread()
 
     outcome = go(LegacyTyped, columns=MISREAD_COLUMNS, sources=MISREAD_SOURCES)
@@ -570,8 +576,8 @@ def test_445_encrypt_refuses_a_misread_value_instead_of_writing_it():
 
 
 @sqlite_only
-def test_445_verify_counts_a_misread_legacy_value_as_a_failure():
-    """BF-68's `verify` half. A legacy value replaced after a clean run by
+def test_bf68_verify_counts_a_misread_legacy_value_as_a_failure():
+    """BF-68's `verify` half (#445). A legacy value replaced after a clean run by
     one the read changes silently: a failure, not a NULL legacy value's
     mismatch and not a comparison against the changed value."""
     pks, _ = seed_misread(bad=())
@@ -592,18 +598,171 @@ def test_445_verify_counts_a_misread_legacy_value_as_a_failure():
     assert (stamp.compared, count.compared) == (7, 7)
 
 
+#: Booleans Django never writes (it writes 0 and 1), each of which its
+#: SQLite converter (`b"1".__eq__`) reads as False (review of #452).
+BOOL_MISREAD = [7, "true", "false", 0.5, -1, "yes"]
+
+
 @sqlite_only
-def test_445_bf68_named_case_a_boolean_misread_is_still_sealed():
-    """BF-68's named case, pinned so that a Django that changes it is
-    noticed (`docs/12` §7): Django's SQLite converter for a `BooleanField`
-    is `b"1".__eq__`, so a stored 7 reads as False, a bool, and the check
-    after the read cannot tell it from a real False. It is sealed as False.
-    If this starts failing, the gap has closed or moved: update `docs/12`."""
-    pks = [LegacyTyped.objects.create(flag_legacy=True).pk for _ in range(2)]
-    plant(LegacyTyped, pks[1], "flag_legacy", 7)
+def test_bf68_a_boolean_django_would_read_as_false_is_refused():
+    """Before the review of #452 each was sealed as False with no failure,
+    and `verify` found no mismatch. Found before the read, by the batch's
+    select (`legacy.misread_sql`), since the read returns a bool."""
+    pks = [LegacyTyped.objects.create(flag_legacy=i % 2 == 0).pk
+           for i in range(len(BOOL_MISREAD) + 3)]
+    LegacyTyped.objects.filter(pk=pks[-1]).update(flag_legacy=None)
+    for pk, value in zip(pks, BOOL_MISREAD, strict=False):
+        plant(LegacyTyped, pk, "flag_legacy", value)
 
     outcome = go(LegacyTyped, columns=["flag"], sources={"flag": "flag_legacy"})
 
     assert outcome.run.status == "complete"
+    assert outcome.failures_by_code == {"RENDERING_REFUSED": len(BOOL_MISREAD)}
+    for pk in pks[:len(BOOL_MISREAD)]:
+        assert raw(LegacyTyped, pk, "flag") is None
+    tail = [LegacyTyped.objects.get(pk=pk) for pk in pks[len(BOOL_MISREAD):]]
+    assert [r.flag for r in tail] == [r.flag_legacy for r in tail]
+    assert [r.flag for r in tail] == [True, False, None]
+
+
+#: Decimals as Django writes them to a `DecimalField(12, 2)`, each of which
+#: SQLite keeps as a REAL or an INTEGER (numeric affinity).
+DECIMALS = ["0.10", "12.34", "123.40", "-0.01", "0", "7", "9999999999.99",
+            "-9999999999.99", "1234567.89"]
+
+
+@sqlite_only
+def test_bf68_a_decimal_its_places_would_round_is_refused():
+    """A REAL with more places than the field's, which Django's read
+    rounds to them (12.345 read as 12.34), is refused before the read; every
+    value Django itself writes is sealed as it was."""
+    pks = [LegacyTyped.objects.create(amount_legacy=decimal.Decimal(d)).pk
+           for d in DECIMALS]
+    rounded = [LegacyTyped.objects.create(amount_legacy=1).pk
+               for _ in range(2)]
+    plant(LegacyTyped, rounded[0], "amount_legacy", 12.345)
+    plant(LegacyTyped, rounded[1], "amount_legacy", 12.3456)
+
+    outcome = go(LegacyTyped, columns=["amount"],
+                 sources={"amount": "amount_legacy"})
+
+    assert outcome.failures_by_code == {"RENDERING_REFUSED": 2}
+    assert [raw(LegacyTyped, pk, "amount") for pk in rounded] == [None, None]
+    assert [LegacyTyped.objects.get(pk=pk).amount for pk in pks] == [
+        decimal.Decimal(d) for d in DECIMALS]
+
+
+def test_bf68_the_check_before_the_read_is_sqlite_only_and_built_in_only():
+    """`misread_sql` is a condition for SQLite's storage classes only, and,
+    like the check after the read, leaves alone a field class that defines
+    its own `from_db_value`, whose read returns what it chooses (review of
+    #452)."""
+    flag = LegacyTyped._meta.get_field("flag_legacy")
+    amount = LegacyTyped._meta.get_field("amount_legacy")
+    assert legacy.misread_sql(flag, '"f"', "postgresql") is None
+    assert "typeof" in legacy.misread_sql(flag, '"f"', "sqlite")
+    assert "round" in legacy.misread_sql(amount, '"a"', "sqlite")
+    assert legacy.misread_sql(
+        LegacyTyped._meta.get_field("note_legacy"), '"n"', "sqlite") is None
+
+    class Phone:
+        pass
+
+    class PhoneField(models.CharField):
+        def from_db_value(self, value, expression, connection):
+            return Phone()
+
+    class OwnBoolean(models.BooleanField):
+        def from_db_value(self, value, expression, connection):
+            return value
+
+    phone = Phone()
+    assert legacy.checked(PhoneField(max_length=20), phone, False) is phone
+    assert legacy.misread_sql(OwnBoolean(), '"f"', "sqlite") is None
+
+
+def test_bf68_a_field_over_a_column_of_another_type_is_refused():
+    """Not about the database: an `IntegerField` mapped over a `varchar`
+    reads `'21'` as text, on Postgres as on SQLite, and that is refused,
+    though the codec would have sealed 21 (`docs/12` §7)."""
+    count = LegacyTyped._meta.get_field("count_legacy")
+    assert legacy.checked(count, "21", False).code == "RENDERING_REFUSED"
+    assert legacy.checked(count, 21, False) == 21
+
+
+@sqlite_only
+def test_bf68_named_case_a_datetime_past_microseconds_is_still_truncated():
+    """BF-68's first named case, pinned so that a Django that changes it is
+    noticed (`docs/12` §7): text with digits past the microsecond in a
+    `DateTimeField` reads as the same datetime truncated to microseconds,
+    a datetime, which no check after the read can tell apart. It is sealed
+    truncated. If this starts failing, update `docs/12`."""
+    pk = LegacyTyped.objects.create(stamp_legacy=datetime.datetime(
+        2020, 1, 1, tzinfo=datetime.UTC)).pk
+    plant(LegacyTyped, pk, "stamp_legacy", "2020-01-02 03:04:05.123456789")
+
+    outcome = go(LegacyTyped, columns=["stamp"],
+                 sources={"stamp": "stamp_legacy"})
+
     assert outcome.failures_by_code == {}
-    assert [LegacyTyped.objects.get(pk=pk).flag for pk in pks] == [True, False]
+    assert LegacyTyped.objects.get(pk=pk).stamp == datetime.datetime(
+        2020, 1, 2, 3, 4, 5, 123456, tzinfo=datetime.UTC)
+
+
+@sqlite_only
+def test_bf68_named_case_a_time_with_an_offset_reads_without_it():
+    """BF-68's second named case, pinned (`docs/12` §7): Django's SQLite
+    converter for a `TimeField` parses with `parse_time`, which drops an
+    offset, so `'12:00:00+05:00'` reads as 12:00, a time, which the check
+    after the read accepts. If this starts failing, update `docs/12`."""
+    field = models.TimeField()
+    value = connection.ops.convert_timefield_value(
+        "12:00:00+05:00", None, connection)
+    assert value == datetime.time(12, 0) and value.tzinfo is None
+    assert legacy.checked(field, value, False) is value
+    assert legacy.misread_sql(field, '"t"', "sqlite") is None
+
+
+@postgres_only
+def test_bf68_is_not_applicable_on_postgres():
+    """BF-68 is not applicable over this suite's Postgres tables (§10):
+    each legacy column's type is its field's own and Postgres enforces it,
+    so a value of another type cannot be stored and the read changes none.
+    A field mapped over a column of another type is the case that remains,
+    and it is refused (the test above)."""
+    pk = LegacyTyped.objects.create(count_legacy=1).pk
+    for name, value in [("count_legacy", "zebra-secret-count"),
+                        ("stamp_legacy", "zebra-secret-stamp")]:
+        with pytest.raises(DataError), transaction.atomic():
+            plant(LegacyTyped, pk, name, value)
+    outcome = go(LegacyTyped, columns=["count"],
+                 sources={"count": "count_legacy"})
+    assert outcome.failures_by_code == {}
+    assert LegacyTyped.objects.get(pk=pk).count == 1
+
+
+@sqlite_only
+def test_bf68_verify_reads_again_a_legacy_value_set_null_during_the_sample(
+        monkeypatch):
+    """`verify`'s sample re-selects the row, then reads the legacy value. An
+    application write that sets it NULL between the two is not a misread
+    (review of #452): the row is selected again and the NULL legacy value
+    compared as such, a mismatch, as it is when the write comes first."""
+    pks, _ = seed_misread(bad=())
+    go(LegacyTyped, columns=MISREAD_COLUMNS, sources=MISREAD_SOURCES)
+    real = verify._legacy_values
+
+    def nulled_first(p, keys, names):
+        LegacyTyped.objects.filter(pk=pks[3]).update(count_legacy=None)
+        return real(p, keys, names)
+
+    monkeypatch.setattr(verify, "_legacy_values", nulled_first)
+    with client():
+        p = verify.plan(LegacyTyped, MISREAD_COLUMNS, MISREAD_SOURCES, None,
+                        None)
+        t = FakeTime()
+        result = verify.run(p, 1000, FAST, rng=random.Random(7),
+                            clock=t.clock, sleep=t.sleep)
+
+    count = column(result, "count")
+    assert count.failed == {} and count.mismatched == 1

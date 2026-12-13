@@ -336,13 +336,25 @@ def run(p: VerifyPlan, n: int = DEFAULT_N, limits: Limits | None = None, *,
             if again is None or (legacy is not None and record is None):
                 gone += 1
                 continue
+            if record is not None and _nulled_since(p, again, record, names):
+                # A legacy value read as NULL that the re-select, run just
+                # before the legacy read, saw hold a value: the application
+                # may have set it NULL in between, which is not a misread
+                # (review of #452). Selected again after the read, the row
+                # says which.
+                again = next(iter(_reselect(p, connection, [key])), None)
+                if again is None:
+                    gone += 1
+                    continue
             for i, ((target, source), result) in enumerate(
                     zip(p.targets, results, strict=True)):
                 _sample(p, connection, again, i, target, source, result,
                         None if record is None or source is None
                         else legacy_checked(
                             source, record[names.index(source.name)],
-                            again.source_null[i]),
+                            again.source_null[i],
+                            bool(again.source_misread)
+                            and again.source_misread[i]),
                         client.is_ciphertext)
     return VerifyResult(table=p.model.__name__, n=n, method=METHOD,
                         rows_scanned=scanned, rows_sampled=len(reservoir),
@@ -424,6 +436,16 @@ def _reselect(p: VerifyPlan, connection: Any,
     return cursor.select_batch(
         connection, p.model, p.pk, p.targets, after=None, limit=len(keys),
         lock=False, tenant=p.tenant, where=where)
+
+
+def _nulled_since(p: VerifyPlan, row: cursor.Row, record: tuple[Any, ...],
+                  names: list[str]) -> bool:
+    """Whether some legacy value of `record` read as NULL where `row`, the
+    re-select made before that read, saw the column hold a value."""
+    return any(
+        source is not None and row.source_null[i] is False
+        and record[names.index(source.name)] is None
+        for i, (_, source) in enumerate(p.targets))
 
 
 def _legacy_values(p: VerifyPlan, keys: list[Any], names: list[str],

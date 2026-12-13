@@ -30,10 +30,23 @@ Not every bad legacy value raises (#445). On SQLite, text in a
 `IntegerField` reads as a float (which the codec then truncated: 12.5 was
 encrypted as 12). `checked` catches these after the read: a value whose
 read is not the legacy field's type, or `None` where the database holds a
-value, is `RENDERING_REFUSED` too. On Postgres the column types are
-enforced and the check never fires. One case it cannot see: in a
-`BooleanField` column, the SQLite driver's own converter reads every value
-but 1 as `False` (text, 2, 0.5), which is a bool like any other.
+value, is `RENDERING_REFUSED` too. Two changes keep the field's type, so
+no check after the read can see them, and `misread_sql` finds them before
+it, in the batch's own select, by SQLite's storage class (review of #452):
+a `BooleanField` reads every stored value but the integer 1 as `False`
+(text, 7, 0.5), and a `DecimalField` rounds a REAL to its places (12.345
+read as 12.34). Both checks apply only to a field that reads through the
+built-in conversion: a field class that defines `from_db_value` (a
+`CharField` subclass that returns an object) is not checked, since what
+its read returns is its own.
+
+The check is not about the database alone. Where the column's type is
+the field's own and the database enforces it (Postgres, in the usual
+mapping), every value reads as the field's type and nothing is found. A
+field mapped over a column of another type is refused on any database
+where its read returns another type: an `IntegerField` over a `varchar`
+reads `'21'` as text, which is refused, though the codec would have
+sealed 21. Cases neither check finds are named in `docs/12` §7.
 """
 
 from __future__ import annotations
@@ -200,17 +213,52 @@ def _of_type(internal: str, value: Any) -> bool | None:
     return None
 
 
-def checked(field: Any, value: Any, stored_null: bool | None) -> Any:
+def checkable(field: Any) -> bool:
+    """Whether `field` reads through Django's built-in conversion, so that
+    its internal type says what its read returns. A field class that
+    defines `from_db_value` returns what it chooses (review of #452)."""
+    return getattr(type(field), "from_db_value", None) is None
+
+
+def misread_sql(field: Any, column: str, vendor: str) -> str | None:
+    """An SQL condition, true where the stored value of legacy `field`
+    (its quoted `column`) would be read as another value of the field's
+    own type, which no check after the read can see; or None where there
+    is none. SQLite only, where a column keeps any storage class (review
+    of #452): a `BooleanField` value other than the integers 0 and 1,
+    which Django's converter reads as `False` (`b"1".__eq__`), and a
+    `DecimalField` REAL that its places would round. Django writes a
+    bool as 0 or 1 and a `Decimal` as its text, which SQLite's numeric
+    affinity keeps as a REAL equal to itself rounded to those places."""
+    if vendor != "sqlite" or not checkable(field):
+        return None
+    internal = field.get_internal_type()
+    if internal == "BooleanField":
+        return f"NOT (typeof({column}) = 'integer' AND {column} IN (0, 1))"
+    if internal == "DecimalField":
+        places = int(field.decimal_places)
+        return (f"typeof({column}) = 'real' AND "
+                f"{column} <> round({column}, {places})")
+    return None
+
+
+def checked(field: Any, value: Any, stored_null: bool | None,
+            misread: bool = False) -> Any:
     """`value`, the ORM's read of legacy `field`, or an `Unreadable` if the
     read changed it without raising (#445): `None` where the database holds
-    a value (`stored_null` is False), or a value that is not the field's
-    type. `stored_null` is what the raw select saw, or None if unknown. A
-    field whose type this module does not know is not checked."""
+    a value (`stored_null` is False), a value that is not the field's
+    type, or any value where `misread_sql` held for it in the raw select
+    (`misread`). `stored_null` is what the raw select saw, or None if
+    unknown. A field whose type this module does not know, or that is not
+    `checkable`, is not type-checked."""
     if isinstance(value, Unreadable):
         return value
+    if misread:
+        return Unreadable("RENDERING_REFUSED")
     if value is None:
         return (Unreadable("RENDERING_REFUSED") if stored_null is False
                 else value)
-    if _of_type(field.get_internal_type(), value) is False:
+    if checkable(field) and _of_type(field.get_internal_type(),
+                                     value) is False:
         return Unreadable("RENDERING_REFUSED")
     return value
