@@ -191,20 +191,27 @@ def _watch_mapper(mapper: Any) -> None:
 def _register(sync: Engine, metadata: MetaData, inst: Installation) -> None:
     event.listen(sync, "before_execute", inst.before_execute, retval=True)
     _by_engine[sync] = metadata
-    if not event.contains(Engine, "before_execute", _uninstalled_engine):
-        event.listen(Engine, "before_execute", _uninstalled_engine)
+    if not event.contains(Engine, "before_execute", _engine_guard):
+        event.listen(Engine, "before_execute", _engine_guard)
     if not event.contains(Mapper, "mapper_configured", _late_mapper):
         event.listen(Mapper, "mapper_configured", _late_mapper)
 
 
 NOT_INSTALLED = (
-    "this engine was not passed to install(), and the statement reads or "
-    "writes an installed encrypted or index column. The binding lives on the "
+    "this engine was not passed to install(), and the statement reaches a "
+    "table with encrypted or index columns. The binding lives on the "
     "column's type, so such an engine still decrypts, but without the hook "
     "and the startup checks: writes would not be sealed and checked, and an "
     "engine logging at DEBUG would log decrypted rows (docs/31 §5). Call "
     "install(engine, metadata=..., client=<the installed client>) on every "
     "engine that touches these tables. Nothing was executed.")
+
+OTHER_METADATA = (
+    "this engine was installed for another MetaData, and the statement "
+    "reaches a table with encrypted or index columns of a MetaData installed "
+    "elsewhere. Its hook knows only its own tables, so writes there would "
+    "not be sealed or checked (docs/31 §5). Put every such table in the one "
+    "MetaData installed on this engine. Nothing was executed.")
 
 
 def _root_engine(engine: Any) -> Any:
@@ -214,19 +221,29 @@ def _root_engine(engine: Any) -> Any:
     return engine
 
 
-def _uninstalled_engine(conn: Any, clauseelement: Any, multiparams: Any,
-                        params: Any, execution_options: Any) -> None:
+def _engine_guard(conn: Any, clauseelement: Any, multiparams: Any,
+                  params: Any, execution_options: Any) -> None:
     """Registered on the `Engine` class once anything is installed: refuse a
-    statement that reaches a bound encrypted or index column through an
-    engine `install()` never saw."""
-    if _root_engine(conn.engine) in _by_engine:
+    statement that reaches a column bound by an installation other than the
+    engine's own: on an engine `install()` never saw, or one installed for
+    another MetaData."""
+    md = _by_engine.get(_root_engine(conn.engine))
+    entry = _by_metadata.get(md) if md is not None else None
+    own = entry[1] if entry is not None else None
+    others = [inst for _, inst in list(_by_metadata.values())
+              if inst is not own]
+    if not others:
         return
+    refusal = NOT_INSTALLED if own is None else OTHER_METADATA
     for el in visitors.iterate(clauseelement):
         # a FROM's columns are not children of it in the traversal, and
         # `select(t)` names only the table
         cols = el.c if isinstance(el, FromClause) else (el,)
-        if any(_bound(getattr(c, "type", None)) for c in cols):
-            raise FieldsealNotSupported(NOT_INSTALLED)
+        for c in cols:
+            t = getattr(c, "type", None)
+            if t is not None and _bound(t) and (
+                    own is None or id(t._slot.binding) not in own.bindings):
+                raise FieldsealNotSupported(refusal)
 
 
 def _bound(t: Any) -> bool:
@@ -235,12 +252,17 @@ def _bound(t: Any) -> bool:
 
 
 def _late_mapper(mapper: Any, class_: Any) -> None:
-    """Watch the `tenant_bound` attributes of a class mapped to an installed
-    table after `install()` ran (`unitofwork`)."""
-    installed = [md for md in list(_by_metadata.keys())]
-    if not any(isinstance(t, Table) and t.metadata in installed
-               for t in mapper.tables):
+    """Run the mapper checks (FS-S007, FS-S008, FS-S009) on a class mapped to
+    an installed table after `install()` ran, refusing it when configured,
+    and watch its `tenant_bound` attributes (`unitofwork`)."""
+    installed = [md for md in list(_by_metadata.keys())
+                 if any(isinstance(t, Table) and t.metadata is md
+                        for t in mapper.tables)]
+    if not installed:
         return
+    findings = _Findings()
+    _check_mapper(mapper, _OrmView(installed[0]), findings)
+    findings.raise_if_any()
     _watch_mapper(mapper)
 
 

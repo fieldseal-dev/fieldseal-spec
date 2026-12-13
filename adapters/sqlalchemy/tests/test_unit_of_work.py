@@ -10,10 +10,19 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, registry
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    Session,
+    column_property,
+    configure_mappers,
+    mapped_column,
+    registry,
+)
 
 from fieldseal_sqlalchemy import (
     Encrypted,
+    FieldsealConfigurationError,
     FieldsealNotSupported,
     fieldseal_table,
     install,
@@ -161,3 +170,32 @@ def test_a_class_mapped_after_install_is_watched(
     finally:
         reg.dispose()
         md.drop_all(engine)
+
+
+def test_a_class_mapped_after_install_is_checked(
+        make_engine: Callable[..., Engine]) -> None:
+    """From the third review of #448: FS-S009 did not run on a class mapped
+    after `install()`, so a `column_property()` over an encrypted column
+    raised nothing."""
+    md = sa.MetaData()
+    t = sa.Table("fs_note", md,
+                 sa.Column("id", sa.Integer, primary_key=True,
+                           autoincrement=False),
+                 sa.Column("note", Encrypted(str, column=C_NOTE)),
+                 info=fieldseal_table(T_PATIENT))
+    engine = make_engine()
+    install(engine, metadata=md, client=client_kwargs())
+    reg = registry()
+
+    class Late:
+        pass
+
+    reg.map_imperatively(Late, t, properties={
+        "note_lower": column_property(sa.func.lower(t.c.note))})
+    try:
+        with pytest.raises(FieldsealConfigurationError,
+                           match="FS-S009") as e:
+            configure_mappers()
+        assert "Late.note_lower" in str(e.value)
+    finally:
+        reg.dispose()

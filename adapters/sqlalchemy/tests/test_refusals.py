@@ -18,11 +18,14 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import CompileError, StatementError
 
 from fieldseal_sqlalchemy import (
+    Encrypted,
     FieldsealNotSupported,
     FieldsealUnindexable,
+    fieldseal_table,
+    install,
 )
 
-from .conftest import DB
+from .conftest import C_SSN, DB, client_kwargs
 
 Patients = tuple[Engine, sa.Table, Fieldseal]
 SECRET = "SECRET-7f3a@x.com"
@@ -352,6 +355,58 @@ def test_an_engine_that_was_not_installed_is_refused(
         assert c.execute(sa.select(sa.func.count()).select_from(
             sa.table("fs_patient"))).scalar_one() == 1
     second.dispose()
+
+
+def test_an_engine_installed_for_another_metadata_is_refused(
+        patients: Any) -> None:
+    """From the third review of #448: an engine installed for one MetaData
+    served a table bound by another, whose writes its hook could not see, so
+    they were stored unsealed."""
+    engine, t, _ = patients
+    with engine.begin() as c:
+        c.execute(t.insert(), {"id": 1, "email": "SECRET-other@x.com"})
+    md2 = sa.MetaData()
+    t2 = sa.Table("fs_ledger", md2,
+                  sa.Column("id", sa.Integer, primary_key=True,
+                            autoincrement=False),
+                  sa.Column("ssn", Encrypted(str, column=C_SSN)),
+                  info=fieldseal_table("018f6c2e-6a40-7a1e-9a3b-6c1d2e3f4a60"))
+    second = sa.create_engine(engine.url, hide_parameters=True)
+    md2.drop_all(second)
+    md2.create_all(second)
+    install(second, metadata=md2, client=client_kwargs())
+    try:
+        with second.connect() as c:
+            for stmt, params in [
+                    (t.insert(), {"id": 2, "email": SECRET}),
+                    (t.update().where(t.c.id == 1), {"email": SECRET}),
+                    (sa.select(t.c.email), None),
+                    (sa.select(t), None)]:
+                with pytest.raises(FieldsealNotSupported,
+                                   match="installed for another MetaData"):
+                    c.execute(stmt, params)
+            # its own table is served as usual
+            c.execute(t2.insert(), {"id": 1, "ssn": "123"})
+            assert c.execute(sa.select(t2.c.ssn)).scalar_one() == "123"
+            c.rollback()
+        with engine.connect() as c:
+            assert c.execute(sa.select(sa.func.count()).select_from(t)
+                             ).scalar_one() == 1
+    finally:
+        md2.drop_all(second)
+        second.dispose()
+
+
+def test_a_lambda_statement_writing_an_installed_table_is_refused(
+        patients: Any) -> None:
+    """The hook does not read a lambda_stmt()'s values; the refusal said
+    "data-modifying CTE" until the third review of #448."""
+    engine, t, _ = patients
+    stmt = sa.lambda_stmt(lambda: sa.insert(t).values(id=1, email=SECRET))
+    with engine.begin() as c, pytest.raises(
+            FieldsealNotSupported, match="lambda_stmt") as e:
+        c.execute(stmt)
+    assert "CTE" not in str(e.value)
 
 
 def test_an_execution_options_copy_of_an_installed_engine_is_served(

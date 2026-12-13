@@ -43,6 +43,7 @@ from typing import Any
 from sqlalchemy import Table
 from sqlalchemy.sql import visitors
 from sqlalchemy.sql.dml import Insert, Update, ValuesBase
+from sqlalchemy.sql.lambdas import StatementLambdaElement
 from sqlalchemy.sql.selectable import Alias
 from sqlalchemy.sql.util import find_tables
 
@@ -113,6 +114,13 @@ def fold(name: str) -> str:
     return bare.strip('"`[]').lower()
 
 
+def raw_name(table: Any) -> bool:
+    """Whether a table is named by `quoted_name(..., quote=False)`: raw SQL
+    in the table position, so no folding can say which table it is."""
+    name = getattr(_unaliased(table), "name", None)
+    return getattr(name, "quote", None) is False
+
+
 def _unaliased(target: Any) -> Any:
     """The selectable an alias stands for: DML on `t.alias()` or on an ORM
     `aliased(P)` writes `t` (`docs/31` §2.1)."""
@@ -129,6 +137,10 @@ class Installation:
         #: folded table name -> installed fullname
         self.names = {fold(s.table.name): s.fullname
                       for s in self.tables.values()}
+        #: the ids of this installation's bindings, so an engine installed
+        #: for another MetaData can tell a column that is not its own
+        self.bindings = {id(b) for s in self.tables.values()
+                         for b in (*s.encrypted.values(), *s.indexes.values())}
 
     def named_like_installed(self, table: Any) -> str | None:
         """The installed fullname a table's name folds to, or None."""
@@ -158,7 +170,19 @@ class Installation:
         if state is not None:
             return state
         target = _unaliased(stmt.table)
-        hit = next((t for t in find_tables(target, include_aliases=True)
+        tables = find_tables(target, include_aliases=True)
+        raw = next((t for t in tables if raw_name(t)
+                    and self.installed_state(t) is None), None)
+        if raw is not None:
+            raise FieldsealNotSupported(
+                f"a write to {getattr(_unaliased(raw), 'name', '?')!r}, a "
+                "table named by quoted_name(..., quote=False): the name "
+                "reaches the database as raw SQL, where whitespace, comments "
+                "or a schema can make it an installed table that no name "
+                "check can recognise. Name the table plainly, or write "
+                "through the installed Table or the mapped class (docs/31 "
+                "§2.1). Nothing was written.")
+        hit = next((t for t in tables
                     if self.named_like_installed(t) is not None), None)
         if hit is None:
             return None
@@ -206,6 +230,13 @@ class Installation:
             if el is stmt or not isinstance(el, (Insert, Update)):
                 continue
             state = self._target(el)
+            if state is not None and isinstance(stmt, StatementLambdaElement):
+                raise FieldsealNotSupported(
+                    f"an {type(el).__name__.upper()} on {state.fullname} "
+                    "built with lambda_stmt(): the adapter does not read a "
+                    "lambda statement's values, so it could neither seal nor "
+                    "check them. Build the statement without lambda_stmt() "
+                    "(docs/31 §2.1). Nothing was written.")
             if state is not None:
                 raise FieldsealNotSupported(
                     f"an {type(el).__name__.upper()} on {state.fullname} "

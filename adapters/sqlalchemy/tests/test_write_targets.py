@@ -348,6 +348,54 @@ def test_case_and_quoting_variants_of_an_installed_name_are_refused(
     assert _raw(engine, 1).email_bidx == _expected_index(client, "old@x.com")
 
 
+@pytest.mark.parametrize("name", [
+    " fs_patient", "fs_patient ", "fs_patient\n", "fs_patient/**/",
+    "public . fs_patient", "fs_other"], ids=[
+    "leading-space", "trailing-space", "newline", "comment",
+    "spaced-schema", "another-table"])
+def test_a_quote_false_write_target_is_refused(
+        patients: Patients, name: str) -> None:
+    """From the third review of #448: a `quote=False` name reaches the SQL
+    raw, so whitespace or a comment made it the installed table while no
+    name check matched it, and the values were stored unsealed. Any write
+    to such a name is refused, the installed table or not."""
+    engine, t, client = patients
+    _seed(engine, t)
+    target = sa.table(sa.sql.quoted_name(name, False), sa.column("email"))
+    _refused(engine, sa.update(target).values(email=SECRET),
+             match="quote=False")
+    _refused(engine, sa.insert(target).values(email=SECRET),
+             match="quote=False")
+    assert _raw(engine, 1).email_bidx == _expected_index(client, "old@x.com")
+
+
+def test_an_installed_table_named_with_quote_false_is_served(
+        make_engine: Callable[..., Engine]) -> None:
+    md = sa.MetaData()
+    t = sa.Table(sa.sql.quoted_name("fs_patient", False), md,
+                 sa.Column("id", sa.Integer, primary_key=True,
+                           autoincrement=False),
+                 sa.Column("email", Encrypted(str, column=C_EMAIL)),
+                 sa.Column("email_bidx", IndexColumn(email_index())),
+                 sa.Column("plain", sa.String(50)),
+                 info=fieldseal_table(T_PATIENT))
+    engine = make_engine()
+    md.drop_all(engine)
+    md.create_all(engine)
+    client = install(engine, metadata=md, client=client_kwargs())
+    try:
+        with engine.begin() as c:
+            c.execute(t.insert(), {"id": 1, "email": "new@x.com"})
+        with engine.connect() as c:
+            raw = c.execute(sa.text(
+                "SELECT email, email_bidx FROM fs_patient")).one()
+            assert c.execute(sa.select(t.c.email)).scalar_one() == "new@x.com"
+        assert client.is_ciphertext(bytes(raw.email))
+        assert raw.email_bidx == _expected_index(client, "new@x.com")
+    finally:
+        md.drop_all(engine)
+
+
 @pytest.mark.parametrize("dialect", ["mysql", "default"])
 def test_a_multi_table_update_setting_an_installed_column_is_refused(
         patients: Patients, dialect: str) -> None:
