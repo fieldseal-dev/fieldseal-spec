@@ -274,6 +274,21 @@ final class BackfillState {
         });
     }
 
+    /**
+     * True when none of §3's state tables exists on this connection: no backfill ever ran here,
+     * so a clear check has no earlier run to compare (PROCEDURE §14.6).
+     */
+    static boolean hasNoTables(BackfillDb db) {
+        return db.inTransaction((c, s) -> {
+            for (String t : DDL.keySet()) {
+                if (exists(c, t)) {
+                    return false;
+                }
+            }
+            return true;
+        });
+    }
+
     /** Refuses to run when a table is missing or lacks a column (§3). */
     static void requireTables(BackfillDb db) {
         String refusal = db.inTransaction((c, s) -> {
@@ -400,6 +415,12 @@ final class BackfillState {
     static List<Run> convertingRuns(Connection c, String tableUuid) throws SQLException {
         return runs(c, "table_uuid = ? AND job IN ('encrypt', 'reindex') AND values_written > 0 "
                 + "ORDER BY started_at, run_id", tableUuid);
+    }
+
+    /** Every {@code encrypt} run on the table, the most recent {@code started_at} first (§8). */
+    static List<Run> encryptRuns(Connection c, String tableUuid) throws SQLException {
+        return runs(c, "table_uuid = ? AND job = 'encrypt' ORDER BY started_at DESC, run_id",
+                tableUuid);
     }
 
     /** Every {@code complete} {@code reindex} run on the table, whatever it wrote (§4). */

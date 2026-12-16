@@ -338,4 +338,84 @@ final class BackfillEarlier {
         lines.addAll(declaredAgain(history, live, names));
         return lines;
     }
+    /**
+     * PROCEDURE §14.6: a new {@code clear} run, and a clear check, compare the tenant column
+     * alone with each earlier run that wrote values of a column they cover. The scope is read
+     * through that column, so one other than the earlier runs' names other rows. Index
+     * declarations are not compared: a clear sets every declared index column to NULL, whatever
+     * it derived under. Throws the refusal; returns nothing.
+     */
+    @SuppressWarnings("unchecked")
+    static void checkClearTenant(Connection c, BackfillPlan p) throws SQLException {
+        Map<String, Map<String, Object>> live = new HashMap<>();
+        for (Object o : (List<Object>) p.config.get("columns")) {
+            Map<String, Object> col = (Map<String, Object>) o;
+            live.put(String.valueOf(col.get("column_uuid")), col);
+        }
+        for (BackfillState.Run run : BackfillState.convertingRuns(c, p.tableUuid)) {
+            if (!COMPARABLE.contains(run.procedureVersion())) {
+                throw new BackfillError("refused: run " + run.runId() + " (" + run.status()
+                        + ") wrote " + run.valuesWritten() + " values of this table under "
+                        + "procedure version " + run.procedureVersion() + ". This frontend "
+                        + "implements version " + BackfillConfig.PROCEDURE_VERSION + " and cannot "
+                        + "read which tenant column that run bound its values to, so it cannot tell "
+                        + "whether the scope names that tenant's rows (PROCEDURE §4, §14.6). Nothing "
+                        + "was written.");
+            }
+            if (run.procedureVersion() == 1) {
+                continue; // a version 1 run recorded no tenant (§12)
+            }
+            List<Map<String, Object>> columns;
+            try {
+                columns = columnsOf(run.config());
+            } catch (RuntimeException e) {
+                throw new BackfillError("refused: run " + run.runId() + " wrote values of this "
+                        + "table and its recorded configuration cannot be read, so whether the "
+                        + "scope's tenant column is the one that run bound its values to cannot be "
+                        + "checked (PROCEDURE §14.6). Nothing was written.");
+            }
+            Map<String, Long> written = null;
+            if (run.procedureVersion() >= 3) {
+                Map<String, BackfillState.Counts> perColumn =
+                        BackfillState.loadColumnCounts(c, run.runId());
+                long total = 0;
+                for (BackfillState.Counts k : perColumn.values()) {
+                    total += k.get(BackfillState.Counts.WRITTEN);
+                }
+                if (total == run.valuesWritten()) {
+                    written = new HashMap<>();
+                    for (Map.Entry<String, BackfillState.Counts> e : perColumn.entrySet()) {
+                        written.put(e.getKey(), e.getValue().get(BackfillState.Counts.WRITTEN));
+                    }
+                }
+            }
+            List<String> members = new ArrayList<>();
+            for (Map<String, Object> column : columns) {
+                String uuid = String.valueOf(column.get("column_uuid"));
+                Map<String, Object> liveColumn = live.get(uuid);
+                if (liveColumn == null) {
+                    continue;
+                }
+                if (written != null && written.getOrDefault(uuid, 0L) == 0) {
+                    continue; // covered, never written: it bound nothing (§4)
+                }
+                Map<String, Object> was = new LinkedHashMap<>();
+                if (column.containsKey("tenant")) {
+                    was.put("tenant", column.get("tenant"));
+                }
+                Map<String, Object> now = new LinkedHashMap<>();
+                now.put("tenant", liveColumn.get("tenant"));
+                members.addAll(BackfillConfig.differences(was, now, "columns[" + uuid + "]"));
+            }
+            if (!members.isEmpty()) {
+                throw new BackfillError("refused: run " + run.runId() + " (" + run.status()
+                        + "), a " + run.job() + " run, wrote " + run.valuesWritten() + " values of "
+                        + "this table bound to a tenant column other than the one named here. The "
+                        + "scope is read through that column, so this run would clear the index "
+                        + "values of rows that are not the tenant's, and leave the tenant's own "
+                        + "(PROCEDURE §14.6). Name the tenant column that run recorded. Differs: "
+                        + String.join(", ", members) + ". Nothing was written.");
+            }
+        }
+    }
 }

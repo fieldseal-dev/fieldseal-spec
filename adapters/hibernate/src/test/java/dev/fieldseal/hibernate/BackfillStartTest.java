@@ -918,7 +918,7 @@ class BackfillStartTest {
             assertEquals(2, h.run(h.setup(), "encrypt").exit());
             assertEquals(2, h.run(h.setup(), "init", "--batch-size", "4").exit());
             assertEquals(2, h.run(h.setup(), "init", "--setup", "x").exit());
-            refused(h.run(h.setup(), "rotate", "Ledger"), "`rotate` is not built yet");
+            refused(h.run(h.setup(), "verify", "Ledger"), "verify runs under a `readonly` client");
             refused(h.run(null, "init", "--setup", "no.such.Setup"), "no such class");
             refused(h.run(null, "init", "--setup", String.class.getName()), "does not implement");
 

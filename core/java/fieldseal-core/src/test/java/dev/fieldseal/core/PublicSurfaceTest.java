@@ -46,7 +46,9 @@ class PublicSurfaceTest {
     @Test
     void theBuildersPublicMethodsTakeNoEntropy() {
         assertEquals(new TreeSet<>(Set.of("allowedSuites(Set)", "armProvisionalSuites(boolean)",
-                "build()", "indexes(Collection)", "keyProvider(KeyProvider)", "onWarning(Consumer)",
+                "build()", "indexes(Collection)", "keyProvider(KeyProvider)",
+                // docs/09 §2's metrics hook: two counters out, nothing in.
+                "metrics(FieldsealMetrics)", "onWarning(Consumer)",
                 "readMode(ReadMode)", "writeSuite(int)")),
                 signatures(Fieldseal.Builder.class));
     }

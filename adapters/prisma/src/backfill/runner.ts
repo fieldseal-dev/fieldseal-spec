@@ -472,6 +472,9 @@ export class Runner {
       if (found === null) return "INTERNAL";
       value = found[target.decl.field];
     } else {
+      // §7.4: a legacy value stored in a way its Prisma type's read takes as another value (a REAL in an `Int` column
+      // reads as its integer part, #435). The batch's select found it; the row is left as it is.
+      if (row.legacyRefused[i] === true) return "RENDERING_REFUSED";
       const record = legacy.get(row.key);
       if (record === undefined) return "INTERNAL";
       value = record[target.source.field];

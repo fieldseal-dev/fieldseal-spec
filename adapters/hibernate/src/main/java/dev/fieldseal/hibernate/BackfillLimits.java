@@ -87,6 +87,18 @@ record BackfillLimits(long batchSize, double rowsPerSecond, long maxFailures,
 
         /** After each row a batch takes (§5.2 step 6), so a fake clock can price a row. */
         default void afterRow(List<String> key) {}
+
+        /**
+         * A new {@code clear} run's plan, before its run row: a test returns a copy whose
+         * prefilter matches more or fewer rows (BF-50, BF-51), as Django's and Prisma's tests
+         * replace theirs. The default returns it unchanged.
+         */
+        default BackfillPlan planned(BackfillPlan plan) {
+            return plan;
+        }
+
+        /** After {@code verify}'s pass, before its sample reads any row again (BF-61). */
+        default void afterVerifyPass() {}
     }
 
     /** Rows per second, refilled continuously, holding at most one batch (§5.3). */

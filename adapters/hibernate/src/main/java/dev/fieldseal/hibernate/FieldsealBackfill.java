@@ -24,8 +24,8 @@ import org.hibernate.engine.spi.SessionFactoryImplementor;
 
 /**
  * The Hibernate backfill frontend of {@code tools/backfill/PROCEDURE.md} version 5 (docs/29 §11):
- * {@code init}, {@code encrypt}, {@code reindex} with its sample check, {@code resume} and {@code
- * abandon}. The other jobs are refused as not built yet (docs/29 §11.9).
+ * {@code init}, {@code encrypt}, {@code rotate}, {@code reindex} with its sample check, {@code
+ * clear} with its check, {@code verify}, {@code resume} and {@code abandon}.
  *
  * <p>{@code java -cp "<the application's class path>" dev.fieldseal.hibernate.FieldsealBackfill
  * encrypt --setup com.acme.AcmeBackfill Patient --source email=emailLegacy}, or {@link
@@ -46,21 +46,39 @@ public final class FieldsealBackfill {
                   [--columns ATTRIBUTE[,ATTRIBUTE...]] [--source ATTRIBUTE=LEGACY_ATTRIBUTE]...
                   [--in-place ATTRIBUTE[,ATTRIBUTE...]]... [--tenant ATTRIBUTE]
                   [--acknowledge-preexisting-backups] [--acknowledge-in-place-conversion]
+              rotate ENTITY                start a new rotate run: re-encrypt every envelope not under
+                                           the write key (PROCEDURE §7)
+                  [--columns ATTRIBUTE[,ATTRIBUTE...]] [--tenant ATTRIBUTE]
               reindex ENTITY               start a new reindex run: fill a building index over
                                            envelopes (PROCEDURE §13)
                   --target ATTRIBUTE=INDEX_ID... [--tenant ATTRIBUTE]
                   [--check [--sample N]]   instead, the sample check (§13.5): writes nothing, not
                                            even a run row
+              clear ENTITY                 start a new clear run: set one scope's blind-index values
+                                           to NULL (PROCEDURE §14)
+                  [--columns ATTRIBUTE[,ATTRIBUTE...]]
+                  (--tenant ATTRIBUTE (--scope VALUE | --scope-hex HEX) | --all-rows)
+                  --acknowledge-lookups-end
+                  [--check]                instead, the check (§14.5): counts what the scope's rows
+                                           still hold; writes nothing, not even a run row, and exits
+                                           non-zero unless the scope is at the gate
+              verify ENTITY                count every value by class and by key, and decrypt a
+                                           sample (PROCEDURE §8); reads only, under a readonly
+                                           client, and writes nothing, not even a run row
+                  [--columns ATTRIBUTE[,ATTRIBUTE...]] [--source ATTRIBUTE=LEGACY_ATTRIBUTE]...
+                  [--in-place ATTRIBUTE[,ATTRIBUTE...]]... [--tenant ATTRIBUTE] [--sample N]
+                  [--gate strict]
               resume RUN_ID                continue a run from its stored cursor
+                  [--scope VALUE | --scope-hex HEX]  a clear run's tenant, again; it must be the
+                                           run's own (§14.2)
               abandon RUN_ID               mark a running run abandoned, releasing its table
 
-              limits (encrypt, reindex, resume): [--batch-size N] [--batch-seconds S] [--rows-per-second R]
-                  [--max-failures N]
+              limits (encrypt, rotate, reindex, clear, resume): [--batch-size N] [--batch-seconds S]
+                  [--rows-per-second R] [--max-failures N]
+              limits (verify): [--batch-size N] [--rows-per-second R]
 
               --setup CLASS                a class implementing dev.fieldseal.hibernate.BackfillSetup,
-                                           with a public no-argument constructor (docs/29 §11.3)
-
-            rotate, clear and verify are not built yet.""";
+                                           with a public no-argument constructor (docs/29 §11.3)""";
 
     /** What a test replaces. */
     record Env(Consumer<String> out, Consumer<String> err, BackfillLimits.Clock clock,
@@ -137,11 +155,17 @@ public final class FieldsealBackfill {
         }
     }
 
-    private static final List<String> NOT_BUILT = List.of("rotate", "clear", "verify");
+    private static final List<String> BUILT = List.of("init", "encrypt", "rotate", "reindex",
+            "clear", "verify", "resume", "abandon");
+    /** The subcommands that take an ENTITY. */
+    private static final List<String> ON_ENTITY = List.of("encrypt", "rotate", "reindex", "clear",
+            "verify");
     private static final List<String> LIMITS = List.of("--batch-size", "--batch-seconds",
             "--rows-per-second", "--max-failures");
     private static final List<String> FLAGS = List.of("--acknowledge-preexisting-backups",
             "--acknowledge-in-place-conversion");
+    private static final List<String> CLEAR_FLAGS = List.of("--acknowledge-lookups-end",
+            "--check", "--all-rows");
 
     private static List<String> optionsOf(String command) {
         return switch (command) {
@@ -156,7 +180,24 @@ public final class FieldsealBackfill {
                 o.addAll(LIMITS);
                 yield o;
             }
-            case "resume" -> LIMITS;
+            case "rotate" -> {
+                List<String> o = new ArrayList<>(List.of("--columns", "--tenant"));
+                o.addAll(LIMITS);
+                yield o;
+            }
+            case "clear" -> {
+                List<String> o = new ArrayList<>(List.of("--columns", "--tenant", "--scope",
+                        "--scope-hex"));
+                o.addAll(LIMITS);
+                yield o;
+            }
+            case "verify" -> List.of("--columns", "--source", "--in-place", "--tenant", "--sample",
+                    "--gate", "--batch-size", "--rows-per-second");
+            case "resume" -> {
+                List<String> o = new ArrayList<>(LIMITS);
+                o.addAll(List.of("--scope", "--scope-hex"));
+                yield o;
+            }
             default -> List.of();
         };
     }
@@ -191,8 +232,7 @@ public final class FieldsealBackfill {
                 return null;
             }
             p.command = args.get(0);
-            if (!List.of("init", "encrypt", "reindex", "resume", "abandon").contains(p.command)
-                    && !NOT_BUILT.contains(p.command)) {
+            if (!BUILT.contains(p.command)) {
                 throw new UsageError("unknown subcommand \"" + p.command + "\"");
             }
             List<String> options = optionsOf(p.command);
@@ -207,14 +247,15 @@ public final class FieldsealBackfill {
                 }
                 String name = a.contains("=") ? a.substring(0, a.indexOf('=')) : a;
                 if ((p.command.equals("encrypt") && FLAGS.contains(name))
-                        || (p.command.equals("reindex") && name.equals("--check"))) {
+                        || (p.command.equals("reindex") && name.equals("--check"))
+                        || (p.command.equals("clear") && CLEAR_FLAGS.contains(name))) {
                     if (a.contains("=")) {
                         throw new UsageError(name + " takes no value");
                     }
                     p.flags.add(name);
                     continue;
                 }
-                if (!options.contains(name) && !NOT_BUILT.contains(p.command)) {
+                if (!options.contains(name)) {
                     throw new UsageError("unknown option " + name + " for " + p.command);
                 }
                 String value;
@@ -227,18 +268,15 @@ public final class FieldsealBackfill {
                 }
                 p.values.computeIfAbsent(name, k -> new ArrayList<>()).add(value);
             }
-            if (NOT_BUILT.contains(p.command)) {
-                return p;
-            }
             int wanted = p.command.equals("init") ? 0 : 1;
             if (p.positionals.size() != wanted) {
-                String what = p.command.equals("encrypt") || p.command.equals("reindex")
-                        ? "an ENTITY" : "a RUN_ID";
+                String what = ON_ENTITY.contains(p.command) ? "an ENTITY" : "a RUN_ID";
                 throw new UsageError(wanted == 0 ? p.command + " takes no argument"
                         : p.command + " takes " + what);
             }
-            for (String single : List.of("--columns", "--tenant", "--sample", "--batch-size",
-                    "--batch-seconds", "--rows-per-second", "--max-failures")) {
+            for (String single : List.of("--columns", "--tenant", "--sample", "--gate", "--scope",
+                    "--scope-hex", "--batch-size", "--batch-seconds", "--rows-per-second",
+                    "--max-failures")) {
                 if (p.values.getOrDefault(single, List.of()).size() > 1) {
                     throw new UsageError(single + " is given more than once");
                 }
@@ -305,6 +343,10 @@ public final class FieldsealBackfill {
             if (target.isEmpty() || legacy.isEmpty()) {
                 throw new BackfillError("--source takes ATTRIBUTE=LEGACY_ATTRIBUTE, not \"" + item
                         + "\".");
+            }
+            if (out.containsKey(target)) {
+                throw new BackfillError("--source names " + target + " twice; name each "
+                        + "attribute's legacy attribute once.");
             }
             out.put(target, legacy);
         }
@@ -483,21 +525,24 @@ public final class FieldsealBackfill {
     // --- the subcommands ---------------------------------------------------------------------
 
     private static int dispatch(Parsed p, BackfillSetup setup, Env env) {
-        if (NOT_BUILT.contains(p.command)) {
-            throw new BackfillError("`" + p.command + "` is not built yet in the Hibernate "
-                    + "frontend (docs/29 §11.9): this release has init, encrypt, reindex, resume and "
-                    + "abandon.");
-        }
-        BackfillSetup.Job job = p.command.equals("reindex") ? BackfillSetup.Job.REINDEX
-                : BackfillSetup.Job.ENCRYPT;
+        BackfillSetup.Job job = switch (p.command) {
+            case "rotate" -> BackfillSetup.Job.ROTATE;
+            case "reindex" -> BackfillSetup.Job.REINDEX;
+            case "clear" -> BackfillSetup.Job.CLEAR;
+            case "verify" -> BackfillSetup.Job.VERIFY;
+            default -> BackfillSetup.Job.ENCRYPT;
+        };
         try (Built built = build(setup, job)) {
             return switch (p.command) {
                 case "init" -> init(built, env);
                 case "abandon" -> abandon(built, p.positionals.get(0), env);
                 case "encrypt" -> encrypt(built, p, env);
+                case "rotate" -> rotate(built, p, env);
                 case "reindex" -> reindex(built, p, env);
+                case "clear" -> clear(built, p, env);
+                case "verify" -> verify(built, p, env);
                 case "resume" -> resume(built, setup, p, env);
-                default -> throw new BackfillError("`" + p.command + "` is not built yet.");
+                default -> throw new IllegalStateException(p.command);
             };
         }
     }
@@ -608,6 +653,96 @@ public final class FieldsealBackfill {
         return drive(b, plan, run, limits, false, env);
     }
 
+    private static int rotate(Built b, Parsed p, Env env) {
+        List<String> columns = p.values.containsKey("--columns") ? p.commaList("--columns") : null;
+        BackfillLimits limits = limitsOf(p);
+        BackfillPlan plan = BackfillPlan.build(context(b), new BackfillPlan.Input(
+                p.positionals.get(0), columns, Map.of(), List.of(), p.one("--tenant"), null,
+                "rotate", List.of(), false));
+        BackfillState.requireTables(b.db());
+        BackfillState.Run run = BackfillStart.newRun(b.db(), plan, env.out(), env.hooks());
+        return drive(b, plan, run, limits, false, env);
+    }
+
+    private static int clear(Built b, Parsed p, Env env) {
+        boolean check = p.flags.contains("--check");
+        String scope = p.one("--scope");
+        String scopeHex = p.one("--scope-hex");
+        if (scope != null && scopeHex != null) {
+            throw new BackfillError("--scope and --scope-hex name the same tenant two ways: give "
+                    + "one.");
+        }
+        List<String> columns = p.values.containsKey("--columns") ? p.commaList("--columns") : null;
+        BackfillLimits limits = limitsOf(p);
+        BackfillPlan plan = BackfillPlan.build(context(b), new BackfillPlan.Input(
+                p.positionals.get(0), columns, Map.of(), List.of(), p.one("--tenant"), null,
+                "clear", List.of(), check, new BackfillPlan.ScopeArg(scope, scopeHex,
+                        p.flags.contains("--all-rows"))));
+        if (check) {
+            BackfillClearCheck.Result result = BackfillClearCheck.run(b.db(), plan, limits,
+                    env.clock(), env.sleep());
+            BackfillClearCheck.lines(result).forEach(env.out());
+            // A non-zero exit, so a script gating the shred on this check stops (PROCEDURE §14.5).
+            if (!result.atGate()) {
+                throw new BackfillError("the clear check found the scope not at the gate.");
+            }
+            return 0;
+        }
+        // §9 text 8: before every new clear run, the table empty or not.
+        if (!p.flags.contains("--acknowledge-lookups-end")) {
+            env.out().accept(BackfillReport.CLEAR_START);
+            throw new BackfillError("refused: --acknowledge-lookups-end was not given. Nothing was "
+                    + "written.");
+        }
+        BackfillState.requireTables(b.db());
+        plan = env.hooks().planned(plan);
+        BackfillState.Run run = BackfillStart.newRun(b.db(), plan, env.out(), env.hooks());
+        return drive(b, plan, run, limits, false, env);
+    }
+
+    private static int verify(Built b, Parsed p, Env env) {
+        String gate = p.one("--gate");
+        if (gate != null && !gate.equals("strict")) {
+            throw new BackfillError("--gate takes `strict`, not '" + gate + "' (PROCEDURE §8). "
+                    + "Nothing was read.");
+        }
+        // Decimal digits only: parseInt alone would take "+7". An explicit 0 is refused, never
+        // replaced with the default (§8).
+        String given = p.one("--sample");
+        if (given != null && !given.matches("[0-9]+")) {
+            throw new BackfillError("--sample must be a whole number of rows, at least 1 "
+                    + "(PROCEDURE §8); got '" + given + "'.");
+        }
+        int n;
+        try {
+            n = given == null ? BackfillVerify.DEFAULT_N : Integer.parseInt(given);
+        } catch (NumberFormatException e) {
+            throw new BackfillError("--sample must be a whole number of rows, at most "
+                    + Integer.MAX_VALUE + " (PROCEDURE §8); got '" + given + "'.");
+        }
+        if (n < 1) {
+            throw new BackfillError("--sample must be at least 1 (PROCEDURE §8).");
+        }
+        BackfillLimits limits = limitsOf(p);
+        List<String> columns = p.values.containsKey("--columns") ? p.commaList("--columns") : null;
+        List<String> inPlace = p.commaList("--in-place");
+        BackfillPlan.Context ctx = context(b);
+        BackfillPlan plan = BackfillPlan.build(ctx, new BackfillPlan.Input(p.positionals.get(0),
+                columns, sourcesOf(p.all("--source")), inPlace, p.one("--tenant"), null, "verify",
+                List.of(), false));
+        b.lines().forEach(env.out());
+        BackfillVerify.Result result = BackfillVerify.run(b.db(), plan, inPlace, n, limits,
+                env.clock(), env.sleep(), BackfillSample.defaultRandom(),
+                column -> BackfillPlan.attributeOf(ctx, plan.entityName, column),
+                env.hooks()::afterVerifyPass);
+        BackfillVerify.lines(result).forEach(env.out());
+        String verdict = BackfillVerify.verdict(result, gate != null);
+        if (verdict != null) {
+            throw new BackfillError(verdict);
+        }
+        return 0;
+    }
+
     /**
      * PROCEDURE §6.1, §9 item 6: the in-place columns whose type conversion can rewrite a value
      * without an error. On Postgres, every in-place column: {@code USING col::bytea} decodes
@@ -633,15 +768,27 @@ public final class FieldsealBackfill {
             throw new BackfillError("run " + run.runId() + " is `" + run.status() + "`, not "
                     + "`running`. Start a new run instead.");
         }
-        if (run.job().equals("reindex")) {
+        String scope = p.one("--scope");
+        String scopeHex = p.one("--scope-hex");
+        if (scope != null && scopeHex != null) {
+            throw new BackfillError("--scope and --scope-hex name the same tenant two ways: give "
+                    + "one.");
+        }
+        BackfillSetup.Job own = switch (run.job()) {
+            case "rotate" -> BackfillSetup.Job.ROTATE;
+            case "reindex" -> BackfillSetup.Job.REINDEX;
+            case "clear" -> BackfillSetup.Job.CLEAR;
+            default -> null;
+        };
+        if (own != null) {
             // The run's own job's client and factory (docs/29 §11.3): the setup may configure
-            // REINDEX apart from ENCRYPT.
-            try (Built own = build(setup, BackfillSetup.Job.REINDEX)) {
-                BackfillPlan plan = BackfillPlan.forRun(context(own), run);
-                return drive(own, plan, run, limits, true, env);
+            // each job apart from ENCRYPT.
+            try (Built built = build(setup, own)) {
+                BackfillPlan plan = BackfillPlan.forRun(context(built), run, scope, scopeHex);
+                return drive(built, plan, run, limits, true, env);
             }
         }
-        BackfillPlan plan = BackfillPlan.forRun(context(b), run);
+        BackfillPlan plan = BackfillPlan.forRun(context(b), run, scope, scopeHex);
         return drive(b, plan, run, limits, true, env);
     }
 
@@ -654,6 +801,9 @@ public final class FieldsealBackfill {
                     + "row's tenant from " + (plan.tenant == null ? "no column (no column of the "
                     + "run is tenant-bound)" : "the column " + plan.tenant.column()) + " (PROCEDURE "
                     + "§5.5).");
+        }
+        if (plan.prefilterLine() != null) {
+            extra.add(plan.prefilterLine());
         }
         BackfillRunner runner = new BackfillRunner(b.db(), plan, run, limits, resumed,
                 env.clock(), env.sleep(), env.hooks());
