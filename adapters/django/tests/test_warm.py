@@ -37,8 +37,8 @@ class TestContexts:
         # ReindexDoc.email and .handle and ReindexRefuse.name (#328; the
         # tenant-bound ReindexTenant.secret is not warmed), and
         # PacedArgon.email (#370), and LegacyTyped.amount, .stamp and
-        # .note (#436).
-        assert len(columns) == 23
+        # .note (#436) and .count and .flag (#445).
+        assert len(columns) == 25
 
     def test_an_indexed_column_warms_its_index_key_too(self):
         """spec §5.2: the index key is a **sibling** of the tenant DEK, not

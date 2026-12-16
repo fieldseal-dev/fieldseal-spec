@@ -26,6 +26,7 @@ import {
   runIdOf,
   sameStored,
   resetFixture,
+  typedLeaks,
 } from "./backfill-helpers.ts";
 import { fieldsealFieldMap } from "./fixture/generated/fieldseal-map.ts";
 import { BACKEND, loose, makeClient, ph } from "./helpers.ts";
@@ -407,11 +408,13 @@ describe.skipIf(BACKEND !== "sqlite")("#420: a legacy value the client cannot re
   });
 });
 
-describe.skipIf(BACKEND !== "sqlite")("#435: a legacy value the client reads as another value, in the two-column shape", () => {
+describe.skipIf(BACKEND !== "sqlite")("#435, BF-68: a legacy value the client reads as another value, in the two-column shape", () => {
   // SQLite keeps whatever storage class a value was written in, and for some Prisma reads a value of the wrong one as a
   // different value with no error: a REAL in an `Int` column as its integer part, an integer other than 0 or 1 in a
-  // `Boolean` one as `false`, microseconds or a day the month lacks in `DateTime` text. Sealed, it would decrypt cleanly to the wrong value. The batch's select finds them, and
-  // each is RENDERING_REFUSED in its own row and column. `backfill-storage-class.test.ts` pins the cases one by one.
+  // `Boolean` one as `false`, microseconds, a day the month lacks or text that is not a date in a `DateTime` column.
+  // Sealed, it would decrypt cleanly to the wrong value. The batch's select finds them by storage class (#447), and
+  // each is RENDERING_REFUSED in its own row and column (PROCEDURE §6.3 step 1, BF-68).
+  // `backfill-storage-class.test.ts` pins the cases one by one.
   const RUN = [
     "encrypt", "Typed",
     "--source", "num=legacyNum", "--source", "big=legacyBig", "--source", "flag=legacyFlag",
@@ -420,6 +423,7 @@ describe.skipIf(BACKEND !== "sqlite")("#435: a legacy value the client reads as 
   ];
   const COLUMNS = ["num", "big", "flag", "ratio", "at"] as const;
   const AT = "'2020-01-02T03:04:05.678+00:00'";
+  const NOT_A_DATE = "not-a-date-legacy-7c41";
 
   async function plant(): Promise<void> {
     await admin.$executeRawUnsafe(`DELETE FROM "typed_rows"`);
@@ -432,6 +436,7 @@ describe.skipIf(BACKEND !== "sqlite")("#435: a legacy value the client reads as 
       [5, "NULL", "NULL", "x'616263'", "NULL", "'2020-01-02T03:04:05.678123Z'"], // microseconds: read as .678
       [6, "NULL", "NULL", "'FALSE'", "NULL", "'2020-02-30T00:00:00Z'"], // read as March 1
       [7, "NULL", "NULL", "-1", "NULL", "'2020-01-02 03:04:05.6'"], // exact, as Prisma reads naive text: UTC
+      [8, "7", "NULL", "NULL", "NULL", `'${NOT_A_DATE}'`], // text that is not a date, read as an invalid Date; the Int is exact
     ];
     for (const r of rows) {
       await admin.$executeRawUnsafe(
@@ -440,7 +445,7 @@ describe.skipIf(BACKEND !== "sqlite")("#435: a legacy value the client reads as 
     }
   }
 
-  const REFUSED = ["2 at", "2 big", "2 flag", "2 num", "2 ratio", "3 big", "3 flag", "3 num", "5 at", "5 flag", "6 at", "7 flag"];
+  const REFUSED = ["2 at", "2 big", "2 flag", "2 num", "2 ratio", "3 big", "3 flag", "3 num", "5 at", "5 flag", "6 at", "7 flag", "8 at"];
 
   async function pinned(): Promise<string[]> {
     const failures = await admin.$queryRawUnsafe<Record<string, unknown>[]>(
@@ -456,16 +461,16 @@ describe.skipIf(BACKEND !== "sqlite")("#435: a legacy value the client reads as 
     await admin.$executeRawUnsafe(`DELETE FROM "typed_rows"`);
   });
 
-  it("fails each such value with RENDERING_REFUSED, leaves it, and converts every value its type reads exactly", async () => {
+  it("BF-68 (#435, #447): fails each such value with RENDERING_REFUSED, leaves it, converts every other value of its row and batch, and no value appears in any output or state table", async () => {
     await init();
     await plant();
     const o = capture();
     expect(await runBackfill(RUN, { definition: definition(), ...o })).toBe(0);
     expect(o.err).toEqual([]);
     const report = reportOf(o.out);
-    // 7 rows by 5 columns: 14 written, 12 refused, 9 NULL.
-    expect(report).toMatchObject({ status: "complete", rows_scanned: 7, values_written: 14, values_failed: 12, values_null: 9, fully_converted: false });
-    expect(report.failures_by_code).toEqual({ RENDERING_REFUSED: 12 });
+    // 8 rows by 5 columns: 15 written, 13 refused, 12 NULL.
+    expect(report).toMatchObject({ status: "complete", rows_scanned: 8, values_written: 15, values_failed: 13, values_null: 12, fully_converted: false });
+    expect(report.failures_by_code).toEqual({ RENDERING_REFUSED: 13 });
     expect(await pinned()).toEqual(REFUSED.map((r) => `${r} RENDERING_REFUSED`));
 
     // A refused value's target is left NULL and its legacy value as it was; every other value was written.
@@ -480,6 +485,7 @@ describe.skipIf(BACKEND !== "sqlite")("#435: a legacy value the client reads as 
       }
     }
     expect(stored.find((r) => Number(r["id"]) === 2)).toMatchObject({ l_num: "real", l_big: "real", l_flag: "integer", l_ratio: "text", l_at: "real" });
+    expect(stored.find((r) => Number(r["id"]) === 8)).toMatchObject({ l_num: "integer", l_at: "text" });
 
     // The values written decrypt to what the legacy column holds.
     const read = async (id: number) => (await app["typed"]!["findUnique"]!({ where: { id } }))!;
@@ -488,6 +494,13 @@ describe.skipIf(BACKEND !== "sqlite")("#435: a legacy value the client reads as 
     expect(await read(4)).toMatchObject({ num: -1, big: 0, flag: true, ratio: -0.25 });
     expect(await read(6)).toMatchObject({ flag: false, at: null });
     expect(await read(7)).toMatchObject({ flag: null, at: new Date("2020-01-02T03:04:05.600Z") });
+    expect(await read(8)).toMatchObject({ num: 7, at: null });
+
+    // BF-16: no value, refused or written, and no envelope appears in stdout, stderr or a state table.
+    const plain = [NOT_A_DATE, "0x10", "616263", "2020-02-30", "678123", "2020-01-02", "1152921504606846976", "1577934245678"];
+    expect(await typedLeaks(admin, o.all(), plain)).toEqual([]);
+    // The check's own control: it does see a value where one is.
+    expect(await typedLeaks(admin, `failed on ${NOT_A_DATE}`, plain)).toEqual([NOT_A_DATE]);
   });
 
   it("finds nothing more to do on a second run: the refused values stay failures", async () => {
@@ -496,8 +509,73 @@ describe.skipIf(BACKEND !== "sqlite")("#435: a legacy value the client reads as 
     expect(await runBackfill(RUN, { definition: definition(), ...capture() })).toBe(0);
     const o = capture();
     expect(await runBackfill(RUN, { definition: definition(), ...o })).toBe(0);
-    expect(reportOf(o.out)).toMatchObject({ status: "complete", values_written: 0, values_failed: 12 });
-    expect(reportOf(o.out).failures_by_code).toEqual({ RENDERING_REFUSED: 12 });
+    expect(reportOf(o.out)).toMatchObject({ status: "complete", values_written: 0, values_failed: 13 });
+    expect(reportOf(o.out).failures_by_code).toEqual({ RENDERING_REFUSED: 13 });
+  });
+});
+
+describe.skipIf(BACKEND !== "postgres")("BF-68 on Postgres: a legacy column of the attribute's own type (open for one of another type, #456)", () => {
+  afterAll(async () => {
+    await admin.$executeRawUnsafe(`DELETE FROM "typed_rows"`);
+  });
+
+  it("BF-68 is not applicable over the fixture's Postgres tables: each legacy column's type is its attribute's own and the database enforces it, so every stored value is of that type and the read changes none", async () => {
+    // PROCEDURE §6.3 step 1 and BF-68: not applicable where every stored legacy value is of the attribute's type and
+    // the database enforces it. Here each legacy column of Typed is of its Prisma type's own Postgres type. This test
+    // says nothing of a Prisma attribute mapped over a column of another type, which the fixture does not have: that
+    // case is open on Postgres, against #456.
+    const columns = await admin.$queryRawUnsafe<Record<string, unknown>[]>(
+      `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'typed_rows' AND column_name LIKE 'legacy_%' ORDER BY column_name`,
+    );
+    expect(columns.map((c) => `${String(c["column_name"])} ${String(c["data_type"])}`)).toEqual([
+      "legacy_at timestamp without time zone",
+      "legacy_big bigint",
+      "legacy_flag boolean",
+      "legacy_num integer",
+      "legacy_ratio double precision",
+    ]);
+
+    // The database refuses a value of another type, each of which SQLite keeps and Prisma's read there changes.
+    await admin.$executeRawUnsafe(`DELETE FROM "typed_rows"`);
+    for (const [column, literal] of [["legacy_num", "''"], ["legacy_big", "'abc'"], ["legacy_flag", "2"], ["legacy_ratio", "''"], ["legacy_at", "'not-a-date-legacy-7c41'"]] as const) {
+      await expect(admin.$executeRawUnsafe(`INSERT INTO "typed_rows" ("id", "${column}") VALUES (99, ${literal})`), column).rejects.toThrow();
+    }
+    // A number with a fraction, and (from Postgres 16) hex text, are converted by the database as they are written, so
+    // what is stored is an integer, which Prisma reads exactly.
+    await admin.$executeRawUnsafe(`INSERT INTO "typed_rows" ("id", "legacy_num", "legacy_big") VALUES (99, 12.5, '0x0d')`);
+    const [cast] = await admin.$queryRawUnsafe<Record<string, unknown>[]>(
+      `SELECT "legacy_num"::text AS n, "legacy_big"::text AS b FROM "typed_rows" WHERE "id" = 99`,
+    );
+    expect(cast).toEqual({ n: "13", b: "13" });
+    const legacy = await loose(admin)["typed"]!["findUnique"]!({ where: { id: 99 }, select: { legacyNum: true, legacyBig: true } });
+    expect(legacy).toEqual({ legacyNum: 13, legacyBig: 13n });
+    await admin.$executeRawUnsafe(`DELETE FROM "typed_rows"`);
+
+    // So there is nothing for a check to find: every value is converted, and each decrypts to what the column holds.
+    const AT = "'2020-01-02T03:04:05.678'";
+    for (const r of [
+      [1, "12", "1152921504606846976", "true", "1.5", AT],
+      [2, "-1", "0", "false", "-0.25", "'2020-02-29T00:00:00'"],
+      [3, "NULL", "NULL", "NULL", "NULL", "NULL"],
+    ]) {
+      await admin.$executeRawUnsafe(
+        `INSERT INTO "typed_rows" ("id", "legacy_num", "legacy_big", "legacy_flag", "legacy_ratio", "legacy_at") VALUES (${r.join(", ")})`,
+      );
+    }
+    await init();
+    const o = capture();
+    const run = [
+      "encrypt", "Typed",
+      "--source", "num=legacyNum", "--source", "big=legacyBig", "--source", "flag=legacyFlag",
+      "--source", "ratio=legacyRatio", "--source", "at=legacyAt",
+      ...FAST, ...ACK,
+    ];
+    expect(await runBackfill(run, { definition: definition(), ...o })).toBe(0);
+    expect(o.err).toEqual([]);
+    expect(reportOf(o.out)).toMatchObject({ status: "complete", rows_scanned: 3, values_written: 10, values_failed: 0, values_null: 5 });
+    const read = async (id: number) => (await app["typed"]!["findUnique"]!({ where: { id } }))!;
+    expect(await read(1)).toMatchObject({ num: 12, big: 1152921504606846976n, flag: true, ratio: 1.5, at: new Date("2020-01-02T03:04:05.678Z") });
+    expect(await read(2)).toMatchObject({ num: -1, big: 0, flag: false, ratio: -0.25, at: new Date("2020-02-29T00:00:00.000Z") });
   });
 });
 

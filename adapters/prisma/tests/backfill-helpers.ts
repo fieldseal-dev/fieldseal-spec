@@ -295,3 +295,25 @@ export async function rewriteConfig(base: PrismaClient, runId: string, change: (
   const text = serialize(doc);
   await db.execute(`UPDATE ${state.RUNS} SET config = ?, config_hash = ? WHERE run_id = ?`, [text, digest(text), runId]);
 }
+
+/**
+ * BF-16 over `typed_rows`: which of `plain`, and of the envelopes its encrypted columns hold (as hex, base64 and
+ * base64url), appear in `text` or in any state table. Empty when nothing leaked.
+ */
+export async function typedLeaks(base: PrismaClient, text: string, plain: readonly string[]): Promise<string[]> {
+  const needles = [...plain];
+  const rows = await base.$queryRawUnsafe<Record<string, unknown>[]>(`SELECT "num", "big", "flag", "ratio", "at" FROM "typed_rows"`);
+  for (const row of rows) {
+    for (const v of Object.values(row)) {
+      if (!(v instanceof Uint8Array)) continue;
+      const b = Buffer.from(v);
+      needles.push(b.toString("hex"), b.toString("base64"), b.toString("base64url"));
+    }
+  }
+  const tables: unknown[] = [];
+  for (const t of STATE_TABLES) tables.push(await base.$queryRawUnsafe(`SELECT * FROM "${t}"`));
+  const dump = JSON.stringify(tables, (_k, v: unknown) =>
+    typeof v === "bigint" ? v.toString() : v instanceof Uint8Array ? Buffer.from(v).toString("hex") : v,
+  );
+  return [...new Set(needles.filter((n) => text.includes(n) || dump.includes(n)))];
+}
