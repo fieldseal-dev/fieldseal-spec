@@ -423,7 +423,7 @@ final class BackfillVerify {
         BackfillRunner.Row legacy = new BackfillRunner.Row();
         legacy.legacy = new Object[1];
         legacy.readFailure = new String[1];
-        BackfillRunner.readLegacy(rs, sourceAt, t.source().mapping(), s, legacy, 0);
+        BackfillRunner.readLegacy(rs, sourceAt, t.source(), s, legacy, 0);
         if (legacy.readFailure[0] != null) {
             // §8: a legacy value the conversion refuses is a failure with its code, not a
             // mismatch (#420).

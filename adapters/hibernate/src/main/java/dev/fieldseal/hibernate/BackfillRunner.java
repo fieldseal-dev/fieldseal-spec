@@ -582,7 +582,7 @@ final class BackfillRunner {
                                 row.kinds[i] = Kind.NULL;
                             } else {
                                 row.kinds[i] = Kind.PENDING;
-                                readLegacy(rs, sourceAt[i], t.source().mapping(), s, row, i);
+                                readLegacy(rs, sourceAt[i], t.source(), s, row, i);
                             }
                         }
                     }
@@ -651,12 +651,26 @@ final class BackfillRunner {
      * choice over treating it as NULL. Any other driver error is the database's, which aborts the
      * batch (§5.4), and any other exception is the row's {@code INTERNAL}: a bug or a
      * misconfiguration, not a bad value.
+     *
+     * <p>A legacy column whose catalog type is not in the compatibility table is never read: the
+     * driver could read it as another value with no error, so each of its non-NULL values is
+     * {@code RENDERING_REFUSED} (PROCEDURE §6.3 step 1, BF-68, #454). A {@code String} legacy
+     * attribute feeding a non-{@code String} target is converted by {@link LegacyTypes#fromText},
+     * whose refusal is the value's {@code RENDERING_REFUSED} (docs/29 §11.6).
      */
-    static void readLegacy(ResultSet rs, int at, JdbcMapping mapping,
+    static void readLegacy(ResultSet rs, int at, BackfillPlan.Source source,
             SharedSessionContractImplementor s, Row row, int i) throws SQLException {
+        if (source.mismatch() != null) {
+            row.readFailure[i] = "RENDERING_REFUSED";
+            return;
+        }
+        JdbcMapping mapping = source.mapping();
         try {
             Object jdbc = mapping.getJdbcValueExtractor().extract(rs, at, s);
             Object value = mapping.convertToDomainValue(jdbc);
+            if (value != null && source.fromText() != null) {
+                value = LegacyTypes.fromText((String) value, source.fromText());
+            }
             if (value == null) {
                 row.readFailure[i] = "RENDERING_REFUSED";
             } else {
