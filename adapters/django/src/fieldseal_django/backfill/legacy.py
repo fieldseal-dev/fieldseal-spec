@@ -6,8 +6,11 @@ On SQLite a column keeps whatever storage class a value was written in, so a
 `DecimalField` or `DateTimeField` column can hold text, or a blob, that the
 backend's converters refuse on the client after the database returned the
 rows. Measured on Django 5.2.20 and 6.1.4 (#436): text in a `DecimalField`
-raises `TypeError` on 5.2 and `decimal.InvalidOperation` on 6.1, an
-overflowing one (`'1e999'`) `InvalidOperation` on both, a blob `TypeError`,
+raises `TypeError` on 5.2, and on 6.1 `decimal.InvalidOperation` where the
+text is not a number (6.1 reads numeric text, `'12.345'` or `'1_2.345'`,
+and rounds it to the field's places, which `misread_sql` refuses before
+the read), an overflowing one (`'1e999'`) `InvalidOperation` on both, a
+blob `TypeError`,
 and text with a date's shape and invalid parts in a `DateTimeField`
 `ValueError`. Raised inside one `values_list`, any of them ended the whole
 run. Some of these messages can quote the stored value, so none is ever
@@ -25,16 +28,53 @@ and they fail alone too, as §7.4 names: "a driver's data exception raised
 while it reads a fetched result". Any other database error is not caught.
 Under psycopg2, unmeasured, every database error still aborts the batch.
 
-Not every bad legacy value raises. Text in a `DateTimeField` that has no
-date's shape reads as `None`, and a REAL in an `IntegerField` reads as a
-float: silent misreads, which this module cannot see and does not claim to
-(#445).
+Not every bad legacy value raises (#445). On SQLite, text in a
+`DateTimeField` that has no date's shape reads as `None`, a REAL in an
+`IntegerField` reads as a float (which the codec then truncated: 12.5 was
+encrypted as 12). `checked` catches these after the read: a value whose
+read is not the legacy field's type, or `None` where the database holds a
+value, is `RENDERING_REFUSED` too. Two changes keep the field's type, so
+no check after the read can see them, and `misread_sql` finds them before
+it, in the batch's own select, by SQLite's storage class (review of #452):
+a `BooleanField` reads every stored value but the integer 1 as `False`
+(text, 7, 0.5), and a `DecimalField` rounds a REAL to its places (12.345
+read as 12.34) and, on Django 6.1, reads numeric text and rounds it too.
+Both checks apply only to a field that reads through the built-in
+conversion: a field class that defines `from_db_value` (a `CharField`
+subclass that returns an object) is not checked, since what its read
+returns is its own.
+
+The check is not about the database alone. Where the column's type is
+the field's own and the database enforces it (Postgres, in the usual
+mapping), every value reads as the field's type and nothing is found. A
+field mapped over a column of another type is refused on any database
+where its read returns another type: an `IntegerField` over a `varchar`
+reads `'21'` as text, which is refused, though the codec would have
+sealed 21. The supported mapping is the column's own type: a `CharField`
+over a `varchar`, whose text the encrypted target's own conversion then
+reads or refuses (`'21.9'`, `'1e1'` and `''` in an `IntegerField` target
+are refused). Cases neither check finds are named in `docs/12` §7.
+
+Not every value Django writes passes: a `DecimalField` updated with `F()`
+arithmetic (`F('amount') + Decimal('0.20')`, `F('amount') * 3`) is
+computed by SQLite in floating point and stored as a REAL that is not
+equal to itself rounded (0.30000000000000004), so it is refused. That is
+the maintainer's choice (review of #452): a stored value that is not what
+the field says is refused. The remedy in `docs/12` §7 rounds only that
+drift, where the value's 15 significant digits (what Django reads) already
+equal it rounded to the field's places, and only in a REAL (SQLite's
+round() would turn an INTEGER past 2**53 into another number); a value
+with real extra digits (12.345 in two places), or with drift accumulated
+past 15 significant digits, stays refused for the operator to decide.
 """
 
 from __future__ import annotations
 
+import datetime
+import decimal
 import importlib
 import sqlite3
+import uuid
 from collections.abc import Iterable
 from typing import Any
 
@@ -154,3 +194,95 @@ def read(queryset: Any, keys: Iterable[Any],
         else:
             out[key] = tuple(values)
     return out
+
+
+_INTS = ("IntegerField", "BigIntegerField", "SmallIntegerField",
+         "PositiveIntegerField", "PositiveBigIntegerField",
+         "PositiveSmallIntegerField", "AutoField", "BigAutoField",
+         "SmallAutoField")
+_STRS = ("CharField", "TextField", "SlugField", "FilePathField",
+         "GenericIPAddressField", "IPAddressField", "URLField", "EmailField")
+
+
+def _of_type(internal: str, value: Any) -> bool | None:
+    """Whether `value` is what the ORM's read of a field of `internal`
+    type returns, or None for a type this module does not check."""
+    if internal in _INTS:
+        return isinstance(value, int) and not isinstance(value, bool)
+    if internal == "FloatField":
+        return (isinstance(value, float | int)
+                and not isinstance(value, bool))
+    if internal == "DecimalField":
+        return isinstance(value, decimal.Decimal)
+    if internal == "BooleanField":
+        return isinstance(value, bool)
+    if internal == "DateTimeField":
+        return isinstance(value, datetime.datetime)
+    if internal == "DateField":
+        return (isinstance(value, datetime.date)
+                and not isinstance(value, datetime.datetime))
+    if internal == "TimeField":
+        return isinstance(value, datetime.time)
+    if internal in _STRS:
+        return isinstance(value, str)
+    if internal == "BinaryField":
+        return isinstance(value, bytes | bytearray | memoryview)
+    if internal == "UUIDField":
+        return isinstance(value, uuid.UUID)
+    return None
+
+
+def checkable(field: Any) -> bool:
+    """Whether `field` reads through Django's built-in conversion, so that
+    its internal type says what its read returns. A field class that
+    defines `from_db_value` returns what it chooses (review of #452)."""
+    return getattr(type(field), "from_db_value", None) is None
+
+
+def misread_sql(field: Any, column: str, vendor: str) -> str | None:
+    """An SQL condition, true where the stored value of legacy `field`
+    (its quoted `column`) would be read as another value of the field's
+    own type, which no check after the read can see; or None where there
+    is none. SQLite only, where a column keeps any storage class (review
+    of #452): a `BooleanField` value other than the integers 0 and 1,
+    which Django's converter reads as `False` (`b"1".__eq__`), and a
+    `DecimalField` value that is neither an integer nor a REAL equal to
+    itself rounded to its places: text, which Django 6.1 reads and
+    rounds, or a REAL that its places would round. Django writes a bool
+    as 0 or 1 and a `Decimal` as its text, which SQLite's numeric
+    affinity stores as an INTEGER or as a REAL equal to itself rounded
+    to those places; a value computed with `F()` arithmetic is not, and
+    is refused (see the module docstring)."""
+    if vendor != "sqlite" or not checkable(field):
+        return None
+    internal = field.get_internal_type()
+    if internal == "BooleanField":
+        return f"NOT (typeof({column}) = 'integer' AND {column} IN (0, 1))"
+    if internal == "DecimalField":
+        places = int(field.decimal_places)
+        return (f"typeof({column}) NOT IN ('integer', 'real') OR "
+                f"(typeof({column}) = 'real' AND "
+                f"{column} <> round({column}, {places}))")
+    return None
+
+
+def checked(field: Any, value: Any, stored_null: bool | None,
+            misread: bool = False) -> Any:
+    """`value`, the ORM's read of legacy `field`, or an `Unreadable` if the
+    read changed it without raising (#445): `None` where the database holds
+    a value (`stored_null` is False), a value that is not the field's
+    type, or any value where `misread_sql` held for it in the raw select
+    (`misread`). `stored_null` is what the raw select saw, or None if
+    unknown. A field whose type this module does not know, or that is not
+    `checkable`, is not type-checked."""
+    if isinstance(value, Unreadable):
+        return value
+    if misread:
+        return Unreadable("RENDERING_REFUSED")
+    if value is None:
+        return (Unreadable("RENDERING_REFUSED") if stored_null is False
+                else value)
+    if checkable(field) and _of_type(field.get_internal_type(),
+                                     value) is False:
+        return Unreadable("RENDERING_REFUSED")
+    return value

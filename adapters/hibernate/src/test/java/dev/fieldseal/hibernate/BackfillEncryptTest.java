@@ -433,7 +433,7 @@ class BackfillEncryptTest {
         }
     }
 
-    // --- BF-08, BF-09, BF-60, BF-65 -----------------------------------------------------------
+    // --- BF-08, BF-09, BF-60, BF-65, BF-68 -------------------------------------------------------
 
     @Test
     void bf08NullValuesInBothShapes() {
@@ -509,6 +509,91 @@ class BackfillEncryptTest {
             assertEquals(age(5), load(h, 5).age);
             assertFalse(r.all().contains(bad), "BF-16: the value appears in no output");
             assertFalse(h.stateText().contains(bad));
+        }
+    }
+
+    /**
+     * BF-68's legacy value: text with a fraction under ageLegacy, an Integer attribute mapped over
+     * a varchar column (the shape of #454). It is a value an ordinary read can change without an
+     * error. Its dot keeps it out of the run's UUID and any hex digest, so the leak checks
+     * cannot find it there by chance.
+     */
+    static final String FRACTION = "52817.3906";
+
+    /**
+     * Why BF-68 is skipped on Postgres. It is open there, not passed and not inapplicable: pgjdbc
+     * reads FRACTION as its integer part with no error, so encrypt seals the wrong value and
+     * verify agrees with it (#454, the Hibernate side of #445).
+     */
+    static final String BF68_OPEN_ON_POSTGRES = "BF-68 is open on Postgres against #454: pgjdbc "
+            + "reads text with a fraction in an Integer attribute as its integer part, with no "
+            + "error";
+
+    /**
+     * The SQLState the ordinary read raises for one row's ageLegacy, or null when it reads the
+     * value without an error. Hibernate's Integer extractor reads the column with {@code getInt}.
+     */
+    static String ageLegacyReadState(BackfillHarness h, long id) {
+        return h.app.fromTransaction(s -> s.doReturningWork(c -> {
+            try (java.sql.PreparedStatement ps = c.prepareStatement(
+                    "SELECT ageLegacy FROM bf_ledger WHERE id = ?")) {
+                ps.setLong(1, id);
+                try (java.sql.ResultSet rs = ps.executeQuery()) {
+                    assertTrue(rs.next());
+                    try {
+                        rs.getInt(1);
+                        return null;
+                    } catch (SQLException e) {
+                        return e.getSQLState();
+                    }
+                }
+            }
+        }));
+    }
+
+    /**
+     * BF-68's encrypt half, on H2 (PROCEDURE §6.3 step 1, §7.4; #445, review of #452). A legacy
+     * value of another type than its attribute's, text with a fraction under an Integer attribute
+     * over a varchar column, is refused by H2's read with SQLState 22018, so the frontend records
+     * it as a RENDERING_REFUSED failure for its own row and column, leaves it as it was and does
+     * not count it written; the row's email and every other value of the batch convert. On
+     * Postgres the same read returns the integer part with no error, so the scenario is open
+     * there against #454 and this test does not run.
+     */
+    @Test
+    void bf68ALegacyValueTheReadCouldChangeIsRefusedInItsOwnRowAndColumnAndTheRestConverts() {
+        org.junit.jupiter.api.Assumptions.assumeFalse(PG, BF68_OPEN_ON_POSTGRES);
+        try (BackfillHarness h = new BackfillHarness(Ledger.class)) {
+            legacy(h, 1, 6);
+            h.exec("UPDATE bf_ledger SET ageLegacy = ? WHERE id = 3", FRACTION);
+            assertEquals("22018", ageLegacyReadState(h, 3), "the read refuses the value");
+            assertNull(ageLegacyReadState(h, 2));
+            init(h);
+            BackfillHarness.Result r = h.run(h.setup(), two("--batch-size", "3"));
+            ok(r);
+            Map<String, Object> rep = report(r);
+            assertEquals("complete", rep.get("status"));
+            assertEquals(Map.of("RENDERING_REFUSED", 1L), rep.get("failures_by_code"));
+            assertEquals(Map.of("[\"3\"]", "RENDERING_REFUSED"), h.failures(r.runId(), AGE));
+            assertEquals(Map.of(), h.failures(r.runId(), EMAIL));
+            assertEquals(5, column(rep, AGE, "values_written"));
+            assertEquals(1, column(rep, AGE, "values_failed"));
+            assertEquals(6, column(rep, EMAIL, "values_written"));
+            assertEquals(0, column(rep, EMAIL, "values_failed"));
+            assertNull(h.one("SELECT age FROM bf_ledger WHERE id = 3"), "left as it was");
+            assertEquals(FRACTION, h.one("SELECT ageLegacy FROM bf_ledger WHERE id = 3"));
+            // The row's other column converts. Read without the entity, whose load reads
+            // ageLegacy and so raises the same 22018.
+            assertEquals(email(3), new String(client().decrypt(h.bytes("bf_ledger", "email", 3),
+                    dev.fieldseal.core.FieldContext.of(TestSupport.hex(
+                            "018f3c2e7a1b7c3d8e4f0000000000d0"), TestSupport.hex(EMAIL))),
+                    StandardCharsets.UTF_8));
+            assertNotNull(h.one("SELECT emailIndex FROM bf_ledger WHERE id = 3"));
+            for (long i : new long[] {1, 2, 4, 5, 6}) {
+                assertEquals(age(i), load(h, i).age);
+            }
+            assertFalse(r.all().contains(FRACTION), "BF-16: the value appears in no output");
+            assertFalse(h.stateText().contains(FRACTION));
         }
     }
 
