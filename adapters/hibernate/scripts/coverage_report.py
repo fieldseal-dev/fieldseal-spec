@@ -13,6 +13,10 @@ counts) or `Class` alone (every test in the class). A skipped test fails its row
 skipped for a platform capability (docs/08 §5 item 7), which the codec harness says in its
 skip message.
 
+A row whose path names one database, "on H2 (" or "on Postgres (", is scored only on that
+database's leg (FIELDSEAL_TEST_DB) and left out of the other leg's report: its tests are
+written to skip there, and that leg has a row of its own (#452).
+
 Usage, from anywhere, after a test run:
 
     python adapters/hibernate/scripts/coverage_report.py > conformance-hibernate.json
@@ -44,6 +48,17 @@ def matrix():
         cited = re.findall(r"`([A-Za-z0-9_.]+)`", tests)
         rows.append({"path": path, "behaviour": behaviour, "tests": cited})
     return rows
+
+
+LEGS = {"on H2 (": "h2", "on Postgres (": "postgres"}
+
+
+def leg(row):
+    """The one database a row is scored on, or None for a row that holds on both."""
+    for marker, database in LEGS.items():
+        if marker in row["path"]:
+            return database
+    return None
 
 
 def results():
@@ -109,8 +124,12 @@ def main():
     run = results()
     if not run:
         sys.exit("no JUnit results under build/test-results/test: run ./gradlew test first")
-    rows, problems = [], []
+    database = os.environ.get("FIELDSEAL_TEST_DB", "h2")
+    rows, problems, other_leg = [], [], 0
     for r in matrix():
+        if leg(r) not in (None, database):
+            other_leg += 1
+            continue
         status, why = row_status(r, run)
         rows.append({**r, "status": status})
         problems += [f"{r['path']}: {p}" for p in why]
@@ -133,7 +152,7 @@ def main():
         "suites_supported": ["0xFF01"],
         "provisional_suites": True,
         "environment": {
-            "database": os.environ.get("FIELDSEAL_TEST_DB", "h2"),
+            "database": database,
             "orm": "Hibernate ORM " + version("hibernate"),
             "os": sys.platform,
         },
@@ -169,6 +188,8 @@ def main():
             "session, which is what spec §10.1's ✅ for Hibernate asks for. L3-row is not built.",
             "The suite runs against H2 and PostgreSQL as separate CI legs; this report describes "
             "the leg that produced it (environment.database).",
+            f"{other_leg} row(s) of the matrix name the other database (\"on H2 (\" or \"on "
+            "Postgres (\" in the path) and are scored on that leg's report, not this one.",
         ],
         "results": [],
         "held_out": [],

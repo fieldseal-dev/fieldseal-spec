@@ -6,8 +6,11 @@ On SQLite a column keeps whatever storage class a value was written in, so a
 `DecimalField` or `DateTimeField` column can hold text, or a blob, that the
 backend's converters refuse on the client after the database returned the
 rows. Measured on Django 5.2.20 and 6.1.4 (#436): text in a `DecimalField`
-raises `TypeError` on 5.2 and `decimal.InvalidOperation` on 6.1, an
-overflowing one (`'1e999'`) `InvalidOperation` on both, a blob `TypeError`,
+raises `TypeError` on 5.2, and on 6.1 `decimal.InvalidOperation` where the
+text is not a number (6.1 reads numeric text, `'12.345'` or `'1_2.345'`,
+and rounds it to the field's places, which `misread_sql` refuses before
+the read), an overflowing one (`'1e999'`) `InvalidOperation` on both, a
+blob `TypeError`,
 and text with a date's shape and invalid parts in a `DateTimeField`
 `ValueError`. Raised inside one `values_list`, any of them ended the whole
 run. Some of these messages can quote the stored value, so none is ever
@@ -35,10 +38,11 @@ no check after the read can see them, and `misread_sql` finds them before
 it, in the batch's own select, by SQLite's storage class (review of #452):
 a `BooleanField` reads every stored value but the integer 1 as `False`
 (text, 7, 0.5), and a `DecimalField` rounds a REAL to its places (12.345
-read as 12.34). Both checks apply only to a field that reads through the
-built-in conversion: a field class that defines `from_db_value` (a
-`CharField` subclass that returns an object) is not checked, since what
-its read returns is its own.
+read as 12.34) and, on Django 6.1, reads numeric text and rounds it too.
+Both checks apply only to a field that reads through the built-in
+conversion: a field class that defines `from_db_value` (a `CharField`
+subclass that returns an object) is not checked, since what its read
+returns is its own.
 
 The check is not about the database alone. Where the column's type is
 the field's own and the database enforces it (Postgres, in the usual
@@ -46,7 +50,18 @@ mapping), every value reads as the field's type and nothing is found. A
 field mapped over a column of another type is refused on any database
 where its read returns another type: an `IntegerField` over a `varchar`
 reads `'21'` as text, which is refused, though the codec would have
-sealed 21. Cases neither check finds are named in `docs/12` §7.
+sealed 21. The supported mapping is the column's own type: a `CharField`
+over a `varchar`, whose text the encrypted target's own conversion then
+reads or refuses (`'21.9'`, `'1e1'` and `''` in an `IntegerField` target
+are refused). Cases neither check finds are named in `docs/12` §7.
+
+Not every value Django writes passes: a `DecimalField` updated with `F()`
+arithmetic (`F('amount') + Decimal('0.20')`, `F('amount') * 3`) is
+computed by SQLite in floating point and stored as a REAL that is not
+equal to itself rounded (0.30000000000000004), so it is refused. That is
+the maintainer's choice (review of #452): a stored value that is not what
+the field says is refused, and the operator rounds the legacy column to
+the field's places first (`UPDATE … SET col = round(col, places)`).
 """
 
 from __future__ import annotations
@@ -227,9 +242,13 @@ def misread_sql(field: Any, column: str, vendor: str) -> str | None:
     is none. SQLite only, where a column keeps any storage class (review
     of #452): a `BooleanField` value other than the integers 0 and 1,
     which Django's converter reads as `False` (`b"1".__eq__`), and a
-    `DecimalField` REAL that its places would round. Django writes a
-    bool as 0 or 1 and a `Decimal` as its text, which SQLite's numeric
-    affinity keeps as a REAL equal to itself rounded to those places."""
+    `DecimalField` value that is neither an integer nor a REAL equal to
+    itself rounded to its places: text, which Django 6.1 reads and
+    rounds, or a REAL that its places would round. Django writes a bool
+    as 0 or 1 and a `Decimal` as its text, which SQLite's numeric
+    affinity stores as an INTEGER or as a REAL equal to itself rounded
+    to those places; a value computed with `F()` arithmetic is not, and
+    is refused (see the module docstring)."""
     if vendor != "sqlite" or not checkable(field):
         return None
     internal = field.get_internal_type()
@@ -237,8 +256,9 @@ def misread_sql(field: Any, column: str, vendor: str) -> str | None:
         return f"NOT (typeof({column}) = 'integer' AND {column} IN (0, 1))"
     if internal == "DecimalField":
         places = int(field.decimal_places)
-        return (f"typeof({column}) = 'real' AND "
-                f"{column} <> round({column}, {places})")
+        return (f"typeof({column}) NOT IN ('integer', 'real') OR "
+                f"(typeof({column}) = 'real' AND "
+                f"{column} <> round({column}, {places}))")
     return None
 
 

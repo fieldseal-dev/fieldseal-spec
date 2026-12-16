@@ -514,15 +514,16 @@ describe.skipIf(BACKEND !== "sqlite")("#435, BF-68: a legacy value the client re
   });
 });
 
-describe.skipIf(BACKEND !== "postgres")("BF-68 on Postgres: a legacy column of the attribute's own type", () => {
+describe.skipIf(BACKEND !== "postgres")("BF-68 on Postgres: a legacy column of the attribute's own type (open for one of another type, #456)", () => {
   afterAll(async () => {
     await admin.$executeRawUnsafe(`DELETE FROM "typed_rows"`);
   });
 
-  it("BF-68 is not applicable on Postgres: each legacy column's type is its attribute's own and the database enforces it, so every stored value is of that type and the read changes none", async () => {
+  it("BF-68 is not applicable over the fixture's Postgres tables: each legacy column's type is its attribute's own and the database enforces it, so every stored value is of that type and the read changes none", async () => {
     // PROCEDURE §6.3 step 1 and BF-68: not applicable where every stored legacy value is of the attribute's type and
     // the database enforces it. Here each legacy column of Typed is of its Prisma type's own Postgres type. This test
-    // says nothing of a Prisma attribute mapped over a column of another type (#454), which the fixture does not have.
+    // says nothing of a Prisma attribute mapped over a column of another type, which the fixture does not have: that
+    // case is open on Postgres, against #456.
     const columns = await admin.$queryRawUnsafe<Record<string, unknown>[]>(
       `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'typed_rows' AND column_name LIKE 'legacy_%' ORDER BY column_name`,
     );

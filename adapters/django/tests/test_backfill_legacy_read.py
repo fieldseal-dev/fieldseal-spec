@@ -26,6 +26,7 @@ import sys
 
 import pytest
 from django.db import DataError, OperationalError, connection, models, transaction
+from django.db.models import F
 
 from fieldseal_django.backfill import legacy, state, verify
 from fieldseal_django.backfill.legacy import Unreadable
@@ -62,7 +63,9 @@ SOURCES = {"amount": "amount_legacy", "stamp": "stamp_legacy",
 
 #: Legacy values the ORM's ordinary read raises on, on SQLite, by legacy
 #: column (measured, Django 5.2.20 and 6.1.4; #436): text in a
-#: `DecimalField` (`TypeError` on 5.2, `decimal.InvalidOperation` on 6.1),
+#: `DecimalField` (`TypeError` on 5.2, `decimal.InvalidOperation` on 6.1
+#: where it is not a number; 6.1 reads numeric text and rounds it, which
+#: the select refuses before the read),
 #: an overflowing one (`InvalidOperation` on both), a blob (`TypeError`),
 #: and text with a date's shape and invalid parts (`ValueError`).
 UNREADABLE = [
@@ -71,7 +74,7 @@ UNREADABLE = [
     ("amount_legacy", b"zebra-secret-blob"),
     ("stamp_legacy", "2020-13-45 00:00:00"),
 ]
-PLAINTEXTS = ["zebra-secret", "1e999", "2020-13-45"]
+PLAINTEXTS = ["zebra-secret", "1e999", "2020-13-45", "12.345"]
 
 
 def good(i):
@@ -650,6 +653,97 @@ def test_bf68_a_decimal_its_places_would_round_is_refused():
     assert [raw(LegacyTyped, pk, "amount") for pk in rounded] == [None, None]
     assert [LegacyTyped.objects.get(pk=pk).amount for pk in pks] == [
         decimal.Decimal(d) for d in DECIMALS]
+
+
+#: Text that a `DecimalField` column keeps as text, which Django never
+#: writes there (numeric affinity stores a numeric literal, `'12.345'`, as a
+#: number). Python's `Decimal` reads each, so Django 6.1 reads them and
+#: rounds them to the field's places (`'1_2.345'` as 12.34); 5.2 raises on
+#: all of them (re-review of #452).
+DECIMAL_TEXT = ["1_2.345", "\u0661\u0662.\u0663\u0664\u0665", "1_2.34"]
+
+
+@sqlite_only
+def test_bf68_a_decimal_stored_as_text_is_refused():
+    """Before the re-review of #452 the check before the read looked only
+    at REALs, and Django 6.1 sealed `'12.345'` as 12.34 with no failure.
+    Text in a `DecimalField` column is refused on every Django version."""
+    pks = [LegacyTyped.objects.create(amount_legacy=1).pk
+           for _ in DECIMAL_TEXT]
+    ok = LegacyTyped.objects.create(amount_legacy=decimal.Decimal("12.34")).pk
+    for pk, value in zip(pks, DECIMAL_TEXT, strict=True):
+        plant(LegacyTyped, pk, "amount_legacy", value)
+    q = connection.ops.quote_name
+    with connection.cursor() as cur:
+        keys = ", ".join(str(pk) for pk in pks)
+        cur.execute(f"SELECT DISTINCT typeof({q('amount_legacy')}) FROM "
+                    f"{q(LegacyTyped._meta.db_table)} WHERE "
+                    f"{q(LegacyTyped._meta.pk.column)} IN ({keys})")
+        assert cur.fetchall() == [("text",)]
+
+    outcome = go(LegacyTyped, columns=["amount"],
+                 sources={"amount": "amount_legacy"})
+
+    assert outcome.failures_by_code == {"RENDERING_REFUSED": len(DECIMAL_TEXT)}
+    assert [raw(LegacyTyped, pk, "amount") for pk in pks] == [None] * len(pks)
+    assert LegacyTyped.objects.get(pk=ok).amount == decimal.Decimal("12.34")
+
+
+@sqlite_only
+def test_bf68_a_decimal_django_computed_with_f_is_refused_until_rounded():
+    """The maintainer's choice on the re-review of #452, option (a): a
+    `DecimalField` updated with `F()` arithmetic is computed by SQLite in
+    floating point (0.10 + 0.20 stored as 0.30000000000000004), so it is not
+    what the field says and is refused. The remedy `docs/12` §7 names,
+    rounding the legacy column to its places, lets a later run seal it."""
+    added = LegacyTyped.objects.create(
+        amount_legacy=decimal.Decimal("0.10")).pk
+    tripled = LegacyTyped.objects.create(
+        amount_legacy=decimal.Decimal("1.10")).pk
+    LegacyTyped.objects.filter(pk=added).update(
+        amount_legacy=F("amount_legacy") + decimal.Decimal("0.20"))
+    LegacyTyped.objects.filter(pk=tripled).update(
+        amount_legacy=F("amount_legacy") * 3)
+    sources = {"amount": "amount_legacy"}
+
+    first = go(LegacyTyped, columns=["amount"], sources=sources)
+
+    assert first.failures_by_code == {"RENDERING_REFUSED": 2}
+    q = connection.ops.quote_name
+    with connection.cursor() as cur:
+        cur.execute(f"UPDATE {q(LegacyTyped._meta.db_table)} "
+                    f"SET {q('amount_legacy')} = round({q('amount_legacy')}, 2)")
+    second = go(LegacyTyped, columns=["amount"], sources=sources)
+    assert second.failures_by_code == {}
+    assert [LegacyTyped.objects.get(pk=pk).amount for pk in (added, tripled)] \
+        == [decimal.Decimal("0.30"), decimal.Decimal("3.30")]
+
+
+@sqlite_only
+def test_bf68_verify_counts_a_boolean_or_decimal_misread_as_a_failure():
+    """BF-68's `verify` half for the values found before the read (re-review
+    of #452): a 7 in a `BooleanField` and a REAL 12.345 in a
+    `DecimalField(12, 2)`, planted after a clean run, are failures, not
+    comparisons of False and 12.34 against what was sealed."""
+    pks = [LegacyTyped.objects.create(
+        flag_legacy=i % 2 == 0, amount_legacy=decimal.Decimal(f"{i}.25")).pk
+        for i in range(6)]
+    columns, sources = ["flag", "amount"], {"flag": "flag_legacy",
+                                            "amount": "amount_legacy"}
+    go(LegacyTyped, columns=columns, sources=sources)
+    plant(LegacyTyped, pks[1], "flag_legacy", 7)
+    plant(LegacyTyped, pks[4], "amount_legacy", 12.345)
+
+    with client():
+        p = verify.plan(LegacyTyped, columns, sources, None, None)
+        t = FakeTime()
+        result = verify.run(p, 1000, FAST, rng=random.Random(7),
+                            clock=t.clock, sleep=t.sleep)
+
+    flag, amount = column(result, "flag"), column(result, "amount")
+    assert flag.failed == {"RENDERING_REFUSED": 1} and flag.mismatched == 0
+    assert amount.failed == {"RENDERING_REFUSED": 1} and amount.mismatched == 0
+    assert (flag.compared, amount.compared) == (5, 5)
 
 
 def test_bf68_the_check_before_the_read_is_sqlite_only_and_built_in_only():
