@@ -461,9 +461,41 @@ class BackfillLegacyTypesTest {
             Map<String, Object> rep = report(r);
             assertEquals(Map.of("RENDERING_REFUSED", 1L), failures(rep), r.all());
             assertTrue(r.all().contains("warning: Clock.atZoned "), r.all());
-            assertTrue(r.all().contains("Map the legacy attribute as an Instant in Hibernate's "
-                    + "default mapping for it, without @JdbcTypeCode(SqlTypes.TIMESTAMP)"),
-                    r.all());
+            assertTrue(r.all().contains("Map the legacy attribute as an Instant in a mapping "
+                    + "that holds an offset"), r.all());
+            assertTrue(r.all().contains("Hibernate's default mapping for it, or @JdbcTypeCode("
+                    + "SqlTypes.TIMESTAMP_UTC) where a global setting"), r.all());
+        }
+        // The advice's second route, measured: under the global settings that map an Instant and
+        // an OffsetDateTime as a plain TIMESTAMP, @JdbcTypeCode(SqlTypes.TIMESTAMP_UTC) reads a
+        // column with an offset as itself, with no warning (the review of 56c49fe).
+        String[] zoned = {"1970-01-01 00:00:00+00:00", "2026-12-16 19:12:00.123456+05:30",
+            "9999-12-31 23:59:59+00:00"};
+        Instant[] expected = {Instant.parse("1970-01-01T00:00:00Z"),
+            Instant.parse("2026-12-16T13:42:00.123456Z"), Instant.parse("9999-12-31T23:59:59Z")};
+        try (BackfillHarness h = new BackfillHarness(Clock.class)) {
+            for (int row = 0; row < zoned.length; row++) {
+                h.exec("INSERT INTO bf_clock (id, atUtc, stampUtc) VALUES (" + (row + 1)
+                        + ", TIMESTAMP WITH TIME ZONE '" + zoned[row] + "', TIMESTAMP WITH TIME ZONE '"
+                        + zoned[row] + "')");
+            }
+            init(h);
+            BackfillHarness.Result r = h.run(BackfillStartTest.with(h,
+                    "hibernate.type.preferred_instant_jdbc_type", "TIMESTAMP",
+                    "hibernate.timezone.default_storage", "NORMALIZE",
+                    "hibernate.jdbc.time_zone", "Asia/Kolkata"), "encrypt", "Clock", "--source",
+                    "at=atUtc", "--source", "stamp=stampUtc", ACK);
+            ok(r);
+            Map<String, Object> rep = report(r);
+            assertEquals(Map.of(), failures(rep), r.all());
+            assertEquals(6, num(rep, "values_written"), r.all());
+            assertFalse(r.all().contains("warning: Clock."), r.all());
+            for (int row = 0; row < zoned.length; row++) {
+                long id = row + 1;
+                Clock c = h.app.fromTransaction(s -> s.find(Clock.class, id));
+                assertEquals(expected[row], c.at, "row " + id);
+                assertEquals(expected[row], c.stamp.toInstant(), "row " + id);
+            }
         }
     }
 

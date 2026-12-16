@@ -159,9 +159,11 @@ final class LegacyTypes {
                     || "timestamptz".equalsIgnoreCase(type.typeName());
             String as = "Map the legacy attribute as " + article(target.getSimpleName());
             return zoned
-                    ? as + " in Hibernate's default mapping for it, without @JdbcTypeCode("
-                            + "SqlTypes.TIMESTAMP), which the compatibility table lists over this "
-                            + "column"
+                    ? as + " in a mapping that holds an offset, which the compatibility table "
+                            + "lists over this column: Hibernate's default mapping for it, or "
+                            + "@JdbcTypeCode(SqlTypes.TIMESTAMP_UTC) where a global setting ("
+                            + "hibernate.type.preferred_instant_jdbc_type or "
+                            + "hibernate.timezone.default_storage) maps it as a plain TIMESTAMP"
                     : as + " with @JdbcTypeCode(SqlTypes.TIMESTAMP), and set "
                             + "hibernate.jdbc.time_zone to the zone the column's values were "
                             + "written in, which reads this column as it stands (docs/29 §11.3)";

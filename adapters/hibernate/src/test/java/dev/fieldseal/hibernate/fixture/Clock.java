@@ -49,5 +49,14 @@ public class Clock {
     @Column(columnDefinition = "timestamp(6) with time zone")
     public Instant atZoned;
 
+    /** Over a column with an offset, under a global setting that maps a plain TIMESTAMP. */
+    @JdbcTypeCode(SqlTypes.TIMESTAMP_UTC)
+    @Column(columnDefinition = "timestamp(6) with time zone")
+    public Instant atUtc;
+
+    @JdbcTypeCode(SqlTypes.TIMESTAMP_UTC)
+    @Column(columnDefinition = "timestamp(6) with time zone")
+    public OffsetDateTime stampUtc;
+
     public Clock() {}
 }
