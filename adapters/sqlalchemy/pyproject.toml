@@ -1,0 +1,72 @@
+[project]
+name = "fieldseal-sqlalchemy"
+version = "0.1.0"
+# PRD §8 condition 3: the registry description opens with the warning.
+description = "EXPERIMENTAL, NOT INDEPENDENTLY REVIEWED, NOT FOR PRODUCTION DATA; format may change before 1.0, data may need re-encrypting. Encrypted SQLAlchemy columns with blind indexes."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Fieldseal contributors" }]
+keywords = ["encryption", "field-level-encryption", "encryption-at-rest", "blind-index", "sqlalchemy"]
+classifiers = [
+    # PRD §8 condition 1: Alpha or lower until Gate 0b.
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Topic :: Database",
+    "Topic :: Security :: Cryptography",
+    "Typing :: Typed",
+]
+requires-python = ">=3.12"
+# AD-1 (spec §11.3): zero cryptography in this package; every value-path call
+# goes to `fieldseal`. Pinned to the core minor it was built and tested
+# against, as the other adapters are. `argon2`: BlindIndex defaults to
+# idf="argon2id" (the Django adapter's 0.1.0-0.1.2 lesson).
+# SQLAlchemy 2.1 only (docs/31 §11 decision 1): the hook reads statement
+# attributes SQLAlchemy does not document, pinned by
+# tests/test_sqlalchemy_behaviour.py, so a minor upgrade is a deliberate step.
+dependencies = ["fieldseal[argon2]>=0.2.1,<0.3", "sqlalchemy>=2.1,<2.2"]
+
+[project.urls]
+Homepage = "https://fieldseal.dev"
+Documentation = "https://fieldseal.dev/docs/"
+Repository = "https://github.com/fieldseal-dev/fieldseal-spec"
+Issues = "https://github.com/fieldseal-dev/fieldseal-spec/issues"
+Specification = "https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/02-spec-v0.1.md"
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "mypy>=1.8", "ruff>=0.5", "sqlalchemy[asyncio]>=2.1,<2.2", "aiosqlite>=0.20"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+# The tests read the shared vectors from ../../vectors and cannot run outside
+# this repository, so the sdist carries the source and its metadata only.
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/README.md", "/LICENSE", "/pyproject.toml"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fieldseal_sqlalchemy"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/fieldseal_sqlalchemy/py.typed" = "fieldseal_sqlalchemy/py.typed"
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+
+[tool.mypy]
+strict = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The suite builds its clients with StaticKeyProvider, which the core warns
+# about outside test configuration (spec §8, #223). Filtered by class only,
+# as in the Django adapter (#306).
+filterwarnings = [
+    "ignore::fieldseal.errors.StaticKeyProviderWarning",
+]

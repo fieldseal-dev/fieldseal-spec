@@ -1,0 +1,329 @@
+"""Pins on SQLAlchemy behaviour the adapter relies on and SQLAlchemy does not
+document (`docs/31` §1, §2.1, §11 decision 3). Each goes red on an upgrade
+that moves it, which is the point: the hook reads these to find values that
+would otherwise bypass sealing."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.dialects import mysql, postgresql, sqlite
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, aliased, mapped_column
+from sqlalchemy.sql.elements import BindParameter
+
+from fieldseal_sqlalchemy import Encrypted, IndexColumn
+
+from .conftest import C_EMAIL, email_index
+
+md = sa.MetaData()
+t = sa.Table("t", md, sa.Column("id", sa.Integer, primary_key=True),
+             sa.Column("email", sa.LargeBinary), sa.Column("x", sa.String))
+
+
+def test_version_is_2_1() -> None:
+    assert sa.__version__.startswith("2.1.")
+
+
+def test_inline_values_live_in__values_keyed_by_name_or_column() -> None:
+    """Keyword values are keyed by the column key, a dict by what it was
+    given; `hook._keys` takes either."""
+    v = t.insert().values(email=b"a")._values
+    assert v is not None
+    (k, val), = v.items()
+    assert k == "email" and isinstance(val, BindParameter)
+    u = t.update().values({t.c.email: b"a"})._values
+    assert u is not None and next(iter(u)) is t.c.email
+    assert t.insert()._values is None and t.update()._values is None
+
+
+def test_multi_values_live_in__multi_values() -> None:
+    m = t.insert().values([{"email": b"a"}, {"email": b"b"}])._multi_values
+    assert len(m) == 1 and len(m[0]) == 2
+    assert t.insert()._multi_values == ()
+
+
+def test_insert_from_select_names_its_columns_by_key() -> None:
+    s = t.insert().from_select(["id", t.c.email], sa.select(sa.literal(1),
+                                                            sa.literal(b"")))
+    assert s.select is not None
+    assert list(s._select_names) == ["id", "email"]
+    assert t.insert().select is None
+
+
+def test_upsert_set_is_a_mapping_and_excluded_columns_are_stable() -> None:
+    for d in (sqlite, postgresql):
+        s = d.insert(t)
+        s = s.on_conflict_do_update(index_elements=[t.c.id],
+                                    set_={"email": s.excluded.email})
+        c = s._post_values_clause
+        assert dict(c.update_values_to_set) == {"email": s.excluded.email}
+        assert c.update_values_to_set["email"] is s.excluded.get("email")
+        assert not hasattr(d.insert(t).on_conflict_do_nothing()
+                           ._post_values_clause, "update_values_to_set")
+    m = mysql.insert(t)
+    m = m.on_duplicate_key_update(email=m.inserted.email)
+    assert dict(m._post_values_clause.update) == {"email": m.inserted.email}
+    assert t.insert()._post_values_clause is None
+
+
+def test_engine_reports_hide_parameters() -> None:
+    assert sa.create_engine("sqlite://", hide_parameters=True).hide_parameters
+    assert not sa.create_engine("sqlite://").hide_parameters
+
+
+def test_mapper_registries_are_listed() -> None:
+    from sqlalchemy.orm import registry
+    from sqlalchemy.orm.mapper import _all_registries
+
+    r = registry()
+    assert r in set(_all_registries())
+    r.dispose()
+
+
+def test_type_copies_share_the_binding_slot() -> None:
+    """SQLAlchemy copies a TypeDecorator for each dialect and memoizes the
+    copy whose bind processor runs (types.py `_Slot`)."""
+    for typ in (Encrypted(str, column=C_EMAIL), IndexColumn(email_index())):
+        impl = typ.dialect_impl(sqlite.dialect())
+        assert impl is not typ and impl._slot is typ._slot  # type: ignore[attr-defined]
+        assert typ.copy()._slot is typ._slot
+
+
+def test_cache_key_ignores_the_binding() -> None:
+    """`cache_ok = True`: the key is built from `__init__`'s arguments only,
+    so binding a type never splits the statement cache."""
+    a = Encrypted(str, column=C_EMAIL)
+    key_before = a._static_cache_key
+    a._slot.binding = object()  # type: ignore[assignment]
+    assert a._static_cache_key == key_before
+
+
+# -- pins from the review of #448 -------------------------------------------
+
+
+def test_engine_logs_rows_at_debug() -> None:
+    """Row logging is on when the engine's logger is enabled for DEBUG
+    (`hook.logs_rows`, FS-S011)."""
+    import logging
+
+    assert sa.create_engine("sqlite://", echo="debug").logger.isEnabledFor(
+        logging.DEBUG)
+    plain = sa.create_engine("sqlite://")
+    assert not plain.logger.isEnabledFor(logging.DEBUG)
+    logger = logging.getLogger("sqlalchemy.engine")
+    level = logger.level
+    logger.setLevel(logging.DEBUG)
+    try:
+        assert plain.logger.isEnabledFor(logging.DEBUG)
+    finally:
+        logger.setLevel(level)
+
+
+def test_an_alias_leads_to_its_table_and_orm_tables_deannotate() -> None:
+    """`hook._target` unwraps `Alias.element` and compares the
+    de-annotated table with the installed one."""
+    from sqlalchemy.sql.selectable import Alias
+
+    a = t.alias("x")
+    assert isinstance(a, Alias) and a.element is t
+
+    class Base(DeclarativeBase):
+        pass
+
+    class M(Base):
+        __tablename__ = "m"
+        id: Mapped[int] = mapped_column(primary_key=True)
+
+    tbl = M.__table__
+    assert sa.update(M).table._deannotate() is tbl  # type: ignore[attr-defined]
+    target = sa.update(aliased(M)).table
+    while isinstance(target, Alias):
+        target = target.element
+    assert target._deannotate() is tbl
+    Base.registry.dispose()
+
+
+def test_find_tables_sees_lightweight_tables_and_joins() -> None:
+    from sqlalchemy.sql.util import find_tables
+
+    light = sa.table("t", sa.column("email"))
+    j = light.join(sa.table("u", sa.column("b")), sa.true())
+    assert [x.name for x in find_tables(light, include_aliases=True)] == ["t"]
+    assert {x.name for x in find_tables(j, include_aliases=True)} == {"t", "u"}
+
+
+def test_a_bind_processor_error_is_wrapped_with_the_row() -> None:
+    """Why FS-S011 exists (`docs/31` §1, §2.1): a type's exception is wrapped
+    in StatementError, whose message lists the row's parameters unless the
+    engine hides them; a hook's exception is not wrapped."""
+    from sqlalchemy.exc import StatementError
+
+    class Boom(sa.TypeDecorator[str]):
+        impl = sa.String
+        cache_ok = True
+
+        def process_bind_param(self, value: object, dialect: object) -> str:
+            raise ValueError("boom")
+
+    m = sa.MetaData()
+    b = sa.Table("b", m, sa.Column("v", Boom()), sa.Column("w", sa.String))
+    for hide in (False, True):
+        e = sa.create_engine("sqlite://", hide_parameters=hide)
+        m.create_all(e)
+        with e.connect() as c:
+            try:
+                c.execute(b.insert(), {"v": "x", "w": "ROWVALUE"})
+            except StatementError as err:
+                assert isinstance(err.orig, ValueError)
+                assert ("ROWVALUE" in str(err)) is not hide
+            else:
+                raise AssertionError("not raised")
+
+    def hook(*args: object, **kw: object) -> None:
+        raise ValueError("from the hook")
+
+    e = sa.create_engine("sqlite://")
+    m.create_all(e)
+    sa.event.listen(e, "before_execute", hook)
+    with e.connect() as c:
+        try:
+            c.execute(b.insert(), {"v": "x", "w": "ROWVALUE"})
+        except ValueError as err:
+            assert "ROWVALUE" not in str(err)
+        else:
+            raise AssertionError("not raised")
+
+
+class _Recording(sa.TypeDecorator[bytes]):
+    impl = sa.LargeBinary
+    cache_ok = True
+    calls: list[object] = []
+
+    def process_bind_param(self, value: object, dialect: object) -> object:
+        _Recording.calls.append(value)
+        return value
+
+
+def test_inline_values_and_insert_select_skip_the_bind_processor() -> None:
+    """Why the hook refuses them (`docs/31` §2.1): neither binds a SQL
+    expression's value through the column's type."""
+    m = sa.MetaData()
+    r = sa.Table("r", m, sa.Column("id", sa.Integer, primary_key=True),
+                 sa.Column("enc", _Recording()), sa.Column("p", sa.LargeBinary))
+    e = sa.create_engine("sqlite://")
+    m.create_all(e)
+    with e.begin() as c:
+        c.execute(r.insert(), {"id": 1, "p": b"plain"})
+        _Recording.calls.clear()
+        c.execute(r.update().values(enc=r.c.p))
+        c.execute(r.insert().from_select(["id", "enc"],
+                                         sa.select(sa.literal(2), r.c.p)))
+        assert _Recording.calls == []
+        assert c.execute(sa.select(r.c.enc).order_by(r.c.id)).scalars(
+        ).all() == [b"plain", b"plain"]
+
+
+def test_a_flush_update_carries_only_the_changed_columns() -> None:
+    """Why an unchanged source is not re-sealed or re-indexed by a flush
+    (`docs/31` §2.1); and a load with no change issues no UPDATE."""
+    class Base(DeclarativeBase):
+        pass
+
+    class F(Base):
+        __tablename__ = "f"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        a: Mapped[str | None]
+        b: Mapped[str | None]
+
+    e = sa.create_engine("sqlite://")
+    Base.metadata.create_all(e)
+    seen: list[tuple[str, object]] = []
+
+    def record(conn: object, stmt: object, multi: object, params: object,
+               opts: object) -> None:
+        if isinstance(stmt, sa.Update):
+            seen.append(("update", multi or params))
+
+    sa.event.listen(e, "before_execute", record)
+    with Session(e) as s:
+        s.add(F(id=1, a="x", b="y"))
+        s.commit()
+        f = s.get(F, 1)
+        assert f is not None
+        s.commit()
+        assert seen == []
+        f.b = "z"
+        s.commit()
+    (kind, params), = seen
+    rows = params if isinstance(params, list) else [params]
+    assert all(set(row) == {"b", "f_id"} for row in rows), rows
+    Base.registry.dispose()
+
+
+def test_upsert_set_unmatched_key_rendered_verbatim() -> None:
+    """An upsert `set_` key that matches no column key is rendered as given,
+    with only a warning: the hook resolves every `set_` key itself and
+    refuses one it cannot match exactly (`hook._set_key`, `docs/31` §2.1)."""
+    md = sa.MetaData()
+    t = sa.Table("t", md, sa.Column("id", sa.Integer, primary_key=True),
+                 sa.Column("e", sa.LargeBinary))
+    for mod in (sqlite, postgresql):
+        stmt = mod.insert(t)
+        up = stmt.on_conflict_do_update(
+            index_elements=["id"],
+            set_={"E": stmt.excluded.e, sa.literal_column("E2"): None})
+        with pytest.warns(sa.exc.SAWarning, match="Additional column names"):
+            sql = str(up.compile(dialect=mod.dialect()))
+        # SQLite matches "E" to e even quoted; Postgres folds unquoted E2
+        assert 'SET "E" = excluded.e, E2 = ' in sql
+
+
+def test_a_data_modifying_cte_is_reached_by_iterate() -> None:
+    """`visitors.iterate` reaches an `INSERT`/`UPDATE` inside a CTE, also one
+    added with `add_cte()`, which `hook._check_nested` relies on."""
+    from sqlalchemy.sql import visitors
+    from sqlalchemy.sql.dml import Update
+    md = sa.MetaData()
+    t = sa.Table("t", md, sa.Column("id", sa.Integer, primary_key=True))
+    o = sa.table("o", sa.column("id"))
+    cte = sa.update(t).values(id=1).returning(t.c.id).cte()
+    for stmt in (sa.select(cte), sa.select(o).add_cte(cte),
+                 sa.select(o).add_cte(cte, nest_here=True),
+                 sa.insert(o).from_select(["id"], sa.select(cte.c.id))):
+        assert any(isinstance(x, Update) for x in visitors.iterate(stmt))
+
+
+def test_a_mapper_unmarked_in_mapper_configured_stays_unconfigurable() -> None:
+    """`install._late_mapper` refuses a late class by raising in
+    `mapper_configured`. SQLAlchemy has already set `mapper.configured` by
+    then and skips configured mappers on the next `configure_mappers()`, so
+    the adapter sets it back to False; this pins that the next configure
+    then fails too."""
+    from sqlalchemy import event
+    from sqlalchemy.orm import Mapper, configure_mappers, registry
+
+    reg = registry()
+    t = sa.Table("pin_late", sa.MetaData(), sa.Column("id", sa.Integer,
+                                                      primary_key=True))
+
+    class Pinned:
+        pass
+
+    def refuse(mapper: Mapper[Any], class_: Any) -> None:
+        if class_ is Pinned:
+            assert mapper.configured
+            mapper.configured = False
+            raise RuntimeError("refused")
+
+    event.listen(Mapper, "mapper_configured", refuse)
+    try:
+        reg.map_imperatively(Pinned, t)
+        with pytest.raises(RuntimeError, match="refused"):
+            configure_mappers()
+        with pytest.raises(sa.exc.InvalidRequestError):
+            configure_mappers()
+    finally:
+        event.remove(Mapper, "mapper_configured", refuse)
+        reg.dispose()
