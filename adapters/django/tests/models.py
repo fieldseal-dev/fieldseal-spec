@@ -719,5 +719,9 @@ class LegacyTyped(models.Model):
     flag_legacy = models.BooleanField(null=True)
     flag = Encrypted(models.BooleanField(),
                      column_uuid=COL_LEGACY_TYPED_FLAG, null=True)
+    # Fourth review of #452: whole numbers past 2**53, which the F() drift
+    # remedy in `docs/12` §7 must leave as they are.
+    whole_legacy = models.DecimalField(max_digits=18, decimal_places=0,
+                                       null=True)
 
     fieldseal = FieldsealMeta(table_uuid=TABLE_LEGACY_TYPED)

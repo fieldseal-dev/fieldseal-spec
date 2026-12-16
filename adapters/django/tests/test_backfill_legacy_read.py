@@ -722,20 +722,48 @@ def test_bf68_a_decimal_django_computed_with_f_is_refused_until_rounded():
     first = go(LegacyTyped, columns=["amount"], sources=sources)
 
     assert first.failures_by_code == {"RENDERING_REFUSED": len(drifted) + 1}
-    q = connection.ops.quote_name
-    col = q("amount_legacy")
-    with connection.cursor() as cur:
-        cur.execute(f"UPDATE {q(LegacyTyped._meta.db_table)} "
-                    f"SET {col} = round({col}, 2) "
-                    f"WHERE {col} <> round({col}, 2) "
-                    f"AND printf('%.15g', {col}) = "
-                    f"printf('%.15g', round({col}, 2))")
+    round_drift("amount_legacy", 2)
     second = go(LegacyTyped, columns=["amount"], sources=sources)
     assert second.failures_by_code == {"RENDERING_REFUSED": 1}
     assert [LegacyTyped.objects.get(pk=pks[k]).amount for k in drifted] == [
         sealed for _, sealed in drifted.values()]
     assert raw(LegacyTyped, genuine, "amount") is None
     assert raw(LegacyTyped, genuine, "amount_legacy") == 12.345
+
+
+def round_drift(name, places):
+    """The remedy `docs/12` §7 names for `F()` drift, verbatim."""
+    q = connection.ops.quote_name
+    col = q(name)
+    with connection.cursor() as cur:
+        cur.execute(f"UPDATE {q(LegacyTyped._meta.db_table)} "
+                    f"SET {col} = round({col}, {places}) "
+                    f"WHERE typeof({col}) = 'real' "
+                    f"AND {col} <> round({col}, {places}) "
+                    f"AND printf('%.15g', {col}) = "
+                    f"printf('%.15g', round({col}, {places}))")
+
+
+@sqlite_only
+def test_bf68_the_decimal_remedy_leaves_whole_numbers_past_2_53_alone():
+    """Fourth review of #452: SQLite's `round()` returns a REAL, so without
+    `typeof(col) = 'real'` the remedy rewrote an INTEGER of 2**53 or more
+    that was never refused, to the nearest REAL (9007199254740993 became
+    9007199254740992), and `encrypt` then sealed that."""
+    values = [9007199254740993, 123456789012345678, -987654321098765437]
+    pks = [LegacyTyped.objects.create(whole_legacy=decimal.Decimal(v)).pk
+           for v in values]
+    field = LegacyTyped._meta.get_field("whole_legacy")
+    q = connection.ops.quote_name
+    table, col = q(LegacyTyped._meta.db_table), q(field.column)
+    with connection.cursor() as cur:
+        cur.execute(f"SELECT count(*) FROM {table} "
+                    f"WHERE {legacy.misread_sql(field, col, 'sqlite')}")
+        assert cur.fetchone() == (0,)
+
+    round_drift(field.column, 0)
+
+    assert [raw(LegacyTyped, pk, field.column) for pk in pks] == values
 
 
 @sqlite_only

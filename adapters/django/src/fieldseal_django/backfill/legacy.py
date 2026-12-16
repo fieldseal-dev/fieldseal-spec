@@ -62,8 +62,10 @@ equal to itself rounded (0.30000000000000004), so it is refused. That is
 the maintainer's choice (review of #452): a stored value that is not what
 the field says is refused. The remedy in `docs/12` §7 rounds only that
 drift, where the value's 15 significant digits (what Django reads) already
-equal it rounded to the field's places; a value with real extra digits
-(12.345 in two places) stays refused for the operator to decide.
+equal it rounded to the field's places, and only in a REAL (SQLite's
+round() would turn an INTEGER past 2**53 into another number); a value
+with real extra digits (12.345 in two places), or with drift accumulated
+past 15 significant digits, stays refused for the operator to decide.
 """
 
 from __future__ import annotations
