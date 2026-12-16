@@ -60,8 +60,10 @@ arithmetic (`F('amount') + Decimal('0.20')`, `F('amount') * 3`) is
 computed by SQLite in floating point and stored as a REAL that is not
 equal to itself rounded (0.30000000000000004), so it is refused. That is
 the maintainer's choice (review of #452): a stored value that is not what
-the field says is refused, and the operator rounds the legacy column to
-the field's places first (`UPDATE … SET col = round(col, places)`).
+the field says is refused. The remedy in `docs/12` §7 rounds only that
+drift, where the value's 15 significant digits (what Django reads) already
+equal it rounded to the field's places; a value with real extra digits
+(12.345 in two places) stays refused for the operator to decide.
 """
 
 from __future__ import annotations

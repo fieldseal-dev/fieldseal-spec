@@ -15,7 +15,8 @@ skip message.
 
 A row whose path names one database, "on H2 (" or "on Postgres (", is scored only on that
 database's leg (FIELDSEAL_TEST_DB) and left out of the other leg's report: its tests are
-written to skip there, and that leg has a row of its own (#452).
+written to skip there, and that leg has a row of its own (#452). Any other
+FIELDSEAL_TEST_DB value is refused, since such a row could not be assigned to a leg.
 
 Usage, from anywhere, after a test run:
 
@@ -125,6 +126,10 @@ def main():
     if not run:
         sys.exit("no JUnit results under build/test-results/test: run ./gradlew test first")
     database = os.environ.get("FIELDSEAL_TEST_DB", "h2")
+    if database not in LEGS.values():
+        sys.exit(f"FIELDSEAL_TEST_DB is {database!r}: this report scores only "
+                 f"{' or '.join(sorted(LEGS.values()))}, so its per-database rows "
+                 "cannot be assigned to a leg")
     rows, problems, other_leg = [], [], 0
     for r in matrix():
         if leg(r) not in (None, database):

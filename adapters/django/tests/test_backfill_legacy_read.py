@@ -694,29 +694,48 @@ def test_bf68_a_decimal_django_computed_with_f_is_refused_until_rounded():
     """The maintainer's choice on the re-review of #452, option (a): a
     `DecimalField` updated with `F()` arithmetic is computed by SQLite in
     floating point (0.10 + 0.20 stored as 0.30000000000000004), so it is not
-    what the field says and is refused. The remedy `docs/12` §7 names,
-    rounding the legacy column to its places, lets a later run seal it."""
-    added = LegacyTyped.objects.create(
-        amount_legacy=decimal.Decimal("0.10")).pk
-    tripled = LegacyTyped.objects.create(
-        amount_legacy=decimal.Decimal("1.10")).pk
-    LegacyTyped.objects.filter(pk=added).update(
-        amount_legacy=F("amount_legacy") + decimal.Decimal("0.20"))
-    LegacyTyped.objects.filter(pk=tripled).update(
-        amount_legacy=F("amount_legacy") * 3)
+    what the field says and is refused. The remedy `docs/12` §7 names
+    rounds only that drift, where the value's 15 significant digits (what
+    Django reads) equal it rounded to the field's places, at any magnitude
+    (9876543210.12 + 0.20 drifts by 2e-6); a later run then seals it as
+    Django read it. A REAL with real extra digits is left as it is and
+    stays refused (third review of #452: 12.345, which Django reads as
+    12.34, would have been sealed as 12.35)."""
+    drifted = {
+        decimal.Decimal("0.10"): (F("amount_legacy") + decimal.Decimal("0.20"),
+                                  decimal.Decimal("0.30")),
+        decimal.Decimal("1.10"): (F("amount_legacy") * 3,
+                                  decimal.Decimal("3.30")),
+        decimal.Decimal("9876543210.12"): (
+            F("amount_legacy") + decimal.Decimal("0.20"),
+            decimal.Decimal("9876543210.32")),
+    }
+    pks = {}
+    for start, (expression, _) in drifted.items():
+        pk = LegacyTyped.objects.create(amount_legacy=start).pk
+        LegacyTyped.objects.filter(pk=pk).update(amount_legacy=expression)
+        pks[start] = pk
+    genuine = LegacyTyped.objects.create(amount_legacy=1).pk
+    plant(LegacyTyped, genuine, "amount_legacy", 12.345)
     sources = {"amount": "amount_legacy"}
 
     first = go(LegacyTyped, columns=["amount"], sources=sources)
 
-    assert first.failures_by_code == {"RENDERING_REFUSED": 2}
+    assert first.failures_by_code == {"RENDERING_REFUSED": len(drifted) + 1}
     q = connection.ops.quote_name
+    col = q("amount_legacy")
     with connection.cursor() as cur:
         cur.execute(f"UPDATE {q(LegacyTyped._meta.db_table)} "
-                    f"SET {q('amount_legacy')} = round({q('amount_legacy')}, 2)")
+                    f"SET {col} = round({col}, 2) "
+                    f"WHERE {col} <> round({col}, 2) "
+                    f"AND printf('%.15g', {col}) = "
+                    f"printf('%.15g', round({col}, 2))")
     second = go(LegacyTyped, columns=["amount"], sources=sources)
-    assert second.failures_by_code == {}
-    assert [LegacyTyped.objects.get(pk=pk).amount for pk in (added, tripled)] \
-        == [decimal.Decimal("0.30"), decimal.Decimal("3.30")]
+    assert second.failures_by_code == {"RENDERING_REFUSED": 1}
+    assert [LegacyTyped.objects.get(pk=pks[k]).amount for k in drifted] == [
+        sealed for _, sealed in drifted.values()]
+    assert raw(LegacyTyped, genuine, "amount") is None
+    assert raw(LegacyTyped, genuine, "amount_legacy") == 12.345
 
 
 @sqlite_only
