@@ -66,9 +66,10 @@ is refused: flush before leaving the scope, or use one `Session` per tenant.
 | the same through an alias (`t.alias()`, `aliased(P)`) | ✅ encrypts; indexes derived |
 | upsert `set_` copying `excluded` for the source and every index | ✅ |
 | inline `.values()`, or another upsert `set_`, naming an encrypted or index column by key or physical name, or by an expression over it (`type_coerce()`, a label) | 🛑 refused |
+| a non-string `.values()` key that names no column of the table exactly (a bare `bindparam()`, a quoted, case-variant or raw name, a `literal_column()`) | 🛑 refused |
 | an upsert `set_` key that names no column of the table exactly (a case or quoting variant, a `literal_column()`, another table's column) | 🛑 refused |
-| a write to a table named like an installed one that is not that `Table` or an alias of it (`sa.table()`, another `MetaData` or schema, a name differing only in case or quoting, a join), on any engine, the installed table's own or another | 🛑 refused |
-| a write to any table named by `quoted_name(..., quote=False)`, other than an installed `Table` declared so | 🛑 refused |
+| a write to a table named like an installed one that is not that `Table` or an alias of it (`sa.table()`, another `MetaData` or schema, a name differing only in case or quoting, a join), on any engine, the installed table's own or another | 🛑 refused, so an unrelated table of the same name, even in another database, cannot be written in a process that installed one |
+| a write to any table named by `quoted_name(..., quote=False)`, other than an installed `Table` declared so, on any engine | 🛑 refused |
 | an `INSERT` or `UPDATE` on an installed table inside another statement (a data-modifying CTE, `add_cte()`) or built with `lambda_stmt()`, even one that sets only plain columns | 🛑 refused |
 | a multi-table `UPDATE` setting a column of an installed table | 🛑 refused |
 | a pending change assigned under one tenant and flushed under another, including on a class mapped after `install()` | 🛑 refused, except through `merge()` |

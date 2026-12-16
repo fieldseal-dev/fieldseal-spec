@@ -34,7 +34,14 @@ from sqlalchemy.sql.util import find_tables
 from . import codec, unitofwork
 from .binding import ColumnBinding, IndexBinding
 from .errors import FieldsealConfigurationError, FieldsealNotSupported
-from .hook import ROW_LOGGING, Installation, TableState, logs_rows, named_like_any
+from .hook import (
+    ROW_LOGGING,
+    Installation,
+    TableState,
+    logs_rows,
+    named_like_any,
+    raw_name,
+)
 from .types import TABLE_INFO_KEY, BlindIndex, Encrypted, IndexColumn
 
 #: The `MetaData` objects already installed, with the client they were bound
@@ -248,10 +255,12 @@ def _engine_guard(conn: Any, clauseelement: Any, multiparams: Any,
                 raise FieldsealNotSupported(refusal)
         # an untyped stand-in (`sa.table()`, a Table of another MetaData)
         # for an installed table binds through no type; on an installed
-        # engine its own hook refuses it, here nothing else would
+        # engine its own hook refuses it, here nothing else would. A
+        # `quote=False` name is raw SQL that no folding can match, so it is
+        # refused here as the hook refuses it (fifth review of #448)
         if own is None and isinstance(el, (Insert, Update)):
             for table in find_tables(el.table, include_aliases=True):
-                if named_like_any(table) is not None:
+                if named_like_any(table) is not None or raw_name(table):
                     raise FieldsealNotSupported(refusal)
 
 

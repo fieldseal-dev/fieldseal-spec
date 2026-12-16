@@ -143,6 +143,28 @@ def raw_name(table: Any) -> bool:
     return getattr(name, "quote", None) is False
 
 
+def _exact_tableless_key(state: TableState, c: Any) -> str | None:
+    """The key of `state`'s column that a column with no table spells
+    exactly, or None for a quoted name, a `literal_column()` or any name
+    that is not a key or physical name as written."""
+    name = getattr(c, "name", None)
+    if not isinstance(name, str) or getattr(name, "quote", None) is not None:
+        return None
+    if getattr(c, "is_literal", False):
+        return None
+    return state.exact_key(name)
+
+
+def _inexact_values_key(state: TableState, k: Any) -> FieldsealNotSupported:
+    return FieldsealNotSupported(
+        f"a `.values()` key on {state.fullname} that names no column of it "
+        f"exactly ({type(k).__name__}). SQLAlchemy renders such a key as "
+        "written, so the adapter could not tell whether it writes an "
+        "encrypted or index column. Key `.values()` by the column's key, "
+        "its exact name, or the Column itself (docs/31 §2.1). Nothing was "
+        "written.")
+
+
 def written_columns(key: Any) -> list[Any]:
     """The columns a non-string `.values()` key writes.
 
@@ -392,18 +414,34 @@ class Installation:
             self._check_from_select(stmt, state)
             self._check_upsert(stmt, state)
 
-    @staticmethod
-    def _keys(state: TableState, values: Mapping[Any, Any]) -> list[str]:
+    def _keys(self, state: TableState,
+              values: Mapping[Any, Any]) -> list[str]:
+        """The column keys of `state` a `.values()` mapping writes.
+
+        A string key resolves by key or physical name; SQLAlchemy refuses
+        one that matches no column itself. Any other key is held to the
+        exact-name rule of an upsert `set_` (`_set_key`), because SQLAlchemy
+        renders it as written: a key with no column inside it (a bare
+        `bindparam("email")`) is refused, and so is one wrapping a column
+        with no table unless that column names one of `state`'s exactly
+        (fifth review of #448: `bindparam` keys and `type_coerce` over
+        `literal_column('"email"')` or `column("EMAIL")` stored plaintext).
+        """
         out = []
         for k in values:
             if isinstance(k, str):
                 out.append(state.resolve(k))
                 continue
-            for c in written_columns(k):
+            cols = written_columns(k)
+            if not cols:
+                raise _inexact_values_key(state, k)
+            for c in cols:
                 table = _fullname(_unaliased(getattr(c, "table", None)))
                 if table is None:
-                    out.append(state.resolve(c.name))
-                    out.append(c.key)
+                    key = _exact_tableless_key(state, c)
+                    if key is None:
+                        raise _inexact_values_key(state, k)
+                    out.append(key)
                 elif table == state.fullname:
                     out.append(c.key)
         return out
@@ -424,11 +462,7 @@ class Installation:
         else:
             table = getattr(k, "table", None)
             if table is None:
-                name = getattr(k, "name", None)
-                quoted = getattr(name, "quote", None)
-                if isinstance(name, str) and not quoted \
-                        and not getattr(k, "is_literal", False):
-                    key = state.exact_key(name)
+                key = _exact_tableless_key(state, k)
             elif self.installed_state(table) is state:
                 ck = getattr(k, "key", None)
                 key = ck if isinstance(ck, str) and ck in state.table.c \

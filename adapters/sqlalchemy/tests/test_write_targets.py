@@ -434,6 +434,65 @@ def test_a_values_key_wrapping_a_guarded_column_is_refused(
                          ).scalar_one() == 1
 
 
+_INEXACT_KEYS: dict[str, Callable[[], tuple[Any, Any]]] = {
+    "bindparam": lambda: (sa.bindparam("email"), None),
+    "bindparam-index": lambda: (sa.bindparam("email_bidx"),
+                                sa.literal(b"\x00\x01", sa.LargeBinary)),
+    "quoted-literal": lambda: (sa.type_coerce(
+        sa.literal_column('"email"'), sa.LargeBinary),
+        sa.literal(SECRET.encode(), sa.LargeBinary)),
+    "upper-literal": lambda: (sa.type_coerce(
+        sa.literal_column("EMAIL"), sa.LargeBinary), None),
+    "raw-name": lambda: (sa.type_coerce(
+        sa.column(sa.sql.quoted_name("email ", False)), sa.LargeBinary), None),
+    "comment-literal": lambda: (sa.type_coerce(
+        sa.literal_column("email /**/"), sa.LargeBinary), None),
+    "upper-column": lambda: (sa.type_coerce(
+        sa.column("EMAIL"), sa.LargeBinary), None),
+}
+
+
+@pytest.mark.parametrize("key", list(_INEXACT_KEYS))
+@pytest.mark.parametrize("via", ["update", "insert"])
+def test_a_values_key_naming_no_column_exactly_is_refused(
+        patients: Patients, key: str, via: str) -> None:
+    """From the fifth review of #448: a bare `bindparam()` key has no column
+    inside it, and a `type_coerce()` over a quoted, case-variant or raw
+    column name resolved to nothing, so both were skipped while SQLAlchemy
+    rendered `SET email=...`. Non-string keys now follow upsert `set_`'s
+    exact-name rule."""
+    engine, t, client = patients
+    _seed(engine, t)
+    k, v = _INEXACT_KEYS[key]()
+    if via == "insert":
+        stmt: Any = sa.insert(t).values({t.c.id: 2, k: v})
+    else:
+        stmt = sa.update(t).where(t.c.id == 1).values({k: v})
+    _refused(engine, stmt, match="names no column of it exactly")
+    assert _raw(engine, 1).email_bidx == _expected_index(client, "old@x.com")
+    with engine.connect() as c:
+        assert c.execute(sa.select(sa.func.count()).select_from(t)
+                         ).scalar_one() == 1
+
+
+def test_orm_bindparam_values_key_is_refused(
+        renamed: tuple[Engine, Fieldseal, Any]) -> None:
+    engine, client, model = renamed
+    with Session(engine) as s:
+        with pytest.raises(FieldsealNotSupported,
+                           match="names no column of it exactly"):
+            s.execute(sa.update(model).where(model.id == 1).values(
+                {sa.bindparam("email_enc"):
+                 sa.literal(SECRET.encode(), sa.LargeBinary)}))
+        with pytest.raises(FieldsealNotSupported,
+                           match="names no column of it exactly"):
+            s.execute(sa.update(model).where(model.id == 1).values(
+                {sa.type_coerce(sa.column("EMAIL_ENC"), sa.LargeBinary):
+                 None}))
+    assert _renamed_raw(engine).email_bidx_col == _expected_index(
+        client, "old@x.com")
+
+
 def test_orm_values_key_wrapping_a_guarded_attribute_is_refused(
         renamed: tuple[Engine, Fieldseal, Any]) -> None:
     engine, client, model = renamed
@@ -459,6 +518,15 @@ def test_a_multi_table_update_setting_an_installed_column_is_refused(
         assert "SET fs_patient.email=fs_other.plain" in str(
             stmt.compile(dialect=mysql.dialect()))
     _refused(engine, stmt, match="multi-table UPDATE")
+    # an expression key over the other table's column (fifth review of #448)
+    coerced = sa.update(o).where(o.c.id == t.c.id).values(
+        {sa.type_coerce(t.c.email, sa.LargeBinary):
+         sa.literal(SECRET.encode(), sa.LargeBinary)})
+    if dialect == "mysql":
+        from sqlalchemy.dialects import mysql
+        assert "SET fs_patient.email=" in str(
+            coerced.compile(dialect=mysql.dialect()))
+    _refused(engine, coerced, match="multi-table UPDATE")
     a = t.alias("pp")
     _refused(engine, sa.update(o).where(o.c.id == a.c.id).values(
         {a.c.email_bidx: None}), match="multi-table UPDATE")

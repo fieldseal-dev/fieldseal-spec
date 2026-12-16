@@ -440,6 +440,34 @@ def test_an_untyped_stand_in_for_another_installations_table_is_refused(
         assert c.execute(sa.select(t.c.email)).scalar_one() == "old@x.com"
 
 
+@pytest.mark.parametrize("name", [" fs_patient", "fs_patient/**/",
+                                  "schema . fs_patient"])
+def test_a_quote_false_stand_in_on_a_never_installed_engine_is_refused(
+        patients: Any, name: str) -> None:
+    """From the fifth review of #448: the engine guard folded stand-in names
+    but did not refuse raw ones as the hook does, so these stored plaintext
+    on an engine `install()` never saw."""
+    engine, t, _ = patients
+    with engine.begin() as c:
+        c.execute(t.insert(), {"id": 1, "email": "old@x.com"})
+    schema = "public" if DB == "postgres" else "main"
+    raw = sa.sql.quoted_name(name.replace("schema", schema), False)
+    stand_in = sa.table(raw, sa.column("id"), sa.column("email"),
+                        sa.column("email_bidx"))
+    second = sa.create_engine(engine.url, hide_parameters=True)
+    try:
+        for stmt in [sa.update(stand_in).values(email=None),
+                     sa.update(stand_in).values(
+                         email=sa.literal(SECRET.encode(), sa.LargeBinary))]:
+            with second.begin() as c, pytest.raises(
+                    FieldsealNotSupported, match="not passed to install"):
+                c.execute(stmt)
+    finally:
+        second.dispose()
+    with engine.connect() as c:
+        assert c.execute(sa.select(t.c.email)).scalar_one() == "old@x.com"
+
+
 def test_a_lambda_statement_writing_an_installed_table_is_refused(
         patients: Any) -> None:
     """The hook does not read a lambda_stmt()'s values; the refusal said
