@@ -13,8 +13,11 @@ import jakarta.persistence.Version;
 
 /**
  * The backfill's workhorse (docs/29 §11.7): a numeric key, a numeric {@code @Version}, an indexed
- * email and an age with legacy columns (the age's legacy column is text, BF-60), and a note and a
- * blob encrypted in place.
+ * email and an age with legacy columns, and a note and a blob encrypted in place. The age's legacy
+ * column is text, mapped two ways: {@code ageLegacy} as a {@code String}, the supported path, whose
+ * text the target's strict conversion reads (BF-60, docs/29 §11.6); and {@code ageMistyped} as an
+ * {@code Integer} over the same kind of column, BF-68's shape, every value of which is refused
+ * (#454).
  */
 @Entity
 @Table(name = "bf_ledger")
@@ -40,7 +43,10 @@ public class Ledger {
     public Integer age;
 
     @Column(columnDefinition = "varchar(32)")
-    public Integer ageLegacy;
+    public String ageLegacy;
+
+    @Column(columnDefinition = "varchar(32)")
+    public Integer ageMistyped;
 
     @Encrypted(column = "018f3c2e-7a1b-7c3d-8e4f-0000000000d3")
     public String note;

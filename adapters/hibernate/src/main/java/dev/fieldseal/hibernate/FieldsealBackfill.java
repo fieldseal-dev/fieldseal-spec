@@ -731,6 +731,7 @@ public final class FieldsealBackfill {
                 columns, sourcesOf(p.all("--source")), inPlace, p.one("--tenant"), null, "verify",
                 List.of(), false));
         b.lines().forEach(env.out());
+        plan.legacyWarnings().forEach(env.out());
         BackfillVerify.Result result = BackfillVerify.run(b.db(), plan, inPlace, n, limits,
                 env.clock(), env.sleep(), BackfillSample.defaultRandom(),
                 column -> BackfillPlan.attributeOf(ctx, plan.entityName, column),
@@ -805,6 +806,7 @@ public final class FieldsealBackfill {
         if (plan.prefilterLine() != null) {
             extra.add(plan.prefilterLine());
         }
+        extra.addAll(plan.legacyWarnings());
         BackfillRunner runner = new BackfillRunner(b.db(), plan, run, limits, resumed,
                 env.clock(), env.sleep(), env.hooks());
         BackfillReport.startLines(run, resumed, limits, extra).forEach(env.out());
