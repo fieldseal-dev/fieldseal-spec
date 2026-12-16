@@ -426,6 +426,12 @@ class Installation:
         with no table unless that column names one of `state`'s exactly
         (fifth review of #448: `bindparam` keys and `type_coerce` over
         `literal_column('"email"')` or `column("EMAIL")` stored plaintext).
+
+        A column of another table is a key too: on a single-table dialect
+        SQLAlchemy matches a bare one to the target by its `.key` and renders
+        a wrapped one by its bare name, so a bare one counts as writing the
+        target's column of that key or name, and a wrapped one is refused
+        (sixth review of #448: `{other.c.email: ...}` stored plaintext).
         """
         out = []
         for k in values:
@@ -444,6 +450,10 @@ class Installation:
                     out.append(key)
                 elif table == state.fullname:
                     out.append(c.key)
+                elif c is k:
+                    out += [state.resolve(c.key), state.resolve(c.name)]
+                else:
+                    raise _inexact_values_key(state, k)
         return out
 
     def _set_key(self, state: TableState, k: Any) -> str:

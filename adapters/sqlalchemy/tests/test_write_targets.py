@@ -530,3 +530,81 @@ def test_a_multi_table_update_setting_an_installed_column_is_refused(
     a = t.alias("pp")
     _refused(engine, sa.update(o).where(o.c.id == a.c.id).values(
         {a.c.email_bidx: None}), match="multi-table UPDATE")
+
+
+# -- a column of another table as a `.values()` key -----------------------
+
+_OTHER = sa.table("fs_unrelated", sa.column("id"), sa.column("email"),
+                  sa.column("email_bidx"), sa.column("plain"))
+
+_FOREIGN_KEYS: dict[str, Callable[[], tuple[Any, Any]]] = {
+    "null": lambda: (_OTHER.c.email, None),
+    "plaintext": lambda: (_OTHER.c.email,
+                          sa.literal(SECRET.encode(), sa.LargeBinary)),
+    "forged-index": lambda: (_OTHER.c.email_bidx,
+                             sa.literal(b"\x00\x01", sa.LargeBinary)),
+    "wrapped": lambda: (sa.type_coerce(_OTHER.c.email, sa.LargeBinary),
+                        sa.literal(SECRET.encode(), sa.LargeBinary)),
+    "wrapped-plain": lambda: (sa.type_coerce(
+        sa.table("zzz", sa.column("plain")).c.plain, sa.String), "x"),
+}
+
+
+@pytest.mark.parametrize("key", list(_FOREIGN_KEYS))
+@pytest.mark.parametrize("via", ["update", "insert", "multi-insert",
+                                 "ordered"])
+def test_a_values_key_from_another_table_is_refused(
+        patients: Patients, key: str, via: str) -> None:
+    """From the sixth review of #448: on a single-table dialect SQLAlchemy
+    matches a bare column of another table to the target by its `.key`, and
+    renders a wrapped one by its bare name, so `{other.c.email: ...}` wrote
+    the installed table's guarded column unchecked. A bare one now counts as
+    that column; a wrapped one is refused, as it names no column of the
+    target exactly."""
+    engine, t, client = patients
+    _seed(engine, t)
+    k, v = _FOREIGN_KEYS[key]()
+    stmt: Any
+    if via == "insert":
+        stmt = sa.insert(t).values({t.c.id: 2, k: v})
+    elif via == "multi-insert":
+        stmt = sa.insert(t).values([{t.c.id: 2, k: v}])
+    elif via == "ordered":
+        stmt = sa.update(t).where(t.c.id == 1).ordered_values((k, v))
+    else:
+        stmt = sa.update(t).where(t.c.id == 1).values({k: v})
+    match = ("names no column of it exactly" if key.startswith("wrapped")
+             else "inline value")
+    _refused(engine, stmt, match=match)
+    assert _raw(engine, 1).email_bidx == _expected_index(client, "old@x.com")
+    with engine.connect() as c:
+        assert c.execute(sa.select(sa.func.count()).select_from(t)
+                         ).scalar_one() == 1
+
+
+def test_a_plain_column_keyed_from_another_table_is_served(
+        patients: Patients) -> None:
+    """The bare foreign key of a plain column still writes, as SQLAlchemy
+    matches it to the target's column of that key."""
+    engine, t, client = patients
+    _seed(engine, t)
+    with engine.begin() as c:
+        c.execute(sa.update(t).where(t.c.id == 1).values(
+            {_OTHER.c.plain: "kept"}))
+        assert c.execute(sa.select(t.c.plain, t.c.email)).one() == (
+            "kept", "old@x.com")
+
+
+def test_orm_values_key_from_another_table_is_refused(
+        renamed: tuple[Engine, Fieldseal, Any]) -> None:
+    """The guarded column named through another table, by key or by its
+    physical name."""
+    engine, client, model = renamed
+    other = sa.table("zzz", sa.column("email"), sa.column("email_enc"))
+    with Session(engine) as s:
+        for col in (other.c.email, other.c.email_enc):
+            with pytest.raises(FieldsealNotSupported, match="inline value"):
+                s.execute(sa.update(model).where(model.id == 1).values(
+                    {col: sa.literal(SECRET.encode(), sa.LargeBinary)}))
+    assert _renamed_raw(engine).email_bidx_col == _expected_index(
+        client, "old@x.com")

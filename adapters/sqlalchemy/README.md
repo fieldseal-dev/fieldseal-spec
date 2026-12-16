@@ -67,6 +67,7 @@ is refused: flush before leaving the scope, or use one `Session` per tenant.
 | upsert `set_` copying `excluded` for the source and every index | ✅ |
 | inline `.values()`, or another upsert `set_`, naming an encrypted or index column by key or physical name, or by an expression over it (`type_coerce()`, a label) | 🛑 refused |
 | a non-string `.values()` key that names no column of the table exactly (a bare `bindparam()`, a quoted, case-variant or raw name, a `literal_column()`) | 🛑 refused |
+| a `.values()` key that is another table's column, bare and naming a guarded column by key or name, or wrapped in an expression | 🛑 refused |
 | an upsert `set_` key that names no column of the table exactly (a case or quoting variant, a `literal_column()`, another table's column) | 🛑 refused |
 | a write to a table named like an installed one that is not that `Table` or an alias of it (`sa.table()`, another `MetaData` or schema, a name differing only in case or quoting, a join), on any engine, the installed table's own or another | 🛑 refused: a table that shares its name with an installed one cannot be written through Core or the ORM on any other engine in the process, even in another database (owner's decision, 2026-12-16); reads are served, and same-named tables in different schemas of one Postgres database, each installed, are unaffected |
 | a write to any table named by `quoted_name(..., quote=False)`, other than an installed `Table` declared so, on any engine | 🛑 refused |
