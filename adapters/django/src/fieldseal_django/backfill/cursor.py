@@ -17,7 +17,7 @@ from typing import Any
 
 from django.db import models
 
-from . import BackfillError
+from . import BackfillError, legacy
 
 
 def _scalar_kind(field: Any) -> str | None:
@@ -213,6 +213,10 @@ class Row:
     #: For `reindex`, the stored value of each target's index column, `I`
     #: of PROCEDURE §13.2 (empty for `encrypt`).
     index_stored: tuple[Any, ...] = ()
+    #: For each target, whether its legacy source holds a value the ORM's
+    #: read would change within the field's type (`legacy.misread_sql`;
+    #: False when the target is in place or there is no such condition).
+    source_misread: tuple[bool, ...] = ()
 
 
 def select_batch(
@@ -240,7 +244,9 @@ def select_batch(
     this same locked statement, so a row's tenant cannot change between the
     read and the write.
 
-    Only a legacy source column's NULL-ness is read here. Its value is read
+    Only a legacy source column's NULL-ness is read here, and on SQLite
+    whether its stored value is one the ORM's read would change within the
+    field's type (`legacy.misread_sql`, review of #452). Its value is read
     through the ORM (PROCEDURE §6.3 rule 1).
 
     `index_columns`, for `reindex`, is each target's index column, read in
@@ -257,8 +263,13 @@ def select_batch(
     for field, source in targets:
         select.append(q(field.column))
         if source is not None:
+            column = q(source.column)
+            misread = legacy.misread_sql(source, column, connection.vendor)
             select.append(
-                f"CASE WHEN {q(source.column)} IS NULL THEN 1 ELSE 0 END")
+                f"CASE WHEN {column} IS NULL THEN 1 ELSE 0 END"
+                if misread is None else
+                f"CASE WHEN {column} IS NULL THEN 1 "
+                f"WHEN {misread} THEN 2 ELSE 0 END")
     if tenant is not None:
         select.append(q(tenant.column))
     for index_field in index_columns or ():
@@ -283,15 +294,17 @@ def select_batch(
     rows = []
     for record in fetched:
         values = iter(record[1:])
-        stored, source_null = [], []
+        stored, source_null, source_misread = [], [], []
         for _, source in targets:
             stored.append(next(values))
-            source_null.append(
-                None if source is None else bool(next(values)))
+            flag = None if source is None else next(values)
+            source_null.append(None if flag is None else flag == 1)
+            source_misread.append(flag == 2)
         tenant_value = None if tenant is None else next(values)
         rows.append(Row(pk.to_python(record[0]), tuple(stored),
                         tuple(source_null), tenant_value,
-                        tuple(next(values) for _ in index_columns or ())))
+                        tuple(next(values) for _ in index_columns or ()),
+                        tuple(source_misread)))
     return rows
 
 
