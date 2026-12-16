@@ -46,6 +46,8 @@ public class Mistyped {
     @Column(columnDefinition = "timestamp(6)") public LocalDate dateTs;
     @Column(columnDefinition = "timestamp(6)") public Instant instPlain;
     @Column(columnDefinition = "integer") public String textInt;
+    @Column(columnDefinition = "char(8)") public Integer intChar;
+    @Column(columnDefinition = "char(8)") public String textChar;
 
     public Mistyped() {}
 }

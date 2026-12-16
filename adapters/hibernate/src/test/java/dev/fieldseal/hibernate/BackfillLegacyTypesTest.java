@@ -29,7 +29,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.TreeMap;
 import org.junit.jupiter.api.Test;
 
@@ -259,7 +258,8 @@ class BackfillLegacyTypesTest {
                 "TIMESTAMP '2026-12-16 23:59:59'", "TIMESTAMP '1900-02-28 12:00:00'"}),
             new Refused("instPlain", "anInstant", new String[] {"TIMESTAMP '1970-01-01 00:00:00'",
                 "TIMESTAMP '2026-12-16 19:12:00.123456'", "TIMESTAMP '9999-12-31 23:59:59'"}),
-            new Refused("textInt", "aText", new String[] {"21", "-1", "0"}));
+            new Refused("textInt", "aText", new String[] {"21", "-1", "0"}),
+            new Refused("intChar", "anInt", new String[] {"'21'", "'7'", "'-1'"}));
 
     /** Mistyped's target column UUIDs, by attribute. */
     static final Map<String, String> MISTYPED_COLUMNS = Map.of("anInt",
@@ -317,10 +317,10 @@ class BackfillLegacyTypesTest {
                 assertTrue(w.contains(typeName), w + " / " + typeName);
                 assertTrue(w.contains("RENDERING_REFUSED") && w.contains("docs/29 §11.6"), w);
                 // The advice is one that works: a String only over text into a target the strict
-                // conversion takes; otherwise the column or the target has to change.
-                assertTrue(w.contains(TEXT_ADVISED.contains(p.legacy())
-                        ? "Map the legacy attribute as a String"
-                        : "No mapping of the legacy attribute reads this column as "), w);
+                // conversion takes, trimmed first from a CHAR(n); the matching date-time mapping;
+                // otherwise the column or the target has to change.
+                assertTrue(w.contains(ADVICE.getOrDefault(p.legacy(),
+                        "No mapping of the legacy attribute reads this column as ")), w);
                 assertNull(h.one("SELECT " + p.target() + " FROM bf_mistyped WHERE id = 1"));
                 for (String literal : p.literals()) {
                     String bare = literal.replace("'", "");
@@ -335,6 +335,16 @@ class BackfillLegacyTypesTest {
             assertEquals(Map.of("RENDERING_REFUSED", 3L), failures(rep), (String) rep.get("_out"));
             assertTrue(((String) rep.get("_out")).contains("Map the legacy attribute as an "
                     + "Integer, the encrypted attribute's type"), (String) rep.get("_out"));
+            // The String over the same CHAR(8) the advice names: no warning, since the column is
+            // text, and every padded value refused by the strict conversion, as the advice says.
+            for (int row = 1; row <= 3; row++) {
+                h.exec("UPDATE bf_mistyped SET textChar = " + REFUSED.get(REFUSED.size() - 1)
+                        .literals()[row - 1] + " WHERE id = " + row);
+            }
+            rep = encrypt(h, "Mistyped", "anInt", "textChar");
+            assertEquals(Map.of("RENDERING_REFUSED", 3L), failures(rep), (String) rep.get("_out"));
+            assertFalse(((String) rep.get("_out")).contains("warning: Mistyped.textChar "),
+                    (String) rep.get("_out"));
             assertTrue(h.stateText().contains("RENDERING_REFUSED"));
             // A dotted value: a run's UUIDs and hex digests cannot hold it by chance.
             assertFalse(h.stateText().contains("52817.39"), "BF-16");
@@ -398,11 +408,73 @@ class BackfillLegacyTypesTest {
             assertEquals(Map.of("RENDERING_REFUSED", 1L), failures(rep), (String) rep.get("_out"));
             assertTrue(((String) rep.get("_out")).contains("warning: Clock.atLegacy "),
                     (String) rep.get("_out"));
+            assertTrue(((String) rep.get("_out")).contains("Map the legacy attribute as an "
+                    + "Instant with @JdbcTypeCode(SqlTypes.TIMESTAMP)"), (String) rep.get("_out"));
         }
     }
 
-    /** The refused pairs whose column is text and whose target the strict conversion takes. */
-    static final Set<String> TEXT_ADVISED = Set.of("intVar", "decVar");
+    /**
+     * The advice for a plain {@code timestamp}, measured (the re-review of #460): an {@code
+     * Instant} and an {@code OffsetDateTime} mapped with {@code @JdbcTypeCode(SqlTypes.TIMESTAMP)},
+     * with no setting but {@code hibernate.jdbc.time_zone}, are sealed as the stored local
+     * date-time at that zone; the same mapping over a column with an offset is refused, and its
+     * warning names the default mapping, which the table lists there.
+     */
+    @Test
+    void thePerAttributeTimestampMappingReadsAPlainColumnAndNotAZonedOne() {
+        String[] stored = {"1970-01-01 00:00:00", "2026-12-16 19:12:00.123456",
+            "9999-12-31 23:59:59"};
+        for (String zone : List.of("UTC", "Asia/Kolkata")) {
+            try (BackfillHarness h = new BackfillHarness(Clock.class)) {
+                for (int row = 0; row < stored.length; row++) {
+                    h.exec("INSERT INTO bf_clock (id, atCoded, stampCoded) VALUES (" + (row + 1)
+                            + ", TIMESTAMP '" + stored[row] + "', TIMESTAMP '" + stored[row]
+                            + "')");
+                }
+                h.exec("INSERT INTO bf_clock (id) VALUES (4)");
+                init(h);
+                BackfillHarness.Result r = h.run(BackfillStartTest.with(h,
+                        "hibernate.jdbc.time_zone", zone), "encrypt", "Clock", "--source",
+                        "at=atCoded", "--source", "stamp=stampCoded", ACK);
+                ok(r);
+                Map<String, Object> rep = report(r);
+                assertEquals(Map.of(), failures(rep), r.all());
+                assertEquals(6, num(rep, "values_written"), r.all());
+                assertFalse(r.all().contains("warning: Clock."), r.all());
+                for (int row = 0; row < stored.length; row++) {
+                    long id = row + 1;
+                    Instant expected = LocalDateTime.parse(stored[row].replace(' ', 'T'))
+                            .atZone(ZoneId.of(zone)).toInstant();
+                    Clock c = h.app.fromTransaction(s -> s.find(Clock.class, id));
+                    assertEquals(expected, c.at, zone + " row " + id);
+                    assertEquals(expected, c.stamp.toInstant(), zone + " row " + id);
+                }
+            }
+        }
+        try (BackfillHarness h = new BackfillHarness(Clock.class)) {
+            h.exec("INSERT INTO bf_clock (id, atZoned) VALUES (1, TIMESTAMP WITH TIME ZONE "
+                    + "'2026-12-16 19:12:00+00:00')");
+            init(h);
+            BackfillHarness.Result r = h.run(BackfillStartTest.with(h,
+                    "hibernate.jdbc.time_zone", "UTC"), "encrypt", "Clock", "--source",
+                    "at=atZoned", ACK);
+            Map<String, Object> rep = report(r);
+            assertEquals(Map.of("RENDERING_REFUSED", 1L), failures(rep), r.all());
+            assertTrue(r.all().contains("warning: Clock.atZoned "), r.all());
+            assertTrue(r.all().contains("Map the legacy attribute as an Instant in Hibernate's "
+                    + "default mapping for it, without @JdbcTypeCode(SqlTypes.TIMESTAMP)"),
+                    r.all());
+        }
+    }
+
+    /** The advice a refused pair's warning gives, where it is not that no mapping reads it. */
+    static final Map<String, String> ADVICE = Map.of(
+            "intVar", "Map the legacy attribute as a String, its column's own type",
+            "decVar", "Map the legacy attribute as a String, its column's own type",
+            "intChar", "pads a shorter value with spaces, which that conversion refuses, so trim "
+                    + "the values into a VARCHAR column first",
+            "instPlain", "Map the legacy attribute as an Instant with @JdbcTypeCode(SqlTypes."
+                    + "TIMESTAMP), and set hibernate.jdbc.time_zone");
 
     /**
      * The same sample through {@code verify --source}: each target holds a value written by the

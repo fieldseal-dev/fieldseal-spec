@@ -31,8 +31,9 @@ import org.hibernate.type.SqlTypes;
  * measured on H2 2.5 and Postgres 17 (pgjdbc 42.7) by {@code BackfillLegacyTypesTest}: every value
  * measured reads as itself, dates from 1900 and instants from 1970 to 9999. A pair one of them
  * reads leniently is not listed. Not ruled out: a date or instant before the Gregorian calendar
- * (1582-10-15) can read as another day on an allowed pair, on H2 for a {@code DATE} and on
- * Postgres for a {@code timestamptz} (the review of #460; docs/29 §11.6 flags it).
+ * (1582-10-15) can read as another day on an allowed pair, on H2 for a {@code DATE} and a plain
+ * {@code TIMESTAMP}, and on Postgres for a {@code timestamptz} (the reviews of #460; docs/29 §11.6
+ * notes it; such dates are not refused).
  *
  * <p><b>The supported path.</b> A legacy attribute mapped as a {@code String} over a text column
  * (the column's own type) may feed an encrypted attribute of an integer, decimal, date or
@@ -133,15 +134,37 @@ final class LegacyTypes {
 
     /**
      * What would let the column be read. A {@code String} over a text column feeds a target of
-     * {@link #FROM_TEXT}; otherwise the legacy attribute must have the target's own type, so the
-     * column's type, or the encrypted attribute's, has to change to a pair the table lists.
+     * {@link #FROM_TEXT}; an {@code Instant} or {@code OffsetDateTime} target over a date-time
+     * column is read by the mapping that matches the column, a plain {@code TIMESTAMP} through
+     * {@code hibernate.jdbc.time_zone} or the default one over {@code timestamptz}; otherwise the
+     * legacy attribute must have the target's own type, so the column's type, or the encrypted
+     * attribute's, has to change to a pair the table lists.
      */
     static String remedy(Class<?> javaType, ColumnType type, Class<?> target) {
         boolean text = type != null
                 && (type.dataType() == SqlTypes.VARCHAR || type.dataType() == SqlTypes.CHAR);
         if (text && javaType != String.class && FROM_TEXT.contains(target)) {
             return "Map the legacy attribute as a String, its column's own type, and the "
-                    + "encrypted attribute's conversion reads the text strictly";
+                    + "encrypted attribute's conversion reads the text strictly"
+                    + (type.dataType() == SqlTypes.CHAR ? "; a CHAR(n) column pads a shorter "
+                            + "value with spaces, which that conversion refuses, so trim the "
+                            + "values into a VARCHAR column first" : "");
+        }
+        // An Instant or OffsetDateTime target over a date-time column: the mapping that reads it
+        // depends on whether the column holds an offset (the review of #460).
+        if ((target == Instant.class || target == OffsetDateTime.class) && type != null
+                && (type.dataType() == SqlTypes.TIMESTAMP
+                        || type.dataType() == SqlTypes.TIMESTAMP_WITH_TIMEZONE)) {
+            boolean zoned = type.dataType() == SqlTypes.TIMESTAMP_WITH_TIMEZONE
+                    || "timestamptz".equalsIgnoreCase(type.typeName());
+            String as = "Map the legacy attribute as " + article(target.getSimpleName());
+            return zoned
+                    ? as + " in Hibernate's default mapping for it, without @JdbcTypeCode("
+                            + "SqlTypes.TIMESTAMP), which the compatibility table lists over this "
+                            + "column"
+                    : as + " with @JdbcTypeCode(SqlTypes.TIMESTAMP), and set "
+                            + "hibernate.jdbc.time_zone to the zone the column's values were "
+                            + "written in, which reads this column as it stands (docs/29 §11.3)";
         }
         if (javaType != target && type != null && defaultJdbcTypes(target).stream()
                 .anyMatch(jdbc -> compatible(jdbc, target, type))) {

@@ -6,12 +6,15 @@ import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 
 /**
  * Legacy date-times in plain {@code timestamp} columns, read as {@code TIMESTAMP} through
- * {@code hibernate.jdbc.time_zone} (docs/29 §11.3, §11.6; the review of #460).
+ * {@code hibernate.jdbc.time_zone} (docs/29 §11.3, §11.6; the reviews of #460), and one over a
+ * column with an offset, which that mapping does not read.
  */
 @Entity
 @Table(name = "bf_clock")
@@ -31,6 +34,20 @@ public class Clock {
 
     @Column(columnDefinition = "timestamp(6)")
     public OffsetDateTime stampLegacy;
+
+    /** The per-attribute route to the same read: no global setting but the zone. */
+    @JdbcTypeCode(SqlTypes.TIMESTAMP)
+    @Column(columnDefinition = "timestamp(6)")
+    public Instant atCoded;
+
+    @JdbcTypeCode(SqlTypes.TIMESTAMP)
+    @Column(columnDefinition = "timestamp(6)")
+    public OffsetDateTime stampCoded;
+
+    /** A plain TIMESTAMP mapping over a column that holds an offset: refused. */
+    @JdbcTypeCode(SqlTypes.TIMESTAMP)
+    @Column(columnDefinition = "timestamp(6) with time zone")
+    public Instant atZoned;
 
     public Clock() {}
 }

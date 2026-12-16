@@ -232,6 +232,17 @@ MUTATIONS = [
      "        if (text && javaType != String.class && FROM_TEXT.contains(target)) {",
      "        if (true) {",
      [T + "*BackfillLegacyTypesTest"], "red"),
+    ("legacy type: the String advice leaves out a CHAR(n) column's padding",
+     M / "LegacyTypes.java",
+     "(type.dataType() == SqlTypes.CHAR ? \"; a CHAR(n)", "(false ? \"; a CHAR(n)",
+     [T + "*BackfillLegacyTypesTest"], "red"),
+    ("legacy type: the warning names no date-time mapping for a date-time column",
+     M / "LegacyTypes.java",
+     "        if ((target == Instant.class || target == OffsetDateTime.class) && type != null",
+     "        if (false && type != null", [T + "*BackfillLegacyTypesTest"], "red"),
+    ("legacy type: the date-time advice ignores whether the column holds an offset",
+     M / "LegacyTypes.java", "            return zoned\n", "            return false\n",
+     [T + "*BackfillLegacyTypesTest"], "red"),
 ]
 
 RED, GREEN, BROKEN = 1, 0, 2
