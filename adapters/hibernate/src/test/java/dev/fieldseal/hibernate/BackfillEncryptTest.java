@@ -582,7 +582,7 @@ class BackfillEncryptTest {
             assertTrue(w.startsWith(MISTYPED_WARNING + (PG ? "agemistyped" : "AGEMISTYPED")
                     + ", whose type in the database catalog is " + (PG ? "varchar"
                     : "CHARACTER VARYING") + " (VARCHAR)."), w);
-            assertTrue(w.contains("RENDERING_REFUSED") && w.contains("String over a text column"),
+            assertTrue(w.contains("RENDERING_REFUSED") && w.contains("Map the legacy attribute as a String, its column's own type"),
                     w);
             Map<String, Object> rep = report(r);
             assertEquals("complete", rep.get("status"));

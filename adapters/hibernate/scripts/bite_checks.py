@@ -217,6 +217,21 @@ MUTATIONS = [
      "            Class<?> fromText = false && want != String.class",
      [T + "*BackfillEncryptTest", T + "*BackfillVerifyTest", T + "*BackfillLegacyTypesTest"],
      "red"),
+    ("legacy type: a plain TIMESTAMP mapping is refused over a plain timestamp column",
+     M / "LegacyTypes.java",
+     "            Map.entry(SqlTypes.TIMESTAMP, Set.of(SqlTypes.TIMESTAMP)),",
+     "            Map.entry(SqlTypes.TIMESTAMP, Set.of()),",
+     [T + "*BackfillLegacyTypesTest"], "red"),
+    ("legacy type: a plain TIMESTAMP mapping is allowed over timestamptz too",
+     M / "LegacyTypes.java",
+     "jdbc == SqlTypes.TIMESTAMP ? !timestamptz : timestamptz;",
+     "jdbc == SqlTypes.TIMESTAMP ? true : timestamptz;",
+     [T + "*BackfillLegacyTypesTest"], "red"),
+    ("legacy type: the warning advises a String whatever the column and target",
+     M / "LegacyTypes.java",
+     "        if (text && javaType != String.class && FROM_TEXT.contains(target)) {",
+     "        if (true) {",
+     [T + "*BackfillLegacyTypesTest"], "red"),
 ]
 
 RED, GREEN, BROKEN = 1, 0, 2

@@ -29,7 +29,10 @@ import org.hibernate.type.SqlTypes;
  * below, once per run before any batch, and every value of a pair the table does not list is
  * refused ({@code RENDERING_REFUSED}), never read (maintainer, 2026-12-16). Each pair it lists was
  * measured on H2 2.5 and Postgres 17 (pgjdbc 42.7) by {@code BackfillLegacyTypesTest}: every value
- * the column can hold reads as itself. A pair one of them reads leniently is not listed.
+ * measured reads as itself, dates from 1900 and instants from 1970 to 9999. A pair one of them
+ * reads leniently is not listed. Not ruled out: a date or instant before the Gregorian calendar
+ * (1582-10-15) can read as another day on an allowed pair, on H2 for a {@code DATE} and on
+ * Postgres for a {@code timestamptz} (the review of #460; docs/29 §11.6 flags it).
  *
  * <p><b>The supported path.</b> A legacy attribute mapped as a {@code String} over a text column
  * (the column's own type) may feed an encrypted attribute of an integer, decimal, date or
@@ -69,6 +72,9 @@ final class LegacyTypes {
                     SqlTypes.TIMESTAMP)),
             Map.entry(SqlTypes.TIMESTAMP_WITH_TIMEZONE, Set.of(SqlTypes.TIMESTAMP_WITH_TIMEZONE,
                     SqlTypes.TIMESTAMP)),
+            // An Instant or OffsetDateTime whose effective type is a plain TIMESTAMP is read through
+            // hibernate.jdbc.time_zone, which BackfillPlan requires for it (docs/29 §11.3).
+            Map.entry(SqlTypes.TIMESTAMP, Set.of(SqlTypes.TIMESTAMP)),
             Map.entry(SqlTypes.VARCHAR, Set.of(SqlTypes.VARCHAR, SqlTypes.CHAR)),
             Map.entry(SqlTypes.VARBINARY, Set.of(SqlTypes.VARBINARY, SqlTypes.BINARY)));
 
@@ -92,9 +98,10 @@ final class LegacyTypes {
         return switch (column.dataType()) {
             // pgjdbc reports bool as BIT, and a bit(n) column too: only bool is a boolean.
             case SqlTypes.BIT -> typeName.equals("bool");
-            // pgjdbc reports timestamptz as TIMESTAMP: only timestamptz holds an instant. A plain
-            // TIMESTAMP is read through a time zone, so no attribute is listed over it.
-            case SqlTypes.TIMESTAMP -> timestamptz;
+            // pgjdbc reports timestamptz as TIMESTAMP too. An attribute whose type holds an offset
+            // reads timestamptz only; one mapped as a plain TIMESTAMP reads a plain timestamp only,
+            // through hibernate.jdbc.time_zone (docs/29 §11.3).
+            case SqlTypes.TIMESTAMP -> jdbc == SqlTypes.TIMESTAMP ? !timestamptz : timestamptz;
             // A NUMERIC with a fraction read as an integer type would drop the fraction.
             case SqlTypes.NUMERIC, SqlTypes.DECIMAL -> javaType != BigInteger.class
                     || (column.scale() != null && column.scale() == 0);
@@ -104,10 +111,11 @@ final class LegacyTypes {
 
     /**
      * The refusal text for a legacy column whose type is not in the table, or null when it is.
-     * Names the attribute, the column and both types, and the supported path; never a value.
+     * Names the attribute, the column and both types, and what would let the column be read;
+     * never a value. {@code target} is the encrypted attribute's Java type.
      */
     static String mismatch(String entity, String attribute, String column, JdbcMapping m,
-            ColumnType type) {
+            ColumnType type, Class<?> target) {
         Class<?> javaType = BackfillPlan.javaType(m);
         int jdbc = jdbcType(m);
         if (type != null && compatible(jdbc, javaType, type)) {
@@ -119,9 +127,58 @@ final class LegacyTypes {
                 + (type == null ? "not reported" : type.describe()) + ". A driver may read a "
                 + "value across these types as another value with no error, so every non-NULL "
                 + "value of this legacy column is refused as RENDERING_REFUSED and left as it was "
-                + "(PROCEDURE §6.3 step 1, BF-68). Map the legacy attribute with its column's own "
-                + "type (a String over a text column), and the encrypted attribute's conversion "
-                + "reads it (docs/29 §11.6).";
+                + "(PROCEDURE §6.3 step 1, BF-68). " + remedy(javaType, type, target)
+                + " (docs/29 §11.6).";
+    }
+
+    /**
+     * What would let the column be read. A {@code String} over a text column feeds a target of
+     * {@link #FROM_TEXT}; otherwise the legacy attribute must have the target's own type, so the
+     * column's type, or the encrypted attribute's, has to change to a pair the table lists.
+     */
+    static String remedy(Class<?> javaType, ColumnType type, Class<?> target) {
+        boolean text = type != null
+                && (type.dataType() == SqlTypes.VARCHAR || type.dataType() == SqlTypes.CHAR);
+        if (text && javaType != String.class && FROM_TEXT.contains(target)) {
+            return "Map the legacy attribute as a String, its column's own type, and the "
+                    + "encrypted attribute's conversion reads the text strictly";
+        }
+        if (javaType != target && type != null && defaultJdbcTypes(target).stream()
+                .anyMatch(jdbc -> compatible(jdbc, target, type))) {
+            return "Map the legacy attribute as " + article(target.getSimpleName())
+                    + ", the encrypted attribute's type, which the compatibility table lists over "
+                    + "this column";
+        }
+        return "No mapping of the legacy attribute reads this column as " + article(
+                target.getSimpleName()) + ": change the column's type, or the encrypted "
+                + "attribute's, to a pair the compatibility table lists, or copy the values "
+                + "into a column that is";
+    }
+
+    /** The JDBC types Hibernate maps {@code type} to by default, on H2 and on Postgres. */
+    private static List<Integer> defaultJdbcTypes(Class<?> type) {
+        if (type == Integer.class) {
+            return List.of(SqlTypes.INTEGER);
+        } else if (type == Long.class) {
+            return List.of(SqlTypes.BIGINT);
+        } else if (type == Short.class) {
+            return List.of(SqlTypes.SMALLINT);
+        } else if (type == BigInteger.class || type == BigDecimal.class) {
+            return List.of(SqlTypes.NUMERIC);
+        } else if (type == Double.class) {
+            return List.of(SqlTypes.DOUBLE);
+        } else if (type == Boolean.class) {
+            return List.of(SqlTypes.BOOLEAN);
+        } else if (type == LocalDate.class) {
+            return List.of(SqlTypes.DATE);
+        } else if (type == Instant.class || type == OffsetDateTime.class) {
+            return List.of(SqlTypes.TIMESTAMP_UTC, SqlTypes.TIMESTAMP_WITH_TIMEZONE);
+        } else if (type == String.class) {
+            return List.of(SqlTypes.VARCHAR);
+        } else if (type == byte[].class) {
+            return List.of(SqlTypes.VARBINARY);
+        }
+        return List.of();
     }
 
     private static String article(String word) {

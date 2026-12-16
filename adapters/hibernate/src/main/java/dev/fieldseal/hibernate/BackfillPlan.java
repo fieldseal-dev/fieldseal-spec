@@ -581,7 +581,7 @@ final class BackfillPlan {
             // The column's type as the catalog reports it, against the attribute's (PROCEDURE
             // §6.3 step 1, BF-68, #454): a pair outside the table is refused value by value.
             String mismatch = LegacyTypes.mismatch(name, legacy, column, b.getJdbcMapping(),
-                    cat.types().get(column));
+                    cat.types().get(column), want);
             sourceOf.put(e.getKey(), new Source(legacy, column, b.getJdbcMapping(), mismatch,
                     fromText));
         }
