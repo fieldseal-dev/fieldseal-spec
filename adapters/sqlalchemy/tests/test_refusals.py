@@ -468,6 +468,37 @@ def test_a_quote_false_stand_in_on_a_never_installed_engine_is_refused(
         assert c.execute(sa.select(t.c.email)).scalar_one() == "old@x.com"
 
 
+def test_a_same_named_table_on_another_engine_cannot_be_written(
+        patients: Any, make_engine: Callable[..., sa.engine.Engine]) -> None:
+    """The owner's decision of 2026-12-16 (#448): once an engine installs a
+    table, a write to an unrelated table of the same name is refused on
+    every other engine, one pointed at another database included, since the
+    adapter cannot tell it from the installed table. Reads are served."""
+    engine, t, _ = patients
+    elsewhere = make_engine()
+    plain = sa.Table("fs_patient", sa.MetaData(),
+                     sa.Column("id", sa.Integer, primary_key=True,
+                               autoincrement=False),
+                     sa.Column("email", sa.String(50)))
+    other_db = DB != "postgres"  # SQLite: make_engine() is a new database
+    if other_db:
+        plain.create(elsewhere)
+    try:
+        for stmt, params in [(plain.insert(), {"id": 1, "email": "x"}),
+                             (plain.update(), {"email": "y"})]:
+            with elsewhere.begin() as c, pytest.raises(
+                    FieldsealNotSupported, match="not passed to install"):
+                c.execute(stmt, params)
+        if other_db:
+            with elsewhere.connect() as c:
+                assert c.execute(sa.select(sa.func.count()).select_from(
+                    plain)).scalar_one() == 0
+    finally:
+        if other_db:
+            plain.drop(elsewhere)
+        elsewhere.dispose()
+
+
 def test_a_lambda_statement_writing_an_installed_table_is_refused(
         patients: Any) -> None:
     """The hook does not read a lambda_stmt()'s values; the refusal said
