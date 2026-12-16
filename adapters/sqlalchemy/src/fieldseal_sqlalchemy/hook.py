@@ -36,6 +36,7 @@ holds what this module expects, so an upgrade that moves one goes red.
 from __future__ import annotations
 
 import logging
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -43,6 +44,7 @@ from typing import Any
 from sqlalchemy import Table
 from sqlalchemy.sql import visitors
 from sqlalchemy.sql.dml import Insert, Update, ValuesBase
+from sqlalchemy.sql.elements import ColumnClause
 from sqlalchemy.sql.lambdas import StatementLambdaElement
 from sqlalchemy.sql.selectable import Alias
 from sqlalchemy.sql.util import find_tables
@@ -114,11 +116,44 @@ def fold(name: str) -> str:
     return bare.strip('"`[]').lower()
 
 
+#: every installation alive in the process, so a name check can see the
+#: tables of all of them
+_LIVE: weakref.WeakSet[Installation] = weakref.WeakSet()
+
+
+def named_like_any(table: Any, first: Installation | None = None
+                   ) -> str | None:
+    """The fullname of an installed table, in any live installation, whose
+    name this table's folds to; `first`'s own tables are tried first."""
+    name = getattr(_unaliased(table), "name", None)
+    if not isinstance(name, str):
+        return None
+    folded = fold(name)
+    for inst in ([first] if first is not None else []) + list(_LIVE):
+        hit = inst.names.get(folded)
+        if hit is not None:
+            return hit
+    return None
+
+
 def raw_name(table: Any) -> bool:
     """Whether a table is named by `quoted_name(..., quote=False)`: raw SQL
     in the table position, so no folding can say which table it is."""
     name = getattr(_unaliased(table), "name", None)
     return getattr(name, "quote", None) is False
+
+
+def written_columns(key: Any) -> list[Any]:
+    """The columns a non-string `.values()` key writes.
+
+    A column is itself. Any other expression, `type_coerce(t.c.email, ...)`,
+    a label or a grouping, is rendered by SQLAlchemy as the column it wraps,
+    so every column inside it counts as written (fourth review of #448: a
+    `type_coerce()` key has no `.key`, was skipped, and stored plaintext)."""
+    if isinstance(key, ColumnClause):
+        return [key]
+    return [el for el in visitors.iterate(key)
+            if isinstance(el, ColumnClause)]
 
 
 def _unaliased(target: Any) -> Any:
@@ -141,11 +176,17 @@ class Installation:
         #: for another MetaData can tell a column that is not its own
         self.bindings = {id(b) for s in self.tables.values()
                          for b in (*s.encrypted.values(), *s.indexes.values())}
+        _LIVE.add(self)
 
     def named_like_installed(self, table: Any) -> str | None:
-        """The installed fullname a table's name folds to, or None."""
-        name = getattr(_unaliased(table), "name", None)
-        return self.names.get(fold(name)) if isinstance(name, str) else None
+        """The installed fullname a table's name folds to, in this
+        installation or any other live one, or None.
+
+        Every installation's names count: a hook knows only its own tables,
+        so an untyped stand-in for another installation's table on this
+        engine would otherwise be served, and stored unsealed (fourth
+        review of #448)."""
+        return named_like_any(table, first=self)
 
     def installed_state(self, table: Any) -> TableState | None:
         """The installed table this is, through any alias, or None."""
@@ -259,9 +300,11 @@ class Installation:
             for entry in group:
                 if isinstance(entry, Mapping):
                     keys += list(entry)
-        for k in keys:
+        cols = [c for key in keys if not isinstance(key, str)
+                for c in written_columns(key)]
+        for k in cols:
             table = getattr(k, "table", None)
-            if isinstance(k, str) or table is None:
+            if table is None:
                 continue
             other = self.installed_state(table)
             if other is not None and other is state:
@@ -356,10 +399,13 @@ class Installation:
             if isinstance(k, str):
                 out.append(state.resolve(k))
                 continue
-            table = _fullname(_unaliased(getattr(k, "table", None)))
-            key = getattr(k, "key", None)
-            if isinstance(key, str) and (table is None or table == state.fullname):
-                out.append(key)
+            for c in written_columns(k):
+                table = _fullname(_unaliased(getattr(c, "table", None)))
+                if table is None:
+                    out.append(state.resolve(c.name))
+                    out.append(c.key)
+                elif table == state.fullname:
+                    out.append(c.key)
         return out
 
     def _set_key(self, state: TableState, k: Any) -> str:

@@ -397,6 +397,49 @@ def test_an_engine_installed_for_another_metadata_is_refused(
         second.dispose()
 
 
+@pytest.mark.parametrize("installed", [True, False],
+                         ids=["other-metadata", "never-installed"])
+def test_an_untyped_stand_in_for_another_installations_table_is_refused(
+        patients: Any, installed: bool) -> None:
+    """From the fourth review of #448: each hook compared write targets with
+    its own tables only, and the engine guard saw only typed columns, so a
+    `sa.table()` stand-in for a table installed elsewhere was served, and
+    stored plaintext or left a stale index."""
+    engine, t, _ = patients
+    with engine.begin() as c:
+        c.execute(t.insert(), {"id": 1, "email": "old@x.com"})
+    md2 = sa.MetaData()
+    sa.Table("fs_ledger", md2,
+             sa.Column("id", sa.Integer, primary_key=True,
+                       autoincrement=False),
+             sa.Column("ssn", Encrypted(str, column=C_SSN)),
+             info=fieldseal_table("018f6c2e-6a40-7a1e-9a3b-6c1d2e3f4a60"))
+    second = sa.create_engine(engine.url, hide_parameters=True)
+    if installed:
+        md2.drop_all(second)
+        md2.create_all(second)
+        install(second, metadata=md2, client=client_kwargs())
+    stand_in = sa.table("fs_patient", sa.column("id"), sa.column("email"),
+                        sa.column("email_bidx"))
+    other = sa.Table("fs_patient", sa.MetaData(),
+                     sa.Column("id", sa.Integer),
+                     sa.Column("email", sa.LargeBinary))
+    try:
+        for stmt, params in [
+                (sa.update(stand_in).values(email=None), None),
+                (sa.update(stand_in).values(
+                    email=sa.literal(SECRET.encode(), sa.LargeBinary)), None),
+                (sa.insert(other), {"id": 2, "email": SECRET.encode()})]:
+            with second.begin() as c, pytest.raises(FieldsealNotSupported):
+                c.execute(stmt, params)
+    finally:
+        if installed:
+            md2.drop_all(second)
+        second.dispose()
+    with engine.connect() as c:
+        assert c.execute(sa.select(t.c.email)).scalar_one() == "old@x.com"
+
+
 def test_a_lambda_statement_writing_an_installed_table_is_refused(
         patients: Any) -> None:
     """The hook does not read a lambda_stmt()'s values; the refusal said

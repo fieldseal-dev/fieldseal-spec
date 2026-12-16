@@ -197,5 +197,11 @@ def test_a_class_mapped_after_install_is_checked(
                            match="FS-S009") as e:
             configure_mappers()
         assert "Late.note_lower" in str(e.value)
+        # SQLAlchemy marks the mapper configured before the event fires, so
+        # without the adapter unmarking it every later configure succeeded
+        # (fourth review of #448)
+        for _ in range(2):
+            with pytest.raises(sa.exc.InvalidRequestError):
+                configure_mappers()
     finally:
         reg.dispose()

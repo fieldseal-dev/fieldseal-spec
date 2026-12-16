@@ -26,13 +26,15 @@ from sqlalchemy import Column, MetaData, Table, UniqueConstraint, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Mapper, configure_mappers
 from sqlalchemy.sql import visitors
+from sqlalchemy.sql.dml import Insert, Update
 from sqlalchemy.sql.elements import Label
 from sqlalchemy.sql.selectable import FromClause
+from sqlalchemy.sql.util import find_tables
 
 from . import codec, unitofwork
 from .binding import ColumnBinding, IndexBinding
 from .errors import FieldsealConfigurationError, FieldsealNotSupported
-from .hook import ROW_LOGGING, Installation, TableState, logs_rows
+from .hook import ROW_LOGGING, Installation, TableState, logs_rows, named_like_any
 from .types import TABLE_INFO_KEY, BlindIndex, Encrypted, IndexColumn
 
 #: The `MetaData` objects already installed, with the client they were bound
@@ -244,6 +246,13 @@ def _engine_guard(conn: Any, clauseelement: Any, multiparams: Any,
             if t is not None and _bound(t) and (
                     own is None or id(t._slot.binding) not in own.bindings):
                 raise FieldsealNotSupported(refusal)
+        # an untyped stand-in (`sa.table()`, a Table of another MetaData)
+        # for an installed table binds through no type; on an installed
+        # engine its own hook refuses it, here nothing else would
+        if own is None and isinstance(el, (Insert, Update)):
+            for table in find_tables(el.table, include_aliases=True):
+                if named_like_any(table) is not None:
+                    raise FieldsealNotSupported(refusal)
 
 
 def _bound(t: Any) -> bool:
@@ -262,6 +271,13 @@ def _late_mapper(mapper: Any, class_: Any) -> None:
         return
     findings = _Findings()
     _check_mapper(mapper, _OrmView(installed[0]), findings)
+    if findings.items:
+        # SQLAlchemy marks a mapper configured before this event fires and
+        # skips configured mappers after, so the refusal would hold for one
+        # configure_mappers() only (fourth review of #448); unmarked, every
+        # later configure fails too (pinned by
+        # test_a_mapper_unmarked_in_mapper_configured_stays_unconfigurable).
+        mapper.configured = False
     findings.raise_if_any()
     _watch_mapper(mapper)
 

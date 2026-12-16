@@ -5,6 +5,8 @@ would otherwise bypass sealing."""
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.dialects import mysql, postgresql, sqlite
@@ -291,3 +293,37 @@ def test_a_data_modifying_cte_is_reached_by_iterate() -> None:
                  sa.select(o).add_cte(cte, nest_here=True),
                  sa.insert(o).from_select(["id"], sa.select(cte.c.id))):
         assert any(isinstance(x, Update) for x in visitors.iterate(stmt))
+
+
+def test_a_mapper_unmarked_in_mapper_configured_stays_unconfigurable() -> None:
+    """`install._late_mapper` refuses a late class by raising in
+    `mapper_configured`. SQLAlchemy has already set `mapper.configured` by
+    then and skips configured mappers on the next `configure_mappers()`, so
+    the adapter sets it back to False; this pins that the next configure
+    then fails too."""
+    from sqlalchemy import event
+    from sqlalchemy.orm import Mapper, configure_mappers, registry
+
+    reg = registry()
+    t = sa.Table("pin_late", sa.MetaData(), sa.Column("id", sa.Integer,
+                                                      primary_key=True))
+
+    class Pinned:
+        pass
+
+    def refuse(mapper: Mapper[Any], class_: Any) -> None:
+        if class_ is Pinned:
+            assert mapper.configured
+            mapper.configured = False
+            raise RuntimeError("refused")
+
+    event.listen(Mapper, "mapper_configured", refuse)
+    try:
+        reg.map_imperatively(Pinned, t)
+        with pytest.raises(RuntimeError, match="refused"):
+            configure_mappers()
+        with pytest.raises(sa.exc.InvalidRequestError):
+            configure_mappers()
+    finally:
+        event.remove(Mapper, "mapper_configured", refuse)
+        reg.dispose()

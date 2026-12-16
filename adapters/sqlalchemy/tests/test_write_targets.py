@@ -396,6 +396,56 @@ def test_an_installed_table_named_with_quote_false_is_served(
         md.drop_all(engine)
 
 
+_TC_KEYS: dict[str, Callable[[sa.Table], tuple[Any, Any]]] = {
+    "bytes": lambda t: (sa.type_coerce(t.c.email, sa.LargeBinary),
+                        sa.literal(SECRET.encode(), sa.LargeBinary)),
+    "null": lambda t: (sa.type_coerce(t.c.email, sa.LargeBinary), None),
+    "index": lambda t: (sa.type_coerce(t.c.email_bidx, sa.LargeBinary),
+                        sa.literal(b"forged", sa.LargeBinary)),
+    "string": lambda t: (sa.type_coerce(t.c.email, sa.String), SECRET),
+    "self-group": lambda t: (sa.type_coerce(t.c.email, sa.LargeBinary)
+                             .self_group(), None),
+    "bare-column": lambda t: (sa.type_coerce(sa.column("email"),
+                                             sa.LargeBinary), None),
+    "label": lambda t: (t.c.email.label("x"), None),
+}
+
+
+@pytest.mark.parametrize("key", list(_TC_KEYS))
+@pytest.mark.parametrize("via", ["table", "alias", "insert"])
+def test_a_values_key_wrapping_a_guarded_column_is_refused(
+        patients: Patients, key: str, via: str) -> None:
+    """From the fourth review of #448: a `.values()` key that is an
+    expression over a column, not the column, has no `.key`, so the hook
+    skipped it, while SQLAlchemy rendered the wrapped column as the target:
+    plaintext stored, `None` with a stale index, or a forged index."""
+    engine, t, client = patients
+    _seed(engine, t)
+    target = t.alias() if via == "alias" else t
+    k, v = _TC_KEYS[key](target)
+    if via == "insert":
+        stmt: Any = sa.insert(t).values({t.c.id: 2, k: v})
+    else:
+        stmt = sa.update(target).where(target.c.id == 1).values({k: v})
+    _refused(engine, stmt, match="inline value")
+    assert _raw(engine, 1).email_bidx == _expected_index(client, "old@x.com")
+    with engine.connect() as c:
+        assert c.execute(sa.select(sa.func.count()).select_from(t)
+                         ).scalar_one() == 1
+
+
+def test_orm_values_key_wrapping_a_guarded_attribute_is_refused(
+        renamed: tuple[Engine, Fieldseal, Any]) -> None:
+    engine, client, model = renamed
+    with Session(engine) as s:
+        with pytest.raises(FieldsealNotSupported, match="inline value"):
+            s.execute(sa.update(model).where(model.id == 1).values(
+                {sa.type_coerce(model.email, sa.LargeBinary):
+                 sa.literal(SECRET.encode(), sa.LargeBinary)}))
+    assert _renamed_raw(engine).email_bidx_col == _expected_index(
+        client, "old@x.com")
+
+
 @pytest.mark.parametrize("dialect", ["mysql", "default"])
 def test_a_multi_table_update_setting_an_installed_column_is_refused(
         patients: Patients, dialect: str) -> None:

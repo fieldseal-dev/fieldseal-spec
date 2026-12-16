@@ -65,11 +65,11 @@ is refused: flush before leaving the scope, or use one `Session` per tenant.
 | Core `connection.execute(insert/update(t), rows)` | ✅ encrypts; indexes derived |
 | the same through an alias (`t.alias()`, `aliased(P)`) | ✅ encrypts; indexes derived |
 | upsert `set_` copying `excluded` for the source and every index | ✅ |
-| inline `.values()`, or another upsert `set_`, naming an encrypted or index column by key or physical name | 🛑 refused |
+| inline `.values()`, or another upsert `set_`, naming an encrypted or index column by key or physical name, or by an expression over it (`type_coerce()`, a label) | 🛑 refused |
 | an upsert `set_` key that names no column of the table exactly (a case or quoting variant, a `literal_column()`, another table's column) | 🛑 refused |
-| a write to a table named like an installed one that is not that `Table` or an alias of it (`sa.table()`, another `MetaData` or schema, a name differing only in case or quoting, a join) | 🛑 refused |
+| a write to a table named like an installed one that is not that `Table` or an alias of it (`sa.table()`, another `MetaData` or schema, a name differing only in case or quoting, a join), on any engine, the installed table's own or another | 🛑 refused |
 | a write to any table named by `quoted_name(..., quote=False)`, other than an installed `Table` declared so | 🛑 refused |
-| an `INSERT` or `UPDATE` on an installed table inside another statement (a data-modifying CTE, `add_cte()`) or built with `lambda_stmt()` | 🛑 refused |
+| an `INSERT` or `UPDATE` on an installed table inside another statement (a data-modifying CTE, `add_cte()`) or built with `lambda_stmt()`, even one that sets only plain columns | 🛑 refused |
 | a multi-table `UPDATE` setting a column of an installed table | 🛑 refused |
 | a pending change assigned under one tenant and flushed under another, including on a class mapped after `install()` | 🛑 refused, except through `merge()` |
 | `INSERT … SELECT` naming an encrypted or index column | 🛑 refused |
@@ -83,7 +83,7 @@ is refused: flush before leaving the scope, or use one `Session` per tenant.
 | a refusal's message | ✅ no row values: raised in the hook, and `hide_parameters=True` is required |
 | an engine whose logger is at DEBUG (`echo="debug"`), which logs result rows | 🛑 refused at `install()` and at every statement |
 | a statement on an engine `install()` never saw, or installed for another `MetaData`, that touches a table with encrypted or index columns bound elsewhere (`select(t.c.id)` and `count()` over it included) | 🛑 refused |
-| a class mapped to an installed table after `install()`, with an FS-S007, FS-S008 or FS-S009 finding | 🛑 refused when mappers are configured |
+| a class mapped to an installed table after `install()`, with an FS-S007, FS-S008 or FS-S009 finding | 🛑 refused at every `configure_mappers()`, so it never serves a query |
 
 Not built: the lockfile and its command (§2.4, FS-S010), equality lookups and
 their re-verification (§3), `contexts()` and warm-up (§7), the backfill
@@ -94,8 +94,9 @@ frontend, the cross producer, and the coverage report (§6).
 - **Install every engine that reaches encrypted columns, for the `MetaData`
   that holds them.** A statement on an engine `install()` never saw, or one
   installed for another `MetaData`, is refused when it touches such a table
-  through its typed `Table` or class; an untyped `text()` there is served
-  with no hook and no startup checks.
+  through its typed `Table` or class, or writes it through an untyped
+  stand-in named like it; an untyped `text()` there is served with no hook
+  and no startup checks.
 - **`connection.exec_driver_sql()`, an untyped `text()` and
   `literal_column()` cannot be intercepted**: they store what they are given.
 - **Some SQL over an encrypted column runs silently**, because the statement
