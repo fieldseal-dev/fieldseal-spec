@@ -209,9 +209,13 @@ def scan(lang: str, root: str, exclude: str | None) -> list[str]:
     patterns = compiled(lang)
     hits: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames.sort()
+        # Bytecode is not source: the Django job runs its tests before this
+        # step, and the excluded confighash.py's compiled copy names hashlib.
+        dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
         for name in sorted(filenames):
             if exclude is not None and name == exclude:
+                continue
+            if name.endswith((".pyc", ".pyo")):
                 continue
             path = os.path.join(dirpath, name)
             with open(path, encoding="utf-8", errors="replace") as f:
