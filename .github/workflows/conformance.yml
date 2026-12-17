@@ -18,7 +18,8 @@ on:
       - "bench/adapter-overhead/**"
       - ".github/workflows/conformance.yml"
   # No `paths:` on pull requests (#474). `conformance-ok` at the end of this
-  # file is a required check on `main` and `dev`, and a required check whose
+  # file is meant to be the required check on `main` and `dev` (a ruleset the
+  # owner turns on; until then nothing is required), and a required check whose
   # workflow a path filter skipped is never reported, so the pull request
   # waits on it forever. A docs-only pull request pays for a full run instead.
   # `push` keeps its filter: nothing requires a check on a push.
@@ -1501,8 +1502,9 @@ jobs:
   # `if: always()`, not `!cancelled()`: a job that does not run is reported as
   # skipped, and a ruleset counts a skipped required check as passed. Under
   # `always()` this job runs even when the run is cancelled, sees the cancelled
-  # jobs and fails. A job skipped because a job it needs failed is already
-  # covered by that failure, so a skipped job counts as passed here.
+  # jobs and fails. No gating job is ever skipped by design, so a skipped job
+  # fails the gate too: a later `if:` that skipped one by mistake would
+  # otherwise leave it green.
   #
   # `java-memory-probe` is left out on purpose: it is informational
   # (`continue-on-error`, docs/27 §6.4) and nothing gates on it.
@@ -1543,7 +1545,7 @@ jobs:
           this = "conformance-ok"
           text = open(".github/workflows/conformance.yml", encoding="utf-8").read()
           body = text.split("\njobs:\n", 1)[1]
-          jobs = set(re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", body, re.M))
+          jobs = set(re.findall(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$", body, re.M))
           needed = set(json.loads(os.environ["NEEDS"]))
           missing = sorted(jobs - needed - informational - {this})
           stale = sorted(needed - jobs)
@@ -1565,7 +1567,7 @@ jobs:
           python3 - <<'PY'
           import json, os, sys
           needs = json.loads(os.environ["NEEDS"])
-          bad = {job: v["result"] for job, v in needs.items() if v["result"] not in ("success", "skipped")}
+          bad = {job: v["result"] for job, v in needs.items() if v["result"] != "success"}
           for job, v in sorted(needs.items()):
               print(f"{v['result']:>9}  {job}")
           for job, result in sorted(bad.items()):
