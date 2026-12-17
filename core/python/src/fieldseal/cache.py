@@ -167,21 +167,10 @@ class DekCache:
                 self._drop(oldest, self._entries[oldest], "capacity",
                            count=True, deferred=deferred)
             inserted_at = self._now()
-            newest = next(reversed(self._by_age), None)
             self._entries[key] = _Entry(material=bytearray(material),
                                         inserted_at=inserted_at, uses=0,
                                         counted=counted)
-            self._by_age[key] = None
-            if newest is not None \
-                    and inserted_at < self._entries[newest].inserted_at:
-                # An injected clock that stepped back: put order is no longer
-                # age order, and the sweep's early stop would leave an expired
-                # entry holding a slot. Re-sort (stable, so ties keep put
-                # order). A monotonic clock never takes this branch.
-                self._by_age = OrderedDict(
-                    (k, None) for k in sorted(
-                        self._by_age,
-                        key=lambda k: self._entries[k].inserted_at))
+            self._link_by_age(key, inserted_at)
         self._fire(deferred)
 
     def get(self, key: str) -> bytes | None:
@@ -280,6 +269,24 @@ class DekCache:
 
     def _expired(self, e: _Entry) -> bool:
         return self._now() - e.inserted_at >= self.policy.max_age.total_seconds()
+
+    def _link_by_age(self, key: str, inserted_at: float) -> None:
+        # Appends `key` as the newest entry, then moves back behind it any
+        # entry stamped later. With a clock that never steps back there is
+        # none, and this is one append. An injected clock that steps back
+        # would otherwise break "put order is age order", and the sweep's
+        # early stop would leave an expired entry holding a slot. Ties keep
+        # put order. The default clock, `time.monotonic`, never steps back.
+        self._by_age[key] = None
+        later: list[str] = []
+        for k in reversed(self._by_age):
+            if k == key:
+                continue
+            if self._entries[k].inserted_at <= inserted_at:
+                break
+            later.append(k)
+        for k in reversed(later):
+            self._by_age.move_to_end(k)
 
     def _sweep_expired(
             self, deferred: list[tuple[str, EvictionCause]]) -> None:
