@@ -62,8 +62,16 @@ final class BackfillPlan {
     /** One key column: the attribute (for messages), its name as the catalog stores it, its type. */
     record KeyColumn(String attribute, String column, KeyKind kind) {}
 
-    /** The legacy attribute of a two-column target: read through its own mapping (§11.4 item 1). */
-    record Source(String attribute, String column, JdbcMapping mapping) {}
+    /**
+     * The legacy attribute of a two-column target: read through its own mapping (§11.4 item 1).
+     * {@code mismatch} is the start-time warning when the column's catalog type is not in the
+     * compatibility table (every non-NULL value is then refused unread, BF-68, #454), else null;
+     * {@code fromText} is the encrypted attribute's Java type when a {@code String} legacy
+     * attribute feeds a non-{@code String} target and its text is converted strictly
+     * ({@link LegacyTypes#fromText}), else null (docs/29 §11.6).
+     */
+    record Source(String attribute, String column, JdbcMapping mapping, String mismatch,
+            Class<?> fromText) {}
 
     /** The run's tenant column (§5.5). */
     record TenantColumn(String attribute, String column, TenantKind kind) {}
@@ -215,6 +223,17 @@ final class BackfillPlan {
             return b;
         }
         return arg instanceof String s ? s.getBytes(java.nio.charset.StandardCharsets.UTF_8) : null;
+    }
+
+    /**
+     * One start-time warning per legacy column whose catalog type is not its attribute's
+     * (PROCEDURE §6.3 step 1, BF-68, #454): names the attribute, the column, both types and the
+     * supported path, never a value. Empty when every legacy column is in the table.
+     */
+    List<String> legacyWarnings() {
+        return targets.stream().map(Target::source)
+                .filter(src -> src != null && src.mismatch() != null)
+                .map(Source::mismatch).toList();
     }
 
     /** §14.2's start line on the prefilter, for a {@code clear} run; null for every other job. */
@@ -534,12 +553,19 @@ final class BackfillPlan {
             String column = cat.name(checkedColumn(name, table, legacy, b));
             Class<?> want = rp.column(e.getKey()).codec.javaType;
             Class<?> have = javaType(b.getJdbcMapping());
-            if (want != have) {
+            // The supported path (docs/29 §11.6, #454): a String legacy attribute over its text
+            // column feeds an integer, decimal, date or date-time target through a strict text
+            // conversion.
+            Class<?> fromText = have == String.class && want != String.class
+                    && LegacyTypes.FROM_TEXT.contains(want) ? want : null;
+            if (want != have && fromText == null) {
                 throw new BackfillError("--source " + e.getKey() + "=" + legacy + ": " + name + "."
                         + legacy + " is a " + have.getSimpleName() + " and " + name + "."
                         + e.getKey() + " is a " + want.getSimpleName() + ". The legacy attribute "
                         + "must have the encrypted attribute's Java type, so that the value is the "
-                        + "one the application would hold (docs/29 §11.6).");
+                        + "one the application would hold, or be a String over a text column "
+                        + "when the encrypted attribute is an integer, decimal, date or date-time "
+                        + "(docs/29 §11.6).");
             }
             int code = b.getJdbcMapping().getJdbcType().getDefaultSqlTypeCode();
             if ((have == Instant.class || have == OffsetDateTime.class) && code == Types.TIMESTAMP
@@ -552,7 +578,12 @@ final class BackfillPlan {
                         + "hibernate.jdbc.time_zone in the setup to the application's own (docs/29 "
                         + "§11.3).");
             }
-            sourceOf.put(e.getKey(), new Source(legacy, column, b.getJdbcMapping()));
+            // The column's type as the catalog reports it, against the attribute's (PROCEDURE
+            // §6.3 step 1, BF-68, #454): a pair outside the table is refused value by value.
+            String mismatch = LegacyTypes.mismatch(name, legacy, column, b.getJdbcMapping(),
+                    cat.types().get(column), want);
+            sourceOf.put(e.getKey(), new Source(legacy, column, b.getJdbcMapping(), mismatch,
+                    fromText));
         }
 
         // The key (§5.1): its columns from the mapping, its order from the catalog (below).
@@ -874,7 +905,8 @@ final class BackfillPlan {
      * names and its primary key in {@code KEY_SEQ} order. Names are matched exactly, not as
      * {@code LIKE} patterns, so an {@code _} in a name matches only itself.
      */
-    record Catalog(Set<String> columns, List<String> primaryKey, boolean upper, boolean lower) {
+    record Catalog(Set<String> columns, Map<String, LegacyTypes.ColumnType> types,
+            List<String> primaryKey, boolean upper, boolean lower) {
         /** An unquoted name as the catalog stores it: upper case on H2, lower on Postgres. */
         String name(String unquoted) {
             if (upper) {
@@ -914,12 +946,19 @@ final class BackfillPlan {
             String bare = BackfillState.folded(md, table.contains(".")
                     ? table.substring(table.lastIndexOf('.') + 1) : table);
             Set<String> columns = new TreeSet<>();
+            Map<String, LegacyTypes.ColumnType> types = new TreeMap<>();
             try (ResultSet rs = md.getColumns(c.getCatalog(), BackfillState.pattern(md, schema),
                     BackfillState.pattern(md, bare), null)) {
                 while (rs.next()) {
                     if (bare.equals(rs.getString("TABLE_NAME"))
                             && (schema == null || schema.equals(rs.getString("TABLE_SCHEM")))) {
-                        columns.add(rs.getString("COLUMN_NAME"));
+                        String column = rs.getString("COLUMN_NAME");
+                        columns.add(column);
+                        int dataType = rs.getInt("DATA_TYPE");
+                        String typeName = rs.getString("TYPE_NAME");
+                        int digits = rs.getInt("DECIMAL_DIGITS");
+                        Integer scale = rs.wasNull() ? null : digits;
+                        types.put(column, new LegacyTypes.ColumnType(dataType, typeName, scale));
                     }
                 }
             }
@@ -931,7 +970,7 @@ final class BackfillPlan {
                     }
                 }
             }
-            return new Catalog(columns, new ArrayList<>(pk.values()),
+            return new Catalog(columns, types, new ArrayList<>(pk.values()),
                     md.storesUpperCaseIdentifiers(), md.storesLowerCaseIdentifiers());
         });
         if (cat.columns().isEmpty()) {
