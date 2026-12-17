@@ -150,6 +150,11 @@ MUTATIONS = [
     ("startup: FS-H007, @DynamicUpdate, not checked", M / "FieldsealIntegrator.java",
      "        if (!d.indexes.isEmpty() && pc.useDynamicUpdate()) {", "        if (false) {",
      [T + "*StartupChecksTest"], "red"),
+    # #482: DIRTY and ALL compare the snapshot's decrypted value with the stored envelope.
+    ("startup: FS-H011, DIRTY or ALL optimistic locking, not checked",
+     M / "FieldsealIntegrator.java",
+     "        if (pc.getOptimisticLockStyle().isAllOrDirty()) {", "        if (false) {",
+     [T + "*StartupChecksTest"], "red"),
     # The #238 review, finding 1: the query cache holds decrypted results.
     ("startup: FS-H010, the query cache, not checked", M / "FieldsealIntegrator.java",
      "        if (sessionFactory.getSessionFactoryOptions().isQueryCacheEnabled()) {",

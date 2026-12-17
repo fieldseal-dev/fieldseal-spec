@@ -257,6 +257,14 @@ public final class FieldsealIntegrator implements Integrator {
                     + "columns before the adapter writes the index sibling, so the index would "
                     + "go stale: a silent lookup miss (docs/29 §5)");
         }
+        if (pc.getOptimisticLockStyle().isAllOrDirty()) {
+            throw new FieldsealConfigurationException("FS-H011: " + simple + " uses "
+                    + "@OptimisticLocking(" + pc.getOptimisticLockStyle() + ") and has encrypted "
+                    + "attributes. That style compares each column's old value in the UPDATE's "
+                    + "WHERE clause, and the snapshot holds the decrypted value, not the stored "
+                    + "envelope, so the comparison cannot be made; use a @Version attribute "
+                    + "(docs/29 §5)");
+        }
         return d;
     }
 

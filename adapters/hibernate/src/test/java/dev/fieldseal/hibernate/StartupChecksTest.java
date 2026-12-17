@@ -28,6 +28,8 @@ import java.util.UUID;
 import org.hibernate.SessionFactory;
 import org.hibernate.annotations.DynamicUpdate;
 import org.hibernate.annotations.NaturalId;
+import org.hibernate.annotations.OptimisticLockType;
+import org.hibernate.annotations.OptimisticLocking;
 import org.hibernate.cfg.QuerySettings;
 import org.junit.jupiter.api.Test;
 
@@ -398,6 +400,84 @@ class StartupChecksTest {
         refusedWith("FS-H007", Dynamic.class);
     }
 
+    // ---- FS-H011 (#482) --------------------------------------------------------------------
+
+    @Entity @DynamicUpdate @OptimisticLocking(type = OptimisticLockType.DIRTY)
+    @FieldsealTable(T) public static class DirtyLocked {
+        @Id UUID id;
+        @Encrypted(column = "018f3c2e-7a1b-7c3d-8e4f-0000000000a2") String note;
+        String status;
+    }
+
+    @Entity @OptimisticLocking(type = OptimisticLockType.ALL)
+    @FieldsealTable(T) public static class AllLocked {
+        @Id UUID id;
+        @Encrypted(column = "018f3c2e-7a1b-7c3d-8e4f-0000000000a2") String note;
+        String status;
+    }
+
+    @Entity @DynamicUpdate @OptimisticLocking(type = OptimisticLockType.ALL)
+    @FieldsealTable(T) public static class AllLockedDynamic {
+        @Id UUID id;
+        @Encrypted(column = "018f3c2e-7a1b-7c3d-8e4f-0000000000a2") String note;
+        String status;
+    }
+
+    @Entity @OptimisticLocking(type = OptimisticLockType.VERSION)
+    @FieldsealTable(T) public static class VersionLocked {
+        @Id UUID id;
+        @Version Long version;
+        @Encrypted(column = "018f3c2e-7a1b-7c3d-8e4f-0000000000a2") String note;
+        String status;
+    }
+
+    @Entity @DynamicUpdate @OptimisticLocking(type = OptimisticLockType.NONE)
+    @FieldsealTable(T) public static class Unlocked {
+        @Id UUID id;
+        @Encrypted(column = "018f3c2e-7a1b-7c3d-8e4f-0000000000a2") String note;
+        String status;
+    }
+
+    @Entity @DynamicUpdate @OptimisticLocking(type = OptimisticLockType.DIRTY)
+    public static class PlainDirtyLocked {
+        @Id UUID id;
+        String status;
+    }
+
+    /**
+     * DIRTY and ALL put each column's old value in the UPDATE's WHERE clause, and for an
+     * encrypted attribute the snapshot holds the decrypted value, not the stored envelope. Before
+     * #482 the factory started, and the binding guard refused the first update touching the
+     * column (under ALL, every update of a row with a non-NULL encrypted value) with a message
+     * about a query parameter.
+     */
+    @Test
+    void fsH011() {
+        refusedWith("FS-H011", DirtyLocked.class);
+        refusedWith("FS-H011", AllLocked.class);
+        refusedWith("FS-H011", AllLockedDynamic.class);
+    }
+
+    @Test
+    void fsH011NamesTheEntityAndTheStyle() {
+        var e = assertThrows(RuntimeException.class,
+                () -> TestSupport.sessionFactory(DirtyLocked.class).close());
+        String m = causeOf(e, FieldsealConfigurationException.class).getMessage();
+        assertTrue(m.contains("DirtyLocked") && m.contains("DIRTY"), m);
+        e = assertThrows(RuntimeException.class,
+                () -> TestSupport.sessionFactory(AllLocked.class).close());
+        m = causeOf(e, FieldsealConfigurationException.class).getMessage();
+        assertTrue(m.contains("AllLocked") && m.contains("ALL"), m);
+    }
+
+    /** VERSION and NONE compare no encrypted column, and an entity with none is not the adapter's. */
+    @Test
+    void fsH011LeavesVersionNoneAndPlainEntitiesAlone() {
+        TestSupport.sessionFactory(VersionLocked.class).close();
+        TestSupport.sessionFactory(Unlocked.class).close();
+        TestSupport.sessionFactory(PlainDirtyLocked.class, Patient.class).close();
+    }
+
     @Embeddable public static class Address {
         @Encrypted(column = "018f3c2e-7a1b-7c3d-8e4f-0000000000a3") String street;
     }
@@ -460,7 +540,7 @@ class StartupChecksTest {
     void everyIdIsDocumented() throws Exception {
         String doc = java.nio.file.Files.readString(TestSupport.VECTORS.resolve(
                 "../docs/29-adapter-hibernate.md"));
-        for (int i = 1; i <= 10; i++) {
+        for (int i = 1; i <= 11; i++) {
             String id = String.format("| FS-H%03d |", i);
             assertEquals(1, doc.split(java.util.regex.Pattern.quote(id), -1).length - 1, id);
         }
