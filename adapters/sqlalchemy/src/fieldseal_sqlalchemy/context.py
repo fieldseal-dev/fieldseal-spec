@@ -16,6 +16,7 @@ as a commitment error that names neither the column nor the missing binding.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
@@ -26,17 +27,9 @@ _tenant: ContextVar[bytes | None] = ContextVar(
     "fieldseal_sqlalchemy_tenant", default=None)
 
 
-def set_tenant(tenant_id: bytes | str | None) -> Token[bytes | None]:
-    """Bind the tenant for the current context, until the returned token
-    is reset; a `str` becomes its UTF-8 bytes.
-
-    Prefer `tenant_scope()`, which resets it for you. A tenant set here and
-    never reset outlives the request that set it: a WSGI server that reuses
-    a thread (wsgiref, gunicorn `sync` and `gthread`, waitress) serves the
-    thread's next request in the same context, and a request that sets no
-    tenant is then served under this one rather than refused (#475). If you
-    call it, reset the token in a `finally` that runs when the request
-    ends."""
+def _set(tenant_id: bytes | str | None) -> Token[bytes | None]:
+    """Bind the tenant for the current context; a `str` becomes its UTF-8
+    bytes. `tenant_scope()` resets the token this returns."""
     if tenant_id is None:
         return _tenant.set(None)
     if isinstance(tenant_id, str):
@@ -47,6 +40,29 @@ def set_tenant(tenant_id: bytes | str | None) -> Token[bytes | None]:
     return _tenant.set(tenant_id)
 
 
+_SET_TENANT_DEPRECATED = (
+    "fieldseal_sqlalchemy.set_tenant() is deprecated and will be removed in "
+    "a later release: a tenant it binds stays bound until its token is "
+    "reset, so on a WSGI server that reuses a thread it carries into the "
+    "next request (#475). Bind the tenant around the request or unit of "
+    "work with `with fieldseal_sqlalchemy.tenant_scope(...):`.")
+
+
+def set_tenant(tenant_id: bytes | str | None) -> Token[bytes | None]:
+    """Deprecated: use `tenant_scope()` around the request or unit of work.
+
+    Binds the tenant for the current context until the returned token is
+    reset, and warns with `DeprecationWarning`. A tenant set here and never
+    reset outlives the request that set it: a WSGI server that reuses a
+    thread (wsgiref, gunicorn `sync` and `gthread`, waitress) serves the
+    thread's next request in the same context, and a request that sets no
+    tenant is then served under this one rather than refused (#475). Inside
+    a `tenant_scope()` the scope's exit undoes it; anywhere else, reset the
+    token yourself in a `finally`. It will be removed in a later release."""
+    warnings.warn(_SET_TENANT_DEPRECATED, DeprecationWarning, stacklevel=2)
+    return _set(tenant_id)
+
+
 def get_tenant() -> bytes | None:
     return _tenant.get()
 
@@ -54,7 +70,7 @@ def get_tenant() -> bytes | None:
 @contextmanager
 def tenant_scope(tenant_id: bytes | str | None) -> Iterator[None]:
     """Bind a tenant for the duration of a block, restoring the previous one."""
-    token = set_tenant(tenant_id)
+    token = _set(tenant_id)
     try:
         yield
     finally:

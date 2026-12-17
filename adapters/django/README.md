@@ -496,15 +496,18 @@ in the view, not in the body's generator. Management commands, Celery tasks
 and shell sessions run outside any request, so they need their own
 `tenant_scope(...)`.
 
-**Use `tenant_scope`, not a bare `set_tenant`.** `set_tenant` binds the tenant
-until its token is reset. A server that runs requests one after another on one
-thread (wsgiref, gunicorn `sync` and `gthread`, waitress) runs them in that
-thread's context, so a tenant one request set and never reset is still set in
-the next, and a request that sets none is served under it instead of refused,
-its rows encrypted under the other tenant's key
-([#475](https://github.com/fieldseal-dev/fieldseal-spec/issues/475)). Inside a
-request under `TenantMiddleware` a bare `set_tenant` is undone when the request
-ends; anywhere else, reset its token in a `finally`.
+**`set_tenant` is deprecated; use `tenant_scope`.** `set_tenant` binds the
+tenant until its token is reset. A server that runs requests one after another
+on one thread (wsgiref, gunicorn `sync` and `gthread`, waitress) runs them in
+that thread's context, so a tenant one request set and never reset is still
+set in the next, and a request that sets none is served under it instead of
+refused, its rows encrypted under the other tenant's key
+([#475](https://github.com/fieldseal-dev/fieldseal-spec/issues/475)). It still
+works, and warns with `DeprecationWarning`; it will be removed in a later
+release. Replace each call with a `tenant_scope(...)` block around the work, or
+for requests with a `TenantMiddleware` subclass as above. Until then, a
+`set_tenant` inside a request under `TenantMiddleware` is undone when the
+request ends; anywhere else, reset its token in a `finally`.
 
 **Tenant identifiers are at most 4,096 bytes** (spec §6.1). The core refuses a
 longer one with `CONTEXT_LENGTH_EXCEEDED` on every read and write, before any

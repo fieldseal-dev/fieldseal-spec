@@ -46,6 +46,12 @@ class HeaderTenantMiddleware(TenantMiddleware):
         return request.headers.get("X-Tenant")  # type: ignore[no-any-return]
 
 
+# These tests call the deprecated `set_tenant` on purpose: it is the
+# application code the middleware has to undo. Its warning is tested in
+# test_context.py.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:fieldseal_django.set_tenant:DeprecationWarning")
+
 BASE = "fieldseal_django.middleware.TenantMiddleware"
 HEADER = f"{__name__}.HeaderTenantMiddleware"
 

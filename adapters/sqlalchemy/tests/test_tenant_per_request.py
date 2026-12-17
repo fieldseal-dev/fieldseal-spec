@@ -35,6 +35,12 @@ from sqlalchemy.engine import Engine
 
 from fieldseal_sqlalchemy import FieldsealNotSupported, set_tenant, tenant_scope
 
+# These tests call the deprecated `set_tenant` on purpose: it is the
+# application code the scope has to undo. Its warning is tested in
+# test_deprecations.py.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:fieldseal_sqlalchemy.set_tenant:DeprecationWarning")
+
 Patients = tuple[Engine, sa.Table, Fieldseal]
 App = Callable[[dict[str, Any], Callable[..., Any]], Iterable[bytes]]
 Serve = Callable[[str, dict[str, str]], str]
