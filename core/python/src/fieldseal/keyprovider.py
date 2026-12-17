@@ -279,6 +279,20 @@ class InMemoryKeyDirectory:
 _DEGRADATION_MODES = ("fail-closed", "serve-cached")
 
 
+def _same_key_set(a: WrappedKeySet | None, b: WrappedKeySet | None) -> bool:
+    """Whether two reads of a scope's key set describe the same keys (#498).
+    A directory may build a new `WrappedKeySet` on every call, so identity is
+    not enough; the dataclasses compare by value. Anything that cannot be
+    compared counts as different: the cost is one more unwrap, not a missed
+    key."""
+    if a is b:
+        return True
+    try:
+        return bool(a == b)
+    except Exception:  # noqa: BLE001 -- a foreign set type; see docstring
+        return False
+
+
 def _cache_key(scope: bytes, version: int, role: str) -> str:
     return f"{scope.hex()}/{version}/{role}"
 
@@ -321,10 +335,13 @@ class EnvelopeKeyProvider:
         # RuntimeError (#472). Sharing one future across loops is not the fix
         # either: when the owning thread's `asyncio.run` returns it cancels
         # its tasks, and the other threads would see CancelledError. So N
-        # threads warming one scope make up to N unwraps of each key. The
-        # value path never touches this.
+        # threads warming one scope make up to N unwraps of each key. Each
+        # entry keeps the key set its task read, so a warm joins only a task
+        # that read what the directory returns now (#498). The value path
+        # never touches this.
         self._inflight: dict[
-            tuple[asyncio.AbstractEventLoop, str], asyncio.Task[None]] = {}
+            tuple[asyncio.AbstractEventLoop, str],
+            tuple[asyncio.Task[None], WrappedKeySet | None]] = {}
 
     # Read-only: rebinding either mid-flight would quietly fork the security
     # policy the provider was constructed under (PR #57 review, item 6).
@@ -451,19 +468,30 @@ class EnvelopeKeyProvider:
         # any awaiter's try/finally, since with shields in place no
         # awaiter's stack frame is guaranteed to survive to run it. The TS
         # core has neither hazard: promises are not cancellable.
+        #
+        # A warm joins an in-flight one only if that one read the key set the
+        # directory returns now (#498). A warm called after a rotation, while
+        # a warm that read the old set is still unwrapping, would otherwise
+        # return without the new version, and writes would be KEY_UNAVAILABLE
+        # until the next warm. It starts its own task instead and takes the
+        # slot; the older task still finishes, and its puts are harmless,
+        # since the value path reads the directory on every call and this
+        # provider keeps no list of its own that a late put could overwrite.
         key = (asyncio.get_running_loop(), scope.hex())
+        current = self._directory.by_scope(scope)
         existing = self._inflight.get(key)
-        if existing is not None:
-            await asyncio.shield(existing)
+        if existing is not None and _same_key_set(existing[1], current):
+            await asyncio.shield(existing[0])
             return
-        task = asyncio.ensure_future(self._unwrap_scope(scope))
-        self._inflight[key] = task
+        task = asyncio.ensure_future(self._unwrap_scope(scope, current))
+        self._inflight[key] = (task, current)
 
         def _cleanup(t: asyncio.Future[None],
                      k: tuple[asyncio.AbstractEventLoop, str] = key) -> None:
             # The identity guard covers the callback firing after a newer
             # task has taken the slot.
-            if self._inflight.get(k) is t:
+            entry = self._inflight.get(k)
+            if entry is not None and entry[0] is t:
                 del self._inflight[k]
             if not t.cancelled():
                 # An abandoned failure must not surface as "exception was
@@ -474,8 +502,10 @@ class EnvelopeKeyProvider:
         task.add_done_callback(_cleanup)
         await asyncio.shield(task)
 
-    async def _unwrap_scope(self, scope: bytes) -> None:
-        s = self._directory.by_scope(scope)
+    async def _unwrap_scope(self, scope: bytes,
+                            s: WrappedKeySet | None) -> None:
+        # `s` is the set `_warm_scope` read when it started this task: the
+        # one the single-flight compares later warms against (#498).
         if s is None:
             raise KeyUnavailable(
                 "no key set is registered for this tenant scope")

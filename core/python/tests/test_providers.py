@@ -615,7 +615,8 @@ class TestEnvelopeKeyProvider:
 # puts what it read -- so a stale warm finishing last changes nothing. These
 # cases pin that, with warm A parked between reading the directory and putting
 # its keys until warm B has finished. A and B warm on separate threads, each on
-# its own loop, as `warm_blocking` does; on one loop B would join A's task.
+# its own loop, as `warm_blocking` does. The one-loop variant, where B would
+# have joined A's task, is #498's test below.
 
 KEY_ID_2 = bytes(range(200, 216))
 DEK_2 = bytes(range(128, 160))
@@ -717,6 +718,49 @@ def test_a_stale_warm_finishing_last_rolls_nothing_back(case: str) -> None:
         # A put v1 back into the cache, but nothing offers it: v1's key_id
         # is no longer listed, so a v1 envelope is KEY_UNAVAILABLE.
         assert _code_of(lambda: fs.decrypt(old, CTX)) == "KEY_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("case", sorted(_ROTATIONS))
+def test_a_warm_after_a_rotation_does_not_join_a_stale_warm(case: str) -> None:
+    """#498: a warm called after a rotation, while a warm that read the old
+    list is still unwrapping on the same loop, used to join that warm and
+    return without the new version (KEY_UNAVAILABLE until the next warm). It
+    joins only a warm that read the set the directory returns now; otherwise
+    it starts its own."""
+    before, after = _ROTATIONS[case]
+    directory = _RotatingDirectory(before)
+
+    async def scenario() -> EnvelopeKeyProvider:
+        gate = asyncio.Event()
+        a_unwrapping = asyncio.Event()
+
+        class GatedWrapper:
+            async def unwrap(self, wrapped: bytes, scope: bytes) -> bytes:
+                if not gate.is_set() and directory.set is before:
+                    a_unwrapping.set()
+                    await gate.wait()  # holds warm A until B is called
+                return bytes(b ^ 0x55 for b in wrapped)
+
+        p = EnvelopeKeyProvider(
+            wrapper=GatedWrapper(), directory=directory,
+            cache=CachePolicy(max_age=timedelta(seconds=60),
+                              max_uses=1000, capacity=16))
+        a = asyncio.create_task(p.warm([CTX]))
+        await a_unwrapping.wait()  # A has read `before` and is unwrapping
+        directory.set = after
+        b = asyncio.create_task(p.warm([CTX]))  # B, after the rotation
+        # Before the fix B joined A and could not finish until A did; give a
+        # fresh B time to finish on its own, then release A.
+        await asyncio.wait({b}, timeout=0.2)
+        gate.set()
+        await asyncio.gather(a, b)
+        return p
+
+    p = asyncio.run(scenario())
+    if case == "index-key-added":
+        assert p.index_key(CTX.for_index("exact"), 2) == INDEX_KEY_2
+    else:
+        assert p.encryption_key(CTX) == (DEK_2, KEY_ID_2)
 
 
 # -- construction-time refusals --------------------------------------------------
