@@ -3,7 +3,9 @@
 Eviction on max-age AND max-uses (≤ 2³²) AND capacity (LRU). Evicted material
 is overwritten with zeros. Max-age is enforced on every read (`get`, `peek`,
 `has`) and swept on every `put`, so expired material does not linger until its
-exact key happens to be read again.
+exact key happens to be read again. The sweep walks a second, insertion-time
+ordered index from its oldest end and stops at the first live entry, so a put
+costs amortized O(1) rather than a walk of the whole cache (#478).
 
 Use counting is per cached entry, incremented per **DEK-role** `encryption_key`
 return (docs/09 §8.3) -- `get`. The index role has no use budget: an index key
@@ -31,6 +33,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Callable, Literal
@@ -112,6 +115,15 @@ class DekCache:
         self.metrics = CacheMetrics()
         # Plain dict: insertion-ordered; re-inserting on access makes it an LRU.
         self._entries: dict[str, _Entry] = {}
+        # The same keys in `inserted_at` order, oldest first (#478). `put` is
+        # the only writer of `inserted_at`, so put order is age order; `get`
+        # never reorders this one, so the max-age sweep can walk it from the
+        # front and stop at the first live entry instead of walking the whole
+        # cache on every put. An OrderedDict, not a dict: draining a plain
+        # dict from the front rescans the deleted slots on every `next(iter())`
+        # and is quadratic again. Mutated only under the lock, in step with
+        # `_entries` (`put` adds, `_drop` removes).
+        self._by_age: OrderedDict[str, None] = OrderedDict()
         self._lock = threading.Lock()
         self._now: Callable[[], float] = now if now is not None else time.monotonic
         self._on_evict = on_evict
@@ -154,9 +166,22 @@ class DekCache:
                 oldest = next(iter(self._entries))
                 self._drop(oldest, self._entries[oldest], "capacity",
                            count=True, deferred=deferred)
+            inserted_at = self._now()
+            newest = next(reversed(self._by_age), None)
             self._entries[key] = _Entry(material=bytearray(material),
-                                        inserted_at=self._now(), uses=0,
+                                        inserted_at=inserted_at, uses=0,
                                         counted=counted)
+            self._by_age[key] = None
+            if newest is not None \
+                    and inserted_at < self._entries[newest].inserted_at:
+                # An injected clock that stepped back: put order is no longer
+                # age order, and the sweep's early stop would leave an expired
+                # entry holding a slot. Re-sort (stable, so ties keep put
+                # order). A monotonic clock never takes this branch.
+                self._by_age = OrderedDict(
+                    (k, None) for k in sorted(
+                        self._by_age,
+                        key=lambda k: self._entries[k].inserted_at))
         self._fire(deferred)
 
     def get(self, key: str) -> bytes | None:
@@ -258,12 +283,20 @@ class DekCache:
 
     def _sweep_expired(
             self, deferred: list[tuple[str, EvictionCause]]) -> None:
-        # Entries are in LRU order (get re-inserts), not insertion-time order,
-        # so a full walk is required; n is bounded by policy.capacity.
+        # `_entries` is in LRU order (get re-inserts), but `_by_age` is in
+        # insertion-time order, so every expired entry is at its front and
+        # the walk stops at the first live one: amortized O(1) per put, with
+        # the same result as walking every entry (#478). Each entry is
+        # dropped at most once, so a put that finds k expired entries does k
+        # steps, and those k were paid for by the k puts that made them.
         now = self._now()
-        for key, e in list(self._entries.items()):
-            if now - e.inserted_at >= self.policy.max_age.total_seconds():
-                self._drop(key, e, "max-age", count=True, deferred=deferred)
+        max_age = self.policy.max_age.total_seconds()
+        while self._by_age:
+            key = next(iter(self._by_age))
+            e = self._entries[key]
+            if now - e.inserted_at < max_age:
+                break
+            self._drop(key, e, "max-age", count=True, deferred=deferred)
 
     def _drop(self, key: str, e: _Entry, cause: EvictionCause, *, count: bool,
               deferred: list[tuple[str, EvictionCause]]) -> None:
@@ -271,6 +304,7 @@ class DekCache:
         # allocation; nothing more is promiseable in CPython.
         e.material[:] = bytes(len(e.material))
         del self._entries[key]
+        del self._by_age[key]
         if count:
             self.metrics.evictions[cause] += 1
             if self._on_evict is not None:
