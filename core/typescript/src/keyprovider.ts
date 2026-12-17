@@ -247,8 +247,12 @@ export function scopeOf(ctx: FieldContext): Uint8Array {
  * carry the version. Index-key versions are independent of DEK versions and
  * of `activeVersion`: every version in 1..2^31-1 exists, because the provider
  * holds the root. `decryptionKeys` resolves the scope from the
- * 8-byte tag through a table populated by `encryptionKey` and `warm`, since
- * the header alone cannot carry a tenant id the core never sees.
+ * 8-byte tag through a table populated by `encryptionKey`, `indexKey` and
+ * `warm`, since the header alone cannot carry a tenant id the core never sees.
+ * The empty scope (no tenant) is in the table from construction, so tenantless
+ * data decrypts in a fresh process with no warm (#480). A tenant's scope is
+ * not: a process that has not written under it or derived one of its index
+ * keys must `warm` it before it reads, or the read is `KEY_UNAVAILABLE`.
  */
 export class DerivedKeyProvider implements KeyProvider {
   readonly #root: Uint8Array;
@@ -274,6 +278,9 @@ export class DerivedKeyProvider implements KeyProvider {
     this.#root = new Uint8Array(opts.rootSecret);
     this.#versions = versions;
     this.#active = active;
+    // The empty scope is the one scope every process knows without being
+    // told, so tenantless data never needs a warm after a restart (#480).
+    this.#remember(new Uint8Array(0));
   }
 
   get activeVersion(): number {

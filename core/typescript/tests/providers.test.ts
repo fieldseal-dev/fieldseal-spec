@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import { DekCache } from "../src/cache.ts";
 import { DerivedKeyProvider, EnvelopeKeyProvider, InMemoryKeyDirectory, StaticKeyProvider, type Wrapper } from "../src/keyprovider.ts";
 import { Fieldseal, SUITE_FF01, type Warning } from "../src/index.ts";
+import type { FieldContext } from "../src/context.ts";
 import { BorrowingProvider, bytes, codeOf, COLUMN, CTX, DEK, INDEX_KEY, KEY_ID, makeClient, messageOf, noIndexKey, TABLE, withEnv } from "./helpers.ts";
 
 const PT = bytes("123456789");
@@ -169,6 +170,38 @@ describe("DerivedKeyProvider (docs/09 §8.2)", () => {
     expect(codeOf(() => reader.decrypt(env, CTX))).toBe("KEY_UNAVAILABLE");
     await reader.warm([CTX]);
     expect(Buffer.from(reader.decrypt(env, CTX)).equals(Buffer.from(PT))).toBe(true);
+  });
+  it("decrypts tenantless data in a fresh process with no warm (#480)", () => {
+    // A restart: the reader shares only the root secret with the writer.
+    const tenantless: FieldContext = { tableUuid: CTX.tableUuid, columnUuid: CTX.columnUuid, rowId: null, purpose: "encrypt" };
+    const env = makeClient({ keyProvider: new DerivedKeyProvider({ rootSecret: root }) }).encrypt(PT, tenantless);
+    const reader = makeClient({ keyProvider: new DerivedKeyProvider({ rootSecret: root }) });
+    expect(Buffer.from(reader.decrypt(env, tenantless)).equals(Buffer.from(PT))).toBe(true);
+    // `null` is the same empty scope as an absent tenant.
+    expect(Buffer.from(reader.decrypt(env, { ...CTX, tenantId: null })).equals(Buffer.from(PT))).toBe(true);
+    // Every valid version of the empty scope resolves, not only the active one.
+    const v1 = makeClient({ keyProvider: new DerivedKeyProvider({ rootSecret: root, versions: [1], activeVersion: 1 }) }).encrypt(PT, tenantless);
+    const v2Reader = makeClient({ keyProvider: new DerivedKeyProvider({ rootSecret: root, versions: [1, 2], activeVersion: 2 }) });
+    expect(Buffer.from(v2Reader.decrypt(v1, tenantless)).equals(Buffer.from(PT))).toBe(true);
+    // The empty scope's entry resolves nothing else: a tenant's data still
+    // needs a warm, and is not read under the empty scope.
+    const tenanted = makeClient({ keyProvider: new DerivedKeyProvider({ rootSecret: root }) }).encrypt(PT, CTX);
+    expect(codeOf(() => reader.decrypt(tenanted, CTX))).toBe("KEY_UNAVAILABLE");
+    expect(codeOf(() => reader.decrypt(tenanted, tenantless))).toBe("KEY_UNAVAILABLE");
+    // A tenantless envelope read under a tenant's context is not accepted
+    // either: the scope resolves, but the context does not match.
+    expect(codeOf(() => reader.decrypt(env, CTX))).toBe("COMMITMENT_INVALID");
+  });
+  it("resolves a tenant seen only on the index path, which is why the rule is to warm before any read (#480)", () => {
+    // A process that looks a row up by its blind index first remembers the
+    // tenant on the way, so a later decrypt works without a warm. A process
+    // that reads by primary key first does not: the README says to warm.
+    const env = makeClient({ keyProvider: new DerivedKeyProvider({ rootSecret: root }) }).encrypt(PT, CTX);
+    const byKey = new DerivedKeyProvider({ rootSecret: root });
+    expect(codeOf(() => makeClient({ keyProvider: byKey }).decrypt(env, CTX))).toBe("KEY_UNAVAILABLE");
+    const byIndex = new DerivedKeyProvider({ rootSecret: root });
+    byIndex.indexKey({ ...CTX, suiteId: SUITE_FF01 }, 1);
+    expect(Buffer.from(makeClient({ keyProvider: byIndex }).decrypt(env, CTX)).equals(Buffer.from(PT))).toBe(true);
   });
   it("validates its options", () => {
     expect(() => new DerivedKeyProvider({ rootSecret: new Uint8Array(16) })).toThrow(/32 bytes/);
