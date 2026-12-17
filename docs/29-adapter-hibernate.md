@@ -65,6 +65,7 @@ So the adapter splits the job:
 
 Measured, and pinned by `HibernateBehaviourTest` so a Hibernate upgrade that changes it goes red:
 - The state array the pre-insert listener receives is the one the `INSERT` binds and the one kept as the dirty-checking snapshot (`EntityInsertAction`: `preInsert()`, then `insert(…, getState(), …)`, then `entry.postInsert(getState())`), and the entity keeps its plaintext.
+- After an `UPDATE`, the snapshot holds the `Sealed` values the pre-update listener put in the state array: `EncryptedType.deepCopy` copies a bare `byte[]` and keeps a `Sealed` as it is. So a `Sealed` value never shares the entity's array: `Sealing.seal` copies a `byte[]` before wrapping it. Before that copy, an in-place edit of an encrypted `byte[]` after any earlier `UPDATE` of the entity in the same session edited the snapshot too, and the edit was lost or the index kept the old value's bytes ([#465](https://github.com/fieldseal-dev/fieldseal-spec/issues/465); measured on H2 and Postgres). `InPlaceEditTest` pins the three cases and the copy. An edit after an `INSERT` in the same session was not affected (its test passed before the copy too).
 - `persist` then a second flush issues one `INSERT` and no `UPDATE`: the type's `equals` compares a `Sealed` value by its plaintext.
 - A changed value issues one `UPDATE`, with a fresh envelope, and a further flush issues none.
 - `StatelessSession.insert` and `Session.merge` go through the listener; JDBC batching (`hibernate.jdbc.batch_size`) still batches.
