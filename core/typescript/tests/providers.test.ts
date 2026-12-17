@@ -199,6 +199,20 @@ describe("EnvelopeKeyProvider (docs/09 §8.2)", () => {
   // value a function of the index key alone.
   const idxDecl = { tableUuid: TABLE, columnUuid: COLUMN, indexId: "exact", suiteId: SUITE_FF01, idf: "hmac-sha512" as const, normalize: "identity" as const, truncateBits: 15, projectedPopulation: 65536 };
 
+  it("refuses a directory missing either lookup at construction, not at the first decrypt (#484)", () => {
+    // TypeScript's types catch this for typed callers; a plain JavaScript
+    // caller got a provider whose first decrypt threw a raw TypeError.
+    for (const missing of ["byScope", "byKeyId"] as const) {
+      const partial = {
+        byScope: (s: Uint8Array) => directory.byScope(s),
+        byKeyId: (k: Uint8Array) => directory.byKeyId(k),
+      } as Record<string, unknown>;
+      delete partial[missing];
+      expect(() => new EnvelopeKeyProvider({ wrapper, directory: partial as unknown as InMemoryKeyDirectory, cache: { maxAgeMs: 60_000, maxUses: 1000, capacity: 16 } }))
+        .toThrow(`directory.${missing} is required`);
+    }
+  });
+
   it("value path is cache-only: KEY_UNAVAILABLE before warm(), works after, never unwraps on the value path", async () => {
     const p = provider();
     const c = makeClient({ keyProvider: p });

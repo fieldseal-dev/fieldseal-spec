@@ -12,7 +12,9 @@ import datetime as dt
 import hashlib
 import json
 import struct
+import sys
 import uuid
+from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -180,3 +182,53 @@ def test_a_refused_read_never_carries_the_value(
     assert "Thing.v" in str(e.value)
     assert e.value.__cause__ is None
     assert e.value.__context__ is None
+
+
+# -- Python's int/str digit limit (#484) ----------------------------------
+
+#: The CPython default, set explicitly so the tests do not depend on how the
+#: runner's interpreter was started.
+_LIMIT = 4300
+
+
+@pytest.fixture
+def digit_limit() -> Iterator[None]:
+    before = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(_LIMIT)
+    try:
+        yield
+    finally:
+        sys.set_int_max_str_digits(before)
+
+
+def test_an_int_over_the_digit_limit_is_a_typed_refusal_on_write(
+        digit_limit: None) -> None:
+    """Spec §3.6's `int` is unbounded, but `str()` refuses past
+    `sys.get_int_max_str_digits()` with a plain ValueError. Before #484 that
+    escaped `render` untyped; it is now the not-supported error, naming the
+    limit, with nothing chained."""
+    with pytest.raises(FieldsealNotSupported, match="get_int_max_str_digits") as e:
+        codec.render("int", 10 ** _LIMIT)
+    assert e.value.__cause__ is None
+    assert e.value.__context__ is None
+
+
+@pytest.mark.parametrize("decrypted", [True, False], ids=["decrypted", "passed"])
+def test_an_int_over_the_digit_limit_is_a_typed_refusal_on_read(
+        digit_limit: None, decrypted: bool) -> None:
+    """The same on read: the bytes are a canonical `int`, so the refusal
+    names the limit rather than calling the row non-canonical."""
+    raw = b"9" * (_LIMIT + 1)
+    with pytest.raises(FieldsealNotSupported, match="get_int_max_str_digits") as e:
+        codec.parse("int", raw, label="Thing.v", decrypted=decrypted)
+    assert "Thing.v" in str(e.value)
+    assert "canonical" not in str(e.value)
+    assert "9999" not in str(e.value)
+    assert e.value.__cause__ is None
+    assert e.value.__context__ is None
+
+
+def test_an_int_at_the_digit_limit_still_round_trips(digit_limit: None) -> None:
+    value = 10 ** (_LIMIT - 1)  # exactly _LIMIT digits
+    assert codec.parse("int", codec.render("int", value)) == value
+    assert codec.parse("int", codec.render("int", -value)) == -value

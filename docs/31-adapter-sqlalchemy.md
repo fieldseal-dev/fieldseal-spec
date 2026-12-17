@@ -104,7 +104,7 @@ Measured, and pinned by `SQLAlchemyBehaviourTest` so an upgrade that changes it 
 |---|---|---|
 | `str` | `string` | A lone surrogate is refused; read with a strict UTF-8 decoder |
 | `bytes` | `bytes` | `bytearray` and `memoryview` are refused on write: the declaration says `bytes` |
-| `int` | `int` | `bool` is refused (it is an `int` subclass in Python) |
+| `int` | `int` | `bool` is refused (it is an `int` subclass in Python). An int with more digits than `sys.get_int_max_str_digits()` (4,300 by default) is refused with `FieldsealNotSupported` on write and on read, naming the limit: spec §3.6's `int` is unbounded, so the remedy is to raise the limit ([#484](https://github.com/fieldseal-dev/fieldseal-spec/issues/484)) |
 | `decimal.Decimal` | `decimal` | Canonical by value: `Decimal("1.50")` is written `1.5` and read back as `Decimal("1.5")`; NaN and infinities refused |
 | `float` | `float` | ECMAScript `Number::toString`, not Python's `repr` (`1e+16` and `1e-07` there are `10000000000000000` and `1e-7` here); `-0.0` kept; NaN and infinities refused |
 | `bool` | `boolean` | |

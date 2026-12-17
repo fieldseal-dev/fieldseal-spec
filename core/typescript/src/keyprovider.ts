@@ -508,7 +508,13 @@ export class EnvelopeKeyProvider implements KeyProvider {
 
   constructor(opts: EnvelopeKeyProviderOptions) {
     if (typeof opts.wrapper?.unwrap !== "function") throw new ConfigurationError("EnvelopeKeyProvider: wrapper.unwrap is required");
-    if (typeof opts.directory?.byScope !== "function") throw new ConfigurationError("EnvelopeKeyProvider: directory is required");
+    // Both lookups, at construction (#484): `byKeyId` is first called by
+    // `decryptionKeys`, so for an untyped (plain JavaScript) caller a
+    // directory without it built a provider whose first decrypt threw a raw
+    // TypeError.
+    for (const method of ["byScope", "byKeyId"] as const) {
+      if (typeof opts.directory?.[method] !== "function") throw new ConfigurationError(`EnvelopeKeyProvider: directory.${method} is required`);
+    }
     this.cache = new DekCache(opts.cache, opts.cacheHooks ?? {});
     this.degradation = opts.degradation ?? "fail-closed";
     this.#wrapper = opts.wrapper;
