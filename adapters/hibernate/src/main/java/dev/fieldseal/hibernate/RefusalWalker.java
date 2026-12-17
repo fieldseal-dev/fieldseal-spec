@@ -2,6 +2,7 @@ package dev.fieldseal.hibernate;
 
 import org.hibernate.metamodel.model.domain.EntityDomainType;
 import org.hibernate.query.sqm.ComparisonOperator;
+import org.hibernate.query.sqm.SetOperator;
 import org.hibernate.query.sqm.spi.BaseSemanticQueryWalker;
 import org.hibernate.query.sqm.tree.domain.SqmBasicValuedSimplePath;
 import org.hibernate.query.sqm.tree.domain.SqmPath;
@@ -16,6 +17,7 @@ import org.hibernate.query.sqm.tree.predicate.SqmJunctionPredicate;
 import org.hibernate.query.sqm.tree.predicate.SqmNegatedPredicate;
 import org.hibernate.query.sqm.tree.predicate.SqmNullnessPredicate;
 import org.hibernate.query.sqm.tree.select.SqmDynamicInstantiation;
+import org.hibernate.query.sqm.tree.select.SqmQueryGroup;
 import org.hibernate.query.sqm.tree.select.SqmQuerySpec;
 import org.hibernate.query.sqm.tree.select.SqmSelectClause;
 import org.hibernate.query.sqm.tree.select.SqmSelection;
@@ -28,7 +30,8 @@ import org.hibernate.query.sqm.tree.update.SqmAssignment;
  * <p><b>Default-deny.</b> An encrypted attribute {@code E} or an index attribute {@code I} is
  * refused wherever it appears, unless its <em>direct</em> parent is one of the few nodes that
  * allow it, and that parent checks the child itself instead of visiting it: a top-level,
- * non-distinct selection; {@code is [not] null}; a plain {@code count(x)}; {@code order by I};
+ * non-distinct selection that no set operation but {@code union all} compares;
+ * {@code is [not] null}; a plain {@code count(x)}; {@code order by I};
  * and, inside the finder's scope only, {@code I = ?} and {@code I in (…)} outside any negation.
  * Every other route to a path reaches {@link #visitBasicValuedPath} and is refused there, so an
  * expression kind this class does not know about is refused rather than let through, and a path
@@ -36,7 +39,7 @@ import org.hibernate.query.sqm.tree.update.SqmAssignment;
  */
 final class RefusalWalker extends BaseSemanticQueryWalker {
 
-    private enum Position { SELECT, NULLNESS, COUNT, ORDER, INDEX_MATCH, OTHER }
+    private enum Position { SELECT, NULLNESS, COUNT, ORDER, INDEX_MATCH, SET_OPERATION, OTHER }
 
     private final FieldsealRuntime runtime;
     private final boolean finderScope;
@@ -44,6 +47,15 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
     private int depth = -1;
     private int negations;
     private boolean distinctSelect;
+    /**
+     * True while visiting the parts of a set operation that compares rows: {@code union},
+     * {@code intersect} or {@code except}, with or without {@code all}, but not {@code union all}
+     * (#473). It holds through nested groups, so {@code (a union all b) intersect c} compares
+     * {@code a} and {@code b} too.
+     */
+    private boolean comparingSetOperation;
+    /** Whether the query part being visited is one {@link #comparingSetOperation} compares. */
+    private boolean selectCompared;
 
     RefusalWalker(FieldsealRuntime runtime, boolean finderScope) {
         this.runtime = runtime;
@@ -56,11 +68,36 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
     public Object visitQuerySpec(SqmQuerySpec<?> querySpec) {
         depth++;
         boolean outer = distinctSelect;
+        boolean outerCompared = selectCompared;
+        boolean outerSetOperation = comparingSetOperation;
+        // This part's own selection is compared if it is a part of such a group; a subquery
+        // inside it is not, unless it is a set operation of its own.
+        selectCompared = comparingSetOperation;
+        comparingSetOperation = false;
         try {
             return super.visitQuerySpec(querySpec);
         } finally {
+            comparingSetOperation = outerSetOperation;
+            selectCompared = outerCompared;
             distinctSelect = outer;
             depth--;
+        }
+    }
+
+    /**
+     * {@code union}, {@code intersect} and {@code except} deduplicate or match whole rows, so the
+     * database compares every selected value, as it does for {@code select distinct}: envelope
+     * bytes for an encrypted attribute, and unverified buckets for an index attribute (#473).
+     * {@code union all} compares nothing, so its parts are judged as top-level selections.
+     */
+    @Override
+    public Object visitQueryGroup(SqmQueryGroup<?> queryGroup) {
+        boolean outer = comparingSetOperation;
+        comparingSetOperation = outer || queryGroup.getSetOperator() != SetOperator.UNION_ALL;
+        try {
+            return super.visitQueryGroup(queryGroup);
+        } finally {
+            comparingSetOperation = outer;
         }
     }
 
@@ -89,6 +126,9 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
     }
 
     private Position selectPosition() {
+        if (selectCompared) {
+            return Position.SET_OPERATION;
+        }
         return depth == 0 && !distinctSelect ? Position.SELECT : Position.OTHER;
     }
 
@@ -257,6 +297,12 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
                 }
                 case ORDER -> throw refuse(e.label, "is ordered by. Ordering compares envelope "
                         + "bytes, a meaningless order that looks stable (spec §10.2, G20)");
+                case SET_OPERATION -> throw refuse(e.label, "is selected in a union, intersect "
+                        + "or except, which compares the selected values to deduplicate or "
+                        + "match rows. The database would compare envelope bytes, and every "
+                        + "envelope is randomized, so equal values never match: duplicates "
+                        + "survive a union, an intersect drops them and an except keeps them. "
+                        + "Only `union all` is served, since it compares nothing (spec §10.2)");
                 default -> throw refuse(e.label, "is compared, computed on, grouped, selected "
                         + "distinct or selected in a subquery, all of which the database would "
                         + "do on envelope bytes. Every envelope is randomized, so a comparison "
@@ -281,6 +327,11 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
                     }
                     return;
                 }
+                case SET_OPERATION -> throw refuse(i.label, "is selected in a union, intersect "
+                        + "or except, which matches rows by their selected values. A blind index "
+                        + "value is a bucket, which includes values that collide under spec "
+                        + "§7.4's truncation, and nothing re-verifies a match the database makes "
+                        + "(spec §7.5). Only `union all` is served, since it compares nothing");
                 default -> {
                     if (negations > 0) {
                         throw refuse(i.label, "is under a negation. A blind index match set is "

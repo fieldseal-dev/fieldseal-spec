@@ -121,6 +121,16 @@ MUTATIONS = [
      M / "RefusalWalker.java",
      "        return depth == 0 && !distinctSelect ? Position.SELECT : Position.OTHER;",
      "        return Position.SELECT;", [T + "*QueryRefusalTest"], "red"),
+    ("walker: a union, intersect or except compares nothing (#473)", M / "RefusalWalker.java",
+     "        comparingSetOperation = outer || queryGroup.getSetOperator() != SetOperator.UNION_ALL;",
+     "        comparingSetOperation = outer;", [T + "*QueryRefusalTest"], "red"),
+    ("walker: union all compares rows too (#473)", M / "RefusalWalker.java",
+     "        comparingSetOperation = outer || queryGroup.getSetOperator() != SetOperator.UNION_ALL;",
+     "        comparingSetOperation = true;", [T + "*QueryRefusalTest"], "red"),
+    ("walker: a nested group forgets that its parent compares (#473)", M / "RefusalWalker.java",
+     "        comparingSetOperation = outer || queryGroup.getSetOperator() != SetOperator.UNION_ALL;",
+     "        comparingSetOperation = queryGroup.getSetOperator() != SetOperator.UNION_ALL;",
+     [T + "*QueryRefusalTest"], "red"),
     # ---- the declared suite (spec §7.2, #213) -----------------------------------------------
     # The adapter has no write suite of its own; the nearest mutation is a declaration that names
     # 0xFF01, the client's write suite, whatever the annotation says. The 0xFF02 index must then
