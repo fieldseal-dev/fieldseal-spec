@@ -16,8 +16,12 @@ README's warning applies to all of it.
 core only where spec §11.3 permits, and `docs/13` lists each call. Installing it pulls in
 `@fieldseal/core`, and that is where every cipher, KDF and random draw lives.
 CI asserts this with a grep rather than trusting review — a tripwire, not a
-proof: it matches `import`/`from` lines and would not catch a dynamic
-`import()`.
+proof. Since #477 it matches the word `crypto` anywhere (so
+`crypto.getRandomValues` and `globalThis.crypto.subtle` fail it, not only an
+import of `node:crypto`), `process.getBuiltinModule`, the core's test-only
+`@fieldseal/core/testing`, and an import of a third-party crypto package
+(`tools/conformance/ad1_grep.py`). A module name built from pieces would still
+pass it.
 
 ## Why a generator, and not runtime introspection
 
