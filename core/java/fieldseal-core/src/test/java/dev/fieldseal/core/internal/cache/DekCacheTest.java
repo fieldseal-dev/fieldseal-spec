@@ -457,6 +457,81 @@ class DekCacheTest {
         assertEquals(1, c.evictions(DekCache.Cause.RETIRED));
     }
 
+    // --- #486: a slot's note leaves with its last key ---------------------------------------
+
+    @Test
+    void aNoteIsKeptWhileItsSlotHoldsAKey() {
+        DekCache c = cache(1_000, 1_000, 10);
+        c.load(K1, ID, () -> key(1)).join();
+        c.load(K2, ID, () -> key(2)).join();
+        c.retain(SLOT, java.util.Set.of("01", "02"), "02");
+        assertEquals("02", c.note(SLOT));
+        c.retain(SLOT, java.util.Set.of("01"));
+        assertEquals("02", c.note(SLOT), "the slot still holds 01, so its note stays");
+        c.takeForEncrypt(K2);
+        assertEquals("02", c.note(SLOT), "a miss on the noted version leaves the note");
+        assertEquals(1, c.notes());
+    }
+
+    /** Each way a slot's last key can leave takes the slot's note with it. */
+    @Test
+    void aNoteLeavesWithItsSlotsLastKeyWhateverEvictsIt() {
+        DekCache aged = cache(100, 1_000, 10);
+        aged.load(K1, ID, () -> key(1)).join();
+        aged.retain(SLOT, java.util.Set.of("01"), "01");
+        now.addAndGet(101);
+        assertTrue(aged.takeForEncrypt(K1).isEmpty());
+        assertEquals(null, aged.note(SLOT), "AGE");
+
+        DekCache used = cache(1_000, 1, 10);
+        used.load(K1, ID, () -> key(1)).join();
+        used.retain(SLOT, java.util.Set.of("01"), "01");
+        used.takeForEncrypt(K1).orElseThrow();
+        assertEquals(null, used.note(SLOT), "USES");
+
+        DekCache full = cache(1_000, 1_000, 1);
+        full.load(K1, ID, () -> key(1)).join();
+        full.retain(SLOT, java.util.Set.of("01"), "01");
+        full.load(OTHER, ID, () -> key(2)).join();
+        assertEquals(null, full.note(SLOT), "CAPACITY");
+
+        DekCache retired = cache(1_000, 1_000, 10);
+        retired.load(K1, ID, () -> key(1)).join();
+        retired.retain(SLOT, java.util.Set.of("01"), "01");
+        retired.retain(SLOT, java.util.Set.of(), "kept?");
+        assertEquals(null, retired.note(SLOT), "RETIRED, by a retain that leaves the slot empty");
+
+        for (DekCache c : List.of(aged, used, full, retired)) {
+            assertEquals(0, c.notes());
+        }
+    }
+
+    /** A slot that holds no key is given no note: the case that grew without bound. */
+    @Test
+    void anEmptySlotTakesNoNoteAndANullNoteClearsOne() {
+        DekCache c = cache(1_000, 1_000, 10);
+        c.retain(SLOT, java.util.Set.of(), java.util.Set.of());
+        assertEquals(null, c.note(SLOT));
+        c.load(K1, ID, () -> key(1)).join();
+        c.retain(SLOT, java.util.Set.of("01"), "01");
+        c.retain(SLOT, java.util.Set.of("01"), null);
+        assertEquals(null, c.note(SLOT));
+        assertEquals(0, c.notes());
+    }
+
+    /** #486's measurement, at the cache: notes never outnumber the cache's capacity. */
+    @Test
+    void notesAreBoundedByCapacity() {
+        DekCache c = cache(1_000, 1_000, 100);
+        for (int t = 0; t < 5_000; t++) {
+            DekCache.Slot s = new DekCache.Slot("s", "t" + t, DekCache.Role.DEK);
+            c.load(new DekCache.Key(s, "01"), ID, () -> key(1)).join();
+            c.retain(s, java.util.Set.of("01"), "01");
+        }
+        assertEquals(100, c.size());
+        assertEquals(100, c.notes());
+    }
+
     @Property
     void limitsAcceptMaxUsesFromOneTo2To32(@ForAll @LongRange(min = 1, max = 1L << 32) long uses) {
         new DekCache.Limits(1, uses, 1);
