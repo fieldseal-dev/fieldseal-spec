@@ -270,6 +270,25 @@ class Encrypted(models.Field):
             return connection.data_types.get("TextField")
         return connection.data_types.get("BinaryField")
 
+    @functools.cached_property
+    def validators(self) -> list[Any]:
+        """The inner field's validators, then any passed to this field (#476).
+
+        `Field.clean()` runs `self.validators`, and so does everything built
+        on a model field's validators (DRF's `ModelSerializer` copies them).
+        Django's own property lists only this field's, which is empty, so
+        `Encrypted(models.EmailField())` let `full_clean()` accept
+        `"not-an-email"` and an address past the inner `max_length`. The
+        form path never showed it, because `formfield()` hands back the inner
+        field's form field, which carries its own.
+
+        The inner field's list is the one it builds itself, so a validator
+        Django adds there lazily (an `IntegerField`'s range for the database
+        in use) is in it.
+        """
+        return [*self.inner.validators, *self.default_validators,
+                *self._validators]
+
     def validate(self, value: Any, model_instance: Any) -> None:
         """Refuse an unindexable value here, where a form can still render it.
 
@@ -287,6 +306,14 @@ class Encrypted(models.Field):
         touched, and `pre_save` stays as the backstop for code that calls
         `create()` directly -- where the transaction consequence is real and
         is documented in the package README rather than pretended away.
+
+        **The inner field's own `validate()` runs last** (#476), so its
+        `choices` hold and a field type that checks more there does too. It
+        runs after the unindexable check, so that refusal keeps its §10.2
+        wording, and only for a value that is not empty: `null` and `blank`
+        are this field's to decide, because a caller can set them here apart
+        from the inner field (`__init__` only defaults them from it), and
+        `super().validate()` above has already decided them.
         """
         super().validate(value, model_instance)
         if value is None:
@@ -307,6 +334,11 @@ class Encrypted(models.Field):
                     unindexable.validation_error(
                         decl.normalize, value, self.unindexable_noun)
                 ) from e
+
+        # `editable` as Django's own `Field.validate()` reads it: a field the
+        # caller made read-only is not validated, whatever the inner says.
+        if self.editable and value not in self.empty_values:
+            self.inner.validate(value, model_instance)
 
     def index_operand(self, value: Any) -> Any:
         """What to hand `blind_index` for this column.
