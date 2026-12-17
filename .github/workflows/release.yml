@@ -8,6 +8,11 @@ name: Release
 # GitHub release is created as a *draft*, because condition 5 covers release
 # notes and only a person can read them.
 #
+# Nothing is published from a commit whose conformance is red (#474): the
+# `conformance` job runs the whole of conformance.yml on the tagged commit
+# itself, and `publish` needs it. Only then does the approval request appear,
+# so the approver is never asked about a commit that failed its own checks.
+#
 # No stored credentials. PyPI and npm both authenticate by trusted publishing
 # (OIDC): the registries were told to trust this repository, this workflow file
 # and the `release` environment, and nothing else.
@@ -96,9 +101,21 @@ jobs:
           path: dist-release/
           if-no-files-found: error
 
+  # The full conformance workflow on exactly the commit being released, not a
+  # lookup of an earlier run: the push run on `main` may not have finished,
+  # may have been skipped by its path filter, or may be for another commit.
+  # Its jobs run here as `conformance / ...`; any red job fails this one.
+  conformance:
+    name: conformance
+    uses: ./.github/workflows/conformance.yml
+    permissions:
+      contents: read
+
   publish:
     name: Publish to PyPI and npm (needs approval)
-    needs: build
+    # Both must pass. `build` checks the artifacts; `conformance` checks that
+    # every core and adapter in this commit still reads every other's data.
+    needs: [build, conformance]
     runs-on: ubuntu-24.04
     # Required reviewer, and only `v0.*` tags may deploy (docs: PRD §8).
     environment: release
