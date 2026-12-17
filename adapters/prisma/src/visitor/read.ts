@@ -10,7 +10,12 @@
  * column, so a projection that asked for the field got it. But **index sibling
  * columns do appear in results**, and application code that starts depending on
  * index bytes is depending on something spec §7.8 forbids changing and §7.4
- * guarantees collides. They are stripped unless `exposeIndexColumns` is set.
+ * guarantees collides. They are stripped unless `exposeIndexColumns` is set --
+ * with one exception: a `groupBy` key. Grouping by the index column is the
+ * documented alternative to grouping by the encrypted one (`reject.ts`,
+ * `docs/13` §4), and a group with its key stripped is a count of nothing
+ * (#485). The caller named the column in `by`, so the key is what they asked
+ * for, not something they came to depend on by accident.
  */
 
 import type { Fieldseal } from "@fieldseal/core";
@@ -40,8 +45,33 @@ export interface ReadCtx {
 
 /** Decrypt in place, recursing through `include`d relations. */
 export function applyReads(model: ResolvedModel, result: unknown, ctx: ReadCtx): unknown {
+  return readNode(model, result, ctx, groupByKeys(ctx));
+}
+
+/**
+ * The index columns a `groupBy` names in `by`, kept in each group (#485).
+ * Empty for every other operation. Only the root model can carry them: a
+ * `groupBy` has no `include` or `select`, so no nested row reaches the pass.
+ */
+function groupByKeys(ctx: ReadCtx): ReadonlySet<string> {
+  if (ctx.operation !== "groupBy" || !isRecord(ctx.rootArgs)) return EMPTY;
+  const by = ctx.rootArgs["by"];
+  const names = (Array.isArray(by) ? by : [by]).filter(
+    (f): f is string => typeof f === "string",
+  );
+  return names.length === 0 ? EMPTY : new Set(names);
+}
+
+const EMPTY: ReadonlySet<string> = new Set();
+
+function readNode(
+  model: ResolvedModel,
+  result: unknown,
+  ctx: ReadCtx,
+  keep: ReadonlySet<string>,
+): unknown {
   if (Array.isArray(result)) {
-    for (const row of result) applyReads(model, row, ctx);
+    for (const row of result) readNode(model, row, ctx, keep);
     return result;
   }
   if (!isRecord(result)) return result;
@@ -109,7 +139,7 @@ export function applyReads(model: ResolvedModel, result: unknown, ctx: ReadCtx):
 
   if (!ctx.exposeIndexColumns) {
     for (const idx of model.indexes) {
-      if (idx.field in result) ctx.journal.remove(result, idx.field);
+      if (idx.field in result && !keep.has(idx.field)) ctx.journal.remove(result, idx.field);
     }
   }
 
@@ -119,7 +149,7 @@ export function applyReads(model: ResolvedModel, result: unknown, ctx: ReadCtx):
   for (const rel of model.relations) {
     const nested = result[rel.field];
     if (nested === null || nested === undefined) continue;
-    applyReads(relationTarget(ctx.map, model, rel), nested, ctx);
+    readNode(relationTarget(ctx.map, model, rel), nested, ctx, EMPTY);
   }
 
   return result;

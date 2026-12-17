@@ -216,7 +216,8 @@ ones that do not match before you see them.
 The index field must be `Bytes?` (optional), should have an `@@index`, and
 must not be `@unique` or `@id`: the generator refuses those. Its value is
 derived on every write; you never set it, and it is left out of results unless
-`exposeIndexColumns: true`.
+`exposeIndexColumns: true`. The one exception is `groupBy` by the index field:
+its value is each group's key, so it stays in the groups.
 
 The options decide what counts as a match, how hard the hashes are to attack,
 and how much the index reveals. Choose them before the first write: changing
@@ -448,7 +449,7 @@ specification repository.
 | `warmOnKeyMiss` | `true` | Fetch a missing key and retry, instead of failing; see *Keys* below. |
 | `strictRaw` | `false` | `true` makes `$queryRaw` and `$executeRaw` throw; see *Raw SQL* below. |
 | `onRawOperation` | none | Called with the operation name for every raw query. |
-| `exposeIndexColumns` | `false` | Leave index fields in returned objects. |
+| `exposeIndexColumns` | `false` | Leave index fields in returned objects. An index field named in a `groupBy`'s `by` is kept either way, as each group's key. |
 | `cardinalityOverride`, `unindexableOverride` | none | See *Blind indexes* above. |
 | `onWarning` | none | A callback for warnings, such as a static key provider outside tests. Its parameter is `ExtensionWarning`: the core's `Warning` plus the adapter's own `"plaintext-read-hook-failed"` kind (see `onPlaintextRead`). **That widens the parameter type** from the core's `Warning` (#298; the package is pre-1.0): a callback annotated `(w: Warning) => void` no longer typechecks, and one that switches on `w.kind` sees a kind the core never emits. |
 
