@@ -313,10 +313,18 @@ class EnvelopeKeyProvider:
         self._degradation = degradation
         self._wrapper = wrapper
         self._directory = directory
-        # Single-flight per scope, per event loop: concurrent warms share one
-        # task instead of stampeding the KMS (docs/09 §8.3). The value path
-        # never touches this.
-        self._inflight: dict[str, asyncio.Task[None]] = {}
+        # Single-flight per scope, per event loop: concurrent warms on one
+        # loop share one task instead of stampeding the KMS (docs/09 §8.3).
+        # The loop is part of the key because a task belongs to the loop
+        # that created it: `warm_blocking` runs `asyncio.run` in each calling
+        # thread, and a second thread awaiting the first thread's task raises
+        # RuntimeError (#472). Sharing one future across loops is not the fix
+        # either: when the owning thread's `asyncio.run` returns it cancels
+        # its tasks, and the other threads would see CancelledError. So N
+        # threads warming one scope make up to N unwraps of each key. The
+        # value path never touches this.
+        self._inflight: dict[
+            tuple[asyncio.AbstractEventLoop, str], asyncio.Task[None]] = {}
 
     # Read-only: rebinding either mid-flight would quietly fork the security
     # policy the provider was constructed under (PR #57 review, item 6).
@@ -443,7 +451,7 @@ class EnvelopeKeyProvider:
         # any awaiter's try/finally, since with shields in place no
         # awaiter's stack frame is guaranteed to survive to run it. The TS
         # core has neither hazard: promises are not cancellable.
-        key = scope.hex()
+        key = (asyncio.get_running_loop(), scope.hex())
         existing = self._inflight.get(key)
         if existing is not None:
             await asyncio.shield(existing)
@@ -451,7 +459,8 @@ class EnvelopeKeyProvider:
         task = asyncio.ensure_future(self._unwrap_scope(scope))
         self._inflight[key] = task
 
-        def _cleanup(t: asyncio.Future[None], k: str = key) -> None:
+        def _cleanup(t: asyncio.Future[None],
+                     k: tuple[asyncio.AbstractEventLoop, str] = key) -> None:
             # The identity guard covers the callback firing after a newer
             # task has taken the slot.
             if self._inflight.get(k) is t:
