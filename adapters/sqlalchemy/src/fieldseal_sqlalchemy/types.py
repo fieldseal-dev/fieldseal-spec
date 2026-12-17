@@ -206,7 +206,7 @@ class Encrypted(TypeDecorator[Any]):
     `value_type` (a Python type) fixes the spec §3.6 logical type (§2.2); an
     unmapped one is refused here, at declaration (FS-S005). `column` is the
     column's surrogate UUID, a literal (spec §6.1). `tenant_bound=True` binds
-    every value to the tenant set through `set_tenant` (§4).
+    every value to the tenant bound by `tenant_scope` (§4).
     """
 
     impl = LargeBinary

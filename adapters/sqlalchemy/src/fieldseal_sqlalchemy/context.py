@@ -27,9 +27,16 @@ _tenant: ContextVar[bytes | None] = ContextVar(
 
 
 def set_tenant(tenant_id: bytes | str | None) -> Token[bytes | None]:
-    """Bind the tenant for the current context; a `str` becomes its UTF-8
-    bytes. Returns the token that restores the previous value; prefer
-    `tenant_scope()`, which does it for you."""
+    """Bind the tenant for the current context, until the returned token
+    is reset; a `str` becomes its UTF-8 bytes.
+
+    Prefer `tenant_scope()`, which resets it for you. A tenant set here and
+    never reset outlives the request that set it: a WSGI server that reuses
+    a thread (wsgiref, gunicorn `sync` and `gthread`, waitress) serves the
+    thread's next request in the same context, and a request that sets no
+    tenant is then served under this one rather than refused (#475). If you
+    call it, reset the token in a `finally` that runs when the request
+    ends."""
     if tenant_id is None:
         return _tenant.set(None)
     if isinstance(tenant_id, str):
@@ -60,8 +67,8 @@ def require_tenant(label: str) -> bytes:
     if tenant is None:
         raise FieldsealNotSupported(
             f"{label} is declared tenant_bound=True and no tenant is set in "
-            "this context. Set one with `fieldseal_sqlalchemy.set_tenant(...)` "
-            "or `with fieldseal_sqlalchemy.tenant_scope(...):` before the "
-            "statement runs. Encrypting without it would store a row that no "
-            "correctly configured reader can decrypt (docs/31 §4).")
+            "this context. Bind one around the request or unit of work with "
+            "`with fieldseal_sqlalchemy.tenant_scope(...):`, which ends with "
+            "it. Encrypting without it would store a row that no correctly "
+            "configured reader can decrypt (docs/31 §4).")
     return tenant

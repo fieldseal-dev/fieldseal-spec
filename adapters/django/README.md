@@ -471,8 +471,40 @@ with tenant_scope(b"tenant-a"):
 
 A write to a tenant-bound column with no tenant set is refused. A row written
 for one tenant fails to decrypt under another: the binding is cryptographic,
-not a filter. Management commands, Celery tasks and shell sessions run outside
-your middleware, so they must set the tenant themselves.
+not a filter.
+
+For requests, subclass `TenantMiddleware` to return each request's tenant, and
+list it before any middleware that touches a tenant-bound column:
+
+```python
+# myapp/middleware.py
+from fieldseal_django.middleware import TenantMiddleware
+
+class RequestTenant(TenantMiddleware):
+    def tenant_for(self, request):
+        return str(request.tenant.pk)   # the same rendering everywhere
+
+# settings.py
+MIDDLEWARE = ["myapp.middleware.RequestTenant", ...]
+```
+
+Each request then runs inside `tenant_scope(...)`, and whatever it bound is
+undone when it ends. On the async path, override `atenant_for` instead where
+the lookup must await (`await request.auser()`). A streaming response's body
+is produced after the request's scope has ended, so read tenant-bound columns
+in the view, not in the body's generator. Management commands, Celery tasks
+and shell sessions run outside any request, so they need their own
+`tenant_scope(...)`.
+
+**Use `tenant_scope`, not a bare `set_tenant`.** `set_tenant` binds the tenant
+until its token is reset. A server that runs requests one after another on one
+thread (wsgiref, gunicorn `sync` and `gthread`, waitress) runs them in that
+thread's context, so a tenant one request set and never reset is still set in
+the next, and a request that sets none is served under it instead of refused,
+its rows encrypted under the other tenant's key
+([#475](https://github.com/fieldseal-dev/fieldseal-spec/issues/475)). Inside a
+request under `TenantMiddleware` a bare `set_tenant` is undone when the request
+ends; anywhere else, reset its token in a `finally`.
 
 **Tenant identifiers are at most 4,096 bytes** (spec §6.1). The core refuses a
 longer one with `CONTEXT_LENGTH_EXCEEDED` on every read and write, before any

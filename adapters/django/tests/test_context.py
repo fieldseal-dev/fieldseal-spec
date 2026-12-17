@@ -31,8 +31,12 @@ def test_writing_without_a_tenant_refuses_rather_than_falling_back():
     msg = str(e.value)
     assert "tenant_bound" in msg
     # The message must name the paths that run outside the middleware, since
-    # that is where this actually bites.
-    assert "management commands" in msg and "set_tenant" in msg
+    # that is where this actually bites, and recommend only the scoped form:
+    # a bare `set_tenant` outlives the request on a reused thread (#475).
+    assert "management commands" in msg and "tenant_scope" in msg
+    assert "TenantMiddleware" in msg
+    assert "set_tenant" not in msg
+    assert "shipped middleware" not in msg
 
 
 def test_round_trip_within_one_tenant():
