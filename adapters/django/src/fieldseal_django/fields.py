@@ -25,6 +25,7 @@ from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models.constants import OnConflict
 from django.db.models.expressions import Case
+from django.db.models.fields import NOT_PROVIDED
 from django.db.models.functions import Cast
 from django.db.models.sql.compiler import SQLInsertCompiler, SQLUpdateCompiler
 from fieldseal.errors import InvalidArgument
@@ -106,6 +107,37 @@ class _IndexedHook:
         return self.func.__get__(obj, objtype)
 
 
+def _refuse_db_default(label: str, kwargs: dict[str, Any]) -> None:
+    """Refuse `db_default` on an encrypted column or its index column (#469).
+
+    Django renders a `db_default` into the table definition once, so the
+    database would hold one envelope, under one key, and copy it into every
+    row that leaves the column out; on an indexed column the index sibling
+    is derived from Django's `DatabaseDefault` placeholder rather than the
+    value, so an equality lookup misses those rows. `None` is refused too:
+    it changes nothing on the encrypted column, but its index sibling is
+    then derived from the placeholder as well, so a NULL value gets a
+    non-NULL index (spec §10.2).
+
+    Refused at declaration, as the issue asks. A migration that states one
+    stops loading with this message, which loses nothing: no such migration
+    could apply, because a migration's historical model carries no
+    `FieldsealMeta`, and encrypting the default for the DDL raised there.
+    """
+    if kwargs.get("db_default", NOT_PROVIDED) is NOT_PROVIDED:
+        return
+    raise FieldsealConfigurationError(
+        f"{label} declares db_default, which fieldseal refuses (#469). The "
+        "database would hold the default as one value, encrypted once when "
+        "the table was built, and copy it into every row that leaves the "
+        "column out: one envelope for all of them, under one key, and a "
+        "blind index that does not match their value. Use default= on the "
+        "Encrypted field instead; the adapter encrypts it on every write. "
+        "Remove db_default from any migration that states it as well "
+        "(docs/12 §1.4)."
+    )
+
+
 class Encrypted(models.Field):
     """Wraps an inner field; stores its value as a fieldseal envelope.
 
@@ -149,6 +181,13 @@ class Encrypted(models.Field):
                 f"argument, e.g. Encrypted(models.EmailField(), ...); got "
                 f"{type(inner).__name__}"
             )
+        _refuse_db_default(f"Encrypted({type(inner).__name__}(...))", kwargs)
+        if inner.has_db_default():
+            # The inner field never joins the model, so its db_default would
+            # be ignored and the column would silently have none.
+            _refuse_db_default(
+                f"Encrypted({type(inner).__name__}(...))'s inner field",
+                {"db_default": inner.db_default})
         if storage not in ("binary", "base64"):
             raise FieldsealConfigurationError(
                 f"storage must be 'binary' or 'base64', got {storage!r}"
@@ -910,6 +949,7 @@ class EncryptedIndex(models.BinaryField):
 
     def __init__(self, source: str, *, index_id: str | None = None,
                  **kwargs: Any) -> None:
+        _refuse_db_default(f"Encrypted.index_column({source!r})", kwargs)
         self.source = source
         #: Which of the source's index declarations this column stores, by
         #: its `index_id`, serving or building (#327). `None` is the
