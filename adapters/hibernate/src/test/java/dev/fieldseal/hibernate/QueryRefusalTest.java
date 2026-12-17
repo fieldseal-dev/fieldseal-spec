@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import dev.fieldseal.hibernate.fixture.Hooked;
 import dev.fieldseal.hibernate.fixture.Patient;
+import dev.fieldseal.hibernate.fixture.Plain;
 import java.util.List;
 import java.util.function.Consumer;
 import org.hibernate.Session;
@@ -23,8 +24,11 @@ class QueryRefusalTest {
 
     @BeforeAll
     static void start() {
-        sf = TestSupport.sessionFactory(Patient.class, Hooked.class);
+        sf = TestSupport.sessionFactory(Patient.class, Hooked.class, Plain.class);
         sf.inTransaction(s -> {
+            s.persist(new Plain("b"));
+            s.persist(new Plain("a"));
+            s.persist(new Plain("c"));
             s.persist(new Patient("ada@example.com", "n1", 36));
             s.persist(new Patient("grace@example.com", "n2", 45));
             s.persist(new Patient(null, "n3", null));
@@ -143,6 +147,95 @@ class QueryRefusalTest {
         long all = sf.fromTransaction(s -> s.createSelectionQuery(
                 "select count(p) from Patient p", Long.class).getSingleResult());
         assertEquals(all, n + nulls);
+    }
+
+    // ---- the walker: a select item named by alias or position (#487) ----------------------
+
+    /**
+     * An order or group by that names a select item by alias or position is judged as the item
+     * it names, written in its place: served wherever the direct form is served.
+     */
+    @ParameterizedTest(name = "{displayName}[{index}] {0}")
+    @ValueSource(strings = {
+        "select p.status from Plain p order by 1",
+        "select p.status as s from Plain p order by s",
+        "select p.status, count(p) from Plain p group by 1",
+        "select p.status as s, count(p) as n from Plain p group by s order by n desc, s",
+        "select p.status from Patient p order by 1",
+        "select p.status as s, count(p) as n from Patient p group by p.status order by n",
+        "select p.status as s, count(p) as n from Patient p group by s",
+        "select p.email, p.status from Patient p order by 2",
+        "select p.email as e, p.status as s from Patient p order by s",
+        "select count(p.email) as n from Patient p order by n",
+        "select p.emailIndex as i from Patient p order by i",
+        "select p.emailIndex from Patient p order by 1",
+        "select new list(p.email, p.status) from Patient p order by 2",
+        "select p from Patient p order by 1",
+        "from Patient p where p.id in (select q.id from Patient q order by 1)",
+        "select p.email from Patient p where p.id in (select q.id from Patient q order by 1)",
+        "select p.status from Patient p union select q.status from Patient q order by 1",
+    })
+    void referencesToAServedItemAreServed(String hql) {
+        sf.inTransaction(s -> s.createSelectionQuery(hql, Object.class).getResultList());
+    }
+
+    /** The same references, to an item the direct form refuses, are refused with a message. */
+    @ParameterizedTest(name = "{displayName}[{index}] {0}")
+    @ValueSource(strings = {
+        "select p.email as e from Patient p order by e",
+        "select p.email from Patient p order by 1",
+        "select p.email as e, count(p) from Patient p group by e",
+        "select p.email, count(p) from Patient p group by 1",
+        "select p.status, p.email as e from Patient p order by e",
+        "select new list(p.status, p.email) from Patient p order by 2",
+        "select p.emailIndex as i, count(p) from Patient p group by i",
+        "select p.email from Patient p where p.id in (select q.id from Patient q) order by 1",
+        "select p.email from Patient p union select q.email from Patient q order by 1",
+        "select p from Patient p union select q from Patient q order by email",
+    })
+    void referencesToARefusedItemAreRefused(String hql) {
+        var e = assertThrows(RuntimeException.class, () -> sf.inTransaction(
+                s -> s.createSelectionQuery(hql, Object.class).getResultList()));
+        var refusal = causeOf(e, FieldsealNotSupportedException.class);
+        assertNotNull(refusal, e.toString());
+        assertNotNull(refusal.getMessage());
+    }
+
+    @Test
+    void aReferenceOrdersAndGroupsTheRowsItNames() {
+        assertEquals(List.of("a", "b", "c"), sf.fromTransaction(s -> s.createSelectionQuery(
+                "select p.status as s from Plain p order by s", String.class).getResultList()));
+        assertEquals(List.of("c", "b", "a"), sf.fromTransaction(s -> s.createSelectionQuery(
+                "select p.status from Plain p order by 1 desc", String.class).getResultList()));
+        assertEquals(List.of(3L), sf.fromTransaction(s -> s.createSelectionQuery(
+                "select count(p) as n from Patient p group by p.status order by n", Long.class)
+                .getResultList()));
+    }
+
+    /**
+     * A reference the walker cannot resolve is refused, not passed (fail closed). HQL cannot write
+     * one, since Hibernate checks the position when it parses, and Hibernate's own Criteria
+     * validation rejects a reference before the walker runs; so this parses a statement, points
+     * its sort at a select item that does not exist, and runs it. The statement text is used here
+     * alone, because Hibernate may cache the parsed tree this test changes.
+     */
+    @Test
+    void anUnresolvableReferenceIsRefused() {
+        refused(s -> {
+            var q = s.createSelectionQuery(
+                    "select p.status from Plain p where p.status <> 'unresolvable' order by 1",
+                    String.class);
+            var sqm = ((org.hibernate.query.sqm.SqmSelectionQuery<?>) q).getSqmStatement();
+            var spec = ((org.hibernate.query.sqm.tree.select.SqmSelectStatement<?>) sqm)
+                    .getQuerySpec();
+            var nb = spec.nodeBuilder();
+            var order = new org.hibernate.query.sqm.tree.select.SqmOrderByClause();
+            order.addSortSpecification(new org.hibernate.query.sqm.tree.select.SqmSortSpecification(
+                    new org.hibernate.query.sqm.tree.expression.SqmAliasedNodeRef(
+                            5, nb.getIntegerType(), nb)));
+            spec.setOrderByClause(order);
+            q.setQueryPlanCacheable(false).getResultList();
+        });
     }
 
     // ---- the walker: index attributes ---------------------------------------------------------

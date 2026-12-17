@@ -162,6 +162,7 @@ Two layers, deliberately one below the other, as `docs/12` §3.2 argues for Djan
 | `E` or `I` as the target of an HQL `update … set` or `insert` | **refused** | `I` has no binding guard, and its value must come from the listener, which a bulk mutation bypasses |
 | `order by I` | **served** | Deterministic and meaningless, as `docs/12` §3.2 allows |
 | `I` declared `building` (§2.3), in a predicate of the finder's own statement | **refused** | Spec §7.8: a building index serves no lookup. The finder refuses it before it builds a query; this is the layer below |
+| `order by` or `group by` a select item named by alias or position (`order by s`, `group by 1`) | **as the item it names**, written in its place | [#487](https://github.com/fieldseal-dev/fieldseal-spec/issues/487): Hibernate leaves such a reference unresolved in the tree, so the walker resolves it, counting positions as Hibernate does (each dynamic instantiation's arguments in its place). `select p.email as e … order by e` is refused like `order by p.email`; `select p.status as s … group by s` and `order by` an aggregate's alias are served. In a `union`, `intersect` or `except` the reference names a column of every part, and each part's item is judged. A reference the walker cannot resolve is refused |
 
 **Refused before either layer, by Hibernate itself** (measured, and pinned by `QueryRefusalTest.hibernatesOwnTypingRefusesStringFunctionsOverTheColumn`): `like`, `lower`, `upper`, `length`, `min` and `max` over an encrypted or index attribute. The column is `VARBINARY`, and Hibernate's own typing rejects a string or comparable function over it when the query is created, so the statement never reaches the walker. The walker is default-deny, so a Hibernate that stopped rejecting them would reach its refusal instead.
 
@@ -219,6 +220,7 @@ Published in the package README, with each row citing the tests that prove it; `
 | HQL/Criteria predicate on an encrypted attribute (parameter or literal) | 🛑 refused |
 | HQL/Criteria predicate on an index attribute | 🛑 refused |
 | ordering, grouping, `distinct`, functions and aggregates over an encrypted attribute | 🛑 refused; plain `count(E)` served |
+| `order by`/`group by` a select item by alias or position | as the item it names would be in its place (#487) |
 | HQL/Criteria `update`/`insert` targeting an encrypted or index attribute | 🛑 refused |
 | `is [not] null` on an encrypted attribute | ✅ served exactly |
 | native SQL, `@SQLRestriction`, `@Formula`, custom SQL | 🛑 **cannot intercept**: documented hazard |
