@@ -142,10 +142,24 @@ jobs:
 
       # npm trusted publishing needs npm CLI >= 11.5.1 (docs.npmjs.com/trusted-publishers).
       # Provenance is generated automatically when publishing this way.
+      #
+      # Asserted, not installed (#483). This job holds `id-token: write`, and
+      # `npm install --global npm@^11.5.1` fetched whatever 11.x was newest at
+      # publish time, where every action here is pinned by SHA. It was also
+      # redundant: Node 24 bundles npm 11.5.1 or later from 24.5.0 on. If this
+      # fails, raise NODE_VERSION rather than installing npm here.
       - name: npm new enough for trusted publishing
         run: |
-          npm install --global npm@^11.5.1
           npm --version
+          node -e '
+            const v = process.argv[1];
+            const [major, minor, patch] = v.split(".").map((n) => parseInt(n, 10));
+            const ok = major > 11 || (major === 11 && (minor > 5 || (minor === 5 && patch >= 1)));
+            if (!ok) {
+              console.log(`::error::npm ${v} is older than 11.5.1, which trusted publishing needs; raise NODE_VERSION`);
+              process.exit(1);
+            }
+          ' "$(npm --version)"
 
       # The core first: the adapter depends on it by version. A version npm
       # already has is skipped, so a re-run after a partial failure is safe.

@@ -1453,6 +1453,12 @@ jobs:
       - name: Check the PRD §8 conditions against the artifacts
         run: python tools/release/check_release_conditions.py dist-release
 
+      # The check above, broken on purpose: each adapter artifact is rewritten
+      # with its dependency on the core removed, doubled, moved or widened,
+      # and the check must refuse every one (#483).
+      - name: The core-dependency check refuses broken adapter artifacts
+        run: python tools/release/test_check_release_conditions.py dist-release
+
       - name: Install the artifacts and use them
         run: python tools/release/smoke.py dist-release
 
