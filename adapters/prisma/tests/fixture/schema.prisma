@@ -340,3 +340,85 @@ model Typed {
 
   @@map("typed_rows")
 }
+
+// #463's cases: a nested to-one `update` takes either the `{ where, data }` wrapper or the bare payload, and the
+// write pass used to tell them apart by the key `data` alone. A target model with a field named `data` -- encrypted
+// in each of the three storages, or plain beside an encrypted sibling -- or one named `where`, made a bare payload
+// read as the wrapper and stored plaintext. `Holder` declares nothing, so the edges are walked through an
+// undeclared model as a real schema's are; `DataItem` is the to-many side, where the wrapper is the only shape.
+model Holder {
+  id         String      @id @default(uuid())
+  label      String
+  dataText   DataText?
+  dataBytes  DataBytes?
+  dataBlob   DataBlob?
+  plainNamed PlainNamed?
+  relNamed   RelNamed?
+  items      DataItem[]
+}
+
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-000000000108")
+model DataText {
+  id       String  @id @default(uuid())
+  /// @fieldseal(encrypted, storage: "base64", column_uuid: "018f3c2e-0000-7000-8000-000000000021")
+  data     String?
+  holder   Holder  @relation(fields: [holderId], references: [id])
+  holderId String  @unique
+}
+
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-000000000109")
+model DataBytes {
+  id       String @id @default(uuid())
+  /// @fieldseal(encrypted, column_uuid: "018f3c2e-0000-7000-8000-000000000022")
+  data     Bytes?
+  holder   Holder @relation(fields: [holderId], references: [id])
+  holderId String @unique
+}
+
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-00000000010a")
+model DataBlob {
+  id       String @id @default(uuid())
+  /// @fieldseal(encrypted, as: "bytes", column_uuid: "018f3c2e-0000-7000-8000-000000000023")
+  data     Bytes?
+  holder   Holder @relation(fields: [holderId], references: [id])
+  holderId String @unique
+}
+
+/// Plain `where` and `data` columns beside an encrypted one: neither name needs to be encrypted for a misread
+/// payload to skip the sibling.
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-00000000010b")
+model PlainNamed {
+  id       String  @id @default(uuid())
+  where    String?
+  data     Json?
+  /// @fieldseal(encrypted, column_uuid: "018f3c2e-0000-7000-8000-000000000024")
+  email    Bytes?
+  holder   Holder  @relation(fields: [holderId], references: [id])
+  holderId String  @unique
+}
+
+// A *relation* named `data`: a bare payload `{ data: { create: ... } }` read as the wrapper hid the nested create.
+model RelNamed {
+  id       String @id @default(uuid())
+  data     Leaf[]
+  holder   Holder @relation(fields: [holderId], references: [id])
+  holderId String @unique
+}
+
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-00000000010c")
+model Leaf {
+  id         String   @id @default(uuid())
+  /// @fieldseal(encrypted, column_uuid: "018f3c2e-0000-7000-8000-000000000025")
+  text       Bytes?
+  relNamed   RelNamed @relation(fields: [relNamedId], references: [id])
+  relNamedId String
+}
+
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-00000000010d")
+model DataItem {
+  id       String  @id @default(uuid())
+  /// @fieldseal(encrypted, storage: "base64", column_uuid: "018f3c2e-0000-7000-8000-000000000026")
+  data     String?
+  holder   Holder  @relation(fields: [holderId], references: [id])
+  holderId String
+}

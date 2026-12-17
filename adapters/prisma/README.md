@@ -486,6 +486,13 @@ A write to a tenant-bound field with no tenant is refused. A row written for
 one tenant fails to decrypt under another: the binding is cryptographic, not a
 filter.
 
+A query the callback returns without awaiting, `tenantScope("tenant-b", () =>
+prisma.patient.create(…))`, runs under that scope's tenant, also inside another
+scope. Before 0.3.0 it ran under the outer tenant, with nothing raised
+([#470](https://github.com/fieldseal-dev/fieldseal-spec/issues/470)). Such a
+result is not one of Prisma's own promises, so `$transaction([…])` refuses it:
+put the scope around the transaction instead.
+
 **Tenant identifiers are at most 4,096 bytes** once encoded (spec §6.1). The core refuses a
 longer one with `CONTEXT_LENGTH_EXCEEDED` on every write, lookup and read of an
 encrypted value, before any key is fetched (a stored value that is not
@@ -606,6 +613,13 @@ The specification requires every implementation to state these.
   `sharedEnvelopeScope()` every matched row stores the identical envelope.
   That is refused by default; opening the scope accepts the equality it
   stores, and no later read recovers per-row randomization.
+- **A nested to-one `update` that reads two ways is refused.** On a related
+  model with a field named `data` or `where`, a payload such as
+  `{ data: { data: value } }` is both Prisma's `{ where, data }` wrapper and a
+  bare update of the `data` field, and the extension cannot tell which Prisma
+  will take ([#463](https://github.com/fieldseal-dev/fieldseal-spec/issues/463)).
+  Write the wrapper as `{ where: {}, data: { … } }`, or give the field an update
+  operation, `{ data: { set: value } }`.
 - **Writes to `Bytes` columns need a cast**, because Prisma types them by
   storage. For text, `String` with `storage: "base64"` avoids it, at a third
   more space.

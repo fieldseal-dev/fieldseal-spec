@@ -73,7 +73,11 @@ describe("round trip", () => {
 
     expect(client.readMode).toBe("permissive");
     expect([...map.byModel.keys()].sort()).toEqual(
-      ["BinTenant", "Ledger", "Pair", "Patient", "Person", "Priced", "Rebuild", "Referral", "Reindexed", "TenantDoc", "TextKeyed", "Typed", "UuidKeyed", "Verified", "Visit"].sort(),
+      [
+        "BinTenant", "DataBlob", "DataBytes", "DataItem", "DataText", "Holder", "Leaf", "Ledger", "Pair",
+        "Patient", "Person", "PlainNamed", "Priced", "Rebuild", "Referral", "Reindexed", "RelNamed",
+        "TenantDoc", "TextKeyed", "Typed", "UuidKeyed", "Verified", "Visit",
+      ].sort(),
     );
 
     const value = "Round.Trip@Example.com";

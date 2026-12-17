@@ -37,6 +37,7 @@ import {
   type ResolvedModel,
 } from "../fieldmap.ts";
 import { deriveIndex } from "../derive.ts";
+import { splitNestedUpdate } from "./nested-update.ts";
 
 export interface WriteCtx {
   readonly client: Fieldseal;
@@ -231,13 +232,20 @@ function encryptRow(
         // a nested `update` inside an `updateMany` still is.
         for (const item of asArray(payload)) {
           if (!isRecord(item)) continue;
+          // Both `{ where, data }` and the bare-payload form, told apart by the
+          // target's fields and refused when they cannot be (#463).
+          const { where, payload: row } = splitNestedUpdate(
+            rel,
+            target,
+            item,
+            `${model.model}.${key}.${nestedOp}`,
+          );
           const nestedShape =
             multiRowShape ??
-            (nestedOp === "updateMany" && !pinsOneRow(target, item["where"])
+            (nestedOp === "updateMany" && !pinsOneRow(target, where)
               ? "the nested `updateMany`"
               : null);
-          // Both `{ where, data }` and the bare-payload form.
-          encryptRow(target, item["data"] ?? item, ctx, nestedShape);
+          encryptRow(target, row, ctx, nestedShape);
         }
         continue;
       }
