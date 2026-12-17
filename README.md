@@ -162,7 +162,7 @@ www/                   fieldseal.dev: Hugo, no theme, no JavaScript; docs/ is sy
 | Release artifacts | `python tools/release/build_dists.py --out dist-release`, `check_release_conditions.py dist-release`, `smoke.py dist-release` |
 | Site | `python www/scripts/sync-docs.py && hugo server --source www` |
 
-The full matrix, including the demo and the lint jobs, is [`.github/workflows/conformance.yml`](.github/workflows/conformance.yml). Publishing is [`release.yml`](.github/workflows/release.yml): a `v0.MINOR.PATCH` tag that matches all four package versions, trusted publishing with provenance on both registries, and a maintainer approval gate.
+The full matrix, including the demo and the lint jobs, is [`.github/workflows/conformance.yml`](.github/workflows/conformance.yml). Publishing is [`release.yml`](.github/workflows/release.yml): a `v0.MINOR.PATCH` tag that matches all four package versions, the full conformance workflow run again on the tagged commit, trusted publishing with provenance on both registries, and a maintainer approval gate that opens only once both have passed.
 
 ## Conformance levels
 
