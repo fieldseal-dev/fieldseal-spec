@@ -17,21 +17,17 @@ on:
       - "bench/tools/**"
       - "bench/adapter-overhead/**"
       - ".github/workflows/conformance.yml"
+  # No `paths:` on pull requests (#474). `conformance-ok` at the end of this
+  # file is meant to be the required check on `main` and `dev` (a ruleset the
+  # owner turns on; until then nothing is required), and a required check whose
+  # workflow a path filter skipped is never reported, so the pull request
+  # waits on it forever. A docs-only pull request pays for a full run instead.
+  # `push` keeps its filter: nothing requires a check on a push.
   pull_request:
-    paths:
-      - "core/**"
-      - "adapters/**"
-      - "vectors/**"
-      - "tools/vector-gen/**"
-      - "tools/ucd-gen/**"
-      - "tools/release/**"
-      - "tools/conformance/**"
-      - "tools/backfill/**"
-      - "examples/**"
-      - "bench/backfill-rate/**"
-      - "bench/tools/**"
-      - "bench/adapter-overhead/**"
-      - ".github/workflows/conformance.yml"
+  # release.yml calls this workflow on the tagged commit, and its `publish`
+  # job needs the call to pass, so nothing is published from a commit whose
+  # conformance is red or was never run (#474).
+  workflow_call:
   workflow_dispatch:
   schedule:
     # Nightly (docs/14 §2): a Node, OpenSSL or pip-dependency change altering
@@ -1489,5 +1485,92 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: release-artifacts
+          # Not `release-artifacts`: release.yml calls this workflow, the call
+          # shares the release run's artifact names, and `build` there uploads
+          # `release-artifacts` for `publish` to download.
+          name: readiness-artifacts
           path: dist-release/
+
+  # The one check to require on `main` and `dev` (#474). Requiring each job,
+  # and each matrix leg by name, breaks silently when one is renamed or added:
+  # a required name nothing reports any more blocks every pull request, and a
+  # new job nothing requires gates nothing. This job needs every gating job and
+  # fails when any of them failed or was cancelled, and its first step fails
+  # when a job in this file is missing from its `needs:`, so a new job cannot
+  # be left out of the gate unseen.
+  #
+  # `if: always()`, not `!cancelled()`: a job that does not run is reported as
+  # skipped, and a ruleset counts a skipped required check as passed. Under
+  # `always()` this job runs even when the run is cancelled, sees the cancelled
+  # jobs and fails. No gating job is ever skipped by design, so a skipped job
+  # fails the gate too: a later `if:` that skipped one by mistake would
+  # otherwise leave it green.
+  #
+  # `java-memory-probe` is left out on purpose: it is informational
+  # (`continue-on-error`, docs/27 §6.4) and nothing gates on it.
+  conformance-ok:
+    name: conformance-ok
+    if: always()
+    needs:
+      - typescript-core
+      - python-core
+      - java-core
+      - cross-core-result-ids
+      - django-adapter
+      - sqlalchemy-adapter
+      - prisma-adapter
+      - hibernate-adapter
+      - demo
+      - vectors-reproducible
+      - unicode-tables
+      - suite-integrity
+      - cross-produce
+      - cross-consume
+      - python-lint
+      - release-readiness
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: .github/workflows
+          persist-credentials: false
+
+      - name: Every job in this workflow is in the gate or named informational
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+          informational = {"java-memory-probe"}
+          this = "conformance-ok"
+          text = open(".github/workflows/conformance.yml", encoding="utf-8").read()
+          body = text.split("\njobs:\n", 1)[1]
+          jobs = set(re.findall(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$", body, re.M))
+          needed = set(json.loads(os.environ["NEEDS"]))
+          missing = sorted(jobs - needed - informational - {this})
+          stale = sorted(needed - jobs)
+          wrong = sorted(needed & informational)
+          for name, why in [(missing, "is not in conformance-ok's needs: add it, or name it informational"),
+                            (stale, "is in needs: but is not a job in this file"),
+                            (wrong, "is informational and must not gate")]:
+              for job in name:
+                  print(f"::error::{job} {why}")
+          if missing or stale or wrong or not needed:
+              sys.exit(1)
+          print(f"{len(needed)} jobs gate; informational: {', '.join(sorted(informational))}")
+          PY
+
+      - name: Every gating job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS"])
+          bad = {job: v["result"] for job, v in needs.items() if v["result"] != "success"}
+          for job, v in sorted(needs.items()):
+              print(f"{v['result']:>9}  {job}")
+          for job, result in sorted(bad.items()):
+              print(f"::error::{job}: {result}")
+          sys.exit(1 if bad or not needs else 0)
+          PY
