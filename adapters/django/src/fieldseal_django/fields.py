@@ -457,7 +457,12 @@ class Encrypted(models.Field):
             # reference any column, encrypted or not, without the database
             # ever computing over ciphertext on the write side --
             # `test_a_when_condition_may_reference_any_column` pins it, so the
-            # asymmetry is asserted rather than merely intended.
+            # asymmetry is asserted rather than merely intended. This check
+            # is about what is stored. Which rows a condition on an
+            # encrypted column picks is a matching question, and
+            # `FieldsealQuerySet.update()` refuses it, because an UPDATE has
+            # no rows to re-verify and the blind index would pick the
+            # colliding ones too (#466).
             for case in expr.cases:
                 self._assert_literal_expression(case.result)
             if expr.default is not None:

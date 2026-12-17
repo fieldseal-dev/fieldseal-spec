@@ -546,6 +546,8 @@ determinable for that column (`docs/12` §7).
 | Reading the column after filtering on another one | Slicing and pagination of a query filtered on the column |
 | `.candidates()`: the raw candidate rows, unchecked | `aggregate()`, `Min`, `Sum`, `distinct` and grouping on the column |
 | | `update()` and `delete()` on a query filtered on the column |
+| | Lookup expressions passed positionally, such as `filter(Exact(F("field"), v))`; use `filter(field=v)` |
+| | Filtering, ordering or grouping through an `annotate()` or `alias()` name for the column |
 
 Counts, `exists()` and `get()` answer for the verified rows, not the
 candidates. Slicing is refused because the database would apply `LIMIT` before
@@ -561,6 +563,9 @@ Two more things do not go through the adapter:
 - **Raw SQL is not intercepted.** `.extra()`, `RawSQL()` and
   `cursor.execute()` write their parameters as given, which means plaintext
   in an encrypted column. Use the ORM, or encrypt with the core yourself.
+  The same holds for a positional lookup expression such as
+  `Exact(F("field"), v)` on `Model._base_manager` or a plain `QuerySet`,
+  where the adapter's queryset is not there to refuse it.
 
 The full list of query paths, each with the test that proves its behaviour, is
 in [`REFERENCE.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/adapters/django/REFERENCE.md).
