@@ -658,12 +658,40 @@ describe("EnvelopeKeyProvider warms across a key rotation (#498, #471)", () => {
         expect(hex(k.key)).toBe(hex(dek2));
       }
       if (name === "dek-revoked") {
-        // A put v1 back into the cache, but nothing offers it: v1 is no
-        // longer listed.
+        // v1 is no longer listed, so nothing offers it (and A no longer
+        // puts it back into the cache).
         expect(p.decryptionKeys({ keyId: keyId1 } as never)).toEqual([]);
       }
     });
   }
+
+  it("a stale warm finishing last does not evict the new DEK from a full cache (#498 review)", async () => {
+    const [before, after] = rotations["dek-revoked"]!;
+    const d = rotating(before);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let sawV1 = false;
+    const wrapper: Wrapper = {
+      async unwrap(wrapped) {
+        if (hex(wrapped) === hex(v1.wrappedDek) && !sawV1) {
+          sawV1 = true; // warm A is unwrapping v1: hold it
+          await gate;
+        }
+        return wrapped.map((b) => b ^ 0x55);
+      },
+    };
+    // Capacity 2: v2 and the index key fill it.
+    const p = new EnvelopeKeyProvider({ wrapper, directory: d.dir, cache: { maxAgeMs: 60_000, maxUses: 1000, capacity: 2 } });
+    const a = p.warm([CTX]);
+    d.set(after);
+    await p.warm([CTX]);
+    release();
+    await a;
+    expect(sawV1).toBe(true);
+    const k = p.encryptionKey(CTX as never);
+    expect(hex(k.keyId)).toBe(hex(keyId2));
+    expect(hex(p.indexKey(CTX as never, 1))).toBe(hex(ik1));
+  });
 
   it("concurrent warms that read equal sets still share one unwrap per key, though the directory builds a new object per read", async () => {
     const d = rotating(rotations["dek-added"]![0]);

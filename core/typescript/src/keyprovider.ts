@@ -643,6 +643,20 @@ export class EnvelopeKeyProvider implements KeyProvider {
     }
   }
 
+  /**
+   * Whether the directory, read now, still lists `entry` for `scope`. Read
+   * just before the put, with no await between, so a warm that read the set
+   * before a rotation puts nothing the rotation removed (#498 review).
+   */
+  #stillListed(scope: Uint8Array, entry: WrappedKeyVersion | WrappedIndexKey): boolean {
+    const now = this.#directory.byScope(scope);
+    if (now === undefined) return false;
+    if ("wrappedDek" in entry) {
+      return now.versions.some((v) => v.version === entry.version && sameBytes(v.keyId, entry.keyId) && sameBytes(v.wrappedDek, entry.wrappedDek));
+    }
+    return (now.indexKeys ?? []).some((ik) => ik.version === entry.version && sameBytes(ik.wrapped, entry.wrapped));
+  }
+
   #warmScope(scope: Uint8Array): Promise<void> {
     const k = Buffer.from(scope).toString("hex");
     // Read the directory first: whether an in-flight warm can be joined
@@ -660,7 +674,10 @@ export class EnvelopeKeyProvider implements KeyProvider {
       checkWrappedKeySetShape(set);
       for (const v of set.versions) {
         const dek = await this.#wrapper.unwrap(v.wrappedDek, scope);
-        this.cache.put(cacheKey(scope, v.version, "dek"), dek);
+        // A warm that read the set before a rotation may finish after it: a
+        // version the rotation removed would hold a cache slot and, in a full
+        // cache, evict a current one, so it is not put (#498 review).
+        if (this.#stillListed(scope, v)) this.cache.put(cacheKey(scope, v.version, "dek"), dek);
         dek.fill(0);
       }
       // Index-key versions are numbered on their own (spec §5.6, #332); the
@@ -670,7 +687,7 @@ export class EnvelopeKeyProvider implements KeyProvider {
         // docs/09 §8.3: the index role is cached with no §5.5 use budget.
         // Decided here, where the role is known, so the value path cannot
         // reintroduce #212 by leaving a flag off.
-        this.cache.put(cacheKey(scope, ik.version, "index"), key, { counted: false });
+        if (this.#stillListed(scope, ik)) this.cache.put(cacheKey(scope, ik.version, "index"), key, { counted: false });
         key.fill(0);
       }
     })();
