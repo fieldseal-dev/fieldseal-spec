@@ -138,6 +138,18 @@ def core_line(metadata: str) -> str:
     return str(line)
 
 
+def minors() -> tuple[str, str, str]:
+    """The adapter's own minor, the next one, and the one after that, as
+    `MAJOR.MINOR`. The plants name ranges by them rather than by a release,
+    so they still break the artifacts the same way after a version bump:
+    written against 0.2.x, `^0.3.0` stood for the next minor until 0.3.0
+    made it the right range."""
+    assert DIST is not None
+    version = adapter_wheel(DIST).name.split("-")[1]
+    major, minor = (int(p) for p in version.split(".")[:2])
+    return f"{major}.{minor}", f"{major}.{minor + 1}", f"{major}.{minor + 2}"
+
+
 def deps(manifest: dict[str, object], field: str = "dependencies") -> dict[str, str]:
     table = manifest.setdefault(field, {})
     assert isinstance(table, dict)
@@ -164,7 +176,8 @@ def plant_wheel_without_the_core() -> None:
 
 
 def plant_wheel_with_the_core_twice() -> None:
-    wheel_case(lambda m: m.replace(core_line(m), core_line(m) + "\nRequires-Dist: fieldseal>=0.2.1,<0.3"),
+    this, after, _ = minors()
+    wheel_case(lambda m: m.replace(core_line(m), core_line(m) + f"\nRequires-Dist: fieldseal>={this}.0,<{after}"),
                "2 requirements on the core")
 
 
@@ -173,12 +186,14 @@ def plant_wheel_with_the_core_behind_an_extra() -> None:
 
 
 def plant_wheel_with_no_upper_bound() -> None:
-    wheel_case(lambda m: m.replace(core_line(m), "Requires-Dist: fieldseal[argon2]>=0.2.1"),
+    this, _, _ = minors()
+    wheel_case(lambda m: m.replace(core_line(m), f"Requires-Dist: fieldseal[argon2]>={this}.0"),
                "does not pin the core")
 
 
 def plant_wheel_with_the_next_minor() -> None:
-    wheel_case(lambda m: m.replace(core_line(m), "Requires-Dist: fieldseal[argon2]>=0.2.1,<0.4"),
+    this, _, beyond = minors()
+    wheel_case(lambda m: m.replace(core_line(m), f"Requires-Dist: fieldseal[argon2]>={this}.0,<{beyond}"),
                "does not pin the core")
 
 
@@ -201,11 +216,13 @@ def plant_tarball_with_the_core_also_optional() -> None:
 
 
 def plant_tarball_with_the_next_minor() -> None:
-    tarball_case(lambda m: deps(m).__setitem__("@fieldseal/core", "^0.3.0"), "does not pin the core")
+    _, after, _ = minors()
+    tarball_case(lambda m: deps(m).__setitem__("@fieldseal/core", f"^{after}.0"), "does not pin the core")
 
 
 def plant_tarball_with_no_upper_bound() -> None:
-    tarball_case(lambda m: deps(m).__setitem__("@fieldseal/core", ">=0.2.1"), "does not pin the core")
+    this, _, _ = minors()
+    tarball_case(lambda m: deps(m).__setitem__("@fieldseal/core", f">={this}.0"), "does not pin the core")
 
 
 def plant_tarball_with_any_version() -> None:
@@ -213,12 +230,14 @@ def plant_tarball_with_any_version() -> None:
 
 
 def plant_tarball_with_two_minors() -> None:
-    tarball_case(lambda m: deps(m).__setitem__("@fieldseal/core", "^0.2.1 || ^0.3.0"),
+    this, after, _ = minors()
+    tarball_case(lambda m: deps(m).__setitem__("@fieldseal/core", f"^{this}.0 || ^{after}.0"),
                  "not a range this check reads")
 
 
 def plant_tarball_with_a_pre_release_floor() -> None:
-    tarball_case(lambda m: deps(m).__setitem__("@fieldseal/core", "^0.2.0-rc.1"), "does not pin the core")
+    this, _, _ = minors()
+    tarball_case(lambda m: deps(m).__setitem__("@fieldseal/core", f"^{this}.0-rc.1"), "does not pin the core")
 
 
 if __name__ == "__main__":
