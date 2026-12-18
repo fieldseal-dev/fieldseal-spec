@@ -74,6 +74,7 @@ import {
   type ResolvedModel,
 } from "../fieldmap.ts";
 import type { RewriteIntent } from "./rewrite.ts";
+import { splitNestedUpdate } from "./nested-update.ts";
 
 /** Scalar filter operators, and why each is refused over an envelope. */
 const REFUSED_OPERATORS: Readonly<Record<string, string>> = {
@@ -864,21 +865,36 @@ function walkWriteWheres(
         for (const item of asArray(payload)) walkWhere(target, item, ctx, p, site);
         continue;
       }
+      // Descend into the write payloads for deeper relation levels, by the
+      // operation's own shape, as write.ts does. Guessing the shape from key
+      // names took a payload with a field named `data` or `where` for a wrapper
+      // and skipped its filters (#463).
       for (const item of asArray(payload)) {
         if (!isRecord(item)) continue;
+        if (nestedOp === "update" || nestedOp === "updateMany") {
+          const { where, payload: row } = splitNestedUpdate(rel, target, item, p);
+          if (where !== undefined) walkWhere(target, where, ctx, `${p}.where`, site);
+          walkWriteWheres(target, row, ctx, p, site);
+          continue;
+        }
+        if (nestedOp === "create") {
+          // The payload is the row itself.
+          walkWriteWheres(target, item, ctx, p, site);
+          continue;
+        }
+        if (nestedOp === "createMany") {
+          // `{ data, skipDuplicates? }`, its `data` one row or an array of rows.
+          for (const r of asArray(item["data"])) walkWriteWheres(target, r, ctx, p, site);
+          continue;
+        }
+        // connectOrCreate `{ where, create }`; upsert `{ where?, create, update }`.
+        // Anything else the write pass refuses as unrecognised; walking it the
+        // same way here only adds refusals before that one.
         if (item["where"] !== undefined) walkWhere(target, item["where"], ctx, `${p}.where`, site);
-        // Descend into the write payloads for deeper relation levels. The
-        // shapes mirror write.ts: update/updateMany/upsert carry `data` /
-        // `create` / `update`; connectOrCreate carries `create`; create /
-        // createMany are either the payload itself or `{ data: [...] }`.
         for (const dataKey of DATA_KEYS) {
           const nested = item[dataKey];
           if (nested === undefined) continue;
           for (const r of asArray(nested)) walkWriteWheres(target, r, ctx, p, site);
-        }
-        if (item["where"] === undefined && item["data"] === undefined) {
-          // Bare payload form (to-one update, nested create).
-          walkWriteWheres(target, item, ctx, p, site);
         }
       }
     }
@@ -953,6 +969,24 @@ function refuseGroupBy(model: ResolvedModel, by: unknown): void {
           `presented without error (spec §7.10, §10.2 "All ORMs"). Grouping by ` +
           `the blind-index sibling is the documented alternative, with the ` +
           `caveat that it groups by index value including §7.4 collisions.`,
+      );
+    }
+    // A building index (spec §7.8) answers no lookup, and a grouping is one:
+    // rows written before the index was declared hold NULL in its column until
+    // the reindex job fills it, so they land in the NULL group and the counts
+    // read as an answer (#485 review). Refused whatever `exposeIndexColumns`
+    // says, since the key was served there before #485 too.
+    const idx = model.indexByField.get(f);
+    if (idx?.building === true) {
+      throw new FieldsealNotSupported(
+        `${model.model}.${f}: \`groupBy\` over the blind index "${idx.indexId}" ` +
+          `on ${model.model}.${idx.source}, which is declared building, returns ` +
+          `wrong groups presented without error. A building index answers no ` +
+          `lookup (spec §7.8): rows written before it was declared hold NULL in ` +
+          `${f} until the reindex job fills them (tools/backfill/PROCEDURE.md ` +
+          `§13), so they are counted in the NULL group. Run the reindex job and ` +
+          `drop \`building\` from the declaration first, or group by a serving ` +
+          `index.`,
       );
     }
   }

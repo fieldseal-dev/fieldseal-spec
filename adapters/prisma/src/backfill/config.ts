@@ -8,7 +8,7 @@
  *
  * The hash is a change detector over public configuration, not cryptographic
  * code in AD-1's sense (PROCEDURE §4); it is taken in `confighash.ts`, the one
- * file that imports `node:crypto`.
+ * file the CI's AD-1 check excludes by name.
  */
 
 import type { ValidatedIndex } from "@fieldseal/core";

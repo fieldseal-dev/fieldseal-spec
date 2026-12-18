@@ -22,7 +22,6 @@ from fieldseal_sqlalchemy import (
     IndexColumn,
     fieldseal_table,
     install,
-    set_tenant,
     tenant_scope,
 )
 from fieldseal_sqlalchemy.types import IndexValue, Sealed
@@ -291,8 +290,7 @@ def test_every_logical_type_round_trips(
 def test_tenant_bound_column_fails_closed_without_a_tenant(
         patients: Patients) -> None:
     engine, t, _ = patients
-    set_tenant(None)
-    with pytest.raises(FieldsealNotSupported) as e:
+    with tenant_scope(None), pytest.raises(FieldsealNotSupported) as e:
         with engine.begin() as c:
             c.execute(t.insert(), {"id": 1, "note": "SECRET-note"})
     assert "SECRET" not in str(e.value)
@@ -318,6 +316,54 @@ def test_tenant_bound_column_reads_only_under_its_tenant(
         with engine.connect() as c:
             with pytest.raises(FieldsealNotSupported):
                 c.execute(sa.select(t.c.note)).scalar_one()
+
+
+@pytest.mark.parametrize("empty", ["", b""], ids=["str", "bytes"])
+def test_an_empty_tenant_is_refused_when_bound(empty: str | bytes) -> None:
+    """#484: "" is what a tenant lookup returns when it falls back, so
+    binding it would put every such request's rows under one shared key with
+    nothing raised. The message names the core as the way to read rows an
+    earlier version wrote under it."""
+    from fieldseal_sqlalchemy import FieldsealConfigurationError, get_tenant, set_tenant
+
+    with pytest.raises(FieldsealConfigurationError) as e:
+        with tenant_scope(empty):
+            pass
+    msg = str(e.value)
+    assert "empty" in msg and 'FieldContext(tenant_id=b"")' in msg
+    # set_tenant is deprecated (#475): it warns, then `_set` refuses.
+    with pytest.warns(DeprecationWarning), \
+            pytest.raises(FieldsealConfigurationError):
+        set_tenant(empty)
+    assert get_tenant() is None
+
+
+def test_an_empty_tenant_in_the_context_variable_is_refused(
+        patients: Patients) -> None:
+    """The same rule at the point of use, for a value that reached the
+    context variable without going through `set_tenant`."""
+    from fieldseal_sqlalchemy.context import _tenant
+
+    engine, t, _ = patients
+    token = _tenant.set(b"")
+    try:
+        with pytest.raises(FieldsealNotSupported) as e:
+            with engine.begin() as c:
+                c.execute(t.insert(), {"id": 1, "note": "SECRET-note"})
+    finally:
+        _tenant.reset(token)
+    assert "empty" in str(e.value) and "SECRET" not in str(e.value)
+
+
+def test_the_core_still_reads_a_value_under_the_empty_tenant(
+        patients: Patients) -> None:
+    """The way out the refusal names: spec §6.2 keeps an empty tenant apart
+    from an absent one, and the core accepts it."""
+    _, _, client = patients
+    old = FieldContext(table_uuid=uuid.UUID(T_PATIENT).bytes,
+                       column_uuid=uuid.UUID(C_EMAIL).bytes,
+                       purpose="encrypt", tenant_id=b"", row_id=None)
+    assert client.decrypt(client.encrypt(b"hello", old), old) == b"hello"
 
 
 def test_sealed_values_never_show_their_contents(patients: Patients) -> None:

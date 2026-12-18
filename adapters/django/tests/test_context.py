@@ -8,10 +8,13 @@ an unset tenant refuses the write.
 
 from __future__ import annotations
 
+import dataclasses
+import warnings
+
 import pytest
 from fieldseal.errors import FieldsealError
 
-from fieldseal_django import tenant_scope
+from fieldseal_django import get_tenant, set_tenant, tenant_scope
 from fieldseal_django.errors import FieldsealConfigurationError
 
 from .models import TenantDoc
@@ -31,8 +34,12 @@ def test_writing_without_a_tenant_refuses_rather_than_falling_back():
     msg = str(e.value)
     assert "tenant_bound" in msg
     # The message must name the paths that run outside the middleware, since
-    # that is where this actually bites.
-    assert "management commands" in msg and "set_tenant" in msg
+    # that is where this actually bites, and recommend only the scoped form:
+    # a bare `set_tenant` outlives the request on a reused thread (#475).
+    assert "management commands" in msg and "tenant_scope" in msg
+    assert "TenantMiddleware" in msg
+    assert "set_tenant" not in msg
+    assert "shipped middleware" not in msg
 
 
 def test_round_trip_within_one_tenant():
@@ -118,3 +125,74 @@ def test_a_str_tenant_is_encoded_utf8():
         d = TenantDoc.objects.create(body="hello")
     with tenant_scope(b"tenant-a"):
         assert TenantDoc.objects.get(pk=d.pk).body == "hello"
+
+
+def test_set_tenant_is_deprecated_and_points_at_the_scope():
+    """`set_tenant` still binds, and warns: a tenant it binds outlives the
+    request on a reused thread (#475). The warning names the caller's line,
+    not this module's, and the two replacements."""
+    with tenant_scope(None):
+        with pytest.warns(DeprecationWarning) as caught:
+            set_tenant("acme")
+        assert get_tenant() == b"acme"
+    assert get_tenant() is None
+    (w,) = caught
+    assert w.filename == __file__
+    msg = str(w.message)
+    assert "deprecated" in msg and "#475" in msg
+    assert "tenant_scope" in msg and "TenantMiddleware" in msg
+
+
+def test_tenant_scope_does_not_warn():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with tenant_scope("acme"):
+            assert get_tenant() == b"acme"
+
+
+@pytest.mark.parametrize("empty", ["", b""], ids=["str", "bytes"])
+def test_an_empty_tenant_is_refused_when_bound(empty):
+    """#484: "" is what a tenant lookup returns when it falls back, so
+    binding it would put every such request's rows under one shared key with
+    nothing raised. The message names the core as the way to read rows an
+    earlier version wrote under it."""
+    from fieldseal_django import get_tenant, set_tenant
+
+    with pytest.raises(FieldsealConfigurationError) as e:
+        with tenant_scope(empty):
+            pass
+    msg = str(e.value)
+    assert "empty" in msg and 'FieldContext(tenant_id=b"")' in msg
+    # set_tenant is deprecated (#475): it warns, then `_set` refuses.
+    with pytest.warns(DeprecationWarning), \
+            pytest.raises(FieldsealConfigurationError):
+        set_tenant(empty)
+    assert get_tenant() is None
+
+
+def test_an_empty_tenant_in_the_context_variable_is_refused_on_write():
+    """The same rule at the point of use, for a value that reached the
+    context variable without going through `set_tenant`."""
+    from fieldseal_django.context import _tenant
+
+    token = _tenant.set(b"")
+    try:
+        with pytest.raises(FieldsealConfigurationError) as e:
+            TenantDoc.objects.create(body="hello")
+    finally:
+        _tenant.reset(token)
+    assert "TenantDoc" in str(e.value) and "empty" in str(e.value)
+
+
+def test_the_core_still_reads_a_row_written_under_the_empty_tenant():
+    """The way out the refusal names: spec §6.2 keeps an empty tenant apart
+    from an absent one, and the core accepts it, so a row an earlier version
+    wrote under b"" is still read with `FieldContext(tenant_id=b"")`."""
+    from fieldseal_django.apps import get_client
+
+    field = TenantDoc._meta.get_field("body")
+    with tenant_scope(b"t"):
+        ctx = field.fieldseal_context()
+    old = dataclasses.replace(ctx, tenant_id=b"")
+    blob = get_client().encrypt(b"hello", old)
+    assert get_client().decrypt(blob, old) == b"hello"

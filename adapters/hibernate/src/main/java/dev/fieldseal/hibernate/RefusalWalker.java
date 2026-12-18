@@ -1,12 +1,21 @@
 package dev.fieldseal.hibernate;
 
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
 import org.hibernate.metamodel.model.domain.EntityDomainType;
 import org.hibernate.query.sqm.ComparisonOperator;
+import org.hibernate.query.sqm.SetOperator;
 import org.hibernate.query.sqm.spi.BaseSemanticQueryWalker;
+import org.hibernate.query.sqm.tree.cte.SqmCteStatement;
 import org.hibernate.query.sqm.tree.domain.SqmBasicValuedSimplePath;
 import org.hibernate.query.sqm.tree.domain.SqmPath;
+import org.hibernate.query.sqm.tree.expression.SqmAliasedNodeRef;
+import org.hibernate.query.sqm.tree.expression.SqmExpression;
 import org.hibernate.query.sqm.tree.expression.SqmAggregateFunction;
 import org.hibernate.query.sqm.tree.expression.SqmFunction;
+import org.hibernate.query.sqm.tree.from.SqmFrom;
 import org.hibernate.query.sqm.tree.insert.SqmConflictClause;
 import org.hibernate.query.sqm.tree.insert.SqmInsertSelectStatement;
 import org.hibernate.query.sqm.tree.insert.SqmInsertValuesStatement;
@@ -15,9 +24,14 @@ import org.hibernate.query.sqm.tree.predicate.SqmInListPredicate;
 import org.hibernate.query.sqm.tree.predicate.SqmJunctionPredicate;
 import org.hibernate.query.sqm.tree.predicate.SqmNegatedPredicate;
 import org.hibernate.query.sqm.tree.predicate.SqmNullnessPredicate;
+import org.hibernate.query.sqm.tree.select.SqmAliasedNode;
 import org.hibernate.query.sqm.tree.select.SqmDynamicInstantiation;
+import org.hibernate.query.sqm.tree.select.SqmJpaCompoundSelection;
+import org.hibernate.query.sqm.tree.select.SqmQueryGroup;
+import org.hibernate.query.sqm.tree.select.SqmQueryPart;
 import org.hibernate.query.sqm.tree.select.SqmQuerySpec;
 import org.hibernate.query.sqm.tree.select.SqmSelectClause;
+import org.hibernate.query.sqm.tree.select.SqmSelectableNode;
 import org.hibernate.query.sqm.tree.select.SqmSelection;
 import org.hibernate.query.sqm.tree.select.SqmSortSpecification;
 import org.hibernate.query.sqm.tree.update.SqmAssignment;
@@ -28,15 +42,21 @@ import org.hibernate.query.sqm.tree.update.SqmAssignment;
  * <p><b>Default-deny.</b> An encrypted attribute {@code E} or an index attribute {@code I} is
  * refused wherever it appears, unless its <em>direct</em> parent is one of the few nodes that
  * allow it, and that parent checks the child itself instead of visiting it: a top-level,
- * non-distinct selection; {@code is [not] null}; a plain {@code count(x)}; {@code order by I};
+ * non-distinct selection that no set operation but {@code union all} compares;
+ * {@code is [not] null}; a plain {@code count(x)}; {@code order by I};
  * and, inside the finder's scope only, {@code I = ?} and {@code I in (…)} outside any negation.
  * Every other route to a path reaches {@link #visitBasicValuedPath} and is refused there, so an
  * expression kind this class does not know about is refused rather than let through, and a path
  * node the tree shares between two positions is judged at each.
+ *
+ * <p><b>References to a selection.</b> {@code order by s}, {@code group by s} and {@code order by
+ * 1}, where {@code s} or {@code 1} names a select item, reach the tree as an {@link
+ * SqmAliasedNodeRef}, whose {@code accept} always throws. Such a reference is resolved to the
+ * select item it names and that item is judged as if it were written in its place (#487).
  */
 final class RefusalWalker extends BaseSemanticQueryWalker {
 
-    private enum Position { SELECT, NULLNESS, COUNT, ORDER, INDEX_MATCH, OTHER }
+    private enum Position { SELECT, NULLNESS, COUNT, ORDER, INDEX_MATCH, SET_OPERATION, OTHER }
 
     private final FieldsealRuntime runtime;
     private final boolean finderScope;
@@ -44,6 +64,17 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
     private int depth = -1;
     private int negations;
     private boolean distinctSelect;
+    /**
+     * True while visiting the parts of a set operation that compares rows: {@code union},
+     * {@code intersect} or {@code except}, with or without {@code all}, but not {@code union all}
+     * (#473). It holds through nested groups, so {@code (a union all b) intersect c} compares
+     * {@code a} and {@code b} too.
+     */
+    private boolean comparingSetOperation;
+    /** Whether the query part being visited is one {@link #comparingSetOperation} compares. */
+    private boolean selectCompared;
+    /** The query parts being walked, innermost first: the owner of an order or group by. */
+    private final Deque<SqmQueryPart<?>> parts = new ArrayDeque<>();
 
     RefusalWalker(FieldsealRuntime runtime, boolean finderScope) {
         this.runtime = runtime;
@@ -55,12 +86,56 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
     @Override
     public Object visitQuerySpec(SqmQuerySpec<?> querySpec) {
         depth++;
+        parts.push(querySpec);
         boolean outer = distinctSelect;
+        boolean outerCompared = selectCompared;
+        boolean outerSetOperation = comparingSetOperation;
+        // This part's own selection is compared if it is a part of such a group; a subquery
+        // inside it is not, unless it is a set operation of its own.
+        selectCompared = comparingSetOperation;
+        comparingSetOperation = false;
         try {
             return super.visitQuerySpec(querySpec);
         } finally {
+            comparingSetOperation = outerSetOperation;
+            selectCompared = outerCompared;
             distinctSelect = outer;
+            parts.pop();
             depth--;
+        }
+    }
+
+    /**
+     * A CTE body is a subquery: its select items are judged above depth 0, as a {@code from
+     * (subquery)} is, so the outer query cannot order, group or de-duplicate an encrypted column
+     * through the CTE's own column (#487 review).
+     */
+    @Override
+    public Object visitCteStatement(SqmCteStatement<?> cteStatement) {
+        depth++;
+        try {
+            return super.visitCteStatement(cteStatement);
+        } finally {
+            depth--;
+        }
+    }
+
+    /**
+     * {@code union}, {@code intersect} and {@code except} deduplicate or match whole rows, so the
+     * database compares every selected value, as it does for {@code select distinct}: envelope
+     * bytes for an encrypted attribute, and unverified buckets for an index attribute (#473).
+     * {@code union all} compares nothing, so its parts are judged as top-level selections.
+     */
+    @Override
+    public Object visitQueryGroup(SqmQueryGroup<?> queryGroup) {
+        parts.push(queryGroup);
+        boolean outer = comparingSetOperation;
+        comparingSetOperation = outer || queryGroup.getSetOperator() != SetOperator.UNION_ALL;
+        try {
+            return super.visitQueryGroup(queryGroup);
+        } finally {
+            comparingSetOperation = outer;
+            parts.pop();
         }
     }
 
@@ -89,6 +164,9 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
     }
 
     private Position selectPosition() {
+        if (selectCompared) {
+            return Position.SET_OPERATION;
+        }
         return depth == 0 && !distinctSelect ? Position.SELECT : Position.OTHER;
     }
 
@@ -118,10 +196,117 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
 
     @Override
     public Object visitSortSpecification(SqmSortSpecification sort) {
-        if (!direct(sort.getSortExpression(), Position.ORDER)) {
+        if (sort.getSortExpression() instanceof SqmAliasedNodeRef ref) {
+            reference(ref, Position.ORDER);
+        } else if (!direct(sort.getSortExpression(), Position.ORDER)) {
             sort.getSortExpression().accept(this);
         }
         return sort;
+    }
+
+    @Override
+    public Object visitGroupByClause(List<SqmExpression<?>> expressions) {
+        if (expressions != null) {
+            for (SqmExpression<?> e : expressions) {
+                if (e instanceof SqmAliasedNodeRef ref) {
+                    reference(ref, Position.OTHER);
+                } else {
+                    e.accept(this);
+                }
+            }
+        }
+        return expressions;
+    }
+
+    // ---- references to a select item ---------------------------------------------------------
+
+    /**
+     * Judges the select item {@code ref} names at {@code position}, as if it were written there.
+     * The position is Hibernate's: 1-based over the select items with each dynamic
+     * instantiation's arguments in its place, as {@code BaseSqmToSqlAstConverter} counts them
+     * when it resolves the reference to SQL. In a union, intersect or except it names a column
+     * of every part, so the item at that position is judged in each. A reference this class
+     * cannot resolve is refused, not passed.
+     */
+    private void reference(SqmAliasedNodeRef ref, Position position) {
+        SqmQueryPart<?> owner = parts.peek();
+        if (owner == null) {
+            throw unresolved(ref);
+        }
+        List<SqmQuerySpec<?>> specs = new ArrayList<>();
+        leaves(owner, specs);
+        for (SqmQuerySpec<?> spec : specs) {
+            List<SqmSelectableNode<?>> items = items(spec);
+            int i = ref.getPosition() - 1;
+            if (i < 0 || i >= items.size()) {
+                throw unresolved(ref);
+            }
+            SqmSelectableNode<?> item = items.get(i);
+            if (ref.getNavigablePath() != null) {
+                // `order by attr` over a union of entity selections: an attribute of the item.
+                if (!(item instanceof SqmFrom<?, ?> from && from.getReferencedPathSource()
+                        .getPathType() instanceof EntityDomainType<?> entity)) {
+                    throw unresolved(ref);
+                }
+                check(entity.getHibernateEntityName(), ref.getNavigablePath().getLocalName(),
+                        position);
+            } else if (!direct(item, position)) {
+                item.accept(this);
+            }
+        }
+    }
+
+    private static void leaves(SqmQueryPart<?> part, List<SqmQuerySpec<?>> out) {
+        if (part instanceof SqmQuerySpec<?> spec) {
+            out.add(spec);
+        } else if (part instanceof SqmQueryGroup<?> group) {
+            for (SqmQueryPart<?> p : group.getQueryParts()) {
+                leaves(p, out);
+            }
+        }
+    }
+
+    /** A query spec's select items in Hibernate's positional order. */
+    private static List<SqmSelectableNode<?>> items(SqmQuerySpec<?> spec) {
+        List<SqmSelectableNode<?>> out = new ArrayList<>();
+        SqmSelectClause clause = spec.getSelectClause();
+        if (clause == null || clause.getSelections().isEmpty()) {
+            // `from E e order by 1`: the one root is the selection.
+            if (spec.getFromClause().getRoots().size() == 1) {
+                out.add(spec.getFromClause().getRoots().get(0));
+            }
+            return out;
+        }
+        flatten(clause.getSelections(), out);
+        return out;
+    }
+
+    private static void flatten(List<? extends SqmAliasedNode<?>> nodes,
+            List<SqmSelectableNode<?>> out) {
+        for (SqmAliasedNode<?> node : nodes) {
+            SqmSelectableNode<?> s = node.getSelectableNode();
+            if (s instanceof SqmDynamicInstantiation<?> d) {
+                flatten(d.getArguments(), out);
+            } else if (s instanceof SqmJpaCompoundSelection<?> c) {
+                for (SqmSelectableNode<?> item : c.getSelectionItems()) {
+                    if (item instanceof SqmDynamicInstantiation<?> d) {
+                        flatten(d.getArguments(), out);
+                    } else {
+                        out.add(item);
+                    }
+                }
+            } else {
+                out.add(s);
+            }
+        }
+    }
+
+    private static FieldsealNotSupportedException unresolved(SqmAliasedNodeRef ref) {
+        return new FieldsealNotSupportedException("An order by or group by refers to select "
+                + "item " + ref.getPosition() + " by alias or position, and the adapter could "
+                + "not resolve which item that is, so it cannot tell whether the reference "
+                + "reads an encrypted or index attribute. Refused rather than guessed; write the "
+                + "expression in place of the reference (docs/29 §3.3, #487)");
     }
 
     @Override
@@ -246,9 +431,13 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
 
     private void check(SqmBasicValuedSimplePath<?> path, Position position) {
         String[] where = locate(path);
-        if (where == null) {
-            return;
+        if (where != null) {
+            check(where[0], where[1], position);
         }
+    }
+
+    private void check(String entityName, String attribute, Position position) {
+        String[] where = {entityName, attribute};
         ColumnSpec e = runtime.column(where[0], where[1]);
         if (e != null) {
             switch (position) {
@@ -257,6 +446,12 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
                 }
                 case ORDER -> throw refuse(e.label, "is ordered by. Ordering compares envelope "
                         + "bytes, a meaningless order that looks stable (spec §10.2, G20)");
+                case SET_OPERATION -> throw refuse(e.label, "is selected in a union, intersect "
+                        + "or except, which compares the selected values to deduplicate or "
+                        + "match rows. The database would compare envelope bytes, and every "
+                        + "envelope is randomized, so equal values never match: duplicates "
+                        + "survive a union, an intersect drops them and an except keeps them. "
+                        + "Only `union all` is served, since it compares nothing (spec §10.2)");
                 default -> throw refuse(e.label, "is compared, computed on, grouped, selected "
                         + "distinct or selected in a subquery, all of which the database would "
                         + "do on envelope bytes. Every envelope is randomized, so a comparison "
@@ -281,6 +476,11 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
                     }
                     return;
                 }
+                case SET_OPERATION -> throw refuse(i.label, "is selected in a union, intersect "
+                        + "or except, which matches rows by their selected values. A blind index "
+                        + "value is a bucket, which includes values that collide under spec "
+                        + "§7.4's truncation, and nothing re-verifies a match the database makes "
+                        + "(spec §7.5). Only `union all` is served, since it compares nothing");
                 default -> {
                     if (negations > 0) {
                         throw refuse(i.label, "is under a negation. A blind index match set is "

@@ -32,9 +32,60 @@ import type { EncryptedFieldDecl, ResolvedModel } from "./fieldmap.ts";
 
 const storage = new AsyncLocalStorage<Uint8Array>();
 
-/** Run `fn` with `tenant` bound for every fieldseal operation inside it. */
+/**
+ * Run `fn` with `tenant` bound for every fieldseal operation inside it.
+ *
+ * **A lazy thenable that `fn` returns runs inside the scope (#470).** A Prisma
+ * query is a lazy thenable: it runs when something first calls its `then`, and
+ * `tenantScope("b", () => prisma.doc.create(…))` used to hand it back
+ * unstarted, so the caller's `await` started it after `storage.run` had
+ * returned -- under whatever tenant was bound outside. With none bound the
+ * write was refused; inside a request already scoped to tenant A it was
+ * written under A's key, with nothing raised.
+ *
+ * Such a result now comes back wrapped: still lazy, and whichever of `then`,
+ * `catch` or `finally` starts it does so from inside the scope, once. A native
+ * promise -- an `async` callback's -- was started by `fn` inside the scope
+ * already and comes back as itself, and a value that is not a thenable comes
+ * back as before.
+ *
+ * The cost: the wrapper is not one of Prisma's own promises, so
+ * `$transaction([…])` refuses it, before anything runs. Before, such a query
+ * ran in the transaction but outside the scope; now the transaction fails
+ * loudly and nothing is written. Put the scope around the transaction instead.
+ * Nor does the wrapper carry Prisma's fluent relation calls: the type still
+ * says the query, so `tenantScope(t, () => prisma.patient.findUnique(…)).visits()`
+ * compiles, and throws a `TypeError` (`visits is not a function`) at run time.
+ * Before, it read under the outer tenant. Read the relation with `include` or
+ * `select` instead.
+ */
 export function tenantScope<T>(tenant: Uint8Array | string, fn: () => T): T {
-  return storage.run(toBytes(tenant), fn);
+  const bytes = toBytes(tenant);
+  const result = storage.run(bytes, fn);
+  if (result instanceof Promise || !isThenable(result)) return result;
+  const lazy = result;
+  let started: Promise<unknown> | undefined;
+  // `Promise.resolve` calls `then` from a job queued inside `run`, so the
+  // query starts in the scope's async context.
+  const start = (): Promise<unknown> =>
+    (started ??= storage.run(bytes, () => Promise.resolve(lazy)));
+  const scoped: PromiseLike<unknown> & {
+    catch: Promise<unknown>["catch"];
+    finally: Promise<unknown>["finally"];
+  } = {
+    then: (onFulfilled, onRejected) => start().then(onFulfilled, onRejected),
+    catch: (onRejected) => start().catch(onRejected),
+    finally: (onFinally) => start().finally(onFinally),
+  };
+  return scoped as T;
+}
+
+function isThenable(v: unknown): v is PromiseLike<unknown> {
+  return (
+    (typeof v === "object" || typeof v === "function") &&
+    v !== null &&
+    typeof (v as { then?: unknown }).then === "function"
+  );
 }
 
 /** The tenant bound in this async context, or `null`. */
@@ -42,8 +93,33 @@ export function getTenant(): Uint8Array | null {
   return storage.getStore() ?? null;
 }
 
+/**
+ * A tenant as bytes: a string becomes its UTF-8 bytes. The one place both
+ * `tenantScope` and the `tenant` callback's result pass through, so the one
+ * place an empty tenant is refused (#484).
+ *
+ * Spec §6.2 keeps a present, empty `tenantId` apart from an absent one, and
+ * the core accepts both, but no application means "" as a tenant: it is what
+ * a lookup returns when it falls back (a missing header, an unset variable).
+ * Every request whose lookup fell back would then write under the one tenant
+ * "", sharing one key across tenants with nothing raised, and the TypeScript
+ * core's providers map it to the key scope of no tenant at all (`scopeOf`).
+ */
 function toBytes(v: Uint8Array | string): Uint8Array {
-  return typeof v === "string" ? Buffer.from(v, "utf8") : v;
+  const bytes = typeof v === "string" ? Buffer.from(v, "utf8") : v;
+  if (bytes.length === 0) {
+    throw new FieldsealConfigurationError(
+      "The tenant is empty. The fieldseal Prisma adapter refuses an empty tenant (#484): it is " +
+        "what a tenant lookup returns when it falls back (a missing header, an unset variable), " +
+        "and binding it would write every such request's rows under one shared key, with " +
+        "nothing raised. Bind the real tenant, or return null or undefined from the `tenant` " +
+        "callback to use tenantScope's. Rows an earlier version wrote under an empty tenant " +
+        "cannot be read through the adapter or the backfill tool; read them through the core " +
+        "with a FieldContext whose tenantId is `new Uint8Array(0)`, and write them again under " +
+        "their real tenant (docs/13 §5).",
+    );
+  }
+  return bytes;
 }
 
 /** Resolves the tenant for one operation. */

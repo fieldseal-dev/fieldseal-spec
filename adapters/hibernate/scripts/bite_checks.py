@@ -47,6 +47,10 @@ MUTATIONS = [
      M / "SealingListener.java",
      "                    || !Arrays.equals(rendered, col.codec.render(before))) {",
      "                    || true) {", [T + "*ValuePathTest", T + "*HibernateBehaviourTest"], "none"),
+    ("sealing: a Sealed value holds the entity's own byte[] (#465)",
+     M / "Sealing.java",
+     "                : value instanceof byte[] b ? b.clone() : value;",
+     "                : value;", [T + "*InPlaceEditTest"], "red"),
     # ---- the backfill groundwork (docs/29 §11.5) --------------------------------------------
     ("sealing: an index is derived under the column's context, not the index's",
      M / "Sealing.java",
@@ -121,6 +125,39 @@ MUTATIONS = [
      M / "RefusalWalker.java",
      "        return depth == 0 && !distinctSelect ? Position.SELECT : Position.OTHER;",
      "        return Position.SELECT;", [T + "*QueryRefusalTest"], "red"),
+    ("walker: a union, intersect or except compares nothing (#473)", M / "RefusalWalker.java",
+     "        comparingSetOperation = outer || queryGroup.getSetOperator() != SetOperator.UNION_ALL;",
+     "        comparingSetOperation = outer;", [T + "*QueryRefusalTest"], "red"),
+    ("walker: union all compares rows too (#473)", M / "RefusalWalker.java",
+     "        comparingSetOperation = outer || queryGroup.getSetOperator() != SetOperator.UNION_ALL;",
+     "        comparingSetOperation = true;", [T + "*QueryRefusalTest"], "red"),
+    ("walker: a nested group forgets that its parent compares (#473)", M / "RefusalWalker.java",
+     "        comparingSetOperation = outer || queryGroup.getSetOperator() != SetOperator.UNION_ALL;",
+     "        comparingSetOperation = queryGroup.getSetOperator() != SetOperator.UNION_ALL;",
+     [T + "*QueryRefusalTest"], "red"),
+    # ---- the walker: a select item named by alias or position (#487) -------------------------
+    ("walker: a referenced item is judged as a top-level selection", M / "RefusalWalker.java",
+     "            } else if (!direct(item, position)) {",
+     "            } else if (!direct(item, Position.SELECT)) {", [T + "*QueryRefusalTest"], "red"),
+    ("walker: a group by reference is judged as an order by", M / "RefusalWalker.java",
+     "                    reference(ref, Position.OTHER);",
+     "                    reference(ref, Position.ORDER);", [T + "*QueryRefusalTest"], "red"),
+    ("walker: a reference resolves against the outermost query", M / "RefusalWalker.java",
+     "        SqmQueryPart<?> owner = parts.peek();",
+     "        SqmQueryPart<?> owner = parts.peekLast();",
+     [T + "*QueryRefusalTest"], "red"),
+    ("walker: a union's attribute reference is not judged", M / "RefusalWalker.java",
+     "                check(entity.getHibernateEntityName(), ref.getNavigablePath().getLocalName(),\n"
+     "                        position);",
+     "                entity.getHibernateEntityName();", [T + "*QueryRefusalTest"], "red"),
+    ("walker: dynamic instantiation arguments are not flattened", M / "RefusalWalker.java",
+     "            if (s instanceof SqmDynamicInstantiation<?> d) {",
+     "            if (s instanceof SqmDynamicInstantiation<?> d && false) {",
+     [T + "*QueryRefusalTest"], "red"),
+    ("walker: a CTE body counts as the outer query", M / "RefusalWalker.java",
+     "    public Object visitCteStatement(SqmCteStatement<?> cteStatement) {\n        depth++;",
+     "    public Object visitCteStatement(SqmCteStatement<?> cteStatement) {\n        depth += 0;",
+     [T + "*QueryRefusalTest"], "red"),
     # ---- the declared suite (spec §7.2, #213) -----------------------------------------------
     # The adapter has no write suite of its own; the nearest mutation is a declaration that names
     # 0xFF01, the client's write suite, whatever the annotation says. The 0xFF02 index must then
@@ -150,6 +187,17 @@ MUTATIONS = [
     ("startup: FS-H007, @DynamicUpdate, not checked", M / "FieldsealIntegrator.java",
      "        if (!d.indexes.isEmpty() && pc.useDynamicUpdate()) {", "        if (false) {",
      [T + "*StartupChecksTest"], "red"),
+    # #482: DIRTY and ALL compare the snapshot's decrypted value with the stored envelope.
+    ("startup: FS-H011, DIRTY or ALL optimistic locking, not checked",
+     M / "FieldsealIntegrator.java",
+     "        if (pc.getOptimisticLockStyle().isAllOrDirty()\n"
+     "                && d.encrypted.stream().anyMatch(Property::isOptimisticLocked)) {",
+     "        if (false) {", [T + "*StartupChecksTest"], "red"),
+    # The review of PR 509: an encrypted attribute excluded from the lock is not compared.
+    ("startup: FS-H011 refuses an encrypted attribute excluded from the lock",
+     M / "FieldsealIntegrator.java",
+     "                && d.encrypted.stream().anyMatch(Property::isOptimisticLocked)) {",
+     "                && !d.encrypted.isEmpty()) {", [T + "*StartupChecksTest"], "red"),
     # The #238 review, finding 1: the query cache holds decrypted results.
     ("startup: FS-H010, the query cache, not checked", M / "FieldsealIntegrator.java",
      "        if (sessionFactory.getSessionFactoryOptions().isQueryCacheEnabled()) {",

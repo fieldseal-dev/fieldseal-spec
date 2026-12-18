@@ -14,11 +14,11 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 /**
@@ -31,7 +31,12 @@ import java.util.function.Consumer;
  * WrappedKeyStore#keys}, in the {@link DekCache.Role#DEK} slot, with one active for writes; and
  * index-key versions, from {@link WrappedKeyStore#indexKeys}, in the {@link DekCache.Role#INDEX}
  * slot, cached under their version number and with no active version. Nothing on the index path
- * reads {@link #active}, so promoting a DEK version changes no blind index.
+ * reads {@link #activeVersion}, so promoting a DEK version changes no blind index.
+ *
+ * <p>What a warm records about a slot, the active DEK version or the listed index-key versions,
+ * is kept as the slot's note in the cache (#486), not in maps of this provider's own: a note
+ * leaves with its slot's last cached key, so what this provider remembers is bounded by the
+ * cache's capacity, not by how many tenants it has ever warmed.
  */
 final class EnvelopeProvider implements KeyProvider {
 
@@ -73,14 +78,27 @@ final class EnvelopeProvider implements KeyProvider {
     private final WrappedKeyStore store;
     private final DekCache cache;
     private final Executor warmExecutor;
-    /** Per DEK slot, the version {@code warm} last found active-for-write. */
-    private final Map<DekCache.Slot, String> active = new ConcurrentHashMap<>();
+
+    /** How many locks {@link #warmLocks} stripes the slots over. A power of two. */
+    static final int WARM_STRIPES = 64;
+
     /**
-     * Per index slot, the index-key versions the store listed at the slot's last successful
-     * {@code warm}: what tells "not registered" from "not cached" on the value path (#332).
+     * #471: one slot's warm runs from its key-store lookup to its {@code retain}, which sets the
+     * slot's note (#486), holding its slot's stripe, so two warms of one slot never overlap.
+     * Unserialised, a warm that read the list before a rotation could finish after one that read
+     * it after, and retain and activate its stale list over the newer one: writes rolled back to
+     * an older version, or to a revoked one, and an index-key version the store had added stopped
+     * being served. A generation check that skipped the stale commit would not be enough, since
+     * the stale warm's loads have already re-cached versions the newer warm dropped.
+     *
+     * <p>Striped rather than one lock per slot, so the locks do not grow with the tenants
+     * warmed (#486 was that growth, in the per-slot maps this provider used to keep). Two slots on one stripe take turns,
+     * which costs time and nothing else: a warm holds one stripe at a time, and the only future
+     * it waits on while holding it is a load of its own slot's key, which no other warm can be
+     * running. {@code ReentrantLock} rather than {@code synchronized}, so a warm executor of
+     * virtual threads is not pinned to its carrier while a KMS call blocks (JDK 21).
      */
-    private final Map<DekCache.Slot, java.util.Set<Integer>> indexListed =
-            new ConcurrentHashMap<>();
+    private final ReentrantLock[] warmLocks = new ReentrantLock[WARM_STRIPES];
 
     EnvelopeProvider(Wrapper wrapper, WrappedKeyStore store, DekCache cache,
             Executor warmExecutor) {
@@ -88,6 +106,15 @@ final class EnvelopeProvider implements KeyProvider {
         this.store = store;
         this.cache = cache;
         this.warmExecutor = warmExecutor;
+        for (int i = 0; i < WARM_STRIPES; i++) {
+            warmLocks[i] = new ReentrantLock();
+        }
+    }
+
+    /** The stripe of {@link #warmLocks} that {@code r}'s slot's warm holds. For a test too. */
+    static int warmStripe(KeyRequest r) {
+        int h = slot(r).hashCode();
+        return (h ^ (h >>> 16)) & (WARM_STRIPES - 1);
     }
 
     private static DekCache.Slot slot(KeyRequest r) {
@@ -101,14 +128,32 @@ final class EnvelopeProvider implements KeyProvider {
         return "index-v" + v;
     }
 
+    /**
+     * The DEK slot's note (#486): the version {@code warm} last found active-for-write, or null
+     * when the slot was never warmed, its store listed nothing, or every key it held has left the
+     * cache since.
+     */
+    private String activeVersion(DekCache.Slot slot) {
+        return cache.note(slot) instanceof String v ? v : null;
+    }
+
+    /**
+     * The index slot's note (#486): the index-key versions the store listed at the slot's last
+     * successful {@code warm}, what tells "not registered" from "not cached" on the value path
+     * (#332); or null, as for {@link #activeVersion}.
+     */
+    @SuppressWarnings("unchecked")
+    private java.util.Set<Integer> indexListed(DekCache.Slot slot) {
+        return cache.note(slot) instanceof java.util.Set<?> s ? (java.util.Set<Integer>) s : null;
+    }
+
     @Override
     public KeyMaterial encryptionKey(KeyRequest request) {
         KeyProviders.refuseIndexPurpose(request);
         DekCache.Slot slot = slot(request);
-        String version = active.get(slot);
+        String version = activeVersion(slot);
         if (version == null) {
-            throw new KeyUnavailableError("no key has been warmed for " + request
-                    + "; the envelope provider fails closed on a cache miss (spec §8.1)");
+            throw cold("no key is cached for " + request, slot.role());
         }
         byte[][] hit = cache.takeForEncrypt(new DekCache.Key(slot, version)).orElseThrow(
                 () -> gone("the cached key for " + request, slot.role()));
@@ -117,14 +162,31 @@ final class EnvelopeProvider implements KeyProvider {
 
     /** The refusal for a cached key that has left the cache since it was warmed. */
     private static KeyUnavailableError gone(String what, DekCache.Role role) {
-        return new KeyUnavailableError(what + " is gone: it"
-                + (role == DekCache.Role.DEK
+        return new KeyUnavailableError(what + " is gone: it" + whyKeysLeave(role)
+                + "; warm it again (spec §5.5, §8.1)");
+    }
+
+    /**
+     * The refusal for a slot with nothing recorded (#486): never warmed, warmed while its store
+     * listed nothing, or warmed and since emptied, since what a warm records about a slot leaves
+     * with the slot's last key. Which of these it is cannot be told without remembering every
+     * tenant ever warmed, so the message names them all.
+     */
+    private static KeyUnavailableError cold(String what, DekCache.Role role) {
+        return new KeyUnavailableError(what + ": it was never warmed, its store listed none at"
+                + " its last warm, or every key warmed for it has left the cache (a key"
+                + whyKeysLeave(role) + "); the envelope provider fails closed on a cache miss:"
+                + " call warm() first (spec §5.5, §8.1)");
+    }
+
+    /** How a warmed key leaves the cache, for {@code role}: the spec §5.5 limits. */
+    private static String whyKeysLeave(DekCache.Role role) {
+        return (role == DekCache.Role.DEK
                         ? " aged out, used up its budget,"
                         // docs/09 §8.3: an index key has no use budget to use up.
                         : " aged out")
                 + " or was evicted to make room for other keys, which every client"
-                + " sharing this provider's cache can cause; warm it again (spec §5.5,"
-                + " §8.1)");
+                + " sharing this provider's cache can cause";
     }
 
     /**
@@ -138,11 +200,9 @@ final class EnvelopeProvider implements KeyProvider {
     public byte[] indexKey(KeyRequest request, int version) {
         KeyProviders.requireIndexPurpose(request);
         DekCache.Slot slot = slot(request);
-        java.util.Set<Integer> listed = indexListed.get(slot);
+        java.util.Set<Integer> listed = indexListed(slot);
         if (listed == null) {
-            throw new KeyUnavailableError("no index key has been warmed for " + request
-                    + "; the envelope provider fails closed on a cache miss: call warm() first"
-                    + " (spec §8.1)");
+            throw cold("no index key is cached for " + request, slot.role());
         }
         if (!listed.contains(version)) {
             throw new KeyUnavailableError("no index key version " + version + " is registered"
@@ -195,7 +255,7 @@ final class EnvelopeProvider implements KeyProvider {
     /** The envelope's version first, then the active one, then the rest in {@code fresh}'s order. */
     private List<String> order(EnvelopeHeader header, DekCache.Slot slot, List<String> fresh) {
         List<String> out = new ArrayList<>(fresh.size());
-        for (String v : new String[] {HEX.formatHex(header.keyId()), active.get(slot)}) {
+        for (String v : new String[] {HEX.formatHex(header.keyId()), activeVersion(slot)}) {
             if (v != null && fresh.contains(v) && !out.contains(v)) {
                 out.add(v);
             }
@@ -221,6 +281,13 @@ final class EnvelopeProvider implements KeyProvider {
      * keep their new state. The failing slot keeps its active version and every version it had,
      * so a failed warm never changes which key writes go out under; versions it did unwrap stay
      * cached, as the store listed them as valid.
+     *
+     * <p><b>Concurrent warms of one slot</b> (#471) run one at a time, from the key-store lookup
+     * to the slot's last change, so the slot always ends on the list of the warm that looked it
+     * up last, and a warm that read the list before a rotation cannot undo one that read it
+     * after. A warm waiting its turn holds its executor thread while it waits; warms of different
+     * slots do not wait for each other, unless their slots share one of {@value #WARM_STRIPES}
+     * lock stripes.
      */
     @Override
     public CompletableFuture<Void> warm(Collection<KeyRequest> requests) {
@@ -240,10 +307,21 @@ final class EnvelopeProvider implements KeyProvider {
     }
 
     private void warmSlot(KeyRequest r) {
-        if (r.isIndex()) {
-            warmIndexSlot(r);
-            return;
+        ReentrantLock lock = warmLocks[warmStripe(r)];
+        lock.lock();
+        try {
+            if (r.isIndex()) {
+                warmIndexSlot(r);
+            } else {
+                warmDekSlot(r);
+            }
+        } finally {
+            lock.unlock();
         }
+    }
+
+    /** The DEK role's warm. Called holding the slot's stripe of {@link #warmLocks} (#471). */
+    private void warmDekSlot(KeyRequest r) {
         DekCache.Slot slot = slot(r);
         List<WrappedKeyStore.WrappedKey> versions = store.keys(r);
         if (versions == null) {
@@ -262,12 +340,9 @@ final class EnvelopeProvider implements KeyProvider {
             cache.load(new DekCache.Key(slot, HEX.formatHex(w.keyId())), w.keyId(),
                     () -> wrapper.unwrap(w.blob())).join();
         }
-        cache.retain(slot, listed);
-        if (listed.isEmpty()) {
-            active.remove(slot);
-        } else {
-            active.put(slot, listed.iterator().next());
-        }
+        // #486: the active version is the slot's note, which leaves with its last key; a list
+        // of none leaves the slot empty and so with no note.
+        cache.retain(slot, listed, listed.isEmpty() ? null : listed.iterator().next());
     }
 
     /**
@@ -275,7 +350,8 @@ final class EnvelopeProvider implements KeyProvider {
      * unwrapped and cached under its version number, then the slot keeps exactly those. No
      * version is made active: {@link #indexKey} serves the version it is asked for. The list is
      * checked whole before anything is unwrapped. On a failure the slot keeps the versions it
-     * listed before; versions this warm did unwrap stay cached, as for a DEK slot.
+     * listed before; versions this warm did unwrap stay cached, as for a DEK slot. Called holding
+     * the slot's stripe of {@link #warmLocks} (#471).
      */
     private void warmIndexSlot(KeyRequest r) {
         DekCache.Slot slot = slot(r);
@@ -303,7 +379,8 @@ final class EnvelopeProvider implements KeyProvider {
             cache.load(new DekCache.Key(slot, v), new byte[0], () -> wrapper.unwrap(w.blob()))
                     .join();
         }
-        cache.retain(slot, java.util.Set.copyOf(cached));
-        indexListed.put(slot, java.util.Set.copyOf(numbers));
+        // #486: the listed versions are the slot's note, set with the retain in one turn of the
+        // cache's lock, and gone with the slot's last key.
+        cache.retain(slot, java.util.Set.copyOf(cached), java.util.Set.copyOf(numbers));
     }
 }

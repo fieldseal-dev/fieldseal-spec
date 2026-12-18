@@ -471,8 +471,45 @@ with tenant_scope(b"tenant-a"):
 
 A write to a tenant-bound column with no tenant set is refused. A row written
 for one tenant fails to decrypt under another: the binding is cryptographic,
-not a filter. Management commands, Celery tasks and shell sessions run outside
-your middleware, so they must set the tenant themselves.
+not a filter.
+
+For requests, subclass `TenantMiddleware` to return each request's tenant, and
+list it before any middleware that touches a tenant-bound column:
+
+```python
+# myapp/middleware.py
+from fieldseal_django.middleware import TenantMiddleware
+
+class RequestTenant(TenantMiddleware):
+    def tenant_for(self, request):
+        return str(request.tenant.pk)   # the same rendering everywhere
+
+# settings.py
+MIDDLEWARE = ["myapp.middleware.RequestTenant", ...]
+```
+
+Each request then runs inside `tenant_scope(...)`, and whatever it bound is
+undone when it ends. On the async path `tenant_for` runs in a thread, so a
+lookup that reads the database (`request.user`) works under ASGI too;
+overriding `atenant_for` with an awaiting lookup (`await request.auser()`) is
+optional and only saves that thread hop. A streaming response's body
+is produced after the request's scope has ended, so read tenant-bound columns
+in the view, not in the body's generator. Management commands, Celery tasks
+and shell sessions run outside any request, so they need their own
+`tenant_scope(...)`.
+
+**`set_tenant` is deprecated; use `tenant_scope`.** `set_tenant` binds the
+tenant until its token is reset. A server that runs requests one after another
+on one thread (wsgiref, gunicorn `sync` and `gthread`, waitress) runs them in
+that thread's context, so a tenant one request set and never reset is still
+set in the next, and a request that sets none is served under it instead of
+refused, its rows encrypted under the other tenant's key
+([#475](https://github.com/fieldseal-dev/fieldseal-spec/issues/475)). It still
+works, and warns with `DeprecationWarning`; it will be removed in a later
+release. Replace each call with a `tenant_scope(...)` block around the work, or
+for requests with a `TenantMiddleware` subclass as above. Until then, a
+`set_tenant` inside a request under `TenantMiddleware` is undone when the
+request ends; anywhere else, reset its token in a `finally`.
 
 **Tenant identifiers are at most 4,096 bytes** (spec §6.1). The core refuses a
 longer one with `CONTEXT_LENGTH_EXCEEDED` on every read and write, before any
@@ -546,6 +583,8 @@ determinable for that column (`docs/12` §7).
 | Reading the column after filtering on another one | Slicing and pagination of a query filtered on the column |
 | `.candidates()`: the raw candidate rows, unchecked | `aggregate()`, `Min`, `Sum`, `distinct` and grouping on the column |
 | | `update()` and `delete()` on a query filtered on the column |
+| | Lookup expressions passed positionally, such as `filter(Exact(F("field"), v))`; use `filter(field=v)` |
+| | Filtering, ordering or grouping through an `annotate()` or `alias()` name for the column |
 
 Counts, `exists()` and `get()` answer for the verified rows, not the
 candidates. Slicing is refused because the database would apply `LIMIT` before
@@ -561,6 +600,9 @@ Two more things do not go through the adapter:
 - **Raw SQL is not intercepted.** `.extra()`, `RawSQL()` and
   `cursor.execute()` write their parameters as given, which means plaintext
   in an encrypted column. Use the ORM, or encrypt with the core yourself.
+  The same holds for a positional lookup expression such as
+  `Exact(F("field"), v)` on `Model._base_manager` or a plain `QuerySet`,
+  where the adapter's queryset is not there to refuse it.
 
 The full list of query paths, each with the test that proves its behaviour, is
 in [`REFERENCE.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/adapters/django/REFERENCE.md).

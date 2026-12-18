@@ -16,8 +16,13 @@ README's warning applies to all of it.
 core only where spec §11.3 permits, and `docs/13` lists each call. Installing it pulls in
 `@fieldseal/core`, and that is where every cipher, KDF and random draw lives.
 CI asserts this with a grep rather than trusting review — a tripwire, not a
-proof: it matches `import`/`from` lines and would not catch a dynamic
-`import()`.
+proof. Since #477 it matches the word `crypto` anywhere (so
+`crypto.getRandomValues` and `globalThis.crypto.subtle` fail it, not only an
+import of `node:crypto`), `process.getBuiltinModule`, the core's test-only
+`@fieldseal/core/testing`, and an import whose quoted name contains `crypto`,
+`argon2`, `bcrypt`, `sodium`, `nacl`, `@noble/` or the word `forge`
+(`tools/conformance/ad1_grep.py`). The list is fixed: a crypto package named
+otherwise, or a module name built from pieces, would still pass it.
 
 ## Why a generator, and not runtime introspection
 
@@ -332,6 +337,7 @@ the target matrix in `docs/13` §6.
 | Nested relation writes (`create`, `connectOrCreate`, `upsert`, nested `update`) | ✅ reached through the relation graph, not path patterns | `encrypts a nested relation write…` |
 | **Filters inside nested writes** (`updateMany.where`, `deleteMany`, `upsert.where`, unique inputs) | 🛑 refused when they name an encrypted column — same walk as the top-level `where` | `refuses a nested updateMany.where…`, `refuses a nested deleteMany…` |
 | Nested `deleteMany`/`connect`/`disconnect`/`delete`/`set` off encrypted columns | ✅ served — they write no ciphertext | `serves a nested deleteMany over plaintext columns…` |
+| A nested to-one `update` on a target with a field named `data` or `where` (#463) | ✅ encrypts, told apart from the `{ where, data }` wrapper by the target's fields: a key other than `where` and `data`, or a `data` that is not a plain object, is the bare payload; a key the target has no field for is the wrapper; a key of `data` the target has no field for is the bare payload. The same split decides which filters the reject pass walks. 🛑 refused when it still reads both ways (`{ data: { data: v } }` on a target with a `data` field, which stored an envelope before), naming the explicit spellings. The to-many side takes only the wrapper | `#463: a nested to-one update on a target with a field named…` |
 | `undefined` in a payload | ✅ touches nothing — not the value, not the sibling (Prisma's "do not touch" contract) | `touches nothing: not the value, and not the sibling` |
 | **A model with no declarations** (relations to declared ones) | ✅ in the map as a relation-only entry; writes, reads and filters through it traverse the pipeline | `reaching Patient through the undeclared Referral model` |
 | A model missing from the field map — as the operation's model **or as a relation target** any walk reaches | 🛑 refused — a stale or edited map, never a passthrough; a skipped relation would write plaintext or return envelopes one hop down | `refuses an operation on a model the field map does not carry`, `refuses a nested write through a relation…` |
@@ -351,9 +357,13 @@ the target matrix in `docs/13` §6.
 | `storage: "base64"` on a `String` column | ✅ ASCII in the column, ~33% overhead | `round-trips through a String column…` |
 | Blind index written on insert | ✅ deterministic, case-folded, `ceil(b/8)` bytes | `is derived on write…`, `folds case…` |
 | Index sibling in results | ✅ stripped unless `exposeIndexColumns` | `is stripped from returned objects…` |
+| `groupBy` by the index sibling | ✅ the key stays in each group, `exposeIndexColumns` or not (#485) | `keeps the key of a groupBy by the index column…` |
+| `groupBy` by a building index sibling | 🛑 refused — unfilled rows would count as the NULL group (spec §7.8) | `refuses groupBy by a building index…` |
 | A hand-written index value | 🛑 refused — those bytes are derived | `refuses a hand-written index value` |
 | Tenant-bound column, no tenant | ✅ refuses the write | `refuses the write when no tenant is resolvable` |
+| An empty tenant (`""` or empty bytes), from `tenantScope` or the `tenant` callback (#484) | 🛑 refused when bound, before any query, whether or not the query touches a tenant-bound column; nothing is written | `refuses an empty tenant in tenantScope (string)`, `(bytes)`, `refuses an empty tenant from the tenant callback (string), writing nothing`, `(bytes)` |
 | Wrong tenant reading a row | ✅ raises — the binding is cryptographic, not a filter | `cannot be read under a different tenant…` |
+| A Prisma query returned unawaited from `tenantScope`'s callback (#470) | ✅ runs under that scope's tenant, nested inside another or not: the result comes back still lazy, and is started inside the scope when it is awaited. 🛑 `$transaction([…])` refuses it before anything runs; put the scope around the transaction | `a query returned unawaited from the callback (#470)` |
 | Tampered ciphertext | ✅ raises; never returns garbage | `raises rather than returning garbage` |
 | **`findMany` equality / `in` on an indexed encrypted column** | ✅ rewritten onto the sibling + §7.5 re-verified | `finds the row by its plaintext value`, `rewrites \`in\` as spec §7.10 membership`, `returns only the true match when the bucket holds another row` |
 | Equality on a column with **no declared index** | 🛑 refused — nothing to rewrite onto | `refuses on a column with no declared index…` |

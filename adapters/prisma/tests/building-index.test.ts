@@ -472,6 +472,48 @@ describe("lookups use the serving index only", () => {
     );
   });
 
+  it("refuses groupBy by a building index, and serves it by the serving one (#485)", async () => {
+    // Rows written before the index was declared hold NULL in its column until
+    // the reindex job runs. Two of the four rows below stand for them.
+    const rows = [];
+    for (const handle of ["ada", "ada", "grace", null]) {
+      rows.push(await lp["rebuild"]!["create"]!({ data: { email: "a@example.com", handle } }));
+    }
+    await setColumn(base, "Rebuild", "handleBidx", rows[0]!.id, null);
+    await setColumn(base, "Rebuild", "handleBidx", rows[2]!.id, null);
+
+    // Why: served, the groups read as three rows with no handle where one has
+    // none.
+    const measured = (await base.rebuild.groupBy({
+      by: ["handleBidx"],
+      _count: { _all: true },
+    } as never)) as unknown as Array<{ handleBidx: Uint8Array | null; _count: { _all: number } }>;
+    expect(measured.find((g) => g.handleBidx === null)?._count._all).toBe(3);
+
+    for (const by of [["handleBidx"], "handleBidx", ["emailBidxV2"]]) {
+      await expect(
+        lp["rebuild"]!["groupBy"]!({ by, _count: { _all: true } } as never),
+      ).rejects.toThrow(FieldsealNotSupported);
+    }
+    await expect(
+      lp["rebuild"]!["groupBy"]!({ by: ["handleBidx"], _count: { _all: true } } as never),
+    ).rejects.toThrow(/declared building[\s\S]*§7\.8[\s\S]*reindex job/);
+    // exposeIndexColumns does not lift it: the key was served there before.
+    const { base: b2, prisma: exposed } = makeClient({ exposeIndexColumns: true });
+    await expect(
+      loose(exposed)["rebuild"]!["groupBy"]!({ by: ["handleBidx"], _count: { _all: true } } as never),
+    ).rejects.toThrow(/declared building/);
+    await b2.$disconnect();
+
+    const serving = (await lp["rebuild"]!["groupBy"]!({
+      by: ["emailBidx"],
+      _count: { _all: true },
+    } as never)) as unknown as Array<{ emailBidx?: Uint8Array; _count: { _all: number } }>;
+    expect(serving).toHaveLength(1);
+    expect(serving[0]).toHaveProperty("emailBidx");
+    expect(serving[0]!._count._all).toBe(4);
+  });
+
   it("does not claim a bucket on a building-only column under NOT", async () => {
     await expect(
       lp["rebuild"]!["findMany"]!({ where: { NOT: { handle: "h" } } }),

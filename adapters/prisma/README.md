@@ -216,7 +216,9 @@ ones that do not match before you see them.
 The index field must be `Bytes?` (optional), should have an `@@index`, and
 must not be `@unique` or `@id`: the generator refuses those. Its value is
 derived on every write; you never set it, and it is left out of results unless
-`exposeIndexColumns: true`.
+`exposeIndexColumns: true`. The one exception is `groupBy` by the index field:
+its value is each group's key, so it stays in the groups. A `groupBy` by an index
+that is still building is refused until the reindex job has filled it.
 
 The options decide what counts as a match, how hard the hashes are to attack,
 and how much the index reveals. Choose them before the first write: changing
@@ -448,7 +450,7 @@ specification repository.
 | `warmOnKeyMiss` | `true` | Fetch a missing key and retry, instead of failing; see *Keys* below. |
 | `strictRaw` | `false` | `true` makes `$queryRaw` and `$executeRaw` throw; see *Raw SQL* below. |
 | `onRawOperation` | none | Called with the operation name for every raw query. |
-| `exposeIndexColumns` | `false` | Leave index fields in returned objects. |
+| `exposeIndexColumns` | `false` | Leave index fields in returned objects. An index field named in a `groupBy`'s `by` is kept either way, as each group's key. |
 | `cardinalityOverride`, `unindexableOverride` | none | See *Blind indexes* above. |
 | `onWarning` | none | A callback for warnings, such as a static key provider outside tests. Its parameter is `ExtensionWarning`: the core's `Warning` plus the adapter's own `"plaintext-read-hook-failed"` kind (see `onPlaintextRead`). **That widens the parameter type** from the core's `Warning` (#298; the package is pre-1.0): a callback annotated `(w: Warning) => void` no longer typechecks, and one that switches on `w.kind` sees a kind the core never emits. |
 
@@ -469,6 +471,11 @@ while each attempt needs keys no earlier fetch covered, so it never loops, and
 if fetching fails, that error is thrown. `warmOnKeyMiss: false` turns this
 off, so no query ever waits on the KMS.
 
+`DerivedKeyProvider` relies on the same retry after a restart: a new process
+cannot read a tenant's data until it has seen that tenant, and the retry warms
+it. Data with no tenant reads either way. With `warmOnKeyMiss: false`, call
+`warm` for every tenant before serving reads (see the core README, *Keys*).
+
 ## Tenant binding
 
 Mark a field `tenant_bound`, then write and read inside a tenant scope, or
@@ -485,6 +492,26 @@ await tenantScope("tenant-a", async () => {
 A write to a tenant-bound field with no tenant is refused. A row written for
 one tenant fails to decrypt under another: the binding is cryptographic, not a
 filter.
+
+A query the callback returns without awaiting, `tenantScope("tenant-b", () =>
+prisma.patient.create(…))`, runs under that scope's tenant, also inside another
+scope. Before 0.3.0 it ran under the outer tenant, with nothing raised
+([#470](https://github.com/fieldseal-dev/fieldseal-spec/issues/470)). Such a
+result is not one of Prisma's own promises, so `$transaction([…])` refuses it:
+put the scope around the transaction instead. Nor does it carry Prisma's fluent
+relation calls: `tenantScope("tenant-b", () => prisma.patient.findUnique(…)).visits()`
+compiles, because the type is still the query's, and throws `TypeError: visits
+is not a function` at run time. Read the relation with `include` or `select`
+instead.
+
+**An empty tenant is refused when it is bound** (#484): `tenantScope("")`,
+`tenantScope(new Uint8Array(0))` and a `tenant` callback that returns either
+throw `FieldsealConfigurationError`, before the query runs and even when it
+touches no tenant-bound field. So call `tenantScope` only when you have a
+tenant: a fallback such as `tenantScope(req.header ?? "", next)` now fails every
+request that has no header. Rows an earlier version wrote under an empty tenant
+are still read through the core, with `tenantId: new Uint8Array(0)`
+([`docs/13`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/13-adapter-prisma.md) §5).
 
 **Tenant identifiers are at most 4,096 bytes** once encoded (spec §6.1). The core refuses a
 longer one with `CONTEXT_LENGTH_EXCEEDED` on every write, lookup and read of an
@@ -606,6 +633,13 @@ The specification requires every implementation to state these.
   `sharedEnvelopeScope()` every matched row stores the identical envelope.
   That is refused by default; opening the scope accepts the equality it
   stores, and no later read recovers per-row randomization.
+- **A nested to-one `update` that reads two ways is refused.** On a related
+  model with a field named `data` or `where`, a payload such as
+  `{ data: { data: value } }` is both Prisma's `{ where, data }` wrapper and a
+  bare update of the `data` field, and the extension cannot tell which Prisma
+  will take ([#463](https://github.com/fieldseal-dev/fieldseal-spec/issues/463)).
+  Write the wrapper as `{ where: {}, data: { … } }`, or give the field an update
+  operation, `{ data: { set: value } }`.
 - **Writes to `Bytes` columns need a cast**, because Prisma types them by
   storage. For text, `String` with `storage: "base64"` avoids it, at a third
   more space.
