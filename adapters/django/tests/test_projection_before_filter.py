@@ -92,8 +92,14 @@ def test_a_projection_with_no_encrypted_filter_is_untouched(rows, project):
         email__isnull=False).count() == 2
 
 
-def test_defer_none_is_not_a_projection(rows):
-    found = Patient.objects.defer("email").defer(None).filter(email=ADA)
+@pytest.mark.parametrize("project", [
+    lambda qs: qs.defer("email"),
+    lambda qs: qs.only("pk"),
+], ids=["defer", "only"])
+def test_defer_none_is_not_a_projection(rows, project):
+    """`defer(None)` clears `only()` too, which is the way out docs/12 gives
+    a model whose default manager defers a column."""
+    found = project(Patient.objects.all()).defer(None).filter(email=ADA)
     assert [p.pk for p in found] == [rows[0].pk]
 
 
