@@ -37,7 +37,29 @@ def _set(tenant_id: bytes | str | None) -> Token[bytes | None]:
     if not isinstance(tenant_id, bytes):
         raise FieldsealConfigurationError(
             f"tenant_id must be bytes or str, got {type(tenant_id).__name__}")
+    if not tenant_id:
+        raise FieldsealConfigurationError(_EMPTY_TENANT)
     return _tenant.set(tenant_id)
+
+
+#: Why an empty tenant is refused (#484). Spec §6.2 keeps a present, empty
+#: `tenant_id` apart from an absent one, and the core accepts both, but no
+#: application means "" as a tenant: it is what a lookup returns when it falls
+#: back (a missing header, an unset variable). Every request whose lookup
+#: falls back would then write under the one tenant "", sharing one key
+#: across tenants with nothing raised, and the Python core's
+#: `EnvelopeKeyProvider` maps "" to the key scope of no tenant at all
+#: (`_scope_of`). The adapter refuses it; the core is the way to read rows an
+#: earlier version wrote under it.
+_EMPTY_TENANT = (
+    "tenant_id is empty. fieldseal_sqlalchemy refuses an empty tenant "
+    "(#484): it is what a tenant lookup returns when it falls back (a "
+    "missing header, an unset variable), and binding it would write every "
+    "such request's rows under one shared key, with nothing raised. Bind the "
+    "real tenant, or `None` where no column is tenant_bound. Rows an earlier "
+    "version wrote under an empty tenant cannot be read through the adapter; "
+    "read them through the core with `FieldContext(tenant_id=b\"\")` and "
+    "write them again under their real tenant (docs/31 §4).")
 
 
 _SET_TENANT_DEPRECATED = (
@@ -87,4 +109,8 @@ def require_tenant(label: str) -> bytes:
             "`with fieldseal_sqlalchemy.tenant_scope(...):`, which ends with "
             "it. Encrypting without it would store a row that no correctly "
             "configured reader can decrypt (docs/31 §4).")
+    if not tenant:
+        # `_set` refuses it; this is the same rule for a value bound into the
+        # context variable some other way.
+        raise FieldsealNotSupported(f"{label}: {_EMPTY_TENANT}")
     return tenant
