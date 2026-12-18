@@ -404,6 +404,12 @@ class FieldsealConfig(AppConfig):
         condition, the next request would raise it again, and caught here it
         read as a KMS failure. `get_settings()` runs before the `try`, so the
         process stops in `ready()` with the settings error.
+
+        **And a refused `WARM_TENANTS` entry**, such as `""` (#484), which
+        `tenant_scope` refuses: `warm_contexts()` only builds contexts and
+        calls no key service, so it also runs before the `try`. Caught, one
+        empty entry (`"".split(",")` of an unset variable) warmed nothing, for
+        every column, behind a warning that blamed the key service.
         """
         import warnings
 
@@ -415,9 +421,12 @@ class FieldsealConfig(AppConfig):
         get_settings()
         from .warm import warm_contexts
 
+        # Outside the `try`: building the contexts makes no network call, so
+        # anything it raises is a refused setting, such as an empty entry in
+        # WARM_TENANTS (#484), and not a key service that is down.
+        contexts, skipped = warm_contexts(
+            tenants=list(cfg.get("WARM_TENANTS", [])))
         try:
-            contexts, skipped = warm_contexts(
-                tenants=list(cfg.get("WARM_TENANTS", [])))
             if contexts:
                 get_client().warm_blocking(contexts)
         except FieldsealWarning:

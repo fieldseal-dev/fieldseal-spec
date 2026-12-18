@@ -130,6 +130,24 @@ class TestReadyHook:
                 app._warm_on_ready()
             reset_client()
 
+    def test_an_empty_warm_tenant_stops_startup_rather_than_warming_nothing(self):
+        """#484: `tenant_scope` refuses an empty tenant. Inside the warming
+        `try`, one `""` in WARM_TENANTS (an unset variable split on commas)
+        made startup warm no column at all and blame the key service. It is a
+        refused setting, so it stops the process in `ready()` (`docs/12` §7)."""
+        from fieldseal_django.apps import FieldsealConfig, reset_client
+        from fieldseal_django.errors import FieldsealConfigurationError
+
+        cfg = dict(__import__("django").conf.settings.FIELDSEAL)
+        cfg["WARM_ON_READY"] = True
+        cfg["WARM_TENANTS"] = "".split(",")
+        with override_settings(FIELDSEAL=cfg):
+            reset_client()
+            app = FieldsealConfig.create("fieldseal_django")
+            with pytest.raises(FieldsealConfigurationError, match="empty tenant"):
+                app._warm_on_ready()
+            reset_client()
+
     def test_it_warns_when_tenant_bound_columns_go_unwarmed(self):
         from fieldseal_django.apps import FieldsealConfig, reset_client
 
