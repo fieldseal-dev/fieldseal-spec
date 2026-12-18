@@ -83,8 +83,8 @@ final class EnvelopeProvider implements KeyProvider {
     static final int WARM_STRIPES = 64;
 
     /**
-     * #471: one slot's warm runs from its key-store lookup to its last change to {@link #active}
-     * or {@link #indexListed} holding its slot's stripe, so two warms of one slot never overlap.
+     * #471: one slot's warm runs from its key-store lookup to its {@code retain}, which sets the
+     * slot's note (#486), holding its slot's stripe, so two warms of one slot never overlap.
      * Unserialised, a warm that read the list before a rotation could finish after one that read
      * it after, and retain and activate its stale list over the newer one: writes rolled back to
      * an older version, or to a revoked one, and an index-key version the store had added stopped
@@ -92,7 +92,7 @@ final class EnvelopeProvider implements KeyProvider {
      * the stale warm's loads have already re-cached versions the newer warm dropped.
      *
      * <p>Striped rather than one lock per slot, so the locks do not grow with the tenants
-     * warmed (#486 is that growth in the two maps above). Two slots on one stripe take turns,
+     * warmed (#486 was that growth, in the per-slot maps this provider used to keep). Two slots on one stripe take turns,
      * which costs time and nothing else: a warm holds one stripe at a time, and the only future
      * it waits on while holding it is a load of its own slot's key, which no other warm can be
      * running. {@code ReentrantLock} rather than {@code synchronized}, so a warm executor of
