@@ -1,7 +1,7 @@
 name: Release
 
 # An experimental pre-1.0 release under PRD §8 (docs/01-prd.md §8), and
-# nothing else. Pushing a `v0.*` tag builds the six artifacts, checks them
+# nothing else. Pushing a `v0.*` tag builds the seven artifacts, checks them
 # against the five conditions, installs and uses them, and then waits for a
 # person: the `publish` job runs in the `release` environment, which requires
 # the maintainer's approval and accepts only `v0.*` tags. After the upload, the
@@ -13,9 +13,11 @@ name: Release
 # itself, and `publish` needs it. Only then does the approval request appear,
 # so the approver is never asked about a commit that failed its own checks.
 #
-# No stored credentials. PyPI and npm both authenticate by trusted publishing
-# (OIDC): the registries were told to trust this repository, this workflow file
-# and the `release` environment, and nothing else.
+# PyPI and npm take no stored credentials: both authenticate by trusted
+# publishing (OIDC), trusting this repository, this workflow file and the
+# `release` environment, and nothing else. Maven Central has no such route, so
+# its Portal user token and the signing key are secrets of the `release`
+# environment, which only the approved publish job can read.
 
 on:
   push:
@@ -31,6 +33,7 @@ concurrency:
 env:
   PYTHON_VERSION: "3.12"
   NODE_VERSION: "24"
+  JAVA_VERSION: "21.0.12"
 
 jobs:
   build:
@@ -49,7 +52,7 @@ jobs:
 
       # The tag names the release, and every package must agree with it. A
       # tag that disagrees is a mistake nobody should have to approve.
-      - name: The tag matches all four package versions
+      - name: The tag matches every package version
         env:
           TAG: ${{ github.ref_name }}
         run: |
@@ -64,12 +67,41 @@ jobs:
               "fieldseal-django": tomllib.load(open("adapters/django/pyproject.toml", "rb"))["project"]["version"],
               "@fieldseal/core": json.load(open("core/typescript/package.json"))["version"],
               "@fieldseal/prisma": json.load(open("adapters/prisma/package.json"))["version"],
+              # fieldseal-core, -core-testing and -hibernate all take this one.
+              "dev.fieldseal (Java)": next(
+                  l.split("=", 1)[1].strip()
+                  for l in open("core/java/gradle.properties", encoding="utf-8")
+                  if l.startswith("version=")),
           }
           bad = {k: v for k, v in found.items() if v != want}
           if bad:
               sys.exit(f"tag {tag} disagrees with {bad}")
-          print(f"all four packages are {want}")
+          print(f"every package is {want}")
           PY
+
+      # The Maven bundle is built by Gradle on the CI JDK, and smoke.py
+      # resolves it in a fresh Gradle project (tools/release/README.md).
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      # Validates both committed wrapper jars against Gradle's checksums.
+      - uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+        with:
+          cache-disabled: true
+
+      # As every Gradle job in conformance.yml (#312): one entry per job,
+      # keyed on the build files of both Java builds.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-java-${{ github.job }}-${{ hashFiles('core/java/**/*.gradle.kts', 'core/java/gradle/libs.versions.toml', 'core/java/gradle.properties', 'adapters/hibernate/*.gradle.kts', 'adapters/hibernate/gradle/libs.versions.toml', 'core/java/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-java-${{ github.job }}-
+            gradle-${{ runner.os }}-java-
 
       - name: Install the build front end and both npm packages' dependencies
         run: |
@@ -77,7 +109,7 @@ jobs:
           (cd core/typescript && npm ci --no-audit --no-fund)
           (cd adapters/prisma && npm ci --no-audit --no-fund)
 
-      - name: Build the six release artifacts
+      - name: Build the seven release artifacts
         run: python tools/release/build_dists.py --out dist-release
 
       - name: Check the PRD §8 conditions against the artifacts
@@ -112,7 +144,7 @@ jobs:
       contents: read
 
   publish:
-    name: Publish to PyPI and npm (needs approval)
+    name: Publish to PyPI, npm and Maven Central (needs approval)
     # Both must pass. `build` checks the artifacts; `conformance` checks that
     # every core and adapter in this commit still reads every other's data.
     needs: [build, conformance]
@@ -133,6 +165,82 @@ jobs:
       - name: Verify the artifacts against SHA256SUMS
         working-directory: dist-release
         run: sha256sum --check --strict SHA256SUMS
+
+      # Maven Central first. Its upload is the step with the least history,
+      # and Central validates a bundle before it publishes anything, so a
+      # refusal there (a signature it cannot check, a missing file) stops the
+      # release while PyPI and npm are still untouched. It takes a stored
+      # credential where the other two take OIDC, and a version there can
+      # never be deleted or replaced.
+      #
+      # The bundle was built unsigned, because the key exists only here. Every
+      # file but the checksums gets a detached signature, the way Central
+      # requires, from a key that lives in a throwaway GNUPGHOME for this step.
+      - name: Sign the Maven Central bundle
+        env:
+          MAVEN_SIGNING_KEY: ${{ secrets.MAVEN_SIGNING_KEY }}
+          MAVEN_SIGNING_PASSWORD: ${{ secrets.MAVEN_SIGNING_PASSWORD }}
+        run: |
+          GNUPGHOME="$(mktemp -d)"
+          export GNUPGHOME
+          trap 'gpgconf --kill gpg-agent; rm -rf "$GNUPGHOME"' EXIT
+          printf '%s\n' "$MAVEN_SIGNING_KEY" | gpg --batch --quiet --import
+          mkdir maven
+          unzip -q dist-release/fieldseal-java-*-bundle.zip -d maven
+          find maven -type f ! -name '*.md5' ! -name '*.sha1' ! -name '*.sha256' ! -name '*.sha512' -print0 |
+            while IFS= read -r -d '' f; do
+              printf '%s' "$MAVEN_SIGNING_PASSWORD" |
+                gpg --batch --quiet --yes --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign "$f"
+              gpg --batch --verify "$f.asc" "$f" >/dev/null 2>&1 ||
+                { echo "::error::the signature on $f does not verify"; exit 1; }
+            done
+          (cd maven && zip -qr ../central-bundle.zip .)
+          echo "signed $(find maven -name '*.asc' | wc -l) files"
+
+      # The Portal's upload API, not a Gradle plugin: the build stays free of
+      # a third-party publishing plugin, and what is uploaded is the approved
+      # bundle plus signatures. AUTOMATIC publishes once Central's validation
+      # passes. A version Central already serves is skipped, so a re-run after
+      # a later failure is safe. repo1.maven.org can lag behind PUBLISHED, and
+      # a re-run in that window uploads again; Central is expected to refuse a
+      # version it already holds, which the first Java release has yet to show.
+      - name: Publish to Maven Central
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          pom="https://repo1.maven.org/maven2/dev/fieldseal/fieldseal-core/$version/fieldseal-core-$version.pom"
+          if curl -sfI "$pom" >/dev/null; then
+            echo "dev.fieldseal $version is already on Maven Central; skipping"
+            exit 0
+          fi
+          token=$(printf '%s:%s' "$MAVEN_CENTRAL_USERNAME" "$MAVEN_CENTRAL_PASSWORD" | base64 -w0)
+          echo "::add-mask::$token"
+          api=https://central.sonatype.com/api/v1/publisher
+          id=$(curl -sS --fail-with-body -H "Authorization: Bearer $token" \
+            -F "bundle=@central-bundle.zip" "$api/upload?name=fieldseal-$version&publishingType=AUTOMATIC")
+          echo "deployment $id"
+          # Validation and publishing usually take a few minutes; allow 30.
+          # An HTTP error here is retried, not fatal: Central goes on publishing
+          # an AUTOMATIC deployment whether or not this job is watching.
+          for _ in $(seq 90); do
+            if ! status=$(curl -sS --fail-with-body -X POST -H "Authorization: Bearer $token" "$api/status?id=$id"); then
+              echo "status request failed; retrying"
+              sleep 20
+              continue
+            fi
+            state=$(jq -r .deploymentState <<<"$status")
+            echo "$state"
+            case "$state" in
+              PUBLISHED) exit 0 ;;
+              FAILED) jq . <<<"$status"; echo "::error::Maven Central refused deployment $id"; exit 1 ;;
+            esac
+            sleep 20
+          done
+          echo "::error::deployment $id was not PUBLISHED after 30 minutes; see central.sonatype.com"
+          exit 1
 
       - name: Separate the Python distributions
         run: |
@@ -247,6 +355,9 @@ jobs:
           | PyPI | [\`fieldseal-django\`](https://pypi.org/project/fieldseal-django/${TAG#v}/) |
           | npm | [\`@fieldseal/core\`](https://www.npmjs.com/package/@fieldseal/core/v/${TAG#v}) |
           | npm | [\`@fieldseal/prisma\`](https://www.npmjs.com/package/@fieldseal/prisma/v/${TAG#v}) |
+          | Maven Central | [\`dev.fieldseal:fieldseal-core\`](https://central.sonatype.com/artifact/dev.fieldseal/fieldseal-core/${TAG#v}) |
+          | Maven Central | [\`dev.fieldseal:fieldseal-core-testing\`](https://central.sonatype.com/artifact/dev.fieldseal/fieldseal-core-testing/${TAG#v}) |
+          | Maven Central | [\`dev.fieldseal:fieldseal-hibernate\`](https://central.sonatype.com/artifact/dev.fieldseal/fieldseal-hibernate/${TAG#v}) |
 
           <!-- Write what changed here, then read the whole note against PRD §8 condition 5 before publishing. -->
 

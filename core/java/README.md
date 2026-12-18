@@ -2,16 +2,23 @@
 
 Field-level encryption for JVM applications, with a format that other languages can read.
 
-> **Under construction: not released.**
-> The client encrypts, decrypts and rotates values with the three key providers, derives blind indexes, passes every shared test vector, and emits the conformance report CI compares with the other cores'. CI's cross-implementation job has it decrypt what the Python and TypeScript cores and both adapters write, and has them decrypt what it writes ([`docs/27`](../../docs/27-core-java.md) §8, stage S7). Its divergence report, [`docs/28`](../../docs/28-java-core-report.md), states what that agreement does and does not show, including that the same kind of AI assistant wrote all three cores. Nothing is published to Maven Central. When it ships, it will ship as an experimental pre-1.0 release under the same terms as the other cores: not independently reviewed, not for production data ([PRD §8](../../docs/01-prd.md)).
+> **Experimental release: not independently reviewed, not for production data.**
+> The cryptographic design this library implements has not been reviewed by
+> anyone outside the project. It is pre-1.0: the stored format may change
+> before 1.0, and data written with it now may have to be re-encrypted if
+> review changes a construction. Writing refuses until you explicitly arm
+> provisional use (spec §4.8). This release is for evaluation and feedback;
+> the terms it is published under are in [PRD §8](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/01-prd.md#8-scope-and-phasing).
+
+CI's cross-implementation job has this core decrypt what the Python and TypeScript cores and the Django, Prisma and Hibernate adapters write, and has them decrypt what it writes. Its divergence report, [`docs/28`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/28-java-core-report.md), states what that agreement does and does not show, including that the same kind of AI assistant wrote all three cores.
 
 This library encrypts individual database values, one field at a time, into a self-describing **envelope**: bytes in, bytes out. Every envelope is bound to the table and column it belongs to, and to the tenant and row when you supply them, so a value copied to the wrong place fails to decrypt instead of decrypting silently.
 
-It implements the [Fieldseal specification](../../docs/02-spec-v0.1.md). Envelopes it writes are meant to be readable by the Python and TypeScript cores, and theirs by it; cross-implementation CI checks that in both directions. Most applications will not call this core directly: they will use the Hibernate adapter, which is planned right after it.
+It implements the [Fieldseal specification](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/02-spec-v0.1.md). Envelopes it writes are meant to be readable by the Python and TypeScript cores, and theirs by it; cross-implementation CI checks that in both directions. Most applications will not call this core directly: they use the Hibernate adapter, [`fieldseal-hibernate`](https://central.sonatype.com/artifact/dev.fieldseal/fieldseal-hibernate).
 
 ## Features
 
-The design this core is built against ([`docs/27`](../../docs/27-core-java.md)). Everything here works now.
+The design this core is built against ([`docs/27`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/27-core-java.md)). Everything here works now.
 
 - **One cipher suite, no knobs.** Suite `0xFF01` is AES-256-GCM with HKDF-SHA-512 and an explicit key commitment. There is no algorithm parameter to get wrong.
 - **A fresh key for every write.** Each encryption draws a new 32-byte seed and derives a key from it that is used once and never again, updates included (spec §5.3).
@@ -26,7 +33,25 @@ JDK 21 or later. The only runtime dependency is BouncyCastle (`bcprov-jdk18on`),
 
 ## Install
 
-Not published yet. To build from source:
+From Maven Central, group `dev.fieldseal`. Gradle:
+
+```kotlin
+implementation("dev.fieldseal:fieldseal-core:VERSION")
+```
+
+Maven:
+
+```xml
+<dependency>
+  <groupId>dev.fieldseal</groupId>
+  <artifactId>fieldseal-core</artifactId>
+  <version>VERSION</version>
+</dependency>
+```
+
+`VERSION` is the release you want; every Fieldseal package of one release shares it. `fieldseal-core-testing` holds `encryptWithMaterials`, the deterministic encrypt the test vectors need. It refuses to run outside `FIELDSEAL_TEST_MODE=1`, so keep it a test dependency.
+
+To build from source:
 
 ```
 git clone https://github.com/fieldseal-dev/fieldseal-spec.git
@@ -77,7 +102,7 @@ IndexDeclaration emailIndex = IndexDeclaration.builder(tableUuid, columnUuid)
 byte[] index = fs.blindIndex("Ada@Example.com", ctx.forIndex("email-eq"));   // 2 bytes
 ```
 
-To look a value up, compute its index, query the index column, then decrypt the candidates and compare them under the index's normalizer (`IndexDeclaration.Normalizer.normalize`), not byte for byte. The index is a filter, never an answer: truncation makes collisions deliberate. For the same reason, pagination built directly on an indexed column is wrong: fetch more candidates than the page needs, decrypt, filter, then paginate. See spec [§7](../../docs/02-spec-v0.1.md) for what an index does and does not hide.
+To look a value up, compute its index, query the index column, then decrypt the candidates and compare them under the index's normalizer (`IndexDeclaration.Normalizer.normalize`), not byte for byte. The index is a filter, never an answer: truncation makes collisions deliberate. For the same reason, pagination built directly on an indexed column is wrong: fetch more candidates than the page needs, decrypt, filter, then paginate. See spec [§7](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/02-spec-v0.1.md) for what an index does and does not hide.
 
 **An index names its own suite.** `suiteId` is required and has no default: it is not taken from the client's write suite or allow-list, so a change of write suite does not change a stored index value. A declaration with no suite, or one that is not registered (`0xFF01` and `0xFF02` are; `0x0001` and `0x0002` are not), is refused with a `ConfigurationError` when the client is built; the builder itself checks nothing, so omitting `suiteId(...)` is caught there and not by the compiler. The declared suite need not be the write suite or on the allow-list, and only its KDF is used, so `0xFF02` can be declared although this core cannot seal under it. The suite is part of the index (spec §7.8): moving an index to another suite is a new index column and a backfill. `fs.indexes()` reports it as `ValidatedIndex.suiteId()`, and it takes part in `ValidatedIndex` equality.
 
@@ -137,8 +162,8 @@ Every failure is a subclass of `FieldsealError`, which is unchecked and sealed. 
 
 The specification requires every implementation to state these.
 
-- **Not released.** See the box at the top.
-- **What it protects against, and how well** (spec [§2](../../docs/02-spec-v0.1.md)):
+- **Not independently reviewed, and pre-1.0.** See the box at the top.
+- **What it protects against, and how well** (spec [§2](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/02-spec-v0.1.md)):
   - Someone who obtains a backup, a stolen disk, a dump or a detached replica volume gets ciphertext without keys. This is the main protection.
   - Someone who can read the tables gets ciphertext too, **except that a column with a blind index leaks which rows share a value**. The longer the truncation length you declare, the fewer collisions there are to blur that: in spec §7.4's example, a match at 16 bits is the same plaintext about 66% of the time, and at 14 bits about 33%.
   - Ciphertext moved to another column fails to decrypt, because the column is bound into every envelope. **Ciphertext moved to another tenant fails only if you supply the tenant id** (`withTenant`), and **to another row of the same column only if you bind the row id** (`withRow`); both are optional. The specification rates protection against such moves as none below conformance level L3.
@@ -159,15 +184,15 @@ The specification requires every implementation to state these.
 
 ## Learn more
 
-- [`docs/27-core-java.md`](../../docs/27-core-java.md): this core's design, and the stage it is at
-- [The specification](../../docs/02-spec-v0.1.md)
-- [The reviewer brief](../../docs/16-reviewer-brief.md): what the independent review is asked to check
+- [`docs/27-core-java.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/27-core-java.md): this core's design, and the stage it is at
+- [The specification](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/02-spec-v0.1.md)
+- [The reviewer brief](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/16-reviewer-brief.md): what the independent review is asked to check
 - [Issues](https://github.com/fieldseal-dev/fieldseal-spec/issues)
-- [SECURITY.md](../../SECURITY.md): how to report a vulnerability
+- [SECURITY.md](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/SECURITY.md): how to report a vulnerability
 
 ## Contributing to this core
 
-It was built in stages (`docs/27` §8), and all eight are done: the Gradle scaffold and CI, an audit of the JDK and BouncyCastle against the test vectors, the envelope codec, registry and error types, the crypto pipeline, key providers and client, blind indexes, the testing artifact with the conformance report, the cross-implementation job, and `docs/27` brought up to date with what was built, with the divergence report ([`docs/28`](../../docs/28-java-core-report.md)). Next is the Hibernate adapter (`docs/26` §5 item 3).
+It was built in stages (`docs/27` §8), and all eight are done: the Gradle scaffold and CI, an audit of the JDK and BouncyCastle against the test vectors, the envelope codec, registry and error types, the crypto pipeline, key providers and client, blind indexes, the testing artifact with the conformance report, the cross-implementation job, and `docs/27` brought up to date with what was built, with the divergence report ([`docs/28`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/28-java-core-report.md)).
 
 ```
 ./gradlew build          # compile (-Xlint:all -Werror) and run every test

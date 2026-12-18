@@ -1,4 +1,4 @@
-"""Build the four release artifacts exactly as they would be published.
+"""Build the release artifacts exactly as they would be published.
 
     python tools/release/build_dists.py --out dist-release
 
@@ -12,6 +12,14 @@ one reason: in this repository the Prisma adapter depends on the core as
 checkout. A published package cannot point at a path, so the staged
 `package.json` names the core by version (`^<core version>`) instead. Nothing
 in the working tree is modified.
+
+Java: one Maven Central bundle, `fieldseal-java-<version>-bundle.zip`, with
+`fieldseal-core`, `fieldseal-core-testing` and `fieldseal-hibernate` in the
+repository layout Central's Portal takes: each jar, its sources and javadoc
+jars, POM and Gradle module file, with their checksums. Gradle writes them
+(`core/java/gradle/publishing.gradle.kts`); they are **unsigned**, because the
+signing key exists only in the `release` environment, where the publish job
+signs them after approval.
 
 The release workflow and the CI release-readiness job both call this script,
 so what CI checks is what would be uploaded. It prints each artifact's sha256
@@ -27,12 +35,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 PYTHON = ["core/python", "adapters/django"]
 NPM = ["core/typescript", "adapters/prisma"]
 NPM_CMD = "npm.cmd" if sys.platform == "win32" else "npm"
+JAVA = ["core/java", "adapters/hibernate"]
 
 
 def run(cmd: list[str], cwd: Path) -> None:
@@ -79,10 +89,30 @@ def build_npm(out: Path) -> None:
             run([NPM_CMD, "pack", "--pack-destination", str(out)], staged)
 
 
+def java_version() -> str:
+    props = (REPO / "core/java/gradle.properties").read_text("utf-8").splitlines()
+    return next(l.split("=", 1)[1].strip() for l in props if l.startswith("version="))
+
+
+def build_java(out: Path) -> None:
+    gradlew = "gradlew.bat" if sys.platform == "win32" else "./gradlew"
+    bundle = out / f"fieldseal-java-{java_version()}-bundle.zip"
+    with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as z:
+        for rel in JAVA:
+            repo = REPO / rel / "build" / "central-bundle"
+            shutil.rmtree(repo, ignore_errors=True)
+            run([gradlew, "--no-daemon", "-q", "publishMavenPublicationToBundleRepository"], REPO / rel)
+            for f in sorted(repo.rglob("*")):
+                # maven-metadata.xml belongs to a repository, not to a release; Central builds its own.
+                if f.is_file() and not f.name.startswith("maven-metadata.xml"):
+                    info = zipfile.ZipInfo(f.relative_to(repo).as_posix(), (1980, 1, 1, 0, 0, 0))
+                    z.writestr(info, f.read_bytes(), zipfile.ZIP_DEFLATED)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, default=REPO / "dist-release")
-    ap.add_argument("--only", choices=["python", "npm"])
+    ap.add_argument("--only", choices=["python", "npm", "java"])
     args = ap.parse_args(argv)
     out: Path = args.out.resolve()
     if out.exists():
@@ -92,6 +122,8 @@ def main(argv: list[str] | None = None) -> int:
         build_python(out)
     if args.only in (None, "npm"):
         build_npm(out)
+    if args.only in (None, "java"):
+        build_java(out)
     sums = []
     for f in sorted(out.iterdir()):
         if f.name == "SHA256SUMS":

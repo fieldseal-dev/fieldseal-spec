@@ -60,7 +60,7 @@ A second agent reviewed the first draft of the design against the repository and
 
 - **The JDK floor.** Decided **21** by the maintainer on 2026-09-22 (`docs/26` §5 item 1, `docs/07` §7). The ground is that the Hibernate adapter is in Phase 2's scope and is the reason this core exists. The draft's claim that Hibernate deployments skew toward 17 and 21 is unsourced and is not part of that ground.
 - **The report-contract gap.** Applied literally, `docs/14` §4 gave this core `not-run` on both length-bound entries forever. G26 ([#176](https://github.com/fieldseal-dev/fieldseal-spec/issues/176), closed 2026-09-22) added the `basis` field and the seam route, so this core can record `pass` with `basis: "seam"` under the conditions in §6.5.
-- **Still open:** the Maven coordinates. A group id such as `dev.fieldseal` needs its namespace verified on Maven Central before anything is published under it, and nothing is published under this document outside PRD §8's five experimental-release conditions (§10).
+- **The Maven coordinates. Decided 2026-12-18 by the maintainer.** Group `dev.fieldseal`, verified on the Central Portal, with the artifacts `fieldseal-core`, `fieldseal-core-testing` and, for the Hibernate adapter, `fieldseal-hibernate`. They release under the shared `v0.MINOR.PATCH` tag with the Python and TypeScript packages, from one version in `core/java/gradle.properties`, as experimental pre-1.0 releases under PRD §8's five conditions (§10; `tools/release/README.md`).
 
 ---
 

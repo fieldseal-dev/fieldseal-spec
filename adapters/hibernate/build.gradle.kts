@@ -5,9 +5,10 @@ plugins {
 }
 
 group = "dev.fieldseal"
-// Coordinates are unsettled (docs/27 §0.3) and nothing is published outside
-// PRD §8's experimental-release conditions.
-version = "0.0.0-SNAPSHOT"
+// The Java core's version (core/java/gradle.properties): the two release together under the
+// shared tag, and this adapter depends on the core of exactly its own version.
+version = rootDir.resolve("../../core/java/gradle.properties").readLines()
+    .single { it.startsWith("version=") }.substringAfter("=")
 
 repositories { mavenCentral() }
 
@@ -17,7 +18,7 @@ java {
 }
 
 dependencies {
-    api(libs.fieldseal.core)
+    api("dev.fieldseal:fieldseal-core:$version")
     api(libs.hibernate.core)
     compileOnly(libs.hibernate.models)
 
@@ -35,6 +36,8 @@ tasks.withType<JavaCompile>().configureEach {
     options.compilerArgs.addAll(listOf("-Xlint:all", "-Xlint:-processing", "-Xlint:-classfile", "-Werror"))
 }
 
+apply(from = rootDir.resolve("../../core/java/gradle/publishing.gradle.kts"))
+
 // The version the backfill frontend writes into each run row's `frontend` column (docs/29 §11.2).
 tasks.processResources {
     val v = project.version.toString()
@@ -49,6 +52,8 @@ tasks.test {
     // FIELDSEAL_TEST_DB=h2|postgres picks the database (docs/29 §8); h2 by default.
     environment("FIELDSEAL_TEST_DB", System.getenv("FIELDSEAL_TEST_DB") ?: "h2")
     environment.remove("FIELDSEAL_ARM_PROVISIONAL_SUITES")
+    // BackfillStartTest checks the version the frontend records against this one.
+    systemProperty("fieldseal.version", project.version.toString())
     testLogging {
         events("failed")
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
