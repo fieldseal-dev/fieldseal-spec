@@ -19,6 +19,10 @@ import { DekCache, type EvictionCause } from "../src/cache.ts";
 
 const MAX_AGE = 100;
 
+function notSwept(evicted: string[]): string[] {
+  return evicted.filter((e) => !e.endsWith(":max-age"));
+}
+
 function cache(capacity: number, now: { t: number }, evicted: string[]): DekCache {
   return new DekCache(
     { maxAgeMs: MAX_AGE, maxUses: 3, capacity },
@@ -153,7 +157,8 @@ describe("max-age sweep result (#478)", () => {
   it("matches a walk of every entry for any sequence of operations", () => {
     // Return values, evictions, size and metrics after every step. The order
     // of the evictions within one sweep is not compared: the old walk went in
-    // LRU order, the new one goes oldest first.
+    // LRU order, the new one goes oldest first. Every other eviction is
+    // compared in order.
     const key = fc.integer({ min: 0, max: 7 });
     const op = fc.oneof(
       fc.tuple(fc.constant("put" as const), key, fc.boolean()),
@@ -190,6 +195,10 @@ describe("max-age sweep result (#478)", () => {
             expect(a[o[0]](`k${o[1]}`)?.[0]).toBe(b[o[0]](`k${o[1]}`));
           }
           expect([...evA].sort()).toEqual([...evB].sort());
+          // Outside a sweep the order is LRU order in both: the capacity
+          // victim and the order `clear` drops in. The reference keeps LRU
+          // order in its Map; the cache under test keeps it in a list.
+          expect(notSwept(evA)).toEqual(notSwept(evB));
           expect(a.size).toBe(b.size);
           expect(a.metrics).toEqual(b.metrics);
         }
@@ -222,5 +231,37 @@ describe("max-age sweep cost (#478)", () => {
     const small = putCostAtFull(256);
     const large = putCostAtFull(256 * 32);
     expect(large / small).toBeLessThan(8);
+  });
+
+  function churnCost(capacity: number): number {
+    // Median ms per put on a full cache that has already turned over once, so
+    // every put evicts the least recently used entry and the evictions have
+    // piled up behind the front of the LRU order.
+    const c = new DekCache({ maxAgeMs: 86_400_000, maxUses: 3, capacity });
+    const m = new Uint8Array(32);
+    const start = performance.now();
+    for (let i = 0; i < 2 * capacity; i++) {
+      c.put(`fill${i}`, m);
+      // A full walk on every put would take hours here; fail instead.
+      if (i % 4096 === 0) expect(performance.now() - start).toBeLessThan(60_000);
+    }
+    const batches: number[] = [];
+    for (let b = 0; b < 5; b++) {
+      const t = performance.now();
+      for (let i = 0; i < 2000; i++) c.put(`b${b}-${i}`, m);
+      batches.push((performance.now() - t) / 2000);
+    }
+    batches.sort((x, y) => x - y);
+    return batches[2] as number;
+  }
+
+  it("evicting for capacity costs about the same in a cache 256 times larger", () => {
+    // With the Map as the LRU, each capacity eviction took the Map's first key,
+    // and `keys().next()` skips every entry deleted since the Map last
+    // compacted, so a put's cost grew with the cache. The list takes its least
+    // recent entry in constant time.
+    const small = churnCost(256);
+    const large = churnCost(256 * 256);
+    expect(large / small).toBeLessThan(4);
   });
 });

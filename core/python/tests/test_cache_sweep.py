@@ -51,6 +51,10 @@ class _FullWalkCache(DekCache):
                 self._drop(key, e, "max-age", count=True, deferred=deferred)
 
 
+def _not_swept(evicted: list[str]) -> list[str]:
+    return [e for e in evicted if not e.endswith(":max-age")]
+
+
 class TestSweepResult:
     def test_an_expired_entry_behind_a_live_one_in_lru_order_is_swept(self):
         """The case an early stop in LRU order gets wrong: `a` is the oldest
@@ -132,7 +136,8 @@ class TestSweepResult:
         leaves the cache in the state the pre-#478 full walk leaves it in,
         with the same return values and the same evictions. The order of the
         evictions within one sweep is not compared: the old walk went in LRU
-        order, the new one goes oldest first."""
+        order, the new one goes oldest first. Every other eviction is
+        compared in order."""
         now_a, ev_a = [1000.0], []
         now_b, ev_b = [1000.0], []
         a = _cache(capacity, now_a, ev_a)
@@ -155,6 +160,9 @@ class TestSweepResult:
                 key = f"k{op[1]}"
                 assert getattr(a, op[0])(key) == getattr(b, op[0])(key), op
             assert sorted(ev_a) == sorted(ev_b), op
+            # Outside a sweep the order is LRU order in both: the capacity
+            # victim and the order `clear` drops in.
+            assert _not_swept(ev_a) == _not_swept(ev_b), op
             assert list(a._entries) == list(b._entries), op
             assert set(a._by_age) == set(a._entries), op
             assert a.metrics == b.metrics, op
@@ -188,3 +196,36 @@ class TestSweepCost:
         small = self._put_cost_at_full(256)
         large = self._put_cost_at_full(256 * 32)
         assert large / small < 8, (small, large)
+
+    @staticmethod
+    def _churn_cost(capacity: int) -> float:
+        """Median seconds per put on a full cache that has already turned
+        over once, so every put evicts the least recently used entry and the
+        evictions have piled up behind the front of the LRU order."""
+        c = DekCache(CachePolicy(max_age=timedelta(days=1), max_uses=3,
+                                 capacity=capacity))
+        material = bytes(32)
+        start = time.perf_counter()
+        for i in range(2 * capacity):
+            c.put(f"fill{i}", material)
+            # A full walk on every put would take hours here; fail instead.
+            if i % 4096 == 0:
+                assert time.perf_counter() - start < 60, (capacity, i)
+        batches = []
+        for b in range(5):
+            start = time.perf_counter()
+            for i in range(2000):
+                c.put(f"b{b}-{i}", material)
+            batches.append((time.perf_counter() - start) / 2000)
+        return statistics.median(batches)
+
+    def test_evicting_for_capacity_costs_the_same_in_a_large_cache(self):
+        """With a plain dict as the LRU, each capacity eviction took the
+        dict's first key, and `next(iter())` skips every slot deleted since
+        the dict last resized, so a put's cost grew with the cache: about 8
+        times as much at 65,536 entries as at 256. An OrderedDict takes its
+        first key in constant time. The bound is half of what the plain dict
+        gives."""
+        small = self._churn_cost(256)
+        large = self._churn_cost(256 * 256)
+        assert large / small < 4, (small, large)

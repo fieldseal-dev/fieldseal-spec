@@ -113,8 +113,12 @@ class DekCache:
         # the GIL -- do not "fix" reads into lock acquisitions, PR #57
         # review, item 7).
         self.metrics = CacheMetrics()
-        # Plain dict: insertion-ordered; re-inserting on access makes it an LRU.
-        self._entries: dict[str, _Entry] = {}
+        # LRU order, least recently used first: `get` moves a hit to the end,
+        # and capacity eviction takes the front. An OrderedDict, not a plain
+        # dict, for the reason `_by_age` gives below: a full cache evicts from
+        # the front on every put, and a plain dict rescans its deleted slots
+        # on each `next(iter())`, so a put's cost grew with the cache (#478).
+        self._entries: OrderedDict[str, _Entry] = OrderedDict()
         # The same keys in `inserted_at` order, oldest first (#478). `put` is
         # the only writer of `inserted_at`, so put order is age order; `get`
         # never reorders this one, so the max-age sweep can walk it from the
@@ -201,8 +205,7 @@ class DekCache:
                                    deferred=deferred)
                         return out
                 # LRU touch.
-                del self._entries[key]
-                self._entries[key] = e
+                self._entries.move_to_end(key)
                 return out
         finally:
             self._fire(deferred)
@@ -290,12 +293,13 @@ class DekCache:
 
     def _sweep_expired(
             self, deferred: list[tuple[str, EvictionCause]]) -> None:
-        # `_entries` is in LRU order (get re-inserts), but `_by_age` is in
-        # insertion-time order, so every expired entry is at its front and
-        # the walk stops at the first live one: amortized O(1) per put, with
-        # the same result as walking every entry (#478). Each entry is
-        # dropped at most once, so a put that finds k expired entries does k
-        # steps, and those k were paid for by the k puts that made them.
+        # `_entries` is in LRU order (get moves a hit to the end), but
+        # `_by_age` is in insertion-time order, so every expired entry is at
+        # its front and the walk stops at the first live one: amortized O(1)
+        # per put, with the same result as walking every entry (#478). Each
+        # entry is dropped at most once, so a put that finds k expired
+        # entries does k steps, and those k were paid for by the k puts that
+        # made them.
         now = self._now()
         max_age = self.policy.max_age.total_seconds()
         while self._by_age:
