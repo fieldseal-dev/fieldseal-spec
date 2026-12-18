@@ -24,18 +24,28 @@ from fieldseal import FieldContext
 
 from .errors import FieldsealConfigurationError
 
-#: Set per request (middleware), per task (Celery), or per command. A
-#: ContextVar rather than thread-local so that async views and thread pools
-#: inherit it the way Django's own async plumbing expects.
+#: Bound per request (`middleware.TenantMiddleware`), per task (Celery) or
+#: per command, always with `tenant_scope()`. A ContextVar rather than a
+#: thread-local so that asyncio tasks and asgiref's `sync_to_async` and
+#: `async_to_sync` carry it the way Django's own async plumbing expects. A
+#: thread pool does not: a `ThreadPoolExecutor` runs each task in its worker
+#: thread's own context, which persists from one task to the next, and so do
+#: the WSGI servers that reuse a thread per request (#475).
 _tenant: ContextVar[bytes | None] = ContextVar(
     "fieldseal_django_tenant", default=None)
 
 
 def set_tenant(tenant_id: bytes | str | None) -> Token[bytes | None]:
-    """Bind the tenant for the current context.
+    """Bind the tenant for the current context, until the returned token
+    is reset.
 
-    Returns the `Token` so a caller can restore the previous value; prefer
-    `tenant_scope()`, which does it for you.
+    Prefer `tenant_scope()`, which resets it for you. A tenant set here and
+    never reset outlives the request that set it: a WSGI server that reuses
+    a thread (wsgiref, gunicorn `sync` and `gthread`, waitress) serves the
+    thread's next request in the same context, and a request that sets no
+    tenant is then served under this one rather than refused (#475). Call it
+    only inside a `tenant_scope()` or a request under `TenantMiddleware`,
+    whose exit undoes it, or reset the token yourself in a `finally`.
     """
     if tenant_id is None:
         return _tenant.set(None)
@@ -56,8 +66,9 @@ def get_tenant() -> bytes | None:
 def tenant_scope(tenant_id: bytes | str | None) -> Iterator[None]:
     """Bind a tenant for the duration of a block, restoring the previous one.
 
-    The shape management commands and Celery tasks should use, because the
-    middleware that would otherwise set it never runs there.
+    The way to bind a tenant. `TenantMiddleware` runs each request in one;
+    management commands, Celery tasks and shell sessions run outside any
+    request and need their own.
     """
     token = set_tenant(tenant_id)
     try:
@@ -79,13 +90,13 @@ def require_tenant(model: str, field: str) -> bytes:
     if tenant is None:
         raise FieldsealConfigurationError(
             f"{model}.{field} is declared tenant_bound and no tenant is set "
-            "in this context. Set one with "
-            "`fieldseal_django.context.set_tenant(...)` or the "
-            "`tenant_scope(...)` context manager -- the shipped middleware "
-            "covers requests, but management commands, Celery tasks and "
-            "shell sessions run outside it and must set it themselves. "
-            "Encrypting without it would store a row that no correctly "
-            "configured reader can decrypt."
+            "in this context. Bind one around the work with "
+            "`with fieldseal_django.tenant_scope(...):`. For requests, list "
+            "a subclass of `fieldseal_django.middleware.TenantMiddleware` "
+            "that returns each request's tenant; management commands, "
+            "Celery tasks and shell sessions run outside it and need their "
+            "own `tenant_scope(...)`. Encrypting without a tenant would "
+            "store a row that no correctly configured reader can decrypt."
         )
     return tenant
 
