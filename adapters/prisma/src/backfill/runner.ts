@@ -81,6 +81,47 @@ type Delegate = {
   update(args: unknown): Promise<unknown>;
 };
 
+/**
+ * This process's smallest and largest batch (rows processed) and its longest hold, for the final report (PROCEDURE
+ * §9 item 4). Running values, not a list of every batch: the list grew with the run, and spreading it into
+ * `Math.min` threw a `RangeError` past the engine's argument limit, after the last batch had already committed the run
+ * `complete` (#479).
+ */
+export class BatchStats {
+  #count = 0;
+  #min = Number.POSITIVE_INFINITY;
+  #max = 0;
+  #maxHold = 0;
+
+  /** One committed batch that processed `rows` rows (at least one) and held its transaction `hold` seconds. */
+  add(rows: number, hold: number): void {
+    this.#count += 1;
+    if (rows < this.#min) this.#min = rows;
+    if (rows > this.#max) this.#max = rows;
+    if (hold > this.#maxHold) this.#maxHold = hold;
+  }
+
+  /** How many batches were added. */
+  get count(): number {
+    return this.#count;
+  }
+
+  /** The smallest batch; null: none was added. */
+  get min(): number | null {
+    return this.#count > 0 ? this.#min : null;
+  }
+
+  /** The largest batch; null: none was added. */
+  get max(): number | null {
+    return this.#count > 0 ? this.#max : null;
+  }
+
+  /** The longest hold in seconds; null: no batch was added. */
+  get maxHold(): number | null {
+    return this.#count > 0 ? this.#maxHold : null;
+  }
+}
+
 /** A key as the model's own Prisma type takes it: never a `number` for a `BigInt` (docs/13 §10.4). */
 export function prismaKey(prismaType: string, text: string): number | bigint | string {
   if (prismaType === "Int") return Number(text);
@@ -102,8 +143,7 @@ export class Runner {
   #after: string | null;
   #failures = 0;
   #rows = 0;
-  #sizes: number[] = [];
-  #maxHold = 0;
+  readonly #stats = new BatchStats();
   /** §5.2 step 9. Other databases queue their waiters, and need none. */
   readonly sqliteYield: number;
 
@@ -152,8 +192,7 @@ export class Runner {
       errors = 0;
       if (result.processed > 0) {
         // An empty select (the end of the table) processed nothing and sizes nothing.
-        this.#sizes.push(result.processed);
-        this.#maxHold = Math.max(this.#maxHold, result.hold);
+        this.#stats.add(result.processed, result.hold);
         n = this.#nextSize(n, result.hold, result.processed);
       }
       if (result.done) break;
@@ -176,9 +215,9 @@ export class Runner {
       stoppedByMaxFailures: stopped,
       processRows: this.#rows,
       processSeconds: seconds,
-      batchRowsMin: this.#sizes.length > 0 ? Math.min(...this.#sizes) : null,
-      batchRowsMax: this.#sizes.length > 0 ? Math.max(...this.#sizes) : null,
-      maxBatchSeconds: this.#sizes.length > 0 ? this.#maxHold : null,
+      batchRowsMin: this.#stats.min,
+      batchRowsMax: this.#stats.max,
+      maxBatchSeconds: this.#stats.maxHold,
       failuresByCode: await state.failuresByCode(this.#client.db, this.#runId),
       columnCounts: await state.loadColumnCounts(this.#client.db, this.#runId),
     };

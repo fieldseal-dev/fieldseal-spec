@@ -44,7 +44,6 @@ __all__ = [
     "nfc",
     "first_unassigned",
     "Unassigned",
-    "combining_class",
 ]
 
 # Hangul, composed algorithmically rather than from the tables (UAX #15 §3.12).
@@ -97,12 +96,6 @@ def _load() -> None:
         his.append(int(b, 16) if b else int(a, 16))
 
     _casefold, _ccc, _decomp, _comp, _lo, _hi = cf, cc, dc, cp_pairs, los, his
-
-
-def combining_class(cp: int) -> int:
-    _load()
-    assert _ccc is not None
-    return _ccc.get(cp, 0)
 
 
 class Unassigned(NamedTuple):

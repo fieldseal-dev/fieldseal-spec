@@ -4,7 +4,10 @@
  * Eviction on max-age AND max-uses (≤ 2^32) AND capacity (LRU). Evicted
  * material is overwritten with zeros. Max-age is enforced on every read
  * (`get`, `peek`, `has`) and swept on every `put`, so expired material does
- * not linger until its exact key happens to be read again. Uses count per
+ * not linger until its exact key happens to be read again. The sweep walks an
+ * insertion-time list from its oldest end and stops at the first live entry,
+ * so a put costs amortized O(1) rather than a walk of the whole cache (#478).
+ * Uses count per
  * cached entry, incremented per **DEK-role** `encryption_key` return
  * (docs/09 §8.3); the index role has no use budget, because an index key is
  * never AEAD key material and draws no nonce, so the SP 800-38D ceiling
@@ -59,6 +62,22 @@ interface Entry {
    * can forget it and quietly spend a budget the entry does not have.
    */
   counted: boolean;
+  /** This entry's key, so the age list can name what it drops. */
+  readonly key: string;
+  /**
+   * The neighbours in `insertedAt` order (#478): a doubly linked list through
+   * the entries, oldest first, which `get` never reorders. `undefined` at
+   * either end and once the entry is dropped.
+   */
+  older: Entry | undefined;
+  newer: Entry | undefined;
+  /**
+   * The neighbours in LRU order, least recently used first: `get` moves a hit
+   * to the most recent end, and capacity eviction takes the least recent one.
+   * `undefined` at either end and once the entry is dropped.
+   */
+  lessRecent: Entry | undefined;
+  moreRecent: Entry | undefined;
 }
 
 export const MAX_USES_CEILING = 2 ** 32;
@@ -82,8 +101,20 @@ export class DekCache {
     misses: 0,
     evictions: { "max-age": 0, "max-uses": 0, capacity: 0, explicit: 0, clear: 0 },
   };
-  // Map iteration order is insertion order; re-inserting on access makes it an LRU.
+  // Key lookup only. LRU order is the `lessRecent`/`moreRecent` list from
+  // `#leastRecent`, not this Map's insertion order: a full cache evicts from
+  // the front on every put, and draining a Map from its front is quadratic
+  // for the reason given below (#478).
   readonly #entries = new Map<string, Entry>();
+  #leastRecent: Entry | undefined = undefined;
+  #mostRecent: Entry | undefined = undefined;
+  // The same entries in `insertedAt` order, oldest first (#478): the max-age
+  // sweep walks from `#oldest` and stops at the first live entry instead of
+  // walking the whole cache on every put. A linked list rather than a second
+  // Map, because draining a Map from its front rescans the deleted slots on
+  // each `keys().next()` and is quadratic again.
+  #oldest: Entry | undefined = undefined;
+  #newest: Entry | undefined = undefined;
   readonly #hooks: CacheHooks;
   readonly #now: () => number;
 
@@ -117,15 +148,23 @@ export class DekCache {
     const existing = this.#entries.get(key);
     if (existing !== undefined) this.#drop(key, existing, "explicit", false);
     while (this.#entries.size >= this.policy.capacity) {
-      const oldest = this.#entries.keys().next().value as string;
-      this.#drop(oldest, this.#entries.get(oldest) as Entry, "capacity", true);
+      const lru = this.#leastRecent as Entry;
+      this.#drop(lru.key, lru, "capacity", true);
     }
-    this.#entries.set(key, {
+    const entry: Entry = {
       material: new Uint8Array(material),
       insertedAt: this.#now(),
       uses: 0,
       counted: options.counted ?? true,
-    });
+      key,
+      older: undefined,
+      newer: undefined,
+      lessRecent: undefined,
+      moreRecent: undefined,
+    };
+    this.#entries.set(key, entry);
+    this.#linkByAge(entry);
+    this.#linkMostRecent(entry);
   }
 
   /**
@@ -156,8 +195,8 @@ export class DekCache {
       }
     }
     // LRU touch.
-    this.#entries.delete(key);
-    this.#entries.set(key, e);
+    this.#unlinkRecency(e);
+    this.#linkMostRecent(e);
     return out;
   }
 
@@ -203,21 +242,77 @@ export class DekCache {
 
   /** Evicts and zeroizes everything (e.g. before a fork, docs/09 §10). */
   clear(): void {
-    for (const [k, e] of [...this.#entries]) this.#drop(k, e, "clear", true);
+    // Least recent first, the order the Map kept before #478 moved LRU order
+    // into the list, so `onEvict` hooks see the same sequence.
+    const all: Entry[] = [];
+    for (let e = this.#leastRecent; e !== undefined; e = e.moreRecent) all.push(e);
+    for (const e of all) this.#drop(e.key, e, "clear", true);
   }
 
   #sweepExpired(): void {
     const now = this.#now();
-    // Entries are in LRU order (get() re-inserts), not insertion-time order,
-    // so a full walk is required; n is bounded by `capacity`.
-    for (const [k, e] of [...this.#entries]) {
-      if (now - e.insertedAt >= this.policy.maxAgeMs) this.#drop(k, e, "max-age", true);
+    // The recency list is in LRU order (get() moves a hit), but the age list is in
+    // insertion-time order, so every expired entry is at its oldest end and
+    // the walk stops at the first live one: amortized O(1) per put, with the
+    // same result as walking every entry (#478). Each entry is dropped at
+    // most once, so a put that finds k expired entries does k steps, paid
+    // for by the k puts that made them. `#oldest` is read again after each
+    // drop, so an `onEvict` hook that puts cannot leave the walk stale.
+    for (let e = this.#oldest; e !== undefined && now - e.insertedAt >= this.policy.maxAgeMs; e = this.#oldest) {
+      this.#drop(e.key, e, "max-age", true);
     }
+  }
+
+  /**
+   * Links `e` into the age list after the newest entry no newer than it.
+   * With a clock that never steps back that is the newest entry, one step.
+   * The default clock, `Date.now`, is a wall clock and can step back (an NTP
+   * correction); the walk back keeps the list in `insertedAt` order then, so
+   * the sweep's early stop cannot leave an expired entry holding a slot. Ties
+   * keep put order.
+   */
+  #linkByAge(e: Entry): void {
+    let after = this.#newest;
+    while (after !== undefined && after.insertedAt > e.insertedAt) after = after.older;
+    e.older = after;
+    e.newer = after === undefined ? this.#oldest : after.newer;
+    if (e.older === undefined) this.#oldest = e;
+    else e.older.newer = e;
+    if (e.newer === undefined) this.#newest = e;
+    else e.newer.older = e;
+  }
+
+  #unlinkByAge(e: Entry): void {
+    if (e.older === undefined) this.#oldest = e.newer;
+    else e.older.newer = e.newer;
+    if (e.newer === undefined) this.#newest = e.older;
+    else e.newer.older = e.older;
+    e.older = undefined;
+    e.newer = undefined;
+  }
+
+  #linkMostRecent(e: Entry): void {
+    e.lessRecent = this.#mostRecent;
+    e.moreRecent = undefined;
+    if (this.#mostRecent === undefined) this.#leastRecent = e;
+    else this.#mostRecent.moreRecent = e;
+    this.#mostRecent = e;
+  }
+
+  #unlinkRecency(e: Entry): void {
+    if (e.lessRecent === undefined) this.#leastRecent = e.moreRecent;
+    else e.lessRecent.moreRecent = e.moreRecent;
+    if (e.moreRecent === undefined) this.#mostRecent = e.lessRecent;
+    else e.moreRecent.lessRecent = e.lessRecent;
+    e.lessRecent = undefined;
+    e.moreRecent = undefined;
   }
 
   #drop(key: string, e: Entry, cause: EvictionCause, count: boolean): void {
     e.material.fill(0);
     this.#entries.delete(key);
+    this.#unlinkByAge(e);
+    this.#unlinkRecency(e);
     if (count) {
       this.metrics.evictions[cause]++;
       this.#hooks.onEvict?.(key, cause);

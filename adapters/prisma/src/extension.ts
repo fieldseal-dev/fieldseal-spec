@@ -138,10 +138,13 @@ export interface FieldsealExtensionOptions {
    * L4: on `KEY_UNAVAILABLE`, `await client.warm(...)` for the contexts the
    * operation asked for and run the pass again (`warm.ts`, `docs/13` §5).
    *
-   * On by default, and inert unless the key provider implements `warm` -- so
-   * `StaticKeyProvider` and `DerivedKeyProvider` deployments behave exactly as
-   * before, and an `EnvelopeKeyProvider` one stops serving `KEY_UNAVAILABLE`
-   * for every read until an operator warms the cache by hand.
+   * On by default, and inert unless the key provider implements `warm`, so a
+   * `StaticKeyProvider` deployment behaves exactly as before. Both other
+   * shipped providers depend on it after a restart: an `EnvelopeKeyProvider`
+   * deployment would otherwise serve `KEY_UNAVAILABLE` for every read until an
+   * operator warms the cache by hand, and a `DerivedKeyProvider` one would
+   * serve it for every read of a tenant's data until that tenant is warmed or
+   * written (its tenantless data reads either way; #480).
    *
    * Set `false` to keep the stricter property that no query ever blocks on the
    * key service: the miss is then raised, as it is in every sync adapter.

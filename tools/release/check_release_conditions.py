@@ -42,7 +42,9 @@ from pathlib import Path
 # `build`, which the release jobs install to make the artifacts, depends on
 # `packaging`, so it is there wherever this script runs after a build.
 from packaging.requirements import Requirement
-from packaging.version import Version
+from packaging.specifiers import SpecifierSet
+from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion, Version
 
 WARN = "EXPERIMENTAL, NOT INDEPENDENTLY REVIEWED, NOT FOR PRODUCTION DATA"
 README_WARN = "**Experimental release: not independently reviewed, not for production data.**"
@@ -70,6 +72,8 @@ OVERCLAIM = [r"production[- ]ready", r"battle[- ]tested", r"military[- ]grade",
              r"\b(has|have|is|are) been (independently |externally )?(reviewed|audited)\b",
              r"\b(is|are) (independently |externally )?audited\b"]
 ADAPTERS = {"fieldseal-django", "@fieldseal/prisma"}
+# The core each adapter must depend on, by registry name (#483).
+CORE_OF = {"fieldseal-django": "fieldseal", "@fieldseal/prisma": "@fieldseal/core"}
 
 failures: list[str] = []
 
@@ -130,40 +134,99 @@ def wheel(path: Path) -> None:
         if not any(n.endswith("licenses/LICENSE") for n in z.namelist()):
             fail(pkg, "wheel carries no LICENSE")
         check_readme(pkg, meta.get_payload() or "")
-        # The adapter and the core release together, and a 0.x minor may
-        # break: the adapter takes the core of its own minor and no other.
-        # Within the minor the floor may rise to the adapter's own version,
-        # when the adapter needs something a later patch of the core added
-        # (0.2.1: `read_header`, which 0.2.0 does not export).
-        version = meta["Version"]
-        minor = int(version.split(".")[1])
-        for dep in meta.get_all("Requires-Dist", []):
-            req = Requirement(dep)
-            if req.name != "fieldseal":
-                continue
-            # Read as a version set, not as text: `<0.30` and a missing
-            # floor both contain the wanted bound as a substring. The minor
-            # has to be inside from the core released alongside (the
-            # adapter's own version) to a late patch, so a range that shuts
-            # out that core or later patches fails too; nothing on either
-            # side of the minor may be; and no bound may name a pre-release,
-            # which `contains` leaves out unless asked.
-            allowed = req.specifier
-            whole = (allowed.contains(version)
-                     and allowed.contains(f"0.{minor}.999"))
-            outside = (
-                (minor and allowed.contains(f"0.{minor - 1}.999"))
-                or allowed.contains(f"0.{minor + 1}.0"))
-            pre = any(
-                s.operator != "===" and
-                Version(s.version.removesuffix(".*")).is_prerelease
-                for s in allowed)
-            if not whole or outside or pre:
-                fail(pkg, f"{dep!r} does not pin the core to the 0.{minor} "
-                          f"minor, at {version} or later "
-                          f"(>=0.{minor}.0,<0.{minor + 1} or a floor up to "
-                          f">={version})")
+        if pkg in ADAPTERS:
+            # Exactly one requirement on the core, with no marker: a marker
+            # (`; extra == "x"`) would leave a plain install without it, and
+            # with none at all the wheel installs and fails on first import
+            # (#483; smoke.py installs both wheels together, which hides it).
+            core = canonicalize_name(CORE_OF[pkg])
+            reqs = [Requirement(dep) for dep in meta.get_all("Requires-Dist", [])]
+            on_core = [r for r in reqs if canonicalize_name(r.name) == core]
+            if len(on_core) != 1:
+                fail(pkg, f"has {len(on_core)} requirements on the core {core!r}, needs exactly one (#483)")
+            for req in on_core:
+                if req.marker is not None:
+                    fail(pkg, f"{str(req)!r} has a marker, so a plain install would leave the core out")
+                check_core_pin(pkg, meta["Version"], str(req), req.specifier)
         print(f"ok  {path.name}: {pkg} {meta['Version']}")
+
+
+def check_core_pin(pkg: str, version: str, shown: str, allowed: SpecifierSet) -> None:
+    """The adapter takes the core of its own 0.x minor and no other.
+
+    The adapter and the core release together, and a 0.x minor may break.
+    Within the minor the floor may rise to the adapter's own version, when the
+    adapter needs something a later patch of the core added (0.2.1:
+    `read_header`, which 0.2.0 does not export).
+
+    Read as a version set, not as text: `<0.30` and a missing floor both
+    contain the wanted bound as a substring. The minor has to be inside from
+    the core released alongside (the adapter's own version) to a late patch,
+    so a range that shuts out that core or later patches fails too; nothing
+    on either side of the minor may be; and no bound may name a pre-release,
+    which `contains` leaves out unless asked.
+    """
+    minor = int(version.split(".")[1])
+    whole = (allowed.contains(version)
+             and allowed.contains(f"0.{minor}.999"))
+    outside = (
+        (minor and allowed.contains(f"0.{minor - 1}.999"))
+        or allowed.contains(f"0.{minor + 1}.0"))
+    pre = any(
+        s.operator != "===" and
+        Version(s.version.removesuffix(".*")).is_prerelease
+        for s in allowed)
+    if not whole or outside or pre:
+        fail(pkg, f"{shown!r} does not pin the core to the 0.{minor} "
+                  f"minor, at {version} or later "
+                  f"(>=0.{minor}.0,<0.{minor + 1} or a floor up to "
+                  f">={version})")
+
+
+_SEMVER = r"(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?"
+
+
+def npm_range(spec: str) -> SpecifierSet | None:
+    """An npm range as a version set, for the forms a release uses.
+
+    `^X.Y.Z` (what build_dists.py writes), `~X.Y.Z`, and space-separated
+    `>=`, `>`, `<=`, `<` and `=` comparators. Anything else -- `||`, a hyphen
+    range, `x` wildcards, a tag, a URL -- is None, and the caller fails it
+    rather than guess: a release has no reason to use one.
+    """
+    spec = spec.strip()
+    m = re.fullmatch(r"([\^~])" + _SEMVER, spec)
+    if m:
+        op, pre = m.group(1), m.group(5) or ""
+        major, minor, patch = int(m.group(2)), int(m.group(3)), int(m.group(4))
+        low = f"{major}.{minor}.{patch}{pre}"
+        if op == "~":
+            high = f"{major}.{minor + 1}.0"
+        elif major > 0:
+            high = f"{major + 1}.0.0"
+        elif minor > 0:
+            high = f"0.{minor + 1}.0"
+        else:
+            high = f"0.0.{patch + 1}"
+        return _set(f">={low},<{high}")
+    parts = spec.split()
+    if not parts:
+        return None
+    specs = []
+    for part in parts:
+        m = re.fullmatch(r"(>=|<=|>|<|=)?" + _SEMVER, part)
+        if not m:
+            return None
+        op = m.group(1) or "=="
+        specs.append(f"{'==' if op == '=' else op}{m.group(2)}.{m.group(3)}.{m.group(4)}{m.group(5) or ''}")
+    return _set(",".join(specs))
+
+
+def _set(text: str) -> SpecifierSet | None:
+    try:
+        return SpecifierSet(text)
+    except (InvalidVersion, ValueError):
+        return None
 
 
 def tarball(path: Path) -> None:
@@ -183,6 +246,25 @@ def tarball(path: Path) -> None:
             for dep, spec in manifest.get(field, {}).items():
                 if spec.startswith(("file:", "link:", "workspace:")):
                     fail(pkg, f"{field}.{dep} is {spec!r}: a published package cannot point at a path")
+        if pkg in ADAPTERS:
+            # The same rule as a wheel's (#483): exactly one dependency on the
+            # core, a plain one (a peer or optional dependency need not be
+            # installed), pinned to the adapter's own minor. Until #483 the
+            # core's version was not read at all.
+            core = CORE_OF[pkg]
+            fields = [f for f in ("dependencies", "peerDependencies", "optionalDependencies")
+                      if core in manifest.get(f, {})]
+            if fields != ["dependencies"]:
+                fail(pkg, f"declares {core!r} in {fields or 'no field'}, needs it in dependencies "
+                          f"and nowhere else (#483)")
+            spec = manifest.get("dependencies", {}).get(core)
+            if spec is not None:
+                allowed = npm_range(spec)
+                if allowed is None:
+                    fail(pkg, f"dependencies.{core} is {spec!r}, not a range this check reads "
+                              f"(^X.Y.Z, ~X.Y.Z or comparators)")
+                else:
+                    check_core_pin(pkg, manifest["version"], f"{core}@{spec}", allowed)
         check_readme(pkg, t.extractfile("package/README.md").read().decode())
         print(f"ok  {path.name}: {pkg} {manifest['version']}")
 

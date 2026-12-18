@@ -20,13 +20,21 @@ on:
 permissions:
   contents: read
 
+# Deploys share one group and never cancel each other. A pull request run is
+# in a group of its own (#483): with the default queue a new pending run
+# cancels the pending one, so a pull request run sharing the deploys' group
+# could cancel a deploy waiting behind a running one. Five pull request runs
+# were cancelled that way between 2026-11-30 and 2026-12-12, none a deploy yet.
 concurrency:
-  group: pages
+  group: ${{ github.event_name == 'pull_request' && format('pages-pr-{0}', github.ref) || 'pages' }}
   cancel-in-progress: false
 
 env:
-  # Pin the toolchain. Bump deliberately, not automatically.
+  # Pin the toolchain. Bump deliberately, not automatically. The hash is the
+  # .deb's entry in that release's hugo_<version>_checksums.txt; change both
+  # together (#483).
   HUGO_VERSION: "0.164.0"
+  HUGO_SHA256: "8325f3653032d0fc536503691f4833dc4eb6c6be02ee62466758f3f37a7f2fcd"
 
 jobs:
   build:
@@ -57,6 +65,9 @@ jobs:
           set -euo pipefail
           curl -sSLf -o /tmp/hugo.deb \
             "https://github.com/gohugoio/hugo/releases/download/v${HUGO_VERSION}/hugo_extended_${HUGO_VERSION}_linux-amd64.deb"
+          # Installed as root, so checked first: the actions are pinned by
+          # SHA and the download should be too.
+          echo "${HUGO_SHA256}  /tmp/hugo.deb" | sha256sum -c -
           sudo dpkg -i /tmp/hugo.deb
           hugo version
 

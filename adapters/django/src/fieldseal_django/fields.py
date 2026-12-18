@@ -25,6 +25,7 @@ from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models.constants import OnConflict
 from django.db.models.expressions import Case
+from django.db.models.fields import NOT_PROVIDED
 from django.db.models.functions import Cast
 from django.db.models.sql.compiler import SQLInsertCompiler, SQLUpdateCompiler
 from fieldseal.errors import InvalidArgument
@@ -106,6 +107,40 @@ class _IndexedHook:
         return self.func.__get__(obj, objtype)
 
 
+def _refuse_db_default(label: str, kwargs: dict[str, Any]) -> None:
+    """Refuse `db_default` on an encrypted column or its index column (#469).
+
+    Django renders a `db_default` into the table definition once, so the
+    database would hold one envelope, under one key, and copy it into every
+    row that leaves the column out; on an indexed column the index sibling
+    is derived from Django's `DatabaseDefault` placeholder rather than the
+    value, so an equality lookup misses those rows. `None` is refused too:
+    it changes nothing on the encrypted column, but its index sibling is
+    then derived from the placeholder as well, so a NULL value gets a
+    non-NULL index (spec §10.2).
+
+    Refused at declaration, as the issue asks. A migration that states one
+    stops loading with this message. A value on the encrypted column never
+    applied, because a migration's historical model carries no
+    `FieldsealMeta` and encrypting the default for the DDL raised there.
+    `None` on any of these fields applied as `DEFAULT NULL`, which needs no
+    repair, and a value on the index column applied as that value, which
+    the operator drops by hand (docs/12 §1.4).
+    """
+    if kwargs.get("db_default", NOT_PROVIDED) is NOT_PROVIDED:
+        return
+    raise FieldsealConfigurationError(
+        f"{label} declares db_default, which fieldseal refuses (#469). The "
+        "database would hold the default as one value, encrypted once when "
+        "the table was built, and copy it into every row that leaves the "
+        "column out: one envelope for all of them, under one key, and a "
+        "blind index that does not match their value. Use default= on the "
+        "Encrypted field instead; the adapter encrypts it on every write. "
+        "Remove db_default from any migration that states it as well "
+        "(docs/12 §1.4)."
+    )
+
+
 class Encrypted(models.Field):
     """Wraps an inner field; stores its value as a fieldseal envelope.
 
@@ -149,6 +184,13 @@ class Encrypted(models.Field):
                 f"argument, e.g. Encrypted(models.EmailField(), ...); got "
                 f"{type(inner).__name__}"
             )
+        _refuse_db_default(f"Encrypted({type(inner).__name__}(...))", kwargs)
+        if inner.has_db_default():
+            # The inner field never joins the model, so its db_default would
+            # be ignored and the column would silently have none.
+            _refuse_db_default(
+                f"Encrypted({type(inner).__name__}(...))'s inner field",
+                {"db_default": inner.db_default})
         if storage not in ("binary", "base64"):
             raise FieldsealConfigurationError(
                 f"storage must be 'binary' or 'base64', got {storage!r}"
@@ -196,6 +238,16 @@ class Encrypted(models.Field):
         kwargs.setdefault("null", inner.null)
         kwargs.setdefault("verbose_name", inner.verbose_name)
         super().__init__(**kwargs)
+        # The inner field's messages, so a code its validators raise reads as
+        # it would on the inner field alone (#476 review). `run_validators`
+        # replaces a validator's message with `self.error_messages[code]`,
+        # and `self` is this field, which runs the inner validators. Messages
+        # passed to `Encrypted` itself still win. Set after `__init__` rather
+        # than passed to it, so `deconstruct()` records only what the
+        # declaration states and no migration changes.
+        own: dict[str, Any] = getattr(self, "_error_messages", None) or {}
+        defaults: dict[str, Any] = getattr(self, "error_messages", {})
+        self.error_messages = {**defaults, **inner.error_messages, **own}
 
     # -- Django plumbing ---------------------------------------------------
 
@@ -270,6 +322,25 @@ class Encrypted(models.Field):
             return connection.data_types.get("TextField")
         return connection.data_types.get("BinaryField")
 
+    @functools.cached_property
+    def validators(self) -> list[Any]:
+        """The inner field's validators, then any passed to this field (#476).
+
+        `Field.clean()` runs `self.validators`, and so does everything built
+        on a model field's validators (DRF's `ModelSerializer` copies them).
+        Django's own property lists only this field's, which is empty, so
+        `Encrypted(models.EmailField())` let `full_clean()` accept
+        `"not-an-email"` and an address past the inner `max_length`. The
+        form path never showed it, because `formfield()` hands back the inner
+        field's form field, which carries its own.
+
+        The inner field's list is the one it builds itself, so a validator
+        Django adds there lazily (an `IntegerField`'s range for the database
+        in use) is in it.
+        """
+        return [*self.inner.validators, *self.default_validators,
+                *self._validators]
+
     def validate(self, value: Any, model_instance: Any) -> None:
         """Refuse an unindexable value here, where a form can still render it.
 
@@ -287,6 +358,14 @@ class Encrypted(models.Field):
         touched, and `pre_save` stays as the backstop for code that calls
         `create()` directly -- where the transaction consequence is real and
         is documented in the package README rather than pretended away.
+
+        **The inner field's own `validate()` runs last** (#476), so its
+        `choices` hold and a field type that checks more there does too. It
+        runs after the unindexable check, so that refusal keeps its §10.2
+        wording, and only for a value that is not empty: `null` and `blank`
+        are this field's to decide, because a caller can set them here apart
+        from the inner field (`__init__` only defaults them from it), and
+        `super().validate()` above has already decided them.
         """
         super().validate(value, model_instance)
         if value is None:
@@ -307,6 +386,11 @@ class Encrypted(models.Field):
                     unindexable.validation_error(
                         decl.normalize, value, self.unindexable_noun)
                 ) from e
+
+        # `editable` as Django's own `Field.validate()` reads it: a field the
+        # caller made read-only is not validated, whatever the inner says.
+        if self.editable and value not in self.empty_values:
+            self.inner.validate(value, model_instance)
 
     def index_operand(self, value: Any) -> Any:
         """What to hand `blind_index` for this column.
@@ -457,7 +541,12 @@ class Encrypted(models.Field):
             # reference any column, encrypted or not, without the database
             # ever computing over ciphertext on the write side --
             # `test_a_when_condition_may_reference_any_column` pins it, so the
-            # asymmetry is asserted rather than merely intended.
+            # asymmetry is asserted rather than merely intended. This check
+            # is about what is stored. Which rows a condition on an
+            # encrypted column picks is a matching question, and
+            # `FieldsealQuerySet.update()` refuses it, because an UPDATE has
+            # no rows to re-verify and the blind index would pick the
+            # colliding ones too (#466).
             for case in expr.cases:
                 self._assert_literal_expression(case.result)
             if expr.default is not None:
@@ -910,6 +999,7 @@ class EncryptedIndex(models.BinaryField):
 
     def __init__(self, source: str, *, index_id: str | None = None,
                  **kwargs: Any) -> None:
+        _refuse_db_default(f"Encrypted.index_column({source!r})", kwargs)
         self.source = source
         #: Which of the source's index declarations this column stores, by
         #: its `index_id`, serving or building (#327). `None` is the
