@@ -274,4 +274,56 @@ class ValuePathTest {
             s.getTransaction().rollback();
         }
     }
+
+    /**
+     * #484: an empty tenant is what a tenant lookup returns when it falls back, so binding it
+     * would put every such session's rows under one shared key with nothing raised. Refused on
+     * write, as a String and as a byte[], and the message names the core as the way to read rows
+     * an earlier version wrote under it.
+     */
+    @Test
+    void anEmptyTenantIsRefusedOnWrite() {
+        for (Object empty : new Object[] {"", new byte[0]}) {
+            try (Session s = sf.withOptions().tenantIdentifier(empty).openSession()) {
+                s.beginTransaction();
+                var e = assertThrows(RuntimeException.class, () -> {
+                    s.persist(new TenantDoc("SECRET-body", "empty@example.com"));
+                    s.flush();
+                });
+                var refusal = causeOf(e, FieldsealConfigurationException.class);
+                assertNotNull(refusal, e.toString());
+                assertTrue(refusal.getMessage().contains("tenant is empty"), refusal.getMessage());
+                assertTrue(refusal.getMessage().contains("withTenant(new byte[0])"),
+                        refusal.getMessage());
+                assertFalse(refusal.getMessage().contains("SECRET"), refusal.getMessage());
+                s.getTransaction().rollback();
+            }
+        }
+    }
+
+    @Test
+    void anEmptyTenantIsRefusedOnRead() {
+        TenantDoc d = new TenantDoc("b", "h3@example.com");
+        try (Session s = sf.withOptions().tenantIdentifier((Object) "tenant-0003").openSession()) {
+            s.beginTransaction();
+            s.persist(d);
+            s.getTransaction().commit();
+        }
+        try (Session s = sf.withOptions().tenantIdentifier((Object) "").openSession()) {
+            var e = assertThrows(RuntimeException.class, () -> s.find(TenantDoc.class, d.id));
+            assertNotNull(causeOf(e, FieldsealConfigurationException.class), e.toString());
+        }
+    }
+
+    /**
+     * The way out the refusal names: spec §6.2 keeps an empty tenant apart from an absent one,
+     * and the core accepts it, so a value under {@code new byte[0]} is still read there.
+     */
+    @Test
+    void theCoreStillReadsAValueUnderTheEmptyTenant() {
+        Fieldseal core = TestSupport.independentClient();
+        FieldContext old = FieldContext.of(TENANT_DOC, BODY).withTenant(new byte[0]);
+        byte[] hello = "hello".getBytes(StandardCharsets.UTF_8);
+        assertArrayEquals(hello, core.decrypt(core.encrypt(hello, old), old));
+    }
 }
