@@ -225,6 +225,12 @@ MUTATIONS = [
      "            if (e == null || (key.slot().role() == Role.DEK && !fresh(key, e))) {\n"
      "                return Optional.empty();\n            }\n            byte[][] out",
      [CORE + "*DekCacheTest", CORE + "*EnvelopeProviderTest"], "red"),
+    # #471: two warms of one slot run one at a time. Without the lock, the three race tests
+    # reproduce the stale warm's rollback, revocation and dropped index-key version.
+    ("471 envelope: warms of one slot are not serialised", M / "EnvelopeProvider.java",
+     "        ReentrantLock lock = warmLocks[warmStripe(r)];\n        lock.lock();",
+     "        ReentrantLock lock = new ReentrantLock();\n        lock.lock();",
+     [CORE + "*EnvelopeProviderWarmRaceTest"], "red"),
     # #225: the report runs EnvelopeProviderTest.theIndexRoleHasNoUseBudget behind the
     # index-role-use-budget pinned decision, and fails when it is missing or red.
     ("225 report: index-role fetches spend the use budget", I / "cache/DekCache.java",
@@ -865,8 +871,8 @@ MUTATIONS = [
      "new DekCache.Key(slot, indexVersion(java.util.Collections.max(listed)))",
      [CORE + "*EnvelopeProviderTest"], "red"),
     ("332 envelope: an index warm asks keys(), the DEK role's list", M / "EnvelopeProvider.java",
-     "        if (r.isIndex()) {\n            warmIndexSlot(r);",
-     "        if (false) {\n            warmIndexSlot(r);",
+     "            if (r.isIndex()) {\n                warmIndexSlot(r);",
+     "            if (false) {\n                warmIndexSlot(r);",
      [CORE + "*EnvelopeProviderTest"], "red"),
     ("332 envelope: a duplicated index-key version accepted", M / "EnvelopeProvider.java",
      "if (!numbers.add(w.version())) {", "if (!numbers.add(w.version()) && false) {",

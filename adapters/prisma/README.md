@@ -469,6 +469,11 @@ while each attempt needs keys no earlier fetch covered, so it never loops, and
 if fetching fails, that error is thrown. `warmOnKeyMiss: false` turns this
 off, so no query ever waits on the KMS.
 
+`DerivedKeyProvider` relies on the same retry after a restart: a new process
+cannot read a tenant's data until it has seen that tenant, and the retry warms
+it. Data with no tenant reads either way. With `warmOnKeyMiss: false`, call
+`warm` for every tenant before serving reads (see the core README, *Keys*).
+
 ## Tenant binding
 
 Mark a field `tenant_bound`, then write and read inside a tenant scope, or
