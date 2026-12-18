@@ -217,7 +217,8 @@ The index field must be `Bytes?` (optional), should have an `@@index`, and
 must not be `@unique` or `@id`: the generator refuses those. Its value is
 derived on every write; you never set it, and it is left out of results unless
 `exposeIndexColumns: true`. The one exception is `groupBy` by the index field:
-its value is each group's key, so it stays in the groups.
+its value is each group's key, so it stays in the groups. A `groupBy` by an index
+that is still building is refused until the reindex job has filled it.
 
 The options decide what counts as a match, how hard the hashes are to attack,
 and how much the index reveals. Choose them before the first write: changing

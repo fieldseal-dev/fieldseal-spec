@@ -352,6 +352,7 @@ the target matrix in `docs/13` §6.
 | Blind index written on insert | ✅ deterministic, case-folded, `ceil(b/8)` bytes | `is derived on write…`, `folds case…` |
 | Index sibling in results | ✅ stripped unless `exposeIndexColumns` | `is stripped from returned objects…` |
 | `groupBy` by the index sibling | ✅ the key stays in each group, `exposeIndexColumns` or not (#485) | `keeps the key of a groupBy by the index column…` |
+| `groupBy` by a building index sibling | 🛑 refused — unfilled rows would count as the NULL group (spec §7.8) | `refuses groupBy by a building index…` |
 | A hand-written index value | 🛑 refused — those bytes are derived | `refuses a hand-written index value` |
 | Tenant-bound column, no tenant | ✅ refuses the write | `refuses the write when no tenant is resolvable` |
 | Wrong tenant reading a row | ✅ raises — the binding is cryptographic, not a filter | `cannot be read under a different tenant…` |
