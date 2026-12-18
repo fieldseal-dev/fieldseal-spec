@@ -511,8 +511,9 @@ class EnvelopeProviderTest {
 
     /**
      * Review of #199: the default pool is bounded, and every envelope provider shares its bound.
-     * Two clients, each with a provider of its own, start twice the bound's worth of warms against a store that blocks; no more than the bound
-     * are ever inside it at once.
+     * Two clients, each with a provider of its own, start twice the bound's worth of warms, each
+     * of its own tenant, against a store that blocks; no more than the bound are ever inside it at
+     * once.
      */
     @Test
     void theDefaultPoolIsBoundedAndSharedByEveryProvider() throws Exception {
@@ -544,9 +545,13 @@ class EnvelopeProviderTest {
                 };
         List<Fieldseal> clients = List.of(blockingClient(blocking), blockingClient(blocking));
         var warms = new java.util.ArrayList<java.util.concurrent.CompletableFuture<Void>>();
+        List<byte[]> tenants = tenantsOnDistinctStripes(2 * bound);
         try {
             for (int i = 0; i < 2 * bound; i++) {
-                warms.add(clients.get(i % 2).warm(List.of(ctx())));
+                // A tenant per warm, each on a lock stripe of its own: since #471 two warms of
+                // one slot, or of two slots on one stripe, run one at a time.
+                warms.add(clients.get(i % 2).warm(List.of(FieldContext.of(Fixtures.TABLE,
+                        Fixtures.COLUMN).withTenant(tenants.get(i)))));
             }
             long deadline = System.nanoTime() + 5_000_000_000L;
             while (inside.get() < bound && System.nanoTime() < deadline) {
@@ -703,6 +708,20 @@ class EnvelopeProviderTest {
         // as "has no key for this envelope", so this pins the test to the path it is named for.
         assertTrue(e.getMessage().contains("left the provider's cache"), e.getMessage());
         assertTrue(deksSeen.isEmpty(), "a key was read after its eviction");
+    }
+
+    /** {@code n} tenants whose DEK slots fall on {@code n} different warm-lock stripes (#471). */
+    private static List<byte[]> tenantsOnDistinctStripes(int n) {
+        var out = new java.util.ArrayList<byte[]>();
+        var stripes = new java.util.HashSet<Integer>();
+        for (int i = 0; out.size() < n; i++) {
+            byte[] t = ("tenant-" + i).getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            if (stripes.add(EnvelopeProvider.warmStripe(new dev.fieldseal.core.keyprovider
+                    .KeyRequest(Fixtures.TABLE, Fixtures.COLUMN, t, null, "encrypt")))) {
+                out.add(t);
+            }
+        }
+        return out;
     }
 
     private Fieldseal blockingClient(dev.fieldseal.core.keyprovider.WrappedKeyStore s) {

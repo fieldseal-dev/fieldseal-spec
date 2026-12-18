@@ -19,6 +19,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 /**
@@ -82,12 +83,42 @@ final class EnvelopeProvider implements KeyProvider {
     private final Map<DekCache.Slot, java.util.Set<Integer>> indexListed =
             new ConcurrentHashMap<>();
 
+    /** How many locks {@link #warmLocks} stripes the slots over. A power of two. */
+    static final int WARM_STRIPES = 64;
+
+    /**
+     * #471: one slot's warm runs from its key-store lookup to its last change to {@link #active}
+     * or {@link #indexListed} holding its slot's stripe, so two warms of one slot never overlap.
+     * Unserialised, a warm that read the list before a rotation could finish after one that read
+     * it after, and retain and activate its stale list over the newer one: writes rolled back to
+     * an older version, or to a revoked one, and an index-key version the store had added stopped
+     * being served. A generation check that skipped the stale commit would not be enough, since
+     * the stale warm's loads have already re-cached versions the newer warm dropped.
+     *
+     * <p>Striped rather than one lock per slot, so the locks do not grow with the tenants
+     * warmed (#486 is that growth in the two maps above). Two slots on one stripe take turns,
+     * which costs time and nothing else: a warm holds one stripe at a time, and the only future
+     * it waits on while holding it is a load of its own slot's key, which no other warm can be
+     * running. {@code ReentrantLock} rather than {@code synchronized}, so a warm executor of
+     * virtual threads is not pinned to its carrier while a KMS call blocks (JDK 21).
+     */
+    private final ReentrantLock[] warmLocks = new ReentrantLock[WARM_STRIPES];
+
     EnvelopeProvider(Wrapper wrapper, WrappedKeyStore store, DekCache cache,
             Executor warmExecutor) {
         this.wrapper = wrapper;
         this.store = store;
         this.cache = cache;
         this.warmExecutor = warmExecutor;
+        for (int i = 0; i < WARM_STRIPES; i++) {
+            warmLocks[i] = new ReentrantLock();
+        }
+    }
+
+    /** The stripe of {@link #warmLocks} that {@code r}'s slot's warm holds. For a test too. */
+    static int warmStripe(KeyRequest r) {
+        int h = slot(r).hashCode();
+        return (h ^ (h >>> 16)) & (WARM_STRIPES - 1);
     }
 
     private static DekCache.Slot slot(KeyRequest r) {
@@ -221,6 +252,13 @@ final class EnvelopeProvider implements KeyProvider {
      * keep their new state. The failing slot keeps its active version and every version it had,
      * so a failed warm never changes which key writes go out under; versions it did unwrap stay
      * cached, as the store listed them as valid.
+     *
+     * <p><b>Concurrent warms of one slot</b> (#471) run one at a time, from the key-store lookup
+     * to the slot's last change, so the slot always ends on the list of the warm that looked it
+     * up last, and a warm that read the list before a rotation cannot undo one that read it
+     * after. A warm waiting its turn holds its executor thread while it waits; warms of different
+     * slots do not wait for each other, unless their slots share one of {@value #WARM_STRIPES}
+     * lock stripes.
      */
     @Override
     public CompletableFuture<Void> warm(Collection<KeyRequest> requests) {
@@ -240,10 +278,21 @@ final class EnvelopeProvider implements KeyProvider {
     }
 
     private void warmSlot(KeyRequest r) {
-        if (r.isIndex()) {
-            warmIndexSlot(r);
-            return;
+        ReentrantLock lock = warmLocks[warmStripe(r)];
+        lock.lock();
+        try {
+            if (r.isIndex()) {
+                warmIndexSlot(r);
+            } else {
+                warmDekSlot(r);
+            }
+        } finally {
+            lock.unlock();
         }
+    }
+
+    /** The DEK role's warm. Called holding the slot's stripe of {@link #warmLocks} (#471). */
+    private void warmDekSlot(KeyRequest r) {
         DekCache.Slot slot = slot(r);
         List<WrappedKeyStore.WrappedKey> versions = store.keys(r);
         if (versions == null) {
@@ -275,7 +324,8 @@ final class EnvelopeProvider implements KeyProvider {
      * unwrapped and cached under its version number, then the slot keeps exactly those. No
      * version is made active: {@link #indexKey} serves the version it is asked for. The list is
      * checked whole before anything is unwrapped. On a failure the slot keeps the versions it
-     * listed before; versions this warm did unwrap stay cached, as for a DEK slot.
+     * listed before; versions this warm did unwrap stay cached, as for a DEK slot. Called holding
+     * the slot's stripe of {@link #warmLocks} (#471).
      */
     private void warmIndexSlot(KeyRequest r) {
         DekCache.Slot slot = slot(r);
