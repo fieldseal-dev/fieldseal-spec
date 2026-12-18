@@ -469,6 +469,11 @@ while each attempt needs keys no earlier fetch covered, so it never loops, and
 if fetching fails, that error is thrown. `warmOnKeyMiss: false` turns this
 off, so no query ever waits on the KMS.
 
+`DerivedKeyProvider` relies on the same retry after a restart: a new process
+cannot read a tenant's data until it has seen that tenant, and the retry warms
+it. Data with no tenant reads either way. With `warmOnKeyMiss: false`, call
+`warm` for every tenant before serving reads (see the core README, *Keys*).
+
 ## Tenant binding
 
 Mark a field `tenant_bound`, then write and read inside a tenant scope, or
@@ -485,6 +490,15 @@ await tenantScope("tenant-a", async () => {
 A write to a tenant-bound field with no tenant is refused. A row written for
 one tenant fails to decrypt under another: the binding is cryptographic, not a
 filter.
+
+**An empty tenant is refused when it is bound** (#484): `tenantScope("")`,
+`tenantScope(new Uint8Array(0))` and a `tenant` callback that returns either
+throw `FieldsealConfigurationError`, before the query runs and even when it
+touches no tenant-bound field. So call `tenantScope` only when you have a
+tenant: a fallback such as `tenantScope(req.header ?? "", next)` now fails every
+request that has no header. Rows an earlier version wrote under an empty tenant
+are still read through the core, with `tenantId: new Uint8Array(0)`
+([`docs/13`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/13-adapter-prisma.md) §5).
 
 **Tenant identifiers are at most 4,096 bytes** once encoded (spec §6.1). The core refuses a
 longer one with `CONTEXT_LENGTH_EXCEEDED` on every write, lookup and read of an

@@ -47,6 +47,10 @@ MUTATIONS = [
      M / "SealingListener.java",
      "                    || !Arrays.equals(rendered, col.codec.render(before))) {",
      "                    || true) {", [T + "*ValuePathTest", T + "*HibernateBehaviourTest"], "none"),
+    ("sealing: a Sealed value holds the entity's own byte[] (#465)",
+     M / "Sealing.java",
+     "                : value instanceof byte[] b ? b.clone() : value;",
+     "                : value;", [T + "*InPlaceEditTest"], "red"),
     # ---- the backfill groundwork (docs/29 §11.5) --------------------------------------------
     ("sealing: an index is derived under the column's context, not the index's",
      M / "Sealing.java",

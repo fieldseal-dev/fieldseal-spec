@@ -42,8 +42,33 @@ export function getTenant(): Uint8Array | null {
   return storage.getStore() ?? null;
 }
 
+/**
+ * A tenant as bytes: a string becomes its UTF-8 bytes. The one place both
+ * `tenantScope` and the `tenant` callback's result pass through, so the one
+ * place an empty tenant is refused (#484).
+ *
+ * Spec §6.2 keeps a present, empty `tenantId` apart from an absent one, and
+ * the core accepts both, but no application means "" as a tenant: it is what
+ * a lookup returns when it falls back (a missing header, an unset variable).
+ * Every request whose lookup fell back would then write under the one tenant
+ * "", sharing one key across tenants with nothing raised, and the TypeScript
+ * core's providers map it to the key scope of no tenant at all (`scopeOf`).
+ */
 function toBytes(v: Uint8Array | string): Uint8Array {
-  return typeof v === "string" ? Buffer.from(v, "utf8") : v;
+  const bytes = typeof v === "string" ? Buffer.from(v, "utf8") : v;
+  if (bytes.length === 0) {
+    throw new FieldsealConfigurationError(
+      "The tenant is empty. The fieldseal Prisma adapter refuses an empty tenant (#484): it is " +
+        "what a tenant lookup returns when it falls back (a missing header, an unset variable), " +
+        "and binding it would write every such request's rows under one shared key, with " +
+        "nothing raised. Bind the real tenant, or return null or undefined from the `tenant` " +
+        "callback to use tenantScope's. Rows an earlier version wrote under an empty tenant " +
+        "cannot be read through the adapter or the backfill tool; read them through the core " +
+        "with a FieldContext whose tenantId is `new Uint8Array(0)`, and write them again under " +
+        "their real tenant (docs/13 §5).",
+    );
+  }
+  return bytes;
 }
 
 /** Resolves the tenant for one operation. */

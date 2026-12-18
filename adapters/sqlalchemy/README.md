@@ -50,8 +50,24 @@ registers the engine hook. A misconfiguration raises one
 `Encrypted(value_type, column=..., tenant_bound=False)` takes `str`, `bytes`,
 `int`, `decimal.Decimal`, `float`, `bool`, `datetime.date` or an aware
 `datetime.datetime`, and nothing is coerced: an `int` column takes an `int`.
-A `tenant_bound=True` column reads the tenant from `set_tenant` /
-`tenant_scope`, on write and on read, and fails closed without one. The ORM
+A `tenant_bound=True` column reads the tenant bound by `tenant_scope`, on
+write and on read, and fails closed without one. Bind it around each request
+or unit of work; in a WSGI application, a wrapper does it:
+
+```python
+from fieldseal_sqlalchemy import tenant_scope
+
+def with_tenant(app, tenant_for):
+    def wrapped(environ, start_response):
+        with tenant_scope(tenant_for(environ)):
+            return app(environ, start_response)
+    return wrapped
+
+application = with_tenant(application, lambda environ: environ.get("HTTP_X_TENANT"))
+```
+
+A response body produced after the wrapper returns (a streamed iterable) runs
+outside the scope, so a tenant-bound read there is refused. The ORM
 seals at flush, so a value assigned under one tenant and flushed under another
 is refused: flush before leaving the scope, or use one `Session` per tenant.
 `Session.merge()` is the exception (see Hazards).
@@ -112,6 +128,16 @@ frontend, the cross producer, and the coverage report (§6).
 - **Row logging is checked, other logging is not.** At DEBUG SQLAlchemy logs
   every decrypted result row; the adapter refuses that, but an application
   that logs the values it reads logs plaintext (spec §2.3).
+- **A bare `set_tenant` outlives the request that called it, so it is
+  deprecated.** It binds the tenant until its token is reset. A server that
+  runs requests one after another on one thread (wsgiref, gunicorn `sync` and
+  `gthread`, waitress) runs them in that thread's context, so a request that
+  binds no tenant is served under the previous request's instead of refused,
+  and its rows are sealed under that tenant's key
+  ([#475](https://github.com/fieldseal-dev/fieldseal-spec/issues/475)). It
+  still works, and warns with `DeprecationWarning`; it will be removed in a
+  later release. Use `tenant_scope`; until a call is replaced, reset its token
+  in a `finally`.
 - **`bulk_save_objects` seals at once, under the tenant bound when it is
   called**, not when each object was built; it does not flush, so the
   tenant check above does not see it.

@@ -22,7 +22,6 @@ from fieldseal_sqlalchemy import (
     IndexColumn,
     fieldseal_table,
     install,
-    set_tenant,
     tenant_scope,
 )
 from fieldseal_sqlalchemy.types import IndexValue, Sealed
@@ -291,8 +290,7 @@ def test_every_logical_type_round_trips(
 def test_tenant_bound_column_fails_closed_without_a_tenant(
         patients: Patients) -> None:
     engine, t, _ = patients
-    set_tenant(None)
-    with pytest.raises(FieldsealNotSupported) as e:
+    with tenant_scope(None), pytest.raises(FieldsealNotSupported) as e:
         with engine.begin() as c:
             c.execute(t.insert(), {"id": 1, "note": "SECRET-note"})
     assert "SECRET" not in str(e.value)
@@ -326,14 +324,16 @@ def test_an_empty_tenant_is_refused_when_bound(empty: str | bytes) -> None:
     binding it would put every such request's rows under one shared key with
     nothing raised. The message names the core as the way to read rows an
     earlier version wrote under it."""
-    from fieldseal_sqlalchemy import FieldsealConfigurationError, get_tenant
+    from fieldseal_sqlalchemy import FieldsealConfigurationError, get_tenant, set_tenant
 
     with pytest.raises(FieldsealConfigurationError) as e:
         with tenant_scope(empty):
             pass
     msg = str(e.value)
     assert "empty" in msg and 'FieldContext(tenant_id=b"")' in msg
-    with pytest.raises(FieldsealConfigurationError):
+    # set_tenant is deprecated (#475): it warns, then `_set` refuses.
+    with pytest.warns(DeprecationWarning), \
+            pytest.raises(FieldsealConfigurationError):
         set_tenant(empty)
     assert get_tenant() is None
 

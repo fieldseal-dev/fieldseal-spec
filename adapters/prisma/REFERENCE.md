@@ -353,6 +353,7 @@ the target matrix in `docs/13` §6.
 | Index sibling in results | ✅ stripped unless `exposeIndexColumns` | `is stripped from returned objects…` |
 | A hand-written index value | 🛑 refused — those bytes are derived | `refuses a hand-written index value` |
 | Tenant-bound column, no tenant | ✅ refuses the write | `refuses the write when no tenant is resolvable` |
+| An empty tenant (`""` or empty bytes), from `tenantScope` or the `tenant` callback (#484) | 🛑 refused when bound, before any query, whether or not the query touches a tenant-bound column; nothing is written | `refuses an empty tenant in tenantScope (string)`, `(bytes)`, `refuses an empty tenant from the tenant callback (string), writing nothing`, `(bytes)` |
 | Wrong tenant reading a row | ✅ raises — the binding is cryptographic, not a filter | `cannot be read under a different tenant…` |
 | Tampered ciphertext | ✅ raises; never returns garbage | `raises rather than returning garbage` |
 | **`findMany` equality / `in` on an indexed encrypted column** | ✅ rewritten onto the sibling + §7.5 re-verified | `finds the row by its plaintext value`, `rewrites \`in\` as spec §7.10 membership`, `returns only the true match when the bucket holds another row` |

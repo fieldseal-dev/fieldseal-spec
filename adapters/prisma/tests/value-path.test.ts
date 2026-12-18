@@ -625,6 +625,46 @@ describe("tenant binding (spec §10, L3)", () => {
     expect(await base.tenantDoc.count()).toBe(1);
   });
 
+  // #484: "" is what a tenant lookup returns when it falls back, so binding it
+  // would put every such request's rows under one shared key with nothing
+  // raised. The message names the core as the way to read rows an earlier
+  // version wrote under it.
+  it.each([
+    ["string", ""],
+    ["bytes", new Uint8Array(0)],
+  ] as const)("refuses an empty tenant in tenantScope (%s)", (_kind, empty) => {
+    let ran = false;
+    const e = (() => {
+      try {
+        tenantScope(empty, () => {
+          ran = true;
+        });
+      } catch (err) {
+        return err;
+      }
+      return undefined;
+    })();
+    expect(e).toBeInstanceOf(FieldsealConfigurationError);
+    expect(String(e)).toMatch(/empty tenant/);
+    expect(String(e)).toContain("tenantId is `new Uint8Array(0)`");
+    expect(ran).toBe(false);
+  });
+
+  it.each([
+    ["string", ""],
+    ["bytes", new Uint8Array(0)],
+  ] as const)("refuses an empty tenant from the tenant callback (%s), writing nothing", async (_kind, empty) => {
+    const { base: b2, prisma: p2 } = makeClient({ tenant: () => empty });
+    try {
+      await expect(
+        loose(p2)["tenantDoc"]!["create"]!({ data: { body: "secret" } }),
+      ).rejects.toThrow(/empty tenant/);
+      expect(await base.tenantDoc.count()).toBe(0);
+    } finally {
+      await b2.$disconnect();
+    }
+  });
+
   it("refuses a tenant-bound lookup when no tenant is resolvable", async () => {
     // A tenantless operand would derive an index no row carries and return
     // nothing, which reads as "no such row" rather than a misconfiguration.

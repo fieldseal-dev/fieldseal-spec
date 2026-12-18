@@ -27,6 +27,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 import re
+import sys
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -116,6 +117,11 @@ def from_bytes(field: Field[Any, Any], raw: bytes, *,
         value = _PARSE[kind](raw)
     except _NotCanonical:
         value = _REFUSED
+    except _DigitLimit:
+        value = _OVER_DIGIT_LIMIT
+    if value is _OVER_DIGIT_LIMIT:
+        raise FieldsealNotSupported(
+            (f"{label}: " if label else "") + _digit_limit_message())
     if value is _REFUSED:
         # Outside the `except`, so nothing is chained (see `to_bytes`).
         raise _refuse(kind, label, decrypted)
@@ -154,7 +160,12 @@ def _render_int(field: Field[Any, Any], value: Any) -> bytes:
     prepared = field.get_prep_value(value)
     if type(prepared) is not int:
         raise FieldsealNotSupported(f"not an int: {type(prepared).__name__}")
-    return str(prepared).encode("ascii")
+    try:
+        return str(prepared).encode("ascii")
+    except ValueError:
+        pass  # raised outside the `except`, so nothing is chained
+    # `to_bytes` would type this anyway; naming the limit says what to change.
+    raise FieldsealNotSupported(_digit_limit_message())
 
 
 def _render_decimal(field: Field[Any, Any], value: Any) -> bytes:
@@ -286,6 +297,29 @@ class _NotCanonical(Exception):
     the refusal, because only it knows whether the bytes were decrypted."""
 
 
+class _DigitLimit(Exception):
+    """The bytes are a canonical `int`, but longer than this interpreter
+    converts (`sys.get_int_max_str_digits()`, Python 3.11+). Spec §3.6's
+    `int` is unbounded, so this is not `_NotCanonical`: the row is fine and
+    the limit is the interpreter's (#484)."""
+
+
+#: What `from_bytes` holds when the int is over the digit limit.
+_OVER_DIGIT_LIMIT: Any = object()
+
+
+def _digit_limit_message() -> str:
+    """The refusal for an `int` over Python's int/str conversion limit, on
+    either side. It names the limit, never the value (spec §9)."""
+    return (
+        "the int has more decimal digits than this Python converts between "
+        f"int and str (sys.get_int_max_str_digits() is "
+        f"{sys.get_int_max_str_digits()}). Spec §3.6's `int` is unbounded, "
+        "so the value is not wrong; raise the limit with "
+        "sys.set_int_max_str_digits() or PYTHONINTMAXSTRDIGITS if such "
+        "values are expected.")
+
+
 #: What `from_bytes` holds when the parse refused, so it can raise outside
 #: the `except` block.
 _REFUSED: Any = object()
@@ -329,7 +363,11 @@ def _parse_int(raw: bytes) -> int:
     s = _ascii(raw)
     if not _INT.fullmatch(s):
         raise _NotCanonical()
-    return int(s)
+    try:
+        return int(s)
+    except ValueError:
+        pass  # Python's int/str digit limit; not chained (see `_DigitLimit`)
+    raise _DigitLimit()
 
 
 def _parse_decimal(raw: bytes) -> Decimal:
