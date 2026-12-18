@@ -120,9 +120,12 @@ def _refuse_db_default(label: str, kwargs: dict[str, Any]) -> None:
     non-NULL index (spec §10.2).
 
     Refused at declaration, as the issue asks. A migration that states one
-    stops loading with this message, which loses nothing: no such migration
-    could apply, because a migration's historical model carries no
-    `FieldsealMeta`, and encrypting the default for the DDL raised there.
+    stops loading with this message. A value on the encrypted column never
+    applied, because a migration's historical model carries no
+    `FieldsealMeta` and encrypting the default for the DDL raised there.
+    `None` on any of these fields applied as `DEFAULT NULL`, which needs no
+    repair, and a value on the index column applied as that value, which
+    the operator drops by hand (docs/12 §1.4).
     """
     if kwargs.get("db_default", NOT_PROVIDED) is NOT_PROVIDED:
         return
