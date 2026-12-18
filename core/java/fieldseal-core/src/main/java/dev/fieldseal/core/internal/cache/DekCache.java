@@ -45,6 +45,12 @@ import java.util.function.Supplier;
  *       Callers get copies. The cache erases the copy {@link #withKey} hands out once the
  *       caller is done; the copies the other methods return are the caller's. What that
  *       achieves on a JVM is limited, and docs/27 §5.4 says how.
+ *   <li><b>A note per slot, bounded by the cache</b> (#486). The owner may leave one note on a
+ *       slot at {@link #retain}: the envelope provider's active DEK version, or the index-key
+ *       versions its store listed. A note lives exactly as long as its slot holds a key, and
+ *       leaves with the slot's last key, whatever evicts it, so there are never more notes than
+ *       {@link Limits#capacity} however many tenants are warmed. Kept in the owner's own maps,
+ *       those grew with every tenant ever warmed.
  * </ul>
  *
  * <p>Keys are {@link Key}s: a {@link Slot} (provider scope, tenant, role) and a key version.
@@ -105,6 +111,14 @@ public final class DekCache {
     private final LinkedHashMap<Key, Entry> entries = new LinkedHashMap<>(16, 0.75f, true);
     /** The keys of {@link #entries}, by slot, so a slot's work is its own size. Same lock. */
     private final Map<Slot, Set<Key>> bySlot = new HashMap<>();
+    /**
+     * The owner's note on each slot that holds a key (#486); a slot is a key of {@link #notes}
+     * only while it is one of {@link #bySlot}. Written only under the lock, together with {@link
+     * #bySlot}, so a note never outlives its slot's last key; read without it, so a note lookup
+     * adds no turn for the lock to the value path. A read that races an eviction can see a note
+     * whose keys have just gone, as it could already see a key listed that has just gone.
+     */
+    private final ConcurrentHashMap<Slot, Object> notes = new ConcurrentHashMap<>();
     /** How many keys the last walk of a slot examined. Same lock. For a test only. */
     private int lastWalked;
     /** Copies of key material handed out so far (docs/27 §5.4). */
@@ -211,6 +225,36 @@ public final class DekCache {
                 }
             }
         }
+    }
+
+    /**
+     * {@link #retain}, then, in the same turn of the lock, {@code note} becomes {@code slot}'s
+     * note (#486). A slot that holds no key afterwards keeps no note, so {@code note} is dropped,
+     * and so is a null {@code note}: what the owner would have kept for a slot the cache has
+     * emptied is what grew without bound.
+     */
+    public void retain(Slot slot, Set<String> versions, Object note) {
+        synchronized (entries) {
+            retain(slot, versions);
+            if (note != null && bySlot.containsKey(slot)) {
+                notes.put(slot, note);
+            } else {
+                notes.remove(slot);
+            }
+        }
+    }
+
+    /**
+     * {@code slot}'s note from its last {@link #retain}, or null when the slot has none: it was
+     * never given one, or every key it held has left the cache since (#486). Takes no lock.
+     */
+    public Object note(Slot slot) {
+        return notes.get(slot);
+    }
+
+    /** How many slots hold a note: never more than the slots that hold a key (#486). */
+    public int notes() {
+        return notes.size();
     }
 
     /** Evictions so far for {@code cause}, for the metrics docs/09 §8.3 asks for. */
@@ -339,6 +383,8 @@ public final class DekCache {
             Set<Key> keys = bySlot.get(key.slot());
             if (keys != null && keys.remove(key) && keys.isEmpty()) {
                 bySlot.remove(key.slot());
+                // #486: the slot's note leaves with its last key.
+                notes.remove(key.slot());
             }
             Arrays.fill(e.key, (byte) 0);
             evictions.get(cause).incrementAndGet();

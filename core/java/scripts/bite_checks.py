@@ -298,9 +298,9 @@ MUTATIONS = [
      "        } finally {\n        }",
      [CORE + "*DekCacheTest"], "red"),
     ("s4b provider: unwraps on the value path", M / "EnvelopeProvider.java",
-     "        String version = active.get(slot);\n        if (version == null) {",
-     "        if (active.get(slot) == null) {\n            warm(java.util.List.of(request)).join();\n"
-     "        }\n        String version = active.get(slot);\n        if (version == null) {",
+     "        String version = activeVersion(slot);\n        if (version == null) {",
+     "        if (activeVersion(slot) == null) {\n            warm(java.util.List.of(request)).join();\n"
+     "        }\n        String version = activeVersion(slot);\n        if (version == null) {",
      [CORE + "*EnvelopeProviderTest"], "red"),
     ("s4b policy: CachePolicy accepts 2^32 + 1", M / "CachePolicy.java",
      "        if (maxUses < 1 || maxUses > MAX_USES_BOUND) {",
@@ -319,12 +319,14 @@ MUTATIONS = [
      "        CompletableFuture<Void> mine = new CompletableFuture<>();",
      [CORE + "*DekCacheTest", CORE + "*EnvelopeProviderTest"], "red"),
     ("review provider: unlisted versions are not retired", M / "EnvelopeProvider.java",
-     "        cache.retain(slot, listed);\n", "",
+     "        cache.retain(slot, listed, listed.isEmpty()",
+     "        cache.retain(slot, java.util.Set.copyOf(cache.freshVersions(slot)), listed.isEmpty()",
      [CORE + "*EnvelopeProviderTest"], "red"),
     ("review provider: active set before the slot has loaded", M / "EnvelopeProvider.java",
      "        for (WrappedKeyStore.WrappedKey w : versions) {\n            cache.load(",
-     "        if (!listed.isEmpty()) {\n            active.put(slot, listed.iterator().next());\n"
-     "        }\n        for (WrappedKeyStore.WrappedKey w : versions) {\n            cache.load(",
+     "        cache.retain(slot, java.util.Set.copyOf(cache.freshVersions(slot)),\n"
+     "                listed.isEmpty() ? null : listed.iterator().next());\n"
+     "        for (WrappedKeyStore.WrappedKey w : versions) {\n            cache.load(",
      [CORE + "*EnvelopeProviderTest"], "red"),
     ("review client: warm throws instead of failing its future", M / "Fieldseal.java",
      "        } catch (RuntimeException e) {\n            return CompletableFuture.failedFuture(e);",
@@ -428,6 +430,13 @@ MUTATIONS = [
      "            if (keys != null && keys.remove(key) && keys.isEmpty()) {",
      "            if (false) {",
      [CORE + "*DekCacheTest"], "red"),
+    # #486: what the envelope provider keeps per slot is the cache's note, bounded by capacity.
+    ("486 cache: a slot's note outlives its last key", I / "cache/DekCache.java",
+     "                notes.remove(key.slot());\n", "",
+     [CORE + "*DekCacheTest", CORE + "*EnvelopeProviderBoundsTest"], "red"),
+    ("486 cache: a note kept for a slot that holds no key", I / "cache/DekCache.java",
+     "if (note != null && bySlot.containsKey(slot)) {", "if (note != null) {",
+     [CORE + "*DekCacheTest", CORE + "*EnvelopeProviderBoundsTest"], "red"),
     # ---- #192: warm's executor -------------------------------------------------------------
     ("192 warm: runs on the common pool, whatever executor it was given", M / "EnvelopeProvider.java",
      "        }, warmExecutor);", "        });",
