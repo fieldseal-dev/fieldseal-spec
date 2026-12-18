@@ -939,7 +939,7 @@ class BackfillStartTest {
             assertEquals(0, h.runs());
 
             String id = killedAfterFirst(h, h.setup(), two("--batch-size", "2"));
-            assertEquals("hibernate/0.0.0-SNAPSHOT", h.runRow(id).get("frontend"));
+            assertEquals("hibernate/" + System.getProperty("fieldseal.version"), h.runRow(id).get("frontend"));
             BackfillHarness.Result abandoned = h.run(h.setup(), "abandon", id);
             ok(abandoned);
             assertEquals("abandoned", h.runRow(id).get("status"));

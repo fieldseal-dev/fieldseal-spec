@@ -4,9 +4,7 @@ subprojects {
     apply(plugin = "java-library")
 
     group = "dev.fieldseal"
-    // Coordinates are unsettled (docs/27 §0.3) and nothing is published
-    // outside PRD §8's experimental-release conditions.
-    version = "0.0.0-SNAPSHOT"
+    // `version` comes from gradle.properties, shared with adapters/hibernate.
 
     repositories { mavenCentral() }
 
@@ -23,6 +21,8 @@ subprojects {
         // dependency rules (DependencyRulesTest) while the skeleton is empty.
         options.compilerArgs.addAll(listOf("-Xlint:all", "-Werror", "-Xpkginfo:always"))
     }
+
+    apply(from = rootDir.resolve("gradle/publishing.gradle.kts"))
 
     tasks.withType<Test>().configureEach {
         useJUnitPlatform()
