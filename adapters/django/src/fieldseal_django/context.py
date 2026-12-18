@@ -45,7 +45,31 @@ def set_tenant(tenant_id: bytes | str | None) -> Token[bytes | None]:
         raise FieldsealConfigurationError(
             f"tenant_id must be bytes or str, got {type(tenant_id).__name__}"
         )
+    if not tenant_id:
+        raise FieldsealConfigurationError(_EMPTY_TENANT)
     return _tenant.set(tenant_id)
+
+
+#: Why an empty tenant is refused (#484). Spec §6.2 keeps a present, empty
+#: `tenant_id` apart from an absent one, and the core accepts both, but no
+#: application means "" as a tenant: it is what a lookup returns when it falls
+#: back (a missing header, an unset variable). Every request whose lookup
+#: falls back would then write under the one tenant "", sharing one key
+#: across tenants with nothing raised, and the Python and TypeScript cores'
+#: providers map "" to the same key scope as no tenant at all (`_scope_of`,
+#: `scopeOf`). The adapter refuses it; the core is the way to read rows an
+#: earlier version wrote under it.
+_EMPTY_TENANT = (
+    "tenant_id is empty. fieldseal_django refuses an empty tenant (#484): it "
+    "is what a tenant lookup returns when it falls back (a missing header, "
+    "an unset variable), and binding it would write every such request's "
+    "rows under one shared key, with nothing raised. Bind the real tenant, "
+    "or no tenant at all with `None` for a column that is not tenant_bound. "
+    "Rows an earlier version wrote under an empty tenant cannot be read "
+    "through the adapter or the backfill tool; read them through the core "
+    "with `FieldContext(tenant_id=b\"\")` and write them again under their "
+    "real tenant (docs/12 §4)."
+)
 
 
 def get_tenant() -> bytes | None:
@@ -87,6 +111,10 @@ def require_tenant(model: str, field: str) -> bytes:
             "Encrypting without it would store a row that no correctly "
             "configured reader can decrypt."
         )
+    if not tenant:
+        # `set_tenant` refuses it; this is the same rule for a value bound
+        # into the context variable some other way.
+        raise FieldsealConfigurationError(f"{model}.{field}: {_EMPTY_TENANT}")
     return tenant
 
 
