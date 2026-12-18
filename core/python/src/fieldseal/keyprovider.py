@@ -474,9 +474,9 @@ class EnvelopeKeyProvider:
         # a warm that read the old set is still unwrapping, would otherwise
         # return without the new version, and writes would be KEY_UNAVAILABLE
         # until the next warm. It starts its own task instead and takes the
-        # slot; the older task still finishes, and its puts are harmless,
-        # since the value path reads the directory on every call and this
-        # provider keeps no list of its own that a late put could overwrite.
+        # slot. The older task still finishes, but it puts only versions the
+        # directory still lists (`_still_listed`): a revoked version put late
+        # would take a cache slot and, in a full cache, push the new one out.
         key = (asyncio.get_running_loop(), scope.hex())
         current = self._directory.by_scope(scope)
         existing = self._inflight.get(key)
@@ -502,6 +502,23 @@ class EnvelopeKeyProvider:
         task.add_done_callback(_cleanup)
         await asyncio.shield(task)
 
+    def _still_listed(self, scope: bytes,
+                      entry: WrappedKeyVersion | WrappedIndexKey) -> bool:
+        """Whether the directory, read now, still lists `entry` for `scope`.
+        A warm that read the key set before a rotation finishes after it; a
+        version the rotation removed must not go into the cache, where it
+        would hold a slot and, in a full cache, evict a current version
+        (#498 review). Read just before the put, with no await between."""
+        now = self._directory.by_scope(scope)
+        if now is None:
+            return False
+        listed = (now.versions if isinstance(entry, WrappedKeyVersion)
+                  else now.index_keys)
+        try:
+            return any(entry == e for e in listed)
+        except Exception:  # noqa: BLE001 -- a foreign set type
+            return False
+
     async def _unwrap_scope(self, scope: bytes,
                             s: WrappedKeySet | None) -> None:
         # `s` is the set `_warm_scope` read when it started this task: the
@@ -519,7 +536,8 @@ class EnvelopeKeyProvider:
                 f"{problem}")
         for v in s.versions:
             dek = await self._wrapper.unwrap(v.wrapped_dek, scope)
-            self.cache.put(_cache_key(scope, v.version, "dek"), dek)
+            if self._still_listed(scope, v):
+                self.cache.put(_cache_key(scope, v.version, "dek"), dek)
         # Every index-key version the scope lists, independent of the DEK's
         # versions (spec §5.6, #332), keyed by (scope, index-key version,
         # "index").
@@ -528,8 +546,9 @@ class EnvelopeKeyProvider:
             # docs/09 §8.3: the index role is cached with no §5.5 use
             # budget. Decided here, where the role is known, so the value
             # path cannot reintroduce #212 by leaving a flag off.
-            self.cache.put(_cache_key(scope, iv.version, "index"), ik,
-                           counted=False)
+            if self._still_listed(scope, iv):
+                self.cache.put(_cache_key(scope, iv.version, "index"), ik,
+                               counted=False)
         # Zeroization honesty: `dek`/`ik` are typically immutable `bytes`
         # returned by the wrapper; CPython gives us nothing to overwrite.
         # A wrapper returning `bytearray` precisely to permit erasure is
