@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import { DekCache } from "../src/cache.ts";
-import { DerivedKeyProvider, EnvelopeKeyProvider, InMemoryKeyDirectory, StaticKeyProvider, type Wrapper } from "../src/keyprovider.ts";
+import { DerivedKeyProvider, EnvelopeKeyProvider, InMemoryKeyDirectory, type KeyDirectory, StaticKeyProvider, type WrappedKeySet, type Wrapper } from "../src/keyprovider.ts";
 import { Fieldseal, SUITE_FF01, type Warning } from "../src/index.ts";
 import { BorrowingProvider, bytes, codeOf, COLUMN, CTX, DEK, INDEX_KEY, KEY_ID, makeClient, messageOf, noIndexKey, TABLE, withEnv } from "./helpers.ts";
 
@@ -560,5 +560,155 @@ describe("key-material ownership (docs/09 §8.1; G17, issue #67)", () => {
     expect(a.key).not.toBe(DEK);
     a.key.fill(0);
     expect(DEK).toEqual(new Uint8Array(32).map((_, i) => i));
+  });
+});
+
+describe("EnvelopeKeyProvider warms across a key rotation (#498, #471)", () => {
+  // Neither #471's rollback nor #498's stale join, in this core. The value
+  // path reads the directory on every call and a warm only puts what it read,
+  // so a warm that read the directory before a rotation cannot move writes
+  // back (#471). But a warm called after the rotation used to join that warm
+  // and return without the new version (#498).
+  const scope = CTX.tenantId as Uint8Array;
+  const wrap = (k: Uint8Array): Uint8Array => k.map((b) => b ^ 0x55);
+  const keyId1 = KEY_ID;
+  const keyId2 = new Uint8Array(16).fill(0xc2);
+  const dek1 = new Uint8Array(32).fill(0x11);
+  const dek2 = new Uint8Array(32).fill(0x12);
+  const ik1 = new Uint8Array(32).fill(0x21);
+  const ik2 = new Uint8Array(32).fill(0x22);
+  const v1 = { version: 1, keyId: keyId1, wrappedDek: wrap(dek1) };
+  const v2 = { version: 2, keyId: keyId2, wrappedDek: wrap(dek2) };
+  const i1 = { version: 1, wrapped: wrap(ik1) };
+  const i2 = { version: 2, wrapped: wrap(ik2) };
+  type Rotation = [WrappedKeySet, WrappedKeySet];
+  const rotations: Record<string, Rotation> = {
+    "dek-added": [
+      { scope, activeVersion: 1, versions: [v1], indexKeys: [i1] },
+      { scope, activeVersion: 2, versions: [v2, v1], indexKeys: [i1] },
+    ],
+    "dek-revoked": [
+      { scope, activeVersion: 1, versions: [v1], indexKeys: [i1] },
+      { scope, activeVersion: 2, versions: [v2], indexKeys: [i1] },
+    ],
+    "index-key-added": [
+      { scope, activeVersion: 1, versions: [v1], indexKeys: [i1] },
+      { scope, activeVersion: 1, versions: [v1], indexKeys: [i1, i2] },
+    ],
+  };
+  // A directory that builds a fresh set object on every read, as one backed
+  // by a database would, so the single-flight cannot lean on identity.
+  const rotating = (initial: WrappedKeySet): { dir: KeyDirectory; set: (s: WrappedKeySet) => void } => {
+    let current = initial;
+    const copy = (s: WrappedKeySet): WrappedKeySet => ({
+      scope: s.scope,
+      activeVersion: s.activeVersion,
+      versions: s.versions.map((v) => ({ ...v, keyId: v.keyId.slice(), wrappedDek: v.wrappedDek.slice() })),
+      indexKeys: (s.indexKeys ?? []).map((ik) => ({ ...ik, wrapped: ik.wrapped.slice() })),
+    });
+    return {
+      dir: {
+        byScope: (sc) => (Buffer.from(sc).equals(Buffer.from(scope)) ? copy(current) : undefined),
+        byKeyId: (k) => {
+          const v = current.versions.find((x) => Buffer.from(x.keyId).equals(Buffer.from(k)));
+          return v === undefined ? undefined : { scope, version: v.version };
+        },
+      },
+      set: (s) => {
+        current = s;
+      },
+    };
+  };
+  const hex = (b: Uint8Array): string => Buffer.from(b).toString("hex");
+
+  for (const [name, [before, after]] of Object.entries(rotations)) {
+    it(`${name}: a warm after the rotation loads the new keys, and the stale warm finishing last rolls nothing back`, async () => {
+      const d = rotating(before);
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      let aStarted = false;
+      const wrapper: Wrapper = {
+        async unwrap(wrapped) {
+          if (!aStarted) {
+            aStarted = true; // warm A's first unwrap: it has read `before`
+            await gate;
+          }
+          return wrapped.map((b) => b ^ 0x55);
+        },
+      };
+      const p = new EnvelopeKeyProvider({ wrapper, directory: d.dir, cache: { maxAgeMs: 60_000, maxUses: 1000, capacity: 16 } });
+      const a = p.warm([CTX]);
+      d.set(after);
+      const b = p.warm([CTX]);
+      // Before the fix B joined A and could not settle until A did.
+      const bFirst = await Promise.race([b.then(() => "b"), new Promise((r) => setTimeout(() => r("timeout"), 200))]);
+      expect(bFirst).toBe("b");
+      // B alone loaded the new keys...
+      if (name === "index-key-added") expect(hex(p.indexKey(CTX as never, 2))).toBe(hex(ik2));
+      else expect(hex(p.encryptionKey(CTX as never).keyId)).toBe(hex(keyId2));
+      // ...and the stale warm finishing last changes nothing (#471).
+      release();
+      await a;
+      if (name === "index-key-added") {
+        expect(hex(p.indexKey(CTX as never, 2))).toBe(hex(ik2));
+        expect(hex(p.encryptionKey(CTX as never).keyId)).toBe(hex(keyId1));
+      } else {
+        const k = p.encryptionKey(CTX as never);
+        expect(hex(k.keyId)).toBe(hex(keyId2));
+        expect(hex(k.key)).toBe(hex(dek2));
+      }
+      if (name === "dek-revoked") {
+        // v1 is no longer listed, so nothing offers it (and A no longer
+        // puts it back into the cache).
+        expect(p.decryptionKeys({ keyId: keyId1 } as never)).toEqual([]);
+      }
+    });
+  }
+
+  it("a stale warm finishing last does not evict the new DEK from a full cache (#498 review)", async () => {
+    const [before, after] = rotations["dek-revoked"]!;
+    const d = rotating(before);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let sawV1 = false;
+    const wrapper: Wrapper = {
+      async unwrap(wrapped) {
+        if (hex(wrapped) === hex(v1.wrappedDek) && !sawV1) {
+          sawV1 = true; // warm A is unwrapping v1: hold it
+          await gate;
+        }
+        return wrapped.map((b) => b ^ 0x55);
+      },
+    };
+    // Capacity 2: v2 and the index key fill it.
+    const p = new EnvelopeKeyProvider({ wrapper, directory: d.dir, cache: { maxAgeMs: 60_000, maxUses: 1000, capacity: 2 } });
+    const a = p.warm([CTX]);
+    d.set(after);
+    await p.warm([CTX]);
+    release();
+    await a;
+    expect(sawV1).toBe(true);
+    const k = p.encryptionKey(CTX as never);
+    expect(hex(k.keyId)).toBe(hex(keyId2));
+    expect(hex(p.indexKey(CTX as never, 1))).toBe(hex(ik1));
+  });
+
+  it("concurrent warms that read equal sets still share one unwrap per key, though the directory builds a new object per read", async () => {
+    const d = rotating(rotations["dek-added"]![0]);
+    let calls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const wrapper: Wrapper = {
+      async unwrap(wrapped) {
+        calls++;
+        await gate;
+        return wrapped.map((b) => b ^ 0x55);
+      },
+    };
+    const p = new EnvelopeKeyProvider({ wrapper, directory: d.dir, cache: { maxAgeMs: 60_000, maxUses: 1000, capacity: 16 } });
+    const warms = Array.from({ length: 8 }, () => p.warm([CTX]));
+    release();
+    await Promise.all(warms);
+    expect(calls).toBe(2); // dek + index key, once
   });
 });

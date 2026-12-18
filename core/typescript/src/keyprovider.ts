@@ -491,6 +491,40 @@ function checkWrappedKeySetShape(set: WrappedKeySet): void {
   }
 }
 
+function sameBytes(a: unknown, b: unknown): boolean {
+  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/**
+ * Whether two directory answers are the same key set, compared by value: a
+ * directory may return a fresh copy on every call (#498). Anything that does
+ * not compare cleanly counts as different, so the caller starts its own warm.
+ */
+function sameKeySet(a: WrappedKeySet | undefined, b: WrappedKeySet | undefined): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  try {
+    if (!sameBytes(a.scope, b.scope) || a.activeVersion !== b.activeVersion) return false;
+    if (!Array.isArray(a.versions) || !Array.isArray(b.versions) || a.versions.length !== b.versions.length) return false;
+    for (let i = 0; i < a.versions.length; i++) {
+      const x = a.versions[i];
+      const y = b.versions[i];
+      if (x.version !== y.version || !sameBytes(x.keyId, y.keyId) || !sameBytes(x.wrappedDek, y.wrappedDek)) return false;
+    }
+    const ai = a.indexKeys ?? [];
+    const bi = b.indexKeys ?? [];
+    if (!Array.isArray(ai) || !Array.isArray(bi) || ai.length !== bi.length) return false;
+    for (let i = 0; i < ai.length; i++) {
+      if (ai[i].version !== bi[i].version || !sameBytes(ai[i].wrapped, bi[i].wrapped)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function cacheKey(scope: Uint8Array, version: number, role: "dek" | "index"): string {
   return `${Buffer.from(scope).toString("hex")}/${version}/${role}`;
 }
@@ -504,7 +538,10 @@ export class EnvelopeKeyProvider implements KeyProvider {
   readonly degradation: "fail-closed" | "serve-cached";
   readonly #wrapper: Wrapper;
   readonly #directory: KeyDirectory;
-  readonly #inflight = new Map<string, Promise<void>>(); // single-flight per scope
+  // Single-flight per scope, with the key set the in-flight warm read. A warm
+  // joins only a refresh that read the set the directory returns now; after a
+  // rotation it starts its own, so it never returns without the new key (#498).
+  readonly #inflight = new Map<string, { set: WrappedKeySet | undefined; promise: Promise<void> }>();
 
   constructor(opts: EnvelopeKeyProviderOptions) {
     if (typeof opts.wrapper?.unwrap !== "function") throw new ConfigurationError("EnvelopeKeyProvider: wrapper.unwrap is required");
@@ -606,17 +643,41 @@ export class EnvelopeKeyProvider implements KeyProvider {
     }
   }
 
+  /**
+   * Whether the directory, read now, still lists `entry` for `scope`. Read
+   * just before the put, with no await between, so a warm that read the set
+   * before a rotation puts nothing the rotation removed (#498 review).
+   */
+  #stillListed(scope: Uint8Array, entry: WrappedKeyVersion | WrappedIndexKey): boolean {
+    const now = this.#directory.byScope(scope);
+    if (now === undefined) return false;
+    if ("wrappedDek" in entry) {
+      return now.versions.some((v) => v.version === entry.version && sameBytes(v.keyId, entry.keyId) && sameBytes(v.wrappedDek, entry.wrappedDek));
+    }
+    return (now.indexKeys ?? []).some((ik) => ik.version === entry.version && sameBytes(ik.wrapped, entry.wrapped));
+  }
+
   #warmScope(scope: Uint8Array): Promise<void> {
     const k = Buffer.from(scope).toString("hex");
+    // Read the directory first: whether an in-flight warm can be joined
+    // depends on whether it read the same key set (#498).
+    let set: WrappedKeySet | undefined;
+    try {
+      set = this.#directory.byScope(scope);
+    } catch (e) {
+      return Promise.reject(e);
+    }
     const existing = this.#inflight.get(k);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined && sameKeySet(existing.set, set)) return existing.promise;
     const p = (async () => {
-      const set = this.#directory.byScope(scope);
       if (set === undefined) throw new KeyUnavailableError(null, "no key set is registered for this tenant scope");
       checkWrappedKeySetShape(set);
       for (const v of set.versions) {
         const dek = await this.#wrapper.unwrap(v.wrappedDek, scope);
-        this.cache.put(cacheKey(scope, v.version, "dek"), dek);
+        // A warm that read the set before a rotation may finish after it: a
+        // version the rotation removed would hold a cache slot and, in a full
+        // cache, evict a current one, so it is not put (#498 review).
+        if (this.#stillListed(scope, v)) this.cache.put(cacheKey(scope, v.version, "dek"), dek);
         dek.fill(0);
       }
       // Index-key versions are numbered on their own (spec §5.6, #332); the
@@ -626,11 +687,15 @@ export class EnvelopeKeyProvider implements KeyProvider {
         // docs/09 §8.3: the index role is cached with no §5.5 use budget.
         // Decided here, where the role is known, so the value path cannot
         // reintroduce #212 by leaving a flag off.
-        this.cache.put(cacheKey(scope, ik.version, "index"), key, { counted: false });
+        if (this.#stillListed(scope, ik)) this.cache.put(cacheKey(scope, ik.version, "index"), key, { counted: false });
         key.fill(0);
       }
     })();
-    this.#inflight.set(k, p);
-    return p.finally(() => this.#inflight.delete(k));
+    // A newer warm may have taken the slot from a stale one (#498); only the
+    // warm that still holds it removes it.
+    this.#inflight.set(k, { set, promise: p });
+    return p.finally(() => {
+      if (this.#inflight.get(k)?.promise === p) this.#inflight.delete(k);
+    });
   }
 }
