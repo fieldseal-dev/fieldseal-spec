@@ -9,6 +9,7 @@ import {
   FieldsealNotSupported,
   FieldsealUnindexable,
   fieldsealExtension,
+  getTenant,
   sharedEnvelopeScope,
   tenantScope,
 } from "../src/index.ts";
@@ -606,6 +607,73 @@ describe("tenant binding (spec §10, L3)", () => {
       await expect(prisma.tenantDoc.findUnique({ where: { id } })).rejects.toThrow(
         /COMMITMENT_INVALID|commitment/i,
       );
+    });
+  });
+
+  // #470: a Prisma query is a lazy thenable, and `tenantScope` used to return
+  // it unstarted, so the caller's `await` ran it after the scope had closed:
+  // under the outer tenant when there was one, with nothing raised.
+  describe("a query returned unawaited from the callback (#470)", () => {
+    it("runs under the inner tenant of a nested scope, not the outer one", async () => {
+      const id = await tenantScope("tenant-0001", async () => {
+        const row = await tenantScope("tenant-0002", () =>
+          lp["tenantDoc"]!["create"]!({ data: { body: "inner" } }),
+        );
+        return row["id"] as string;
+      });
+      await tenantScope("tenant-0002", async () => {
+        expect((await prisma.tenantDoc.findUnique({ where: { id } }))?.body).toBe("inner");
+      });
+      await tenantScope("tenant-0001", async () => {
+        await expect(prisma.tenantDoc.findUnique({ where: { id } })).rejects.toThrow(
+          /COMMITMENT_INVALID|commitment/i,
+        );
+      });
+    });
+
+    it("runs under the scope's tenant with no outer scope, where it was refused", async () => {
+      const row = await tenantScope("tenant-0002", () =>
+        lp["tenantDoc"]!["create"]!({ data: { body: "alone" } }),
+      );
+      const back = await tenantScope("tenant-0002", () =>
+        prisma.tenantDoc.findUnique({ where: { id: row["id"] as string } }),
+      );
+      expect(back?.body).toBe("alone");
+    });
+
+    it("returns a synchronous value as it is, with the tenant bound while fn runs", () => {
+      const seen = tenantScope("tenant-0003", () => Buffer.from(getTenant()!).toString());
+      expect(seen).toBe("tenant-0003");
+      expect(tenantScope("tenant-0003", () => 42)).toBe(42);
+      expect(getTenant()).toBeNull();
+    });
+
+    it("stays lazy: nothing runs until the result is awaited, and it runs once", async () => {
+      const pending = tenantScope("tenant-0002", () =>
+        lp["tenantDoc"]!["create"]!({ data: { id: "lazy-470", body: "lazy" } }),
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      expect(await base.tenantDoc.findUnique({ where: { id: "lazy-470" } })).toBeNull();
+      const [a, b] = await Promise.all([pending, pending]);
+      expect(a["id"]).toBe("lazy-470");
+      expect(b["id"]).toBe("lazy-470");
+      expect(await base.tenantDoc.count({ where: { id: "lazy-470" } })).toBe(1);
+    });
+
+    // The behaviour change: what comes back is not one of Prisma's own
+    // promises, which `$transaction([…])` refuses. Before, the query in the
+    // array ran in the transaction but outside the scope; now the transaction
+    // fails before anything runs.
+    it("cannot go into an array `$transaction`, which refuses it before anything runs", async () => {
+      expect(() =>
+        prisma.$transaction([
+          tenantScope("tenant-0002", () =>
+            lp["tenantDoc"]!["create"]!({ data: { id: "tx-470", body: "tx" } }),
+          ) as never,
+        ]),
+      ).toThrow(/Prisma Client promises/);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(await base.tenantDoc.findUnique({ where: { id: "tx-470" } })).toBeNull();
     });
   });
 
