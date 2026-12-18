@@ -44,9 +44,11 @@ import sys
 # Every pattern is searched anywhere on a line (re.search), as grep -E does.
 PATTERNS: dict[str, list[str]] = {
     "python": [
-        # An import of a crypto module, with the module anywhere on the line:
-        # `import os, hashlib`, `from os import urandom as u`.
-        r"^\s*(import|from)\s.*\b(cryptography|hashlib|hmac|secrets|argon2|nacl|Crypto)\b",
+        # An import of one of these crypto modules, with the module anywhere on
+        # the line: `import os, hashlib`, `from os import urandom as u`. The
+        # list is fixed: a crypto package not named here passes this pattern.
+        # `Cryptodome` is pycryptodomex; `\bCrypto\b` does not match inside it.
+        r"^\s*(import|from)\s.*\b(cryptography|hashlib|hmac|secrets|argon2|nacl|Crypto|Cryptodome|bcrypt)\b",
         # A reference to the standard library's crypto anywhere, so a call
         # through an already-imported module (`os.urandom`) is caught too.
         r"\b(hashlib|hmac|secrets|urandom)\b",
@@ -58,12 +60,15 @@ PATTERNS: dict[str, list[str]] = {
         # `import_module` does (backfill/legacy.py loads the application's
         # own callable by its dotted path), so only a crypto module by name.
         r"__import__",
-        r"import_module\(\s*['\"](hashlib|hmac|secrets|cryptography|nacl|argon2|Crypto)",
+        r"import_module\(\s*['\"](hashlib|hmac|secrets|cryptography|nacl|argon2|Crypto|bcrypt)",
     ],
     "typescript": [
-        # An import or require of a crypto package by its quoted name, in any
-        # of the three quote styles.
-        r"(from|import|require)\s*\(?\s*['\"`](node:)?(crypto|argon2|bcrypt|libsodium[^'\"`]*|tweetnacl|sodium-native)['\"`]",
+        # An import or require whose quoted name, in any of the three quote
+        # styles, contains one of these words anywhere: `bcryptjs`,
+        # `@node-rs/argon2`, `libsodium-wrappers`, `crypto-js`,
+        # `@noble/hashes/sha256`, `node-forge`. The list is fixed: a crypto
+        # package named otherwise passes this pattern.
+        r"(from|import|require)\s*\(?\s*['\"`][^'\"`]*(crypto|argon2|bcrypt|sodium|nacl|@noble/|\bforge\b)",
         # The word `crypto` anywhere: `globalThis.crypto.subtle`,
         # `crypto.getRandomValues`, `require(`crypto`)`. Not `cryptographic`
         # or `webcrypto`; the word itself. No comment in src/ uses it.
@@ -114,6 +119,10 @@ EVASIONS: dict[str, list[str]] = {
         'mod = importlib.import_module("secrets")',
         "mod = import_module('cryptography.hazmat')",
         "mod = import_module( \"Crypto.Cipher\")",
+        "import bcrypt",
+        "from Cryptodome.Cipher import AES",
+        "import Cryptodome.Random",
+        "mod = import_module('bcrypt')",
     ],
     "typescript": [
         'import { randomBytes } from "node:crypto";',
@@ -134,6 +143,13 @@ EVASIONS: dict[str, list[str]] = {
         'const m = process.getBuiltinModule("node:" + name);',
         'import { fixedSeed } from "@fieldseal/core/testing";',
         "const t = await import('@fieldseal/core/testing');",
+        'import bcrypt from "bcryptjs";',
+        'import { sha256 } from "@noble/hashes/sha256";',
+        "import { gcm } from '@noble/ciphers/aes';",
+        'import { hash } from "@node-rs/argon2";',
+        'import forge from "node-forge";',
+        'import CryptoJS from "crypto-js";',
+        'const w = require("@peculiar/webcrypto");',
     ],
     "java": [
         "import javax.crypto.Cipher;",
@@ -168,6 +184,8 @@ NEAR_MISSES: dict[str, list[str]] = {
         "hash_name = column.hash_function",
         "secret_key = settings.SECRET_KEY",
         "kdf_label = 'record'",
+        # The backfill samples rows with it (backfill/sample.py, verify.py).
+        "rng = random.SystemRandom()",
     ],
     "typescript": [
         'import { Fieldseal } from "@fieldseal/core";',
@@ -177,6 +195,8 @@ NEAR_MISSES: dict[str, list[str]] = {
         "const webcryptoSupported = false;",
         "const argon2Params = decl.argon2;",
         'const testing = await import("./testing-helpers.ts");',
+        'import { forgetCursor } from "./forgetful.ts";',
+        'import { Sodium } from "./units.ts";',
     ],
     "java": [
         "import dev.fieldseal.core.Fieldseal;",

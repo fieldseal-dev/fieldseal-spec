@@ -19,9 +19,10 @@ CI asserts this with a grep rather than trusting review — a tripwire, not a
 proof. Since #477 it matches the word `crypto` anywhere (so
 `crypto.getRandomValues` and `globalThis.crypto.subtle` fail it, not only an
 import of `node:crypto`), `process.getBuiltinModule`, the core's test-only
-`@fieldseal/core/testing`, and an import of a third-party crypto package
-(`tools/conformance/ad1_grep.py`). A module name built from pieces would still
-pass it.
+`@fieldseal/core/testing`, and an import whose quoted name contains `crypto`,
+`argon2`, `bcrypt`, `sodium`, `nacl`, `@noble/` or the word `forge`
+(`tools/conformance/ad1_grep.py`). The list is fixed: a crypto package named
+otherwise, or a module name built from pieces, would still pass it.
 
 ## Why a generator, and not runtime introspection
 
