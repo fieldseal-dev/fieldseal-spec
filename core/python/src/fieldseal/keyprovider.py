@@ -318,8 +318,13 @@ class EnvelopeKeyProvider:
         if not callable(getattr(wrapper, "unwrap", None)):
             raise ConfigurationError(
                 "EnvelopeKeyProvider: wrapper.unwrap is required")
-        if not callable(getattr(directory, "by_scope", None)):
-            raise ConfigurationError("EnvelopeKeyProvider: directory is required")
+        # Both lookups, at construction (#484): `by_key_id` is first called
+        # by `decryption_keys`, so a directory without it built a provider
+        # whose first decrypt failed with a raw AttributeError.
+        for method in ("by_scope", "by_key_id"):
+            if not callable(getattr(directory, method, None)):
+                raise ConfigurationError(
+                    f"EnvelopeKeyProvider: directory.{method} is required")
         if degradation not in _DEGRADATION_MODES:
             raise ConfigurationError(
                 f"degradation must be one of {_DEGRADATION_MODES} (spec §8.1)")

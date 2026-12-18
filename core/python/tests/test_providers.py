@@ -471,6 +471,24 @@ class TestEnvelopeKeyProvider:
         assert a.encrypt(PT, CTX)
         assert _code_of(lambda: b.encrypt(PT, CTX_B)) == "KEY_UNAVAILABLE"
 
+    @pytest.mark.parametrize("missing", ["by_scope", "by_key_id"])
+    def test_a_directory_missing_either_lookup_is_refused_at_construction(
+            self, missing: str) -> None:
+        """#484: only `by_scope` was checked, so a directory without
+        `by_key_id` built a provider whose first decrypt raised a raw
+        AttributeError instead of failing at startup."""
+        class Partial:
+            pass
+        partial = Partial()
+        for name in ("by_scope", "by_key_id"):
+            if name != missing:
+                setattr(partial, name, getattr(DIRECTORY, name))
+        with pytest.raises(ConfigurationError, match=f"directory.{missing}"):
+            EnvelopeKeyProvider(
+                wrapper=CountingXorWrapper(), directory=partial,  # type: ignore[arg-type]
+                cache=CachePolicy(max_age=timedelta(seconds=60),
+                                  max_uses=10, capacity=16))
+
     def test_decryption_keys_for_an_unknown_key_id_is_empty(self):
         p, _ = _provider()
         _run(p.warm([CTX]))

@@ -77,7 +77,7 @@ from fieldseal.keyprovider import EnvelopeKeyProvider
 # `Fieldseal.__init__` has no `cache` parameter, and passing one is a TypeError.
 provider = EnvelopeKeyProvider(
     wrapper=kms_wrapper,            # any object with `unwrap(wrapped, scope)`
-    directory=key_directory,        # anything with `by_scope(scope)`
+    directory=key_directory,        # anything with `by_scope(scope)` and `by_key_id(key_id)`; both checked here
     cache=CachePolicy(max_age=timedelta(minutes=10), max_uses=1_000_000, capacity=10_000),
 )
 

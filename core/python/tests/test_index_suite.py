@@ -64,6 +64,26 @@ def _client(*decls: IndexDeclaration, provider=None) -> Fieldseal:
             indexes=decls, arm_provisional_suites=True)
 
 
+class TestDeclarationUuidsAreTypeChecked:
+    """#484: `len()` alone let a 16-character `str` through, and an `int`
+    failed with a raw TypeError. Both are a ConfigurationError now, at
+    validation, as FieldContext already does (#338)."""
+
+    @pytest.mark.parametrize("member", ["table_uuid", "column_uuid"])
+    @pytest.mark.parametrize("value", ["0123456789abcdef", 16, None],
+                             ids=["str-of-16", "int", "none"])
+    def test_a_uuid_that_is_not_bytes_is_refused(self, member, value):
+        with pytest.raises(ConfigurationError, match=f"{member} must be bytes"):
+            validate_index_declaration(_decl(**{member: value}))
+        with pytest.raises(ConfigurationError):
+            _client(_decl(**{member: value}))
+
+    def test_a_bytearray_uuid_is_still_accepted(self):
+        v = validate_index_declaration(
+            _decl(table_uuid=bytearray(CTX.table_uuid)))
+        assert v.key == validate_index_declaration(_decl()).key
+
+
 class TestDeclaredSuiteIsRequiredAndRegistered:
     def test_the_member_has_no_default(self):
         with pytest.raises(TypeError):
