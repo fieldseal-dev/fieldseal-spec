@@ -461,6 +461,59 @@ describe("the index sibling", () => {
     await b2.$disconnect();
   });
 
+  it("keeps the key of a groupBy by the index column, without exposeIndexColumns (#485)", async () => {
+    // docs/13 §4 offers grouping by the index sibling as the alternative to
+    // grouping by the encrypted column. Until #485 the read pass stripped the
+    // sibling from every group too, so this returned `[{ _count: 2 }, {
+    // _count: 1 }]` with no key: counts of nothing.
+    await lp["patient"]!["create"]!({ data: patient({ plainName: "A" }) });
+    await lp["patient"]!["create"]!({ data: patient({ plainName: "B" }) });
+    await lp["patient"]!["create"]!({
+      data: patient({ email: "grace@example.com", plainName: "C" }),
+    });
+
+    // The keys to expect, read through a client that exposes them.
+    const { base: b2, prisma: exposed } = makeClient({ exposeIndexColumns: true });
+    const rows = (await exposed.patient.findMany({ orderBy: { plainName: "asc" } })) as Array<{
+      emailBidx: Uint8Array;
+    }>;
+    await b2.$disconnect();
+    const ada = Buffer.from(rows[0]!.emailBidx);
+    const grace = Buffer.from(rows[2]!.emailBidx);
+
+    const groups = (await lp["patient"]!["groupBy"]!({
+      by: ["emailBidx"],
+      _count: { _all: true },
+    } as never)) as unknown as Array<{ emailBidx?: Uint8Array; _count: { _all: number } }>;
+    expect(groups).toHaveLength(2);
+    for (const g of groups) expect(g).toHaveProperty("emailBidx");
+    const byCount = new Map(groups.map((g) => [g._count._all, Buffer.from(g.emailBidx!)]));
+    expect(byCount.get(2)!.equals(ada)).toBe(true);
+    expect(byCount.get(1)!.equals(grace)).toBe(true);
+
+    // `by` as a bare string, and beside a plaintext column.
+    const bare = (await lp["patient"]!["groupBy"]!({
+      by: "emailBidx",
+      _count: { _all: true },
+    } as never)) as unknown as Array<Record<string, unknown>>;
+    for (const g of bare) expect(g).toHaveProperty("emailBidx");
+    const mixed = (await lp["patient"]!["groupBy"]!({
+      by: ["emailBidx", "plainName"],
+      _count: { _all: true },
+    } as never)) as unknown as Array<Record<string, unknown>>;
+    expect(mixed).toHaveLength(3);
+    for (const g of mixed) {
+      expect(g).toHaveProperty("emailBidx");
+      expect(g).toHaveProperty("plainName");
+    }
+
+    // Only the grouping key is kept: rows still come back stripped.
+    const plain = await lp["patient"]!["findMany"]!({});
+    for (const r of plain as Array<Record<string, unknown>>) {
+      expect(r).not.toHaveProperty("emailBidx");
+    }
+  });
+
   it("refuses a hand-written index value", async () => {
     await expect(
       lp["patient"]!["create"]!({
