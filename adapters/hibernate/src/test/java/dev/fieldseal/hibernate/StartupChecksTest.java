@@ -28,6 +28,7 @@ import java.util.UUID;
 import org.hibernate.SessionFactory;
 import org.hibernate.annotations.DynamicUpdate;
 import org.hibernate.annotations.NaturalId;
+import org.hibernate.annotations.OptimisticLock;
 import org.hibernate.annotations.OptimisticLockType;
 import org.hibernate.annotations.OptimisticLocking;
 import org.hibernate.cfg.QuerySettings;
@@ -439,6 +440,31 @@ class StartupChecksTest {
     }
 
     @Entity @DynamicUpdate @OptimisticLocking(type = OptimisticLockType.DIRTY)
+    @FieldsealTable(T) public static class DirtyLockedExcluded {
+        @Id UUID id;
+        @OptimisticLock(excluded = true)
+        @Encrypted(column = "018f3c2e-7a1b-7c3d-8e4f-0000000000a2") String note;
+        String status;
+    }
+
+    @Entity @DynamicUpdate @OptimisticLocking(type = OptimisticLockType.ALL)
+    @FieldsealTable(T) public static class AllLockedExcluded {
+        @Id UUID id;
+        @OptimisticLock(excluded = true)
+        @Encrypted(column = "018f3c2e-7a1b-7c3d-8e4f-0000000000a2") String note;
+        String status;
+    }
+
+    @Entity @DynamicUpdate @OptimisticLocking(type = OptimisticLockType.DIRTY)
+    @FieldsealTable(T) public static class DirtyLockedOneExcluded {
+        @Id UUID id;
+        @OptimisticLock(excluded = true)
+        @Encrypted(column = "018f3c2e-7a1b-7c3d-8e4f-0000000000a2") String note;
+        @Encrypted(column = "018f3c2e-7a1b-7c3d-8e4f-0000000000a3") String other;
+        String status;
+    }
+
+    @Entity @DynamicUpdate @OptimisticLocking(type = OptimisticLockType.DIRTY)
     public static class PlainDirtyLocked {
         @Id UUID id;
         String status;
@@ -456,6 +482,59 @@ class StartupChecksTest {
         refusedWith("FS-H011", DirtyLocked.class);
         refusedWith("FS-H011", AllLocked.class);
         refusedWith("FS-H011", AllLockedDynamic.class);
+        refusedWith("FS-H011", DirtyLockedOneExcluded.class);
+    }
+
+    /**
+     * {@code @OptimisticLock(excluded = true)} keeps an attribute out of the WHERE clause, so an
+     * entity whose every encrypted attribute is excluded starts and updates (the review of
+     * PR 509): every write of the encrypted value lands.
+     */
+    @Test
+    void fsH011LeavesExcludedEncryptedAttributesAlone() {
+        for (Class<?> c : List.of(DirtyLockedExcluded.class, AllLockedExcluded.class)) {
+            try (SessionFactory sf = TestSupport.sessionFactory(c)) {
+                UUID id = UUID.randomUUID();
+                sf.inTransaction(s -> {
+                    Object e = newLocked(c, id, "n1", "s1");
+                    s.persist(e);
+                });
+                sf.inTransaction(s -> setLocked(s.find(c, id), "n2", "s2"));
+                sf.inTransaction(s -> setLocked(s.find(c, id), "n3", "s2"));
+                sf.inSession(s -> {
+                    Object e = s.find(c, id);
+                    assertEquals("n3", noteOf(e), c.getSimpleName());
+                    assertEquals("s2", statusOf(e), c.getSimpleName());
+                });
+            }
+        }
+    }
+
+    private static Object newLocked(Class<?> c, UUID id, String note, String status) {
+        if (c == DirtyLockedExcluded.class) {
+            var e = new DirtyLockedExcluded();
+            e.id = id; e.note = note; e.status = status;
+            return e;
+        }
+        var e = new AllLockedExcluded();
+        e.id = id; e.note = note; e.status = status;
+        return e;
+    }
+
+    private static void setLocked(Object o, String note, String status) {
+        if (o instanceof DirtyLockedExcluded e) {
+            e.note = note; e.status = status;
+        } else if (o instanceof AllLockedExcluded e) {
+            e.note = note; e.status = status;
+        }
+    }
+
+    private static String noteOf(Object o) {
+        return o instanceof DirtyLockedExcluded e ? e.note : ((AllLockedExcluded) o).note;
+    }
+
+    private static String statusOf(Object o) {
+        return o instanceof DirtyLockedExcluded e ? e.status : ((AllLockedExcluded) o).status;
     }
 
     @Test
