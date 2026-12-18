@@ -25,7 +25,7 @@ requires-python = ">=3.12"
 # SQLAlchemy 2.1 only (docs/31 §11 decision 1): the hook reads statement
 # attributes SQLAlchemy does not document, pinned by
 # tests/test_sqlalchemy_behaviour.py, so a minor upgrade is a deliberate step.
-dependencies = ["fieldseal[argon2]>=0.3.0,<0.4", "sqlalchemy>=2.1,<2.2"]
+dependencies = ["fieldseal[argon2]>=0.3.1,<0.4", "sqlalchemy>=2.1,<2.2"]
 
 [project.urls]
 Homepage = "https://fieldseal.dev"
