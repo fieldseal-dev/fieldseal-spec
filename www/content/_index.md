@@ -2,40 +2,36 @@
 title: "Fieldseal"
 ---
 
-## Latest release: v0.3.0 (experimental)
+## Latest release: v0.3.1 (experimental)
 
 > **Not independently reviewed, not for production data.** The format may change
 > before 1.0, and data written now may have to be re-encrypted if review changes
 > a construction. Writing refuses until provisional use is explicitly armed.
 
-The two reference cores and two ORM adapters can now be installed, for evaluation
-and feedback:
+The three reference cores and three ORM adapters can now be installed, for
+evaluation and feedback:
 
 - Python: `pip install "fieldseal[argon2]"` · Django: `pip install fieldseal-django`
 - TypeScript/Node: `npm install @fieldseal/core` · Prisma: `npm install @fieldseal/prisma`
+- Java: `dev.fieldseal:fieldseal-core` · Hibernate: `dev.fieldseal:fieldseal-hibernate` (Maven Central)
 
-**0.3.0 has breaking changes in all four packages.** Read *Upgrading from
-0.2.1* in the
-[release notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.3.0)
-before you install it over data written with 0.2.1. Most of them are new
-refusals for queries and settings that used to return wrong results with no
-error, and an empty tenant is now refused in both adapters. Both cores now
-refuse a `tenant_id` or `row_id` longer than 4,096 bytes, including when
-decrypting data written with one. Prisma gains a backfill tool, and Django
-gains a request middleware for the tenant and the backfill `verify` job.
-Upgrade each adapter together with its core: `fieldseal-django` 0.3.0 needs
-`fieldseal` 0.3.x, and `@fieldseal/prisma` 0.3.0 needs `@fieldseal/core` 0.3.x.
-The envelope format and the cipher suites are the same as in 0.2.1. The
-`argon2` extra on the Python core is what Argon2id blind indexes need; leave
-it out only if you use none.
+**0.3.1 publishes the Java core and the Hibernate adapter for the first time.**
+They need JDK 21; the adapter is for Hibernate ORM 7.4. For the Python and
+TypeScript packages, 0.3.1 has no code changes from 0.3.0. If you are coming
+from 0.2.1, read *Upgrading from 0.2.1* in the
+[0.3.0 release notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.3.0)
+first: 0.3.0 has breaking changes in all four of those packages, including a
+4,096-byte limit on `tenant_id` and `row_id` that applies when decrypting too.
+Upgrade each adapter together with its core. The `argon2` extra on the Python
+core is what Argon2id blind indexes need; leave it out only if you use none.
 
-Both cores pass the same 180 test vectors. Each decrypts what the other
-encrypts: CI checks this on every run, and the release process checked it again
-on the published packages. That shows the implementations agree with each other
-and with the specification. It does not show that the design is sound. That
-needs independent cryptographic review, which is the gate on 1.0.
+All three cores pass the same 180 test vectors, and each decrypts what the
+others encrypt: CI checks this on every run, and the release process checked it
+again on the published packages. That shows the implementations agree with each
+other and with the specification. It does not show that the design is sound.
+That needs independent cryptographic review, which is the gate on 1.0.
 
-[Release notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.3.0) ·
+[Release notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.3.1) ·
 [How to review the design](/docs/reviewer-brief/)
 
 ## The problem

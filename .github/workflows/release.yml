@@ -82,6 +82,9 @@ jobs:
       # The Maven bundle is built by Gradle on the CI JDK, and smoke.py
       # resolves it in a fresh Gradle project (tools/release/README.md).
       - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        # A stalled JDK download hung a job for over 20 minutes (#527);
+        # 5 minutes fails it fast, so it can be re-run. A normal setup takes seconds.
+        timeout-minutes: 5
         with:
           distribution: temurin
           java-version: ${{ env.JAVA_VERSION }}
