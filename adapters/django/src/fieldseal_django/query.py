@@ -60,6 +60,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from django.db import models
+from django.db.models.query import ValuesIterable
 
 from .errors import FieldsealNotSupported
 
@@ -437,6 +438,13 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         """
         found = [ob for ob in walked if isinstance(ob, _Obligation)]
         if found:
+            # A projection applied *before* the filter (#467). `values()`
+            # and the three others refuse on a verifying queryset, but a
+            # queryset that projected first was not verifying yet, so the
+            # projection went through and the obligation arrives after it.
+            projected = self._projection_method(clone)
+            if projected is not None:
+                self._refuse_projection(projected, before_filter=True)
             # Reads before it writes even when `clone is self`: the tuple on
             # the right is built whole before the name is rebound.
             clone._fieldseal_obligations = (*self._fieldseal_obligations, *found)
@@ -980,6 +988,20 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
             self._prefetch_related_objects()
 
     def _matches(self, row: Any) -> bool:
+        if not isinstance(row, models.Model):
+            # A dict or tuple row from a values projection has no attribute
+            # to read, so every obligation below would see `None` and drop
+            # every row: an empty answer with nothing raised (#467).
+            # `_record` refuses the projection at filter time; this is the
+            # backstop for any route that changes the row shape without
+            # passing through `values()` or `values_list()`.
+            raise FieldsealNotSupported(
+                "This queryset is filtered by an encrypted column and "
+                "returns projected rows rather than model instances, so "
+                "spec §7.5 re-verification has no decrypted value to check. "
+                "Materialize the verified rows first and project in Python, "
+                "or call .candidates() and take on §7.5 yourself."
+            )
         for ob in self._fieldseal_obligations:
             if not ob.matches(getattr(row, ob.field.attname, None)):
                 return False
@@ -1799,7 +1821,47 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
                     )
         return super()._combinator_query(combinator, *other_qs, all=all)
 
-    def _refuse_projection(self, method: str) -> None:
+    @staticmethod
+    def _projection_method(qs: Any) -> str | None:
+        """Which of the four projections `qs` carries, if any.
+
+        `values()` and `values_list()` set `_fields` (an empty tuple for a
+        bare `values()`, so the test is `is not None`); the iterable class
+        tells the two apart. `only()` and `defer()` leave their mark in
+        `query.deferred_loading`, whose default is `(frozenset(), True)`:
+        "defer nothing". `only()` flips the flag to `False`; `defer()`
+        keeps it and adds names. `defer(None)` restores the default.
+        """
+        if qs._fields is not None:
+            if qs._iterable_class is ValuesIterable:
+                return "values"
+            return "values_list"
+        names, defer = qs.query.deferred_loading
+        if not defer:
+            return "only"
+        if names:
+            return "defer"
+        return None
+
+    def _refuse_projection(self, method: str,
+                           before_filter: bool = False) -> None:
+        if before_filter:
+            # #467: the projection came first, so this message is raised by
+            # the filter. Order does not change what verification needs, and
+            # `.candidates()` has to come before the filter to lift it.
+            raise FieldsealNotSupported(
+                f"Filtering by an encrypted column is not available after "
+                f"`{method}()`, and the order of the two calls does not "
+                "change that. Spec §7.5 re-verification needs the encrypted "
+                "column's decrypted value for every candidate row, and the "
+                "projection decides which columns come back: values() and "
+                "values_list() rows carry no field to check, so every row "
+                "would be dropped, and only()/defer() would fetch the "
+                "deferred column again once per candidate. Filter first, "
+                "materialize the verified rows and project in Python, or "
+                "call .candidates() before the filter and take on §7.5 "
+                "yourself."
+            )
         raise FieldsealNotSupported(
             f"`{method}()` is not available on a queryset filtered by an "
             "encrypted column. Spec §7.5 re-verification needs the encrypted "
