@@ -1,4 +1,6 @@
-"""The adapter-to-core dependency check in check_release_conditions.py (#483).
+"""The adapter-to-core dependency check in check_release_conditions.py (#483),
+for the Django wheel, the Prisma tarball and the Hibernate POM in the Maven
+Central bundle.
 
 Until #483 the check passed an adapter wheel with no requirement on the core
 at all (reproduced on the real Django wheel), and never read the version of
@@ -18,6 +20,7 @@ Without a directory, only the range-reader tests run.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -111,6 +114,45 @@ def rewrite_tarball(src: Path, dst: Path, edit: Callable[[dict[str, object]], No
             tout.addfile(member, io.BytesIO(data) if data is not None else None)
 
 
+def java_bundle(dist: Path) -> Path:
+    (path,) = sorted(dist.glob("fieldseal-java-*-bundle.zip"))
+    return path
+
+
+ADAPTER_POM = re.compile(r"fieldseal-hibernate-[^/]*\.pom$")
+
+
+def rewrite_bundle(src: Path, dst: Path, edit: Callable[[str], str], drop: str = "") -> None:
+    """The Hibernate POM edited, its checksums recomputed so a case's finding is
+    the edit and not a stale checksum; entries ending in `drop` left out."""
+    with zipfile.ZipFile(src) as zin:
+        files = {n: zin.read(n) for n in zin.namelist() if not (drop and n.endswith(drop))}
+    for name in [n for n in files if ADAPTER_POM.search(n)]:
+        files[name] = edit(files[name].decode()).encode()
+        for algo in ("md5", "sha1"):
+            files[f"{name}.{algo}"] = hashlib.new(algo, files[name]).hexdigest().encode()
+    with zipfile.ZipFile(dst, "w") as zout:
+        for name, data in files.items():
+            zout.writestr(name, data)
+
+
+def bundle_case(edit: Callable[[str], str], *fragments: str, drop: str = "") -> None:
+    assert DIST is not None
+    src = java_bundle(DIST)
+    with tempfile.TemporaryDirectory() as tmp:
+        dst = Path(tmp) / src.name
+        rewrite_bundle(src, dst, edit, drop)
+        found = run(dst, c.bundle)
+    for fragment in fragments:
+        assert any(fragment in f for f in found), f"no finding with {fragment!r} in {found}"
+
+
+def core_dependency(pom: str) -> str:
+    (block,) = re.findall(r"<dependency>\s*<groupId>dev\.fieldseal</groupId>\s*"
+                          r"<artifactId>fieldseal-core</artifactId>.*?</dependency>", pom, re.S)
+    return str(block)
+
+
 def wheel_case(edit: Callable[[str], str], *fragments: str) -> None:
     assert DIST is not None
     src = adapter_wheel(DIST)
@@ -169,6 +211,40 @@ def plant_unbroken_artifacts_pass() -> None:
         dst = Path(tmp) / adapter_tarball(DIST).name
         rewrite_tarball(adapter_tarball(DIST), dst, lambda m: None)
         assert run(dst, c.tarball) == []
+    assert run(java_bundle(DIST), c.bundle) == []
+    with tempfile.TemporaryDirectory() as tmp:
+        dst = Path(tmp) / java_bundle(DIST).name
+        rewrite_bundle(java_bundle(DIST), dst, lambda p: p)
+        assert run(dst, c.bundle) == []
+
+
+def plant_pom_without_the_core() -> None:
+    bundle_case(lambda p: p.replace(core_dependency(p), ""), "0 dependencies on the core")
+
+
+def plant_pom_with_the_next_minor() -> None:
+    this, after, _ = minors()
+    bundle_case(lambda p: p.replace(core_dependency(p), core_dependency(p).replace(
+        f"<version>{this}.", f"<version>{after}.")), "does not pin the core")
+
+
+def plant_pom_with_the_core_optional() -> None:
+    bundle_case(lambda p: p.replace(core_dependency(p), core_dependency(p).replace(
+        "</dependency>", "<optional>true</optional></dependency>")), "plain install would leave it out")
+
+
+def plant_pom_with_the_core_provided() -> None:
+    bundle_case(lambda p: p.replace(core_dependency(p), core_dependency(p).replace(
+        "<scope>compile</scope>", "<scope>provided</scope>")), "plain install would leave it out")
+
+
+def plant_bundle_without_a_javadoc_jar() -> None:
+    bundle_case(lambda p: p, "javadoc.jar", drop="fieldseal-hibernate-" + java_version() + "-javadoc.jar")
+
+
+def java_version() -> str:
+    assert DIST is not None
+    return java_bundle(DIST).name.split("-")[2]
 
 
 def plant_wheel_without_the_core() -> None:

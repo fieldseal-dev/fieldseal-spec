@@ -1415,11 +1415,11 @@ jobs:
         run: python -m mypy src
 
   # PRD §8: an experimental release must meet five conditions, and a release
-  # that misses one is a breach of Gate 0b. This builds the six artifacts the
+  # that misses one is a breach of Gate 0b. This builds the seven artifacts the
   # way the release would (tools/release/build_dists.py), checks the
   # conditions against the artifacts themselves rather than the source, and
   # installs them into clean environments to show that they refuse to write
-  # unarmed and that the two published cores read each other's envelopes --
+  # unarmed and that the three published cores read each other's envelopes --
   # which the cross job proves for the checkouts only.
   release-readiness:
     name: Release artifacts meet PRD §8 and interoperate when installed
@@ -1435,6 +1435,30 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
 
+      # The Maven bundle is built by Gradle on the CI JDK, and smoke.py
+      # resolves it in a fresh Gradle project (tools/release/README.md).
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      # Validates both committed wrapper jars against Gradle's checksums.
+      - uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+        with:
+          cache-disabled: true
+
+      # As every Gradle job in conformance.yml (#312): one entry per job,
+      # keyed on the build files of both Java builds.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-java-${{ github.job }}-${{ hashFiles('core/java/**/*.gradle.kts', 'core/java/gradle/libs.versions.toml', 'core/java/gradle.properties', 'adapters/hibernate/*.gradle.kts', 'adapters/hibernate/gradle/libs.versions.toml', 'core/java/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-java-${{ github.job }}-
+            gradle-${{ runner.os }}-java-
+
       - name: Install the build front end
         run: python -m pip install --disable-pip-version-check build
 
@@ -1443,7 +1467,7 @@ jobs:
           (cd core/typescript && npm ci --no-audit --no-fund)
           (cd adapters/prisma && npm ci --no-audit --no-fund)
 
-      - name: Build the six release artifacts
+      - name: Build the seven release artifacts
         run: python tools/release/build_dists.py --out dist-release
 
       - name: Check the PRD §8 conditions against the artifacts

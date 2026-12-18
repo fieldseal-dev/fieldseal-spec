@@ -1,8 +1,18 @@
 # fieldseal-hibernate
 
-Transparent field-level encryption for Hibernate ORM 7.4, over the Fieldseal Java core (`core/java`). Pre-alpha: nothing here is frozen, released as stable, or offered for production use (PRD §8, Gate 0b). The design, and the reasons behind every rule below, are in [`docs/29-adapter-hibernate.md`](../../docs/29-adapter-hibernate.md).
+Transparent field-level encryption for Hibernate ORM 7.4, over the Fieldseal Java core.
 
-**Conformance (spec §10):** L1 ✅ · L2 (a) ✅, re-verified · L3 ✅ (the session's tenant identifier) · L3-row ❌ not built · L4 ❌ (Hibernate cannot await in the value path). The adapter contains no cryptographic code (spec §11.3); every cryptographic operation is the core's. One file is excluded from CI's check by name, `BackfillConfigHash.java`: it takes the SHA-256 of the backfill's public configuration and mints its run id, which `tools/backfill/PROCEDURE.md` §4 puts outside AD-1 ([docs/29](../../docs/29-adapter-hibernate.md) §11.2).
+> **Experimental release: not independently reviewed, not for production data.**
+> The cryptographic design this adapter relies on has not been reviewed by
+> anyone outside the project. It is pre-1.0: the stored format may change
+> before 1.0, and data written with it now may have to be re-encrypted if
+> review changes a construction. Writing refuses until you explicitly arm
+> provisional use (spec §4.8). This release is for evaluation and feedback;
+> the terms it is published under are in [PRD §8](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/01-prd.md#8-scope-and-phasing).
+
+From Maven Central: `implementation("dev.fieldseal:fieldseal-hibernate:VERSION")` with Gradle, or the same coordinates in a Maven `<dependency>`. It brings `dev.fieldseal:fieldseal-core` of the same version, the release's own, and Hibernate ORM 7.4. JDK 21 or later. The design, and the reasons behind every rule below, are in [`docs/29-adapter-hibernate.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/29-adapter-hibernate.md).
+
+**Conformance (spec §10):** L1 ✅ · L2 (a) ✅, re-verified · L3 ✅ (the session's tenant identifier) · L3-row ❌ not built · L4 ❌ (Hibernate cannot await in the value path). The adapter contains no cryptographic code (spec §11.3); every cryptographic operation is the core's. One file is excluded from CI's check by name, `BackfillConfigHash.java`: it takes the SHA-256 of the backfill's public configuration and mints its run id, which `tools/backfill/PROCEDURE.md` §4 puts outside AD-1 ([docs/29](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/29-adapter-hibernate.md) §11.2).
 
 ## Declaring columns
 
@@ -92,7 +102,7 @@ Then remove `building = true` from the new index and either delete the old one o
 
 ## Migrating a plaintext column
 
-`FieldsealBackfill` is this package's frontend over `tools/backfill/PROCEDURE.md` version 5 ([docs/29](../../docs/29-adapter-hibernate.md) §11), on H2 and Postgres. This release has `init`, `encrypt`, `rotate`, `reindex`, `clear`, `verify`, `resume` and `abandon`. Give it a class implementing `BackfillSetup`, with a public no-argument constructor, that returns the application's own session-factory settings, with `FieldsealSettings.apply`, and its entities; the frontend builds the session factory itself, refuses a schema action other than `none` (`validate` is set to `none` and printed), and runs native SQL on one connection:
+`FieldsealBackfill` is this package's frontend over `tools/backfill/PROCEDURE.md` version 5 ([docs/29](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/29-adapter-hibernate.md) §11), on H2 and Postgres. This release has `init`, `encrypt`, `rotate`, `reindex`, `clear`, `verify`, `resume` and `abandon`. Give it a class implementing `BackfillSetup`, with a public no-argument constructor, that returns the application's own session-factory settings, with `FieldsealSettings.apply`, and its entities; the frontend builds the session factory itself, refuses a schema action other than `none` (`validate` is set to `none` and printed), and runs native SQL on one connection:
 
 ```
 java -cp "<the application's class path>" dev.fieldseal.hibernate.FieldsealBackfill init --setup com.acme.AcmeBackfill
@@ -192,6 +202,20 @@ A value containing a character the pinned Unicode tables (17.0.0) do not define 
 
 A tenant identifier is at most 4,096 bytes once encoded (spec §6.1). The core refuses a longer one with the error code `CONTEXT_LENGTH_EXCEEDED` on every read, write and lookup, before any key is fetched. UUIDs, integers, slugs and tenant paths are far below that. If your natural tenant identifier can be longer, bind a stable, collision-resistant surrogate as the session's tenant identifier instead, such as its SHA-256 digest (32 bytes), and use the same surrogate everywhere, because a value written under one identifier only decrypts under the same one.
 
+## Limitations
+
+The specification requires every implementation to state these (spec §2, §3.3, §5.5, §7.3, §8.1, §10.2).
+
+- **No protection against a compromised application process.** The keys are in that process, so anything the application can read, an attacker inside it can read.
+- **Native SQL is not intercepted.** `createNativeQuery`, `@SQLRestriction`, `@Formula` and custom SQL never pass through the adapter: raw SQL writes whatever bytes it is given, and reads return envelopes. Every write to an encrypted column must go through the session.
+- **Plaintext caches.** The persistence context holds decrypted entities for the session's life. Second-level caching of an entity with an encrypted attribute, and the query cache, are refused at startup, because they would store decrypted values where no adapter hook runs.
+- **Logs are sensitive.** A lookup sends a blind-index value as a query parameter, so query logs, slow-query logs and replication logs record it, and Hibernate's own SQL parameter logging prints it. Protect them like the ciphertext.
+- **Matches are compared under the index's normalizer**, never byte for byte: an index with `NFC_CASEFOLD_V1` finds `Ana@x.org` for `ana@x.org`, and the finder re-checks each candidate under that normalizer.
+- **Storage overhead.** Every envelope is 111 bytes plus the plaintext.
+- **Argon2id blind indexes cost roughly 10–100 ms per value** written with an index and per lookup term. It is a security property, not a tuning option.
+- **The key service is a hard dependency of the read path.** With an envelope key provider, a KMS outage fails every read the cache cannot serve with `KEY_UNAVAILABLE`.
+- **Cached keys are exposed in memory**, to memory dumps, core files and swap. The core zeroes a key when it evicts it, but the JVM cannot lock memory against swapping.
+
 ## Limits of this version
 
 No row-id binding; no transparent query rewriting (you name the index); no `OR`, negation or pagination in the finder; no second-level caching of entities with encrypted attributes, and no query cache on a session factory that has them; no encrypted attributes in embeddables, element collections or inheritance hierarchies; no `@DynamicUpdate` on an entity with a blind index; no Hibernate Reactive or Envers; no check that an index switch waited for the fill (*Rebuilding an index*). The backfill frontend has `init`, `encrypt`, `rotate`, `reindex` with its sample check, `clear` with its check, `verify` with its census, sample and strict gate, `resume` and `abandon` (*Migrating a plaintext column*). The strict switch's third input, the plaintext-read count, is the core's metrics hook (`FieldsealMetrics`), which `verify` cannot see (`tools/backfill/PROCEDURE.md` §8). An HQL bulk `update` is refused. FS-H003's one-serving-index check runs per entity, so map each table through one entity: two entities over one table can each serve a different index over the same column, and each one's lookups miss the other's rows.
@@ -200,7 +224,7 @@ And the limits no adapter removes: the application process holds the keys, so a 
 
 ## Building and testing
 
-JDK 21. The core is built from this checkout (`includeBuild("../../core/java")`), never a published one.
+JDK 21. Built here, the core comes from this checkout (`includeBuild("../../core/java")`), never a published one.
 
 ```
 ./gradlew build                                   # H2

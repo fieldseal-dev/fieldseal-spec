@@ -3,13 +3,15 @@
     python tools/release/check_release_conditions.py dist-release
 
 It reads the artifacts themselves -- a wheel's METADATA, an npm tarball's
-package.json and README -- not the source tree, so what it checks is what would
+package.json and README, the POMs in the Maven Central bundle and the README
+inside each jar -- not the source tree, so what it checks is what would
 be uploaded. Stdlib only. Exit status 1 on any failure.
 
 What each condition is checked by, stated so the check does not overclaim:
 
 1. Below 1.0, maturity marker set -- here: every version's major is 0; every
-   wheel carries a `Development Status` classifier of 3 or lower.
+   wheel carries a `Development Status` classifier of 3 or lower. A POM has no
+   such field; its description's warning (condition 3) stands in for it.
 2. Provisional suites only, arming gate as specified -- NOT checked here. A
    text scan cannot tell a default that arms from an error message explaining
    how to arm, or from an adapter passing the caller's own choice through; the
@@ -31,12 +33,14 @@ What each condition is checked by, stated so the check does not overclaim:
 from __future__ import annotations
 
 import email.parser
+import hashlib
 import io
 import json
 import re
 import sys
 import tarfile
 import zipfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 # `build`, which the release jobs install to make the artifacts, depends on
@@ -71,9 +75,13 @@ OVERCLAIM = [r"production[- ]ready", r"battle[- ]tested", r"military[- ]grade",
              r"bank[- ]grade",
              r"\b(has|have|is|are) been (independently |externally )?(reviewed|audited)\b",
              r"\b(is|are) (independently |externally )?audited\b"]
-ADAPTERS = {"fieldseal-django", "@fieldseal/prisma"}
+ADAPTERS = {"fieldseal-django", "@fieldseal/prisma", "dev.fieldseal:fieldseal-hibernate"}
 # The core each adapter must depend on, by registry name (#483).
-CORE_OF = {"fieldseal-django": "fieldseal", "@fieldseal/prisma": "@fieldseal/core"}
+CORE_OF = {"fieldseal-django": "fieldseal", "@fieldseal/prisma": "@fieldseal/core",
+           "dev.fieldseal:fieldseal-hibernate": "dev.fieldseal:fieldseal-core"}
+# What the Maven Central bundle must hold, by artifact id.
+JAVA_ARTIFACTS = {"fieldseal-core", "fieldseal-core-testing", "fieldseal-hibernate"}
+POM_NS = {"m": "http://maven.apache.org/POM/4.0.0"}
 
 failures: list[str] = []
 
@@ -269,17 +277,83 @@ def tarball(path: Path) -> None:
         print(f"ok  {path.name}: {pkg} {manifest['version']}")
 
 
+def bundle(path: Path) -> None:
+    """The Maven Central bundle: every module complete, and each POM and jar checked.
+
+    Central rejects a module without sources and javadoc jars or without
+    checksums, after approval and with the PyPI and npm uploads already done,
+    so both are checked here. Signatures are not: the publish job adds them.
+    """
+    with zipfile.ZipFile(path) as z:
+        names = set(z.namelist())
+        found = set()
+        for pom_name in sorted(n for n in names if n.endswith(".pom")):
+            pom = ET.fromstring(z.read(pom_name))
+            text = lambda el, tag: (el.findtext(f"m:{tag}", "", POM_NS) or "").strip()
+            group, artifact, version = text(pom, "groupId"), text(pom, "artifactId"), text(pom, "version")
+            pkg = f"{group}:{artifact}"
+            found.add(artifact)
+            if group != "dev.fieldseal":
+                fail(pkg, "group id is not dev.fieldseal, the namespace verified on Maven Central")
+            check_version(pkg, version)
+            check_description(pkg, text(pom, "description"))
+            if pom.find("m:licenses/m:license", POM_NS) is None:
+                fail(pkg, "POM names no license")
+            base = pom_name.removesuffix(".pom")
+            for f in (base + ".pom", base + ".jar", base + "-sources.jar", base + "-javadoc.jar"):
+                if f not in names:
+                    fail(pkg, f"bundle has no {f}")
+                    continue
+                data = z.read(f)
+                for algo in ("md5", "sha1"):
+                    want = hashlib.new(algo, data).hexdigest()
+                    got = z.read(f"{f}.{algo}").decode().strip() if f"{f}.{algo}" in names else None
+                    if got != want:
+                        fail(pkg, f"{f}.{algo} is {'missing' if got is None else 'wrong'}")
+            if base + ".jar" in names:
+                with zipfile.ZipFile(io.BytesIO(z.read(base + ".jar"))) as jar:
+                    inner = set(jar.namelist())
+                    if "META-INF/LICENSE" not in inner:
+                        fail(pkg, "jar carries no META-INF/LICENSE")
+                    if "META-INF/README.md" in inner:
+                        check_readme(pkg, jar.read("META-INF/README.md").decode())
+                    else:
+                        fail(pkg, "jar carries no META-INF/README.md (Central shows no README)")
+            if pkg in ADAPTERS:
+                # Maven has no caret range: a plain version is what Maven resolves
+                # to when nothing else asks for the core, so the adapter names the
+                # core of exactly its own version, as a plain compile dependency.
+                core_group, core_artifact = CORE_OF[pkg].split(":")
+                on_core = [d for d in pom.iterfind("m:dependencies/m:dependency", POM_NS)
+                           if text(d, "groupId") == core_group and text(d, "artifactId") == core_artifact]
+                if len(on_core) != 1:
+                    fail(pkg, f"has {len(on_core)} dependencies on the core {CORE_OF[pkg]!r}, needs exactly one (#483)")
+                for d in on_core:
+                    if text(d, "scope") not in ("", "compile") or text(d, "optional") == "true":
+                        fail(pkg, f"depends on the core with scope {text(d, 'scope')!r}, "
+                                  f"optional {text(d, 'optional') or 'false'}: a plain install would leave it out")
+                    if text(d, "version") != version:
+                        fail(pkg, f"'{CORE_OF[pkg]}:{text(d, 'version')}' does not pin the core to "
+                                  f"{version}, the adapter's own version")
+            print(f"ok  {path.name}: {pkg} {version}")
+        if found != JAVA_ARTIFACTS:
+            fail(path.name, f"holds {sorted(found)}, needs {sorted(JAVA_ARTIFACTS)}")
+
+
 def main(argv: list[str]) -> int:
     out = Path(argv[1] if len(argv) > 1 else "dist-release")
     wheels = sorted(out.glob("*.whl"))
     tgzs = sorted(out.glob("*.tgz"))
-    if len(wheels) != 2 or len(tgzs) != 2:
-        print(f"expected 2 wheels and 2 npm tarballs in {out}, found {len(wheels)} and {len(tgzs)}")
+    bundles = sorted(out.glob("fieldseal-java-*-bundle.zip"))
+    if len(wheels) != 2 or len(tgzs) != 2 or len(bundles) != 1:
+        print(f"expected 2 wheels, 2 npm tarballs and 1 Maven bundle in {out}, "
+              f"found {len(wheels)}, {len(tgzs)} and {len(bundles)}")
         return 1
     for w in wheels:
         wheel(w)
     for t in tgzs:
         tarball(t)
+    bundle(bundles[0])
     if failures:
         print("\nPRD §8 release conditions NOT met:")
         for f in failures:
