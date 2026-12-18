@@ -1,8 +1,12 @@
 name: Conformance
 
 on:
+  # Not `main`: a push there is a promotion's merge commit, whose files the
+  # promotion PR just ran this workflow on (`main` holds nothing `dev` lacks),
+  # and the release tag runs it again before anything is published. The
+  # nightly `schedule` below still runs on `main`, the default branch.
   push:
-    branches: [main, dev]
+    branches: [dev]
     paths:
       - "core/**"
       - "adapters/**"
