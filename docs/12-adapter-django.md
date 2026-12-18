@@ -86,6 +86,20 @@ class Patient(models.Model):
 
 **Filling a building column.** Rows written before a building index was declared have NULL there; `manage.py fieldseal_backfill reindex` fills them ([#328](https://github.com/fieldseal-dev/fieldseal-spec/issues/328), §7), and the switch waits for it (`PROCEDURE.md` §13.4). The backfill's `encrypt` config (procedure v4) records every declared index, serving and building.
 
+### 1.4 No `db_default` ([#469](https://github.com/fieldseal-dev/fieldseal-spec/issues/469))
+
+`db_default` is refused with `FieldsealConfigurationError` when the field is declared: on `Encrypted(...)`, on its inner field, and on `Encrypted.index_column(...)` / `EncryptedIndex(...)`. Use `default=` on the encrypted field; the adapter encrypts a Python-side default on every write like any other value.
+
+Django renders a `db_default` into the table definition once. On an encrypted column that is one envelope, under the key of the moment the table was built, which the database copies into every row that leaves the column out: the rows share a nonce (spec §3.1, §4.4), and rows inserted that way keep arriving under the old key after a rotation. On an indexed column the sibling's index was derived from Django's `DatabaseDefault` placeholder, not from the value, so `filter(tag="red")` returned none of those rows although each read back as `"red"` (reproduced in #469 on SQLite and PostgreSQL 17). `db_default=None` is refused too: the encrypted column gains nothing from it, and its index was derived from the placeholder as well, so a NULL value got a non-NULL index (§10.2 requires NULL). On the inner field it was never rendered, because the inner field has no column, so the column silently had no default.
+
+**Migrations.** A migration that states `db_default` on one of these fields now fails to load with the same message; remove it from the migration. Removing it there does not remove a DEFAULT the migration already built, so check what it applied:
+
+- A value on the encrypted column (`db_default="red"`) never applied: a migration's historical model carries no `FieldsealMeta`, so encrypting the default for the DDL raised, and nothing was left in the schema (measured on `dev` before this change, for `CreateModel` and `AlterField`).
+- `db_default=None` on any of these fields applied, and built `DEFAULT NULL`. That is the same as no default, so nothing needs repair.
+- Any other `db_default` on the index column applied: `EncryptedIndex(..., db_default=b"x")` built `DEFAULT X'78'` (measured on `dev` with `CreateModel` on SQLite). Drop that DEFAULT by hand after removing it from the migration. Only rows inserted outside the ORM pick it up, since the ORM writes the index on every insert.
+
+An encrypted column's value DEFAULT reached a database only through a table built from the models themselves: `migrate --run-syncdb` for an app without migrations, a test database built with migrations off, or `schema_editor.create_model()`. On such a table, drop the column's DEFAULT by hand (`ALTER TABLE … ALTER COLUMN … DROP DEFAULT` on PostgreSQL; SQLite needs a table rebuild), then re-save each row written through it: `save()` re-encrypts the value under a fresh nonce and derives its index from it, after which lookups find it (pinned in `test_db_default.py`). The rows written through the default all hold the same envelope bytes, which is how to find them.
+
 ## 2. Value path
 
 | Concern | Design |
