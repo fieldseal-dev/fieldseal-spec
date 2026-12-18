@@ -45,13 +45,16 @@ npm packages' `package.json` and their lockfiles, and
 3. **`publish`** needs both. Only when `build` and `conformance` have passed
    does it wait for the maintainer's approval in the `release`
    environment, which accepts only `v0.*` tags. It re-verifies `SHA256SUMS`,
-   then uploads to PyPI and to npm (the core before the adapter), and last
-   to Maven Central: it signs every file of the bundle with the release key
-   and uploads it through the Portal's publisher API, waiting until Central
-   reports it published. A version already on a registry is skipped, so
-   re-running after a partial failure is safe. On Maven Central, a re-run
-   while an earlier upload is still being published fails validation rather
-   than publishing twice; wait for the first, then re-run.
+   then uploads to Maven Central first: it signs every file of the bundle
+   with the release key and uploads it through the Portal's publisher API,
+   waiting until Central reports it published, so a bundle Central refuses
+   stops the release before anything is public. Then PyPI, then npm (the core
+   before the adapter). A version already on a registry is skipped, so
+   re-running after a partial failure is safe. On Maven Central the skip reads
+   repo1.maven.org, which can lag behind "published"; a re-run in that window
+   uploads again, and Central is expected to refuse a version it holds, which
+   the first Java release has yet to show. Wait for the first upload, then
+   re-run.
 4. **`draft-release`** creates the GitHub release as a draft pre-release, with
    the artifacts and their hashes. Every 0.x release is a pre-release, so none
    is shown as "Latest". Condition 5 covers release notes, so a person

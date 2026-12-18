@@ -166,6 +166,82 @@ jobs:
         working-directory: dist-release
         run: sha256sum --check --strict SHA256SUMS
 
+      # Maven Central first. Its upload is the step with the least history,
+      # and Central validates a bundle before it publishes anything, so a
+      # refusal there (a signature it cannot check, a missing file) stops the
+      # release while PyPI and npm are still untouched. It takes a stored
+      # credential where the other two take OIDC, and a version there can
+      # never be deleted or replaced.
+      #
+      # The bundle was built unsigned, because the key exists only here. Every
+      # file but the checksums gets a detached signature, the way Central
+      # requires, from a key that lives in a throwaway GNUPGHOME for this step.
+      - name: Sign the Maven Central bundle
+        env:
+          MAVEN_SIGNING_KEY: ${{ secrets.MAVEN_SIGNING_KEY }}
+          MAVEN_SIGNING_PASSWORD: ${{ secrets.MAVEN_SIGNING_PASSWORD }}
+        run: |
+          GNUPGHOME="$(mktemp -d)"
+          export GNUPGHOME
+          trap 'gpgconf --kill gpg-agent; rm -rf "$GNUPGHOME"' EXIT
+          printf '%s\n' "$MAVEN_SIGNING_KEY" | gpg --batch --quiet --import
+          mkdir maven
+          unzip -q dist-release/fieldseal-java-*-bundle.zip -d maven
+          find maven -type f ! -name '*.md5' ! -name '*.sha1' ! -name '*.sha256' ! -name '*.sha512' -print0 |
+            while IFS= read -r -d '' f; do
+              printf '%s' "$MAVEN_SIGNING_PASSWORD" |
+                gpg --batch --quiet --yes --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign "$f"
+              gpg --batch --verify "$f.asc" "$f" >/dev/null 2>&1 ||
+                { echo "::error::the signature on $f does not verify"; exit 1; }
+            done
+          (cd maven && zip -qr ../central-bundle.zip .)
+          echo "signed $(find maven -name '*.asc' | wc -l) files"
+
+      # The Portal's upload API, not a Gradle plugin: the build stays free of
+      # a third-party publishing plugin, and what is uploaded is the approved
+      # bundle plus signatures. AUTOMATIC publishes once Central's validation
+      # passes. A version Central already serves is skipped, so a re-run after
+      # a later failure is safe. repo1.maven.org can lag behind PUBLISHED, and
+      # a re-run in that window uploads again; Central is expected to refuse a
+      # version it already holds, which the first Java release has yet to show.
+      - name: Publish to Maven Central
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          pom="https://repo1.maven.org/maven2/dev/fieldseal/fieldseal-core/$version/fieldseal-core-$version.pom"
+          if curl -sfI "$pom" >/dev/null; then
+            echo "dev.fieldseal $version is already on Maven Central; skipping"
+            exit 0
+          fi
+          token=$(printf '%s:%s' "$MAVEN_CENTRAL_USERNAME" "$MAVEN_CENTRAL_PASSWORD" | base64 -w0)
+          echo "::add-mask::$token"
+          api=https://central.sonatype.com/api/v1/publisher
+          id=$(curl -sS --fail-with-body -H "Authorization: Bearer $token" \
+            -F "bundle=@central-bundle.zip" "$api/upload?name=fieldseal-$version&publishingType=AUTOMATIC")
+          echo "deployment $id"
+          # Validation and publishing usually take a few minutes; allow 30.
+          # An HTTP error here is retried, not fatal: Central goes on publishing
+          # an AUTOMATIC deployment whether or not this job is watching.
+          for _ in $(seq 90); do
+            if ! status=$(curl -sS --fail-with-body -X POST -H "Authorization: Bearer $token" "$api/status?id=$id"); then
+              echo "status request failed; retrying"
+              sleep 20
+              continue
+            fi
+            state=$(jq -r .deploymentState <<<"$status")
+            echo "$state"
+            case "$state" in
+              PUBLISHED) exit 0 ;;
+              FAILED) jq . <<<"$status"; echo "::error::Maven Central refused deployment $id"; exit 1 ;;
+            esac
+            sleep 20
+          done
+          echo "::error::deployment $id was not PUBLISHED after 30 minutes; see central.sonatype.com"
+          exit 1
+
       - name: Separate the Python distributions
         run: |
           mkdir pypi
@@ -244,71 +320,6 @@ jobs:
               npm publish "./$tgz" --access public --provenance
             fi
           done
-
-      # Maven Central last. It takes a stored credential where the other two
-      # take OIDC, and a version there can never be deleted or replaced.
-      #
-      # The bundle was built unsigned, because the key exists only here. Every
-      # file but the checksums gets a detached signature, the way Central
-      # requires, from a key that lives in a throwaway GNUPGHOME for this step.
-      - name: Sign the Maven Central bundle
-        env:
-          MAVEN_SIGNING_KEY: ${{ secrets.MAVEN_SIGNING_KEY }}
-          MAVEN_SIGNING_PASSWORD: ${{ secrets.MAVEN_SIGNING_PASSWORD }}
-        run: |
-          GNUPGHOME="$(mktemp -d)"
-          export GNUPGHOME
-          trap 'rm -rf "$GNUPGHOME"' EXIT
-          printf '%s\n' "$MAVEN_SIGNING_KEY" | gpg --batch --quiet --import
-          mkdir maven
-          unzip -q dist-release/fieldseal-java-*-bundle.zip -d maven
-          find maven -type f ! -name '*.md5' ! -name '*.sha1' ! -name '*.sha256' ! -name '*.sha512' -print0 |
-            while IFS= read -r -d '' f; do
-              printf '%s' "$MAVEN_SIGNING_PASSWORD" |
-                gpg --batch --quiet --yes --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign "$f"
-              gpg --batch --verify "$f.asc" "$f" >/dev/null 2>&1 ||
-                { echo "::error::the signature on $f does not verify"; exit 1; }
-            done
-          (cd maven && zip -qr ../central-bundle.zip .)
-          echo "signed $(find maven -name '*.asc' | wc -l) files"
-
-      # The Portal's upload API, not a Gradle plugin: the build stays free of
-      # a third-party publishing plugin, and what is uploaded is the approved
-      # bundle plus signatures. AUTOMATIC publishes once Central's validation
-      # passes. A version Central already serves is skipped, so a re-run after
-      # a later failure is safe; a re-run while an earlier upload is still
-      # being published fails validation instead of publishing twice.
-      - name: Publish to Maven Central
-        env:
-          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
-          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          version="${TAG#v}"
-          pom="https://repo1.maven.org/maven2/dev/fieldseal/fieldseal-core/$version/fieldseal-core-$version.pom"
-          if curl -sfI "$pom" >/dev/null; then
-            echo "dev.fieldseal $version is already on Maven Central; skipping"
-            exit 0
-          fi
-          token=$(printf '%s:%s' "$MAVEN_CENTRAL_USERNAME" "$MAVEN_CENTRAL_PASSWORD" | base64 -w0)
-          echo "::add-mask::$token"
-          api=https://central.sonatype.com/api/v1/publisher
-          id=$(curl -sS --fail-with-body -H "Authorization: Bearer $token" \
-            -F "bundle=@central-bundle.zip" "$api/upload?name=fieldseal-$version&publishingType=AUTOMATIC")
-          echo "deployment $id"
-          # Validation and publishing usually take a few minutes; allow 30.
-          for _ in $(seq 90); do
-            status=$(curl -sS --fail-with-body -X POST -H "Authorization: Bearer $token" "$api/status?id=$id")
-            state=$(jq -r .deploymentState <<<"$status")
-            echo "$state"
-            case "$state" in
-              PUBLISHED) exit 0 ;;
-              FAILED) jq . <<<"$status"; echo "::error::Maven Central refused deployment $id"; exit 1 ;;
-            esac
-            sleep 20
-          done
-          echo "::error::deployment $id was not PUBLISHED after 30 minutes; see central.sonatype.com"
-          exit 1
 
   draft-release:
     name: Draft the GitHub release
