@@ -196,6 +196,16 @@ class Encrypted(models.Field):
         kwargs.setdefault("null", inner.null)
         kwargs.setdefault("verbose_name", inner.verbose_name)
         super().__init__(**kwargs)
+        # The inner field's messages, so a code its validators raise reads as
+        # it would on the inner field alone (#476 review). `run_validators`
+        # replaces a validator's message with `self.error_messages[code]`,
+        # and `self` is this field, which runs the inner validators. Messages
+        # passed to `Encrypted` itself still win. Set after `__init__` rather
+        # than passed to it, so `deconstruct()` records only what the
+        # declaration states and no migration changes.
+        own: dict[str, Any] = getattr(self, "_error_messages", None) or {}
+        defaults: dict[str, Any] = getattr(self, "error_messages", {})
+        self.error_messages = {**defaults, **inner.error_messages, **own}
 
     # -- Django plumbing ---------------------------------------------------
 

@@ -136,3 +136,43 @@ class TestTheFormPathIsUnchanged:
         assert not form.is_valid()
         assert list(form.errors) == ["email"]
         assert len(form.errors["email"]) == len(set(form.errors["email"]))
+
+
+class TestTheInnerErrorMessages:
+    """`Field.run_validators` swaps a validator's message for the running
+    field's `error_messages[code]`. The outer field runs the inner
+    validators, so it needs the inner field's messages (#476 review)."""
+
+    def _field(self, inner: models.Field, **kwargs: object) -> Encrypted:
+        return Encrypted(inner, column_uuid="018f3c2e-0000-7000-8000-0000000004f9",
+                         **kwargs)
+
+    def _messages(self, field: models.Field, value: object) -> list[str]:
+        with pytest.raises(ValidationError) as e:
+            field.clean(value, None)
+        return e.value.messages
+
+    def test_a_custom_invalid_message_on_the_inner_field_is_used(self):
+        inner = models.EmailField(error_messages={"invalid": "Bad email, custom."})
+        assert self._messages(inner, "nope") == ["Bad email, custom."]
+        assert self._messages(self._field(inner), "nope") == ["Bad email, custom."]
+
+    def test_a_custom_max_length_message_on_the_inner_field_is_used(self):
+        inner = models.CharField(max_length=3,
+                                 error_messages={"max_length": "Too long, custom."})
+        assert self._messages(self._field(inner), "abcd") == ["Too long, custom."]
+
+    def test_a_custom_blank_message_on_the_inner_field_is_used(self):
+        inner = models.CharField(max_length=3,
+                                 error_messages={"blank": "Fill it in, custom."})
+        assert self._messages(self._field(inner), "") == ["Fill it in, custom."]
+
+    def test_a_message_passed_to_the_outer_field_wins(self):
+        inner = models.EmailField(error_messages={"invalid": "Inner."})
+        field = self._field(inner, error_messages={"invalid": "Outer."})
+        assert self._messages(field, "nope") == ["Outer."]
+
+    def test_the_inner_messages_stay_out_of_the_migration(self):
+        inner = models.EmailField(error_messages={"invalid": "Bad email, custom."})
+        _, _, _, kwargs = self._field(inner).deconstruct()
+        assert "error_messages" not in kwargs
