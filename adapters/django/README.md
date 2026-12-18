@@ -489,8 +489,10 @@ MIDDLEWARE = ["myapp.middleware.RequestTenant", ...]
 ```
 
 Each request then runs inside `tenant_scope(...)`, and whatever it bound is
-undone when it ends. On the async path, override `atenant_for` instead where
-the lookup must await (`await request.auser()`). A streaming response's body
+undone when it ends. On the async path `tenant_for` runs in a thread, so a
+lookup that reads the database (`request.user`) works under ASGI too;
+overriding `atenant_for` with an awaiting lookup (`await request.auser()`) is
+optional and only saves that thread hop. A streaming response's body
 is produced after the request's scope has ended, so read tenant-bound columns
 in the view, not in the body's generator. Management commands, Celery tasks
 and shell sessions run outside any request, so they need their own

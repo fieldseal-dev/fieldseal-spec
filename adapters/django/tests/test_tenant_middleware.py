@@ -29,9 +29,11 @@ from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 from wsgiref.util import setup_testing_defaults
 
 import pytest
+from django.core.exceptions import SynchronousOnlyOperation
 from django.core.handlers.wsgi import WSGIHandler
 from django.http import HttpRequest, HttpResponse
 from django.test import override_settings
+from django.utils.asyncio import async_unsafe
 
 from fieldseal_django import get_tenant, set_tenant, tenant_scope
 from fieldseal_django.middleware import TenantMiddleware
@@ -235,3 +237,34 @@ def test_the_async_path_scopes_each_request() -> None:
 
     assert asyncio.run(two_requests()) is None
     assert seen == [b"acme", None]
+
+
+def test_the_async_path_runs_a_sync_lookup_in_a_thread() -> None:
+    """A `tenant_for` that reads the database (`request.user` loads the
+    session) must work on ASGI without the deployment overriding
+    `atenant_for` (review of #490). Django guards its database calls with
+    `async_unsafe`, which raises `SynchronousOnlyOperation` in a thread
+    running an event loop; the lookup here carries the same guard."""
+    seen: list[bytes | None] = []
+
+    async def view(request: Any) -> HttpResponse:
+        seen.append(get_tenant())
+        return HttpResponse()
+
+    class DbLookup(TenantMiddleware):
+        @async_unsafe("a tenant lookup that reads the database")
+        def tenant_for(self, request: Any) -> str | None:
+            return request.headers.get("X-Tenant")  # type: ignore[no-any-return]
+
+    mw = DbLookup(view)
+
+    async def one_request() -> None:
+        # The guard is real: called in the event loop, the lookup refuses.
+        with pytest.raises(SynchronousOnlyOperation):
+            mw.tenant_for(HttpRequest())
+        req = HttpRequest()
+        req.META["HTTP_X_TENANT"] = "acme"
+        await mw(req)
+
+    asyncio.run(one_request())
+    assert seen == [b"acme"]

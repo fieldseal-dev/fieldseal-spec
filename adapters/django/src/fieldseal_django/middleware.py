@@ -29,7 +29,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from asgiref.sync import iscoroutinefunction, markcoroutinefunction
+from asgiref.sync import iscoroutinefunction, markcoroutinefunction, sync_to_async
 
 from .context import tenant_scope
 
@@ -37,9 +37,11 @@ from .context import tenant_scope
 class TenantMiddleware:
     """Run each request inside `tenant_scope(self.tenant_for(request))`.
 
-    Sync and async capable. Override `tenant_for()`, or `atenant_for()` for a
-    lookup that must await (`request.auser()`), to bind each request's tenant;
-    both default to none. A `str` is bound as its UTF-8 bytes, as with
+    Sync and async capable. Override `tenant_for()` to bind each request's
+    tenant; it defaults to none. On the async path it runs in a thread, so a
+    lookup that reads the database works there too; overriding
+    `atenant_for()` with an awaiting lookup (`request.auser()`) only saves
+    that hop. A `str` is bound as its UTF-8 bytes, as with
     `set_tenant()`, and it must be the tenant every other writer and reader
     of the row uses, the backfill's `--tenant` rendering included
     (`tools/backfill/PROCEDURE.md` §5.5).
@@ -59,8 +61,15 @@ class TenantMiddleware:
         return None
 
     async def atenant_for(self, request: Any) -> bytes | str | None:
-        """The async form of `tenant_for()`, called on the async path."""
-        return self.tenant_for(request)
+        """The async form of `tenant_for()`, called on the async path.
+
+        By default it runs `tenant_for()` through `sync_to_async`, so a
+        lookup that touches the database (`request.user` loads the session)
+        works on ASGI instead of raising `SynchronousOnlyOperation` in the
+        event loop. Override it only to save that thread hop, with a lookup
+        that awaits (`await request.auser()`).
+        """
+        return await sync_to_async(self.tenant_for)(request)
 
     def __call__(self, request: Any) -> Any:
         if self._async:
