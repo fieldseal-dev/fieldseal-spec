@@ -158,6 +158,8 @@ Two layers, deliberately one below the other, as `docs/12` §3.2 argues for Djan
 | `E` in `order by`, `group by`, `distinct` selection of the column, a subquery's or a CTE's selection, or as an argument to a function or aggregate | **refused** | Reads envelope bytes (spec §10.2, G20) |
 | `count(E)`, plain and not distinct | **served** | Spec §10.2's carve-out: it reads null-ness only |
 | `select E` | **served** | Decrypted by the type |
+| `E` or `I` selected in a `union`, `intersect` or `except`, with or without `all`, including a part of a `union all` nested in one | **refused** | The database compares the selected values to deduplicate or match rows, as for `distinct`: envelope bytes for `E`, unverified buckets for `I` (spec §7.5). Measured on H2 before #473, over two rows holding `ada` and one holding `grace`: `union` served `[ada, ada, grace]`, `intersect` `[]` and `except` `[ada, grace]`, and an `intersect` over `I` served a row nothing re-verified. On H2 `intersect all` and `except all` are refused before H2's own syntax error. A set operation over a CTE's column is refused at the CTE, whose body is judged as a subquery (#473 review) |
+| `E` or `I` selected in a `union all` | **served** | It compares nothing: each part is a top-level selection, decrypted by the type |
 | `I` in any predicate, outside the finder's scope | **refused** | An unverified bucket (spec §7.5) |
 | `I` under a negation, in or out of the finder | **refused** | Spec §10.2 (G24): an exclusion's false negatives are not recoverable. The finder never builds one; the refusal is for a query that does |
 | `E` or `I` as the target of an HQL `update … set` or `insert` | **refused** | `I` has no binding guard, and its value must come from the listener, which a bulk mutation bypasses |
@@ -221,6 +223,7 @@ Published in the package README, with each row citing the tests that prove it; `
 | HQL/Criteria predicate on an encrypted attribute (parameter or literal) | 🛑 refused |
 | HQL/Criteria predicate on an index attribute | 🛑 refused |
 | ordering, grouping, `distinct`, functions and aggregates over an encrypted attribute | 🛑 refused; plain `count(E)` served |
+| `union`, `intersect`, `except` selecting an encrypted or index attribute | 🛑 refused; `union all` served |
 | `order by`/`group by` a select item by alias or position | as the item it names would be in its place (#487) |
 | HQL/Criteria `update`/`insert` targeting an encrypted or index attribute | 🛑 refused |
 | `is [not] null` on an encrypted attribute | ✅ served exactly |
