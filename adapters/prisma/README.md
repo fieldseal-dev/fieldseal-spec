@@ -493,7 +493,7 @@ touches no tenant-bound field. So call `tenantScope` only when you have a
 tenant: a fallback such as `tenantScope(req.header ?? "", next)` now fails every
 request that has no header. Rows an earlier version wrote under an empty tenant
 are still read through the core, with `tenantId: new Uint8Array(0)`
-([`docs/13`](../../docs/13-adapter-prisma.md) §5).
+([`docs/13`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/13-adapter-prisma.md) §5).
 
 **Tenant identifiers are at most 4,096 bytes** once encoded (spec §6.1). The core refuses a
 longer one with `CONTEXT_LENGTH_EXCEEDED` on every write, lookup and read of an
