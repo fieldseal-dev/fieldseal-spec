@@ -53,6 +53,11 @@ const storage = new AsyncLocalStorage<Uint8Array>();
  * `$transaction([…])` refuses it, before anything runs. Before, such a query
  * ran in the transaction but outside the scope; now the transaction fails
  * loudly and nothing is written. Put the scope around the transaction instead.
+ * Nor does the wrapper carry Prisma's fluent relation calls: the type still
+ * says the query, so `tenantScope(t, () => prisma.patient.findUnique(…)).visits()`
+ * compiles, and throws a `TypeError` (`visits is not a function`) at run time.
+ * Before, it read under the outer tenant. Read the relation with `include` or
+ * `select` instead.
  */
 export function tenantScope<T>(tenant: Uint8Array | string, fn: () => T): T {
   const bytes = toBytes(tenant);

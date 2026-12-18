@@ -491,7 +491,11 @@ prisma.patient.create(…))`, runs under that scope's tenant, also inside anothe
 scope. Before 0.3.0 it ran under the outer tenant, with nothing raised
 ([#470](https://github.com/fieldseal-dev/fieldseal-spec/issues/470)). Such a
 result is not one of Prisma's own promises, so `$transaction([…])` refuses it:
-put the scope around the transaction instead.
+put the scope around the transaction instead. Nor does it carry Prisma's fluent
+relation calls: `tenantScope("tenant-b", () => prisma.patient.findUnique(…)).visits()`
+compiles, because the type is still the query's, and throws `TypeError: visits
+is not a function` at run time. Read the relation with `include` or `select`
+instead.
 
 **Tenant identifiers are at most 4,096 bytes** once encoded (spec §6.1). The core refuses a
 longer one with `CONTEXT_LENGTH_EXCEEDED` on every write, lookup and read of an
