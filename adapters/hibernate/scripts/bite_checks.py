@@ -187,6 +187,17 @@ MUTATIONS = [
     ("startup: FS-H007, @DynamicUpdate, not checked", M / "FieldsealIntegrator.java",
      "        if (!d.indexes.isEmpty() && pc.useDynamicUpdate()) {", "        if (false) {",
      [T + "*StartupChecksTest"], "red"),
+    # #482: DIRTY and ALL compare the snapshot's decrypted value with the stored envelope.
+    ("startup: FS-H011, DIRTY or ALL optimistic locking, not checked",
+     M / "FieldsealIntegrator.java",
+     "        if (pc.getOptimisticLockStyle().isAllOrDirty()\n"
+     "                && d.encrypted.stream().anyMatch(Property::isOptimisticLocked)) {",
+     "        if (false) {", [T + "*StartupChecksTest"], "red"),
+    # The review of PR 509: an encrypted attribute excluded from the lock is not compared.
+    ("startup: FS-H011 refuses an encrypted attribute excluded from the lock",
+     M / "FieldsealIntegrator.java",
+     "                && d.encrypted.stream().anyMatch(Property::isOptimisticLocked)) {",
+     "                && !d.encrypted.isEmpty()) {", [T + "*StartupChecksTest"], "red"),
     # The #238 review, finding 1: the query cache holds decrypted results.
     ("startup: FS-H010, the query cache, not checked", M / "FieldsealIntegrator.java",
      "        if (sessionFactory.getSessionFactoryOptions().isQueryCacheEnabled()) {",
