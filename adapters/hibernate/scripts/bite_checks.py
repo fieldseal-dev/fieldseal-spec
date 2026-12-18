@@ -150,6 +150,10 @@ MUTATIONS = [
      "            if (s instanceof SqmDynamicInstantiation<?> d) {",
      "            if (s instanceof SqmDynamicInstantiation<?> d && false) {",
      [T + "*QueryRefusalTest"], "red"),
+    ("walker: a CTE body counts as the outer query", M / "RefusalWalker.java",
+     "    public Object visitCteStatement(SqmCteStatement<?> cteStatement) {\n        depth++;",
+     "    public Object visitCteStatement(SqmCteStatement<?> cteStatement) {\n        depth += 0;",
+     [T + "*QueryRefusalTest"], "red"),
     # ---- the declared suite (spec §7.2, #213) -----------------------------------------------
     # The adapter has no write suite of its own; the nearest mutation is a declaration that names
     # 0xFF01, the client's write suite, whatever the annotation says. The 0xFF02 index must then

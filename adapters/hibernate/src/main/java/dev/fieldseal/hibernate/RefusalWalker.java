@@ -8,6 +8,7 @@ import org.hibernate.metamodel.model.domain.EntityDomainType;
 import org.hibernate.query.sqm.ComparisonOperator;
 import org.hibernate.query.sqm.SetOperator;
 import org.hibernate.query.sqm.spi.BaseSemanticQueryWalker;
+import org.hibernate.query.sqm.tree.cte.SqmCteStatement;
 import org.hibernate.query.sqm.tree.domain.SqmBasicValuedSimplePath;
 import org.hibernate.query.sqm.tree.domain.SqmPath;
 import org.hibernate.query.sqm.tree.expression.SqmAliasedNodeRef;
@@ -100,6 +101,21 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
             selectCompared = outerCompared;
             distinctSelect = outer;
             parts.pop();
+            depth--;
+        }
+    }
+
+    /**
+     * A CTE body is a subquery: its select items are judged above depth 0, as a {@code from
+     * (subquery)} is, so the outer query cannot order, group or de-duplicate an encrypted column
+     * through the CTE's own column (#487 review).
+     */
+    @Override
+    public Object visitCteStatement(SqmCteStatement<?> cteStatement) {
+        depth++;
+        try {
+            return super.visitCteStatement(cteStatement);
+        } finally {
             depth--;
         }
     }

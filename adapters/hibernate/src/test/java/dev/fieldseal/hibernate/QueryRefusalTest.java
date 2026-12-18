@@ -175,6 +175,7 @@ class QueryRefusalTest {
         "from Patient p where p.id in (select q.id from Patient q order by 1)",
         "select p.email from Patient p where p.id in (select q.id from Patient q order by 1)",
         "select p.status from Patient p union select q.status from Patient q order by 1",
+        "with c as (select p.status as s from Patient p) select x.s, count(*) from c x group by 1 order by 1",
     })
     void referencesToAServedItemAreServed(String hql) {
         sf.inTransaction(s -> s.createSelectionQuery(hql, Object.class).getResultList());
@@ -193,6 +194,11 @@ class QueryRefusalTest {
         "select p.email from Patient p where p.id in (select q.id from Patient q) order by 1",
         "select p.email from Patient p union select q.email from Patient q order by 1",
         "select p from Patient p union select q from Patient q order by email",
+        "with c as (select p.email as e from Patient p) select x.e, count(*) from c x group by 1",
+        "with c as (select p.email as e from Patient p) select x.e from c x order by 1",
+        "with c as (select p.email as e from Patient p) select x.e from c x order by x.e",
+        "with c as (select p.email as e from Patient p) select x.e, count(*) from c x group by x.e",
+        "with c as (select p.email as e from Patient p) select distinct x.e from c x",
     })
     void referencesToARefusedItemAreRefused(String hql) {
         var e = assertThrows(RuntimeException.class, () -> sf.inTransaction(
@@ -414,6 +420,12 @@ class QueryRefusalTest {
                 + "(select q.email from Patient q union all select r.email from Patient r)",
         "select p.id from Patient p where p.id in (select q.id from Patient q "
                 + "union select r.id from Patient r where r.email = 'x')",
+        // A CTE's body is a subquery too, so a set operation over its column is refused there,
+        // where the CTE selects the encrypted attribute (#473 review).
+        "with c as (select p.email as e from Patient p) "
+                + "select x.e from c x union select y.e from c y",
+        "with c as (select p.email as e from Patient p) "
+                + "select x.e from c x intersect select y.e from c y",
     })
     void setOperationsInASubqueryAreRefused(String hql) {
         refusedHql(hql);
@@ -434,6 +446,8 @@ class QueryRefusalTest {
         "select p.id from Patient p except select q.id from Patient q where q.email is null",
         "select p.email from Patient p where p.id in "
                 + "(select q.id from Patient q intersect select r.id from Patient r)",
+        "with c as (select p.status as s from Patient p) "
+                + "select x.s from c x union select y.s from c y",
     })
     void setOperationsThatCompareNoEncryptedOrIndexValueAreServed(String hql) {
         sf.inTransaction(s -> s.createSelectionQuery(hql, Object.class).getResultList());
