@@ -400,6 +400,12 @@ jobs:
       # AD-1 (spec §11.3): zero cryptography in an adapter. Asserted rather
       # than asked for in review, because it is the kind of rule that decays
       # one convenient import at a time.
+      #
+      # The patterns are in tools/conformance/ad1_grep.py, shared with the
+      # SQLAlchemy job, and checked on every run against lines that must be
+      # caught and lines that must pass (#477: the inline pattern this
+      # replaced matched only an import line naming the module first, so
+      # `import os, hashlib` and `os.urandom(32)` passed it).
       - name: No cryptographic code in the adapter
         working-directory: adapters/django
         run: |
@@ -409,10 +415,7 @@ jobs:
           # public configuration and not cryptographic code in AD-1's sense.
           # The lines after the grep keep that file to its one function, so
           # the exclusion cannot grow into a place to put anything else.
-          if grep -rnE --exclude=confighash.py "^\s*(import|from)\s+(cryptography|hashlib|hmac|secrets|argon2|nacl|Crypto)\b" src/; then
-            echo "AD-1 violation: an adapter must contain no cryptographic code (spec §11.3)."
-            exit 1
-          fi
+          python3 ../../tools/conformance/ad1_grep.py --lang python --exclude confighash.py src/
           excluded=src/fieldseal_django/backfill/confighash.py
           test "$(find src -name confighash.py | wc -l)" -eq 1
           test "$(grep -cE '^\s*(import|from)\s' "$excluded")" -eq 2
@@ -420,7 +423,7 @@ jobs:
           grep -qxF 'import hashlib' "$excluded"
           test "$(grep -cE '^\s*(def|class)\s' "$excluded")" -eq 1
           grep -qxF 'def sha256_hex(data: bytes) -> str:' "$excluded"
-          echo "AD-1 holds: no cryptographic imports in adapters/django/src."
+          echo "confighash.py holds its one import and its one function."
 
       - name: ruff and mypy --strict
         if: matrix.db == 'sqlite'
@@ -474,15 +477,12 @@ jobs:
           PGDATABASE: fieldseal_test
         run: python -m pytest tests -q
 
-      # AD-1 (spec §11.3): zero cryptography in an adapter, asserted.
+      # AD-1 (spec §11.3): zero cryptography in an adapter, asserted. The
+      # same patterns as Django's (tools/conformance/ad1_grep.py, #477); no
+      # file is excluded, since this adapter has no backfill frontend yet.
       - name: No cryptographic code in the adapter
         working-directory: adapters/sqlalchemy
-        run: |
-          if grep -rnE "^\s*(import|from)\s+(cryptography|hashlib|hmac|secrets|argon2|nacl|Crypto)\b" src/; then
-            echo "AD-1 violation: an adapter must contain no cryptographic code (spec §11.3)."
-            exit 1
-          fi
-          echo "AD-1 holds: no cryptographic imports in adapters/sqlalchemy/src."
+        run: python3 ../../tools/conformance/ad1_grep.py --lang python src/
 
       - name: ruff and mypy --strict
         if: matrix.db == 'sqlite'
@@ -595,12 +595,14 @@ jobs:
       # than asked for in review, because it is the kind of rule that decays
       # one convenient import at a time.
       #
-      # The pattern must include `from`, not only `import`/`require`: the
-      # ordinary form is `import { randomBytes } from "node:crypto"`, and a
-      # first draft of this step matched neither it nor anything else useful.
-      # Confirmed to fire on that line and to stay silent on the real tree.
-      # Still a tripwire, not a proof -- a dynamic `import()` built from a
-      # variable would pass it.
+      # The patterns are in tools/conformance/ad1_grep.py and checked on
+      # every run against lines that must be caught and lines that must pass.
+      # Since #477 they match the word `crypto` anywhere, not only an import
+      # of it, so `crypto.getRandomValues(...)`, `globalThis.crypto.subtle`,
+      # ``require(`crypto`)`` and `process.getBuiltinModule("node:crypto")`
+      # fail the step, as does the core's test-only `@fieldseal/core/testing`.
+      # Still a tripwire, not a proof -- a module name built from pieces
+      # would pass it.
       #
       # One file is excluded by name: backfill/confighash.ts takes the SHA-256
       # of the backfill's configuration document and mints its run id, and
@@ -612,10 +614,7 @@ jobs:
       - name: No cryptographic code in the adapter
         working-directory: adapters/prisma
         run: |
-          if grep -rnE --exclude=confighash.ts "(from|import|require)[[:space:]]*\(?[[:space:]]*['\"](node:)?(crypto|argon2|bcrypt|libsodium[^'\"]*|tweetnacl|sodium-native)['\"]" src/; then
-            echo "AD-1 violation: an adapter must contain no cryptographic code (spec §11.3)."
-            exit 1
-          fi
+          python3 ../../tools/conformance/ad1_grep.py --lang typescript --exclude confighash.ts src/
           excluded=src/backfill/confighash.ts
           test "$(find src -name confighash.ts | wc -l)" -eq 1
           test -f "$excluded"
@@ -627,7 +626,7 @@ jobs:
           if grep -nE '(require|import)[[:space:]]*\(' "$excluded"; then exit 1; fi
           grep -qxF 'export function sha256Hex(data: Uint8Array): string {' "$excluded"
           grep -qxF 'export function newRunId(): string {' "$excluded"
-          echo "AD-1 holds: no cryptographic imports in adapters/prisma/src."
+          echo "confighash.ts holds its one import and its two functions."
 
       # GHSA-7589-6fvf-x4pw: @prisma/config (7.10.0, 7.10.1) pins effect
       # 3.20.0, and both Prisma trees override it to >= 3.22.5. The floor the
@@ -749,6 +748,9 @@ jobs:
       # SecureRandom draw under another name, so it is matched as well, by
       # the bare word, which also catches a method reference
       # (UUID::randomUUID), a static import, and a call split across lines.
+      # The core's test-only artifact, dev.fieldseal.core.testing, is matched
+      # too, as Python's fieldseal.testing and Prisma's @fieldseal/core/testing
+      # are (#477). The patterns are in tools/conformance/ad1_grep.py.
       #
       # One file is excluded by name: BackfillConfigHash.java takes the
       # SHA-256 of the backfill's configuration document and mints its run id,
@@ -761,14 +763,11 @@ jobs:
       # an exact pin in place of their shape checks.
       - name: No cryptographic code in the adapter
         run: |
-          if grep -rnE --exclude=BackfillConfigHash.java "(javax\.crypto|java\.security|org\.bouncycastle|com\.google\.crypto|dev\.fieldseal\.core\.internal|randomUUID)" src/main; then
-            echo "AD-1 violation: an adapter must contain no cryptographic code (spec §11.3)."
-            exit 1
-          fi
+          python3 ../../tools/conformance/ad1_grep.py --lang java --exclude BackfillConfigHash.java src/main
           excluded=src/main/java/dev/fieldseal/hibernate/BackfillConfigHash.java
           test "$(find src/main -name BackfillConfigHash.java | wc -l)" -eq 1
           echo "653795c03ada52768fe89e169de6533af23f5f24bad4a7909d5acfa81c602c23  $excluded" | sha256sum -c -
-          echo "AD-1 holds: no cryptographic references in adapters/hibernate/src/main but BackfillConfigHash.java, whose exact contents are pinned."
+          echo "BackfillConfigHash.java matches its pinned contents."
 
   demo:
     name: "M5 demo: two stacks, one Postgres"
@@ -1449,6 +1448,12 @@ jobs:
 
       - name: Check the PRD §8 conditions against the artifacts
         run: python tools/release/check_release_conditions.py dist-release
+
+      # The check above, broken on purpose: each adapter artifact is rewritten
+      # with its dependency on the core removed, doubled, moved or widened,
+      # and the check must refuse every one (#483).
+      - name: The core-dependency check refuses broken adapter artifacts
+        run: python tools/release/test_check_release_conditions.py dist-release
 
       - name: Install the artifacts and use them
         run: python tools/release/smoke.py dist-release

@@ -434,8 +434,15 @@ zero and says nothing about that shape's progress.
   is not byte-reproducible, and it needs a tenant scope: `dumpdata` over a
   tenant-bound model outside `tenant_scope(...)` refuses. Both are correct
   (fail closed) and neither is obvious.
-- **The AD-1 CI grep is a tripwire, not a proof** — it matches `import`/`from`
-  lines and would not catch `importlib`.
+- **The AD-1 CI grep is a tripwire, not a proof** — since #477 it matches an
+  import line that names `cryptography`, `hashlib`, `hmac`, `secrets`,
+  `argon2`, `nacl`, `Crypto`, `Cryptodome` or `bcrypt` anywhere on it, a
+  reference to `hashlib`, `hmac`, `secrets` or `urandom` anywhere, the core's
+  `kdf`, `aead` and `testing` modules, `__import__`, and `import_module` of
+  one of those modules by name (`tools/conformance/ad1_grep.py`). The list is
+  fixed: a crypto package it does not name, a module name built from pieces,
+  or a name imported from the core in a parenthesised list across lines would
+  still pass it.
 - **E001 is hygiene, not a live bug.** Declaration order does not affect the
   index value today (measured); the check exists for column-order determinism
   and because L3-row binding would make order load-bearing. `docs/12` §1.2
