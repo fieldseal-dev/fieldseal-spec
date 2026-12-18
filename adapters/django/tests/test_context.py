@@ -8,6 +8,7 @@ an unset tenant refuses the write.
 
 from __future__ import annotations
 
+import dataclasses
 import warnings
 
 import pytest
@@ -147,3 +148,51 @@ def test_tenant_scope_does_not_warn():
         warnings.simplefilter("error")
         with tenant_scope("acme"):
             assert get_tenant() == b"acme"
+
+
+@pytest.mark.parametrize("empty", ["", b""], ids=["str", "bytes"])
+def test_an_empty_tenant_is_refused_when_bound(empty):
+    """#484: "" is what a tenant lookup returns when it falls back, so
+    binding it would put every such request's rows under one shared key with
+    nothing raised. The message names the core as the way to read rows an
+    earlier version wrote under it."""
+    from fieldseal_django import get_tenant, set_tenant
+
+    with pytest.raises(FieldsealConfigurationError) as e:
+        with tenant_scope(empty):
+            pass
+    msg = str(e.value)
+    assert "empty" in msg and 'FieldContext(tenant_id=b"")' in msg
+    # set_tenant is deprecated (#475): it warns, then `_set` refuses.
+    with pytest.warns(DeprecationWarning), \
+            pytest.raises(FieldsealConfigurationError):
+        set_tenant(empty)
+    assert get_tenant() is None
+
+
+def test_an_empty_tenant_in_the_context_variable_is_refused_on_write():
+    """The same rule at the point of use, for a value that reached the
+    context variable without going through `set_tenant`."""
+    from fieldseal_django.context import _tenant
+
+    token = _tenant.set(b"")
+    try:
+        with pytest.raises(FieldsealConfigurationError) as e:
+            TenantDoc.objects.create(body="hello")
+    finally:
+        _tenant.reset(token)
+    assert "TenantDoc" in str(e.value) and "empty" in str(e.value)
+
+
+def test_the_core_still_reads_a_row_written_under_the_empty_tenant():
+    """The way out the refusal names: spec §6.2 keeps an empty tenant apart
+    from an absent one, and the core accepts it, so a row an earlier version
+    wrote under b"" is still read with `FieldContext(tenant_id=b"")`."""
+    from fieldseal_django.apps import get_client
+
+    field = TenantDoc._meta.get_field("body")
+    with tenant_scope(b"t"):
+        ctx = field.fieldseal_context()
+    old = dataclasses.replace(ctx, tenant_id=b"")
+    blob = get_client().encrypt(b"hello", old)
+    assert get_client().decrypt(blob, old) == b"hello"
