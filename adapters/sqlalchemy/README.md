@@ -128,14 +128,16 @@ frontend, the cross producer, and the coverage report (§6).
 - **Row logging is checked, other logging is not.** At DEBUG SQLAlchemy logs
   every decrypted result row; the adapter refuses that, but an application
   that logs the values it reads logs plaintext (spec §2.3).
-- **A bare `set_tenant` outlives the request that called it.** It binds the
-  tenant until its token is reset. A server that runs requests one after
-  another on one thread (wsgiref, gunicorn `sync` and `gthread`, waitress)
-  runs them in that thread's context, so a request that binds no tenant is
-  served under the previous request's instead of refused, and its rows are
-  sealed under that tenant's key
-  ([#475](https://github.com/fieldseal-dev/fieldseal-spec/issues/475)). Use
-  `tenant_scope`; if you call `set_tenant`, reset its token in a `finally`.
+- **A bare `set_tenant` outlives the request that called it, so it is
+  deprecated.** It binds the tenant until its token is reset. A server that
+  runs requests one after another on one thread (wsgiref, gunicorn `sync` and
+  `gthread`, waitress) runs them in that thread's context, so a request that
+  binds no tenant is served under the previous request's instead of refused,
+  and its rows are sealed under that tenant's key
+  ([#475](https://github.com/fieldseal-dev/fieldseal-spec/issues/475)). It
+  still works, and warns with `DeprecationWarning`; it will be removed in a
+  later release. Use `tenant_scope`; until a call is replaced, reset its token
+  in a `finally`.
 - **`bulk_save_objects` seals at once, under the tenant bound when it is
   called**, not when each object was built; it does not flush, so the
   tenant check above does not see it.

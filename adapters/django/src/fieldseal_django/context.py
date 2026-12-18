@@ -16,6 +16,7 @@ queries.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
@@ -35,18 +36,9 @@ _tenant: ContextVar[bytes | None] = ContextVar(
     "fieldseal_django_tenant", default=None)
 
 
-def set_tenant(tenant_id: bytes | str | None) -> Token[bytes | None]:
-    """Bind the tenant for the current context, until the returned token
-    is reset.
-
-    Prefer `tenant_scope()`, which resets it for you. A tenant set here and
-    never reset outlives the request that set it: a WSGI server that reuses
-    a thread (wsgiref, gunicorn `sync` and `gthread`, waitress) serves the
-    thread's next request in the same context, and a request that sets no
-    tenant is then served under this one rather than refused (#475). Call it
-    only inside a `tenant_scope()` or a request under `TenantMiddleware`,
-    whose exit undoes it, or reset the token yourself in a `finally`.
-    """
+def _set(tenant_id: bytes | str | None) -> Token[bytes | None]:
+    """Bind the tenant for the current context; a `str` becomes its UTF-8
+    bytes. `tenant_scope()` resets the token this returns."""
     if tenant_id is None:
         return _tenant.set(None)
     if isinstance(tenant_id, str):
@@ -56,6 +48,34 @@ def set_tenant(tenant_id: bytes | str | None) -> Token[bytes | None]:
             f"tenant_id must be bytes or str, got {type(tenant_id).__name__}"
         )
     return _tenant.set(tenant_id)
+
+
+_SET_TENANT_DEPRECATED = (
+    "fieldseal_django.set_tenant() is deprecated and will be removed in a "
+    "later release: a tenant it binds stays bound until its token is reset, "
+    "so on a WSGI server that reuses a thread it carries into the next "
+    "request (#475). Bind the tenant with "
+    "`with fieldseal_django.tenant_scope(...):`, and for requests list a "
+    "subclass of `fieldseal_django.middleware.TenantMiddleware` that returns "
+    "each request's tenant."
+)
+
+
+def set_tenant(tenant_id: bytes | str | None) -> Token[bytes | None]:
+    """Deprecated: use `tenant_scope()`, or `TenantMiddleware` for requests.
+
+    Binds the tenant for the current context until the returned token is
+    reset, and warns with `DeprecationWarning`. A tenant set here and never
+    reset outlives the request that set it: a WSGI server that reuses a
+    thread (wsgiref, gunicorn `sync` and `gthread`, waitress) serves the
+    thread's next request in the same context, and a request that sets no
+    tenant is then served under this one rather than refused (#475). Under
+    `TenantMiddleware` or inside a `tenant_scope()` the scope's exit undoes
+    it; anywhere else, reset the token yourself in a `finally`. It will be
+    removed in a later release.
+    """
+    warnings.warn(_SET_TENANT_DEPRECATED, DeprecationWarning, stacklevel=2)
+    return _set(tenant_id)
 
 
 def get_tenant() -> bytes | None:
@@ -70,7 +90,7 @@ def tenant_scope(tenant_id: bytes | str | None) -> Iterator[None]:
     management commands, Celery tasks and shell sessions run outside any
     request and need their own.
     """
-    token = set_tenant(tenant_id)
+    token = _set(tenant_id)
     try:
         yield
     finally:

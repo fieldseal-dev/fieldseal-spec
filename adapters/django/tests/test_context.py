@@ -8,10 +8,12 @@ an unset tenant refuses the write.
 
 from __future__ import annotations
 
+import warnings
+
 import pytest
 from fieldseal.errors import FieldsealError
 
-from fieldseal_django import tenant_scope
+from fieldseal_django import get_tenant, set_tenant, tenant_scope
 from fieldseal_django.errors import FieldsealConfigurationError
 
 from .models import TenantDoc
@@ -122,3 +124,26 @@ def test_a_str_tenant_is_encoded_utf8():
         d = TenantDoc.objects.create(body="hello")
     with tenant_scope(b"tenant-a"):
         assert TenantDoc.objects.get(pk=d.pk).body == "hello"
+
+
+def test_set_tenant_is_deprecated_and_points_at_the_scope():
+    """`set_tenant` still binds, and warns: a tenant it binds outlives the
+    request on a reused thread (#475). The warning names the caller's line,
+    not this module's, and the two replacements."""
+    with tenant_scope(None):
+        with pytest.warns(DeprecationWarning) as caught:
+            set_tenant("acme")
+        assert get_tenant() == b"acme"
+    assert get_tenant() is None
+    (w,) = caught
+    assert w.filename == __file__
+    msg = str(w.message)
+    assert "deprecated" in msg and "#475" in msg
+    assert "tenant_scope" in msg and "TenantMiddleware" in msg
+
+
+def test_tenant_scope_does_not_warn():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with tenant_scope("acme"):
+            assert get_tenant() == b"acme"

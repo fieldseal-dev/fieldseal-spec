@@ -1,15 +1,15 @@
 """A request-scoped tenant (docs/12 §4, #475).
 
-`set_tenant()` sets a `ContextVar` and leaves it set until its token is
-reset. A WSGI server that runs requests one after another on one thread
-(wsgiref, gunicorn `sync` and `gthread`, waitress) runs them in that thread's
-own context, so a tenant set and never reset is still set when the thread
-serves the next request. A request that sets no tenant is then served under
-the previous request's tenant instead of being refused: its rows are
-encrypted under another tenant's key, and the fail-closed check in
+`set_tenant()`, deprecated for this reason, sets a `ContextVar` and leaves it
+set until its token is reset. A WSGI server that runs requests one after
+another on one thread (wsgiref, gunicorn `sync` and `gthread`, waitress) runs
+them in that thread's own context, so a tenant set and never reset is still
+set when the thread serves the next request. A request that sets no tenant is
+then served under the previous request's tenant instead of being refused: its
+rows are encrypted under another tenant's key, and the fail-closed check in
 `context.require_tenant()` never fires. Measured on gunicorn `gthread` with
-four threads too, whenever the pool hands the next request to the same
-thread (#475).
+four threads too, whenever the pool hands the next request to the same thread
+(#475).
 
 `TenantMiddleware` runs every request inside `tenant_scope()`, so whatever a
 request binds is undone when it ends, and a tenant a request inherited from
@@ -42,7 +42,7 @@ class TenantMiddleware:
     lookup that reads the database works there too; overriding
     `atenant_for()` with an awaiting lookup (`request.auser()`) only saves
     that hop. A `str` is bound as its UTF-8 bytes, as with
-    `set_tenant()`, and it must be the tenant every other writer and reader
+    `tenant_scope()`, and it must be the tenant every other writer and reader
     of the row uses, the backfill's `--tenant` rendering included
     (`tools/backfill/PROCEDURE.md` §5.5).
     """

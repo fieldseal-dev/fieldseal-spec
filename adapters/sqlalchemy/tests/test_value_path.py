@@ -22,7 +22,6 @@ from fieldseal_sqlalchemy import (
     IndexColumn,
     fieldseal_table,
     install,
-    set_tenant,
     tenant_scope,
 )
 from fieldseal_sqlalchemy.types import IndexValue, Sealed
@@ -291,8 +290,7 @@ def test_every_logical_type_round_trips(
 def test_tenant_bound_column_fails_closed_without_a_tenant(
         patients: Patients) -> None:
     engine, t, _ = patients
-    set_tenant(None)
-    with pytest.raises(FieldsealNotSupported) as e:
+    with tenant_scope(None), pytest.raises(FieldsealNotSupported) as e:
         with engine.begin() as c:
             c.execute(t.insert(), {"id": 1, "note": "SECRET-note"})
     assert "SECRET" not in str(e.value)
