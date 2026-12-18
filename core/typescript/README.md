@@ -207,6 +207,16 @@ With `EnvelopeKeyProvider`, keys are unwrapped only by `await fs.warm(contexts)`
 never during `encrypt` or `decrypt`. A cold cache therefore means
 `KEY_UNAVAILABLE`: warm the contexts you will use before serving traffic.
 
+With `DerivedKeyProvider`, a stored value names its tenant only by an 8-byte
+tag, and the provider can find the tenant behind a tag only if this process has
+already seen that tenant. Data with no tenant always decrypts. Data under a
+tenant decrypts only after this process has written under that tenant, derived
+one of its blind indexes, or warmed it. In a new process, **warm every tenant you
+will read before any read**, a read by primary key included: `await fs.warm(contexts)`.
+Otherwise the read is `KEY_UNAVAILABLE`. Code that looks a row up by its blind
+index first will seem to work without a warm, because the lookup shows the
+provider the tenant, and then a read by primary key fails.
+
 ### Configuration
 
 | Option | Meaning |

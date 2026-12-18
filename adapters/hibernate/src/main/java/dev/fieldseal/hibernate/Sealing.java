@@ -75,7 +75,11 @@ final class Sealing {
         }
         FieldContext context = column.context(tenant);
         List<IndexSpec> indexes = plan.indexesOn(column);
-        Object plain = already != null ? already.plaintext : value;
+        // A Sealed outlives the statement as Hibernate's dirty-checking snapshot, and
+        // EncryptedType#deepCopy keeps it as it is, so it must not hold the entity's own array:
+        // an in-place edit would edit the snapshot too, and be lost or keep a stale index (#465).
+        Object plain = already != null ? already.plaintext
+                : value instanceof byte[] b ? b.clone() : value;
         byte[] rendered = column.codec.render(plain);
 
         byte[][] derived = new byte[indexes.size()][];

@@ -60,6 +60,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from django.db import models
+from django.db.models.query import ValuesIterable
 
 from .errors import FieldsealNotSupported
 
@@ -221,8 +222,14 @@ def iter_reference_names(item: Any) -> Any:
     (`"?"` -- random order -- refers to nothing); an expression yields the
     name of every `F(...)` leaf in its tree, which covers `F("email")`,
     `F("email").asc()`, `Lower("email")`, `Sum("age")` and their nestings.
+
+    A `Lookup` is walked by its two operands rather than by
+    `get_source_expressions`, which lists the right-hand side only when it
+    has `as_sql` (`Lookup.rhs_is_direct_value`) -- and `F` has none, so
+    `Exact(Value(v), F("email"))` hid the column it compares (#464).
     """
     from django.db.models import F
+    from django.db.models.lookups import Lookup
 
     if isinstance(item, str):
         if item != "?":
@@ -234,9 +241,27 @@ def iter_reference_names(item: Any) -> Any:
         if isinstance(node, F):
             yield node.name
             continue
+        if isinstance(node, Lookup):
+            stack.extend((node.lhs, node.rhs))
+            continue
         getter = getattr(node, "get_source_expressions", None)
         if getter is not None:
             stack.extend(getter())
+
+
+def _bare_column(expr: Any) -> Any:
+    """The `Col` an annotation is a bare reference to, or None.
+
+    `annotate(e=F("email"))`, `alias(...)` and `values(e=F("email"))` all
+    store the resolved reference, a `Col` whose `target` is the field;
+    `alias(f=F("e"))` stores the same `Col` again. Anything computed is not
+    a bare reference and is judged by the walks that refuse computation.
+    """
+    from django.db.models.expressions import Col, Ref
+
+    while isinstance(expr, Ref):
+        expr = expr.source
+    return expr if isinstance(expr, Col) else None
 
 
 class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
@@ -413,6 +438,13 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         """
         found = [ob for ob in walked if isinstance(ob, _Obligation)]
         if found:
+            # A projection applied *before* the filter (#467). `values()`
+            # and the three others refuse on a verifying queryset, but a
+            # queryset that projected first was not verifying yet, so the
+            # projection went through and the obligation arrives after it.
+            projected = self._projection_method(clone)
+            if projected is not None:
+                self._refuse_projection(projected, before_filter=True)
             # Reads before it writes even when `clone is self`: the tuple on
             # the right is built whole before the name is rebound.
             clone._fieldseal_obligations = (*self._fieldseal_obligations, *found)
@@ -453,6 +485,10 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
             if ob is not None:
                 out.append(ob)
         for arg in args:
+            if not isinstance(arg, models.Q):
+                self._refuse_expression_predicate(
+                    arg, "exclude" if negate else "filter",
+                    "as a positional argument")
             # `exclude(Q(...))` enters the walk already negated on both
             # counts: verification cannot decide the row, and the row may not
             # be there to decide. The two are separate below.
@@ -524,7 +560,125 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         return self._obligation(field, lookup, value, key)
 
     def _resolve(self, key: str) -> tuple[Any, str, bool]:
-        return resolve_path(self.model, key)
+        field, lookup, traversed, alias = self._resolve_name(key)
+        if alias is not None and lookup != "isnull":
+            self._refuse_through_alias(key, alias, field)
+        return field, lookup, traversed
+
+    def _resolve_name(self, key: str) -> tuple[Any, str, bool, str | None]:
+        """`resolve_path`, and the names this queryset's annotations bind.
+
+        `resolve_path` knows model fields only, so `alias(e=F("email"))`
+        made `e` "not ours" to every walk that judges a name: a predicate on
+        it reached the blind index with no §7.5 obligation, and `order_by`,
+        a byte-reading function, an aggregate `filter=` and a `When` all went
+        through it while their direct forms were refused (#466). One lookup
+        for all of them, so they cannot drift apart again. The fourth item
+        is the annotation's name when the key went through one.
+        """
+        field, lookup, traversed = resolve_path(self.model, key)
+        if field is not None:
+            return field, lookup, traversed, None
+        parts = key.split("__")
+        col = _bare_column(self.query.annotations.get(parts[0]))
+        if col is None:
+            return field, lookup, traversed, None
+        here = self.model._meta.concrete_model
+        owner = col.target.model._meta.concrete_model
+        crossed = not (owner is here or owner in here._meta.get_parent_list())
+        return (col.target, parts[1] if len(parts) > 1 else "exact", crossed,
+                parts[0])
+
+    def _refuse_through_alias(self, key: str, alias: str, field: Any) -> None:
+        """A predicate on an annotation bound to an encrypted or index
+        column, other than `isnull` (#466).
+
+        Refused rather than mapped onto the column, in every mode. Mapped,
+        it would need the obligation, the negation and `OR` refusals, the
+        traversal refusal and a row to verify against all to follow the
+        name -- and a `values(e=F("email"))` row has no attribute to verify
+        -- when the column's own name already does all of it.
+        """
+        from .fields import Encrypted, EncryptedIndex
+
+        if isinstance(field, Encrypted):
+            what = "the encrypted column"
+            remedy = (f"Filter on the column by its own name "
+                      f"(`{field.name}=...`), which is rewritten onto the "
+                      "blind index and re-verified")
+        elif isinstance(field, EncryptedIndex):
+            what = "the blind-index column"
+            remedy = (f"Filter on the encrypted column it indexes "
+                      f"(`{field.source}=...`), which re-verifies")
+        else:
+            return
+        raise FieldsealNotSupported(
+            f"`{key}` filters through the alias {alias!r}, a name bound by "
+            f"annotate(), alias() or values() to {what} "
+            f"{field.model.__name__}.{field.name}. A predicate on that name "
+            "compiles onto the blind index outside the walk that records "
+            "spec §7.5 re-verification and refuses what it cannot verify, "
+            "so a §7.4 collision would come back as a match and an "
+            "exclusion would drop rows that belong in the answer (spec "
+            f"§10.2, #466). {remedy}; the annotation can still select the "
+            "decrypted value, and `isnull` through it is served."
+        )
+
+    def _refuse_expression_predicate(self, expr: Any, method: str,
+                                     where: str) -> None:
+        """A lookup expression given positionally, or inside a `Q`, that
+        references an encrypted or blind-index column (#464).
+
+        A keyword lookup asks the field for its lookup class, which is how
+        `exact`/`in` reach the blind index and the rest are refused.
+        `Exact(F("email"), v)` is Django's own class, built by the caller,
+        and never asks: it compared the envelope column with `v`, sending
+        the plaintext as a query parameter. Refused at `filter()` time, so
+        no statement is built. `.candidates()` does not lift it -- this is
+        not a verification refusal. A bare-column `IsNull` is served, as
+        `col__isnull` is: it reads null-ness, which spec §10.2's
+        NULL-preservation invariant makes exact.
+        """
+        from django.db.models import F
+        from django.db.models.lookups import IsNull
+
+        from .fields import Encrypted, EncryptedIndex
+
+        if (isinstance(expr, IsNull) and isinstance(expr.lhs, F)
+                and isinstance(expr.rhs, bool)):
+            return
+        cond = self._encrypted_condition_ref(expr)
+        if cond is not None:
+            self._refuse_ungoverned_condition(cond, method)
+        for name in iter_reference_names(expr):
+            field = self._resolve_name(name)[0]
+            if isinstance(field, Encrypted):
+                what = "the encrypted column"
+                remedy = (f"Use the keyword form (`{method}({name}=...)` or "
+                          f"`Q({name}=...)`), which is rewritten onto the "
+                          "blind index and re-verified")
+            elif isinstance(field, EncryptedIndex):
+                what = "the blind-index column"
+                remedy = (f"Filter on the encrypted column it indexes "
+                          f"(`{field.source}=...`), which re-verifies the "
+                          "bucket this comparison would serve as the answer")
+            else:
+                continue
+            # The expression itself is not quoted: its operand is the
+            # plaintext, and an exception message ends up in logs.
+            raise FieldsealNotSupported(
+                f"`{method}()` was given the lookup expression "
+                f"{type(expr).__name__}(...) {where}, and it references "
+                f"{what} {field.model.__name__}.{field.name} (as {name!r}). "
+                "A lookup expression passed positionally is compiled with "
+                "Django's own lookup class, which never asks the field, so the "
+                "comparison runs against the stored bytes: the operand would "
+                "go to the database as a query parameter -- and into its "
+                "statement log, which spec §2.3 puts in scope -- and the "
+                "answer would be wrong, in a negated position every row "
+                f"(spec §10.2, #464). {remedy}. `IsNull(F(...), ...)` on a "
+                "bare column is served. .candidates() does not lift this."
+            )
 
     def _refuse_traversal(self, key: str, field: Any) -> None:
         owner = field.model.__name__
@@ -702,8 +856,11 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
                 continue
             if not isinstance(child, (tuple, list)) or len(child) != 2:
                 # An expression child (`Q(Exists(qs))`), which carries the
-                # same subquery hazard as a positional one.
+                # same subquery hazard as a positional one, and the same
+                # unrewritten lookup (#464).
                 self._refuse_embedded_index((child,), {}, "filter")
+                self._refuse_expression_predicate(child, "filter",
+                                                  "inside a Q")
                 continue
             key, value = str(child[0]), child[1]
             if subtractive is not None:
@@ -831,6 +988,20 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
             self._prefetch_related_objects()
 
     def _matches(self, row: Any) -> bool:
+        if not isinstance(row, models.Model):
+            # A dict or tuple row from a values projection has no attribute
+            # to read, so every obligation below would see `None` and drop
+            # every row: an empty answer with nothing raised (#467).
+            # `_record` refuses the projection at filter time; this is the
+            # backstop for any route that changes the row shape without
+            # passing through `values()` or `values_list()`.
+            raise FieldsealNotSupported(
+                "This queryset is filtered by an encrypted column and "
+                "returns projected rows rather than model instances, so "
+                "spec §7.5 re-verification has no decrypted value to check. "
+                "Materialize the verified rows first and project in Python, "
+                "or call .candidates() and take on §7.5 yourself."
+            )
         for ob in self._fieldseal_obligations:
             if not ob.matches(getattr(row, ob.field.attname, None)):
                 return False
@@ -993,6 +1164,14 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         if self._verifying:
             self._refuse_sql_answered("update")
         self._refuse_unsafe_expressions(kwargs)
+        # `annotate()` and `aggregate()` judged their expressions and
+        # `update()` did not, so `update(x=Case(When(email=v, ...)))` matched
+        # the §7.4 bucket and wrote to colliding rows (#466). An UPDATE has
+        # no rows to re-verify, so the condition is refused, not verified,
+        # and `.candidates()` does not lift it.
+        for value in kwargs.values():
+            if hasattr(value, "resolve_expression"):
+                self._check_computed_expression(value, "update")
         if self._fieldseal_indexes_derived:
             self._mark_derived_indexes(kwargs)
         updated: int = super().update(**self._with_derived_indexes(kwargs))
@@ -1363,7 +1542,7 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         if not items:
             names = [f.name for f in self.model._meta.concrete_fields]
         for name in names:
-            field, _, _ = resolve_path(self.model, name)
+            field = self._resolve_name(name)[0]
             if isinstance(field, Encrypted):
                 self._refuse_distinct_over_ciphertext(name)
 
@@ -1439,7 +1618,7 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
                 if isinstance(child, type(q)):
                     conditions.append(child)
                 elif isinstance(child, tuple) and len(child) == 2:
-                    field, _, _ = resolve_path(self.model, str(child[0]))
+                    field = self._resolve_name(str(child[0]))[0]
                     if isinstance(field, Encrypted):
                         return field, str(child[0])
                 else:
@@ -1486,7 +1665,7 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         from .fields import Encrypted
 
         for name in iter_reference_names(item):
-            field, _, _ = resolve_path(self.model, name)
+            field = self._resolve_name(name)[0]
             if isinstance(field, Encrypted):
                 return field, name
         return None
@@ -1494,8 +1673,12 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
     def _encrypted_values_select(self) -> str | None:
         from .fields import Encrypted
 
-        for name in getattr(self.query, "values_select", ()) or ():
-            field, _, _ = resolve_path(self.model, str(name))
+        # `values(e=F("email"))` puts `e` in `_fields` and not in
+        # `values_select`, which holds model fields only (#466).
+        names = (*(getattr(self.query, "values_select", ()) or ()),
+                 *(self._fields or ()))
+        for name in names:
+            field = self._resolve_name(str(name))[0]
             if isinstance(field, Encrypted):
                 return str(name)
         return None
@@ -1638,7 +1821,47 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
                     )
         return super()._combinator_query(combinator, *other_qs, all=all)
 
-    def _refuse_projection(self, method: str) -> None:
+    @staticmethod
+    def _projection_method(qs: Any) -> str | None:
+        """Which of the four projections `qs` carries, if any.
+
+        `values()` and `values_list()` set `_fields` (an empty tuple for a
+        bare `values()`, so the test is `is not None`); the iterable class
+        tells the two apart. `only()` and `defer()` leave their mark in
+        `query.deferred_loading`, whose default is `(frozenset(), True)`:
+        "defer nothing". `only()` flips the flag to `False`; `defer()`
+        keeps it and adds names. `defer(None)` restores the default.
+        """
+        if qs._fields is not None:
+            if qs._iterable_class is ValuesIterable:
+                return "values"
+            return "values_list"
+        names, defer = qs.query.deferred_loading
+        if not defer:
+            return "only"
+        if names:
+            return "defer"
+        return None
+
+    def _refuse_projection(self, method: str,
+                           before_filter: bool = False) -> None:
+        if before_filter:
+            # #467: the projection came first, so this message is raised by
+            # the filter. Order does not change what verification needs, and
+            # `.candidates()` has to come before the filter to lift it.
+            raise FieldsealNotSupported(
+                f"Filtering by an encrypted column is not available after "
+                f"`{method}()`, and the order of the two calls does not "
+                "change that. Spec §7.5 re-verification needs the encrypted "
+                "column's decrypted value for every candidate row, and the "
+                "projection decides which columns come back: values() and "
+                "values_list() rows carry no field to check, so every row "
+                "would be dropped, and only()/defer() would fetch the "
+                "deferred column again once per candidate. Filter first, "
+                "materialize the verified rows and project in Python, or "
+                "call .candidates() before the filter and take on §7.5 "
+                "yourself."
+            )
         raise FieldsealNotSupported(
             f"`{method}()` is not available on a queryset filtered by an "
             "encrypted column. Spec §7.5 re-verification needs the encrypted "

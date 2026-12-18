@@ -325,12 +325,18 @@ def validate_index_declaration(d: IndexDeclaration) -> ValidatedIndex:
     outside the §9 taxonomy (docs/08 §4.3), and a declaration that fails must
     never reach a key derivation.
     """
-    if len(d.table_uuid) != 16:
-        raise ConfigurationError(
-            "index declaration: table_uuid must be 16 bytes")
-    if len(d.column_uuid) != 16:
-        raise ConfigurationError(
-            "index declaration: column_uuid must be 16 bytes")
+    # Types first, as FieldContext does (#338, #484): `len()` alone let a
+    # 16-character `str` through, to fail later with a raw AttributeError in
+    # `index_registry_key`, and an `int` failed with a raw TypeError here.
+    for name in ("table_uuid", "column_uuid"):
+        value = getattr(d, name)
+        if not is_byte_string(value):
+            raise ConfigurationError(
+                f"index declaration: {name} must be bytes, not "
+                f"{describe_operand(value)} (spec §6.1)")
+        if len(value) != 16:
+            raise ConfigurationError(
+                f"index declaration: {name} must be 16 bytes")
     index_id = d.index_id
     if not isinstance(index_id, str) or not _INDEX_ID_RE.match(index_id):
         # Spec §6.1: refused when the index is declared, never at call time.

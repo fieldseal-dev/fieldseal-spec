@@ -955,6 +955,24 @@ function refuseGroupBy(model: ResolvedModel, by: unknown): void {
           `caveat that it groups by index value including §7.4 collisions.`,
       );
     }
+    // A building index (spec §7.8) answers no lookup, and a grouping is one:
+    // rows written before the index was declared hold NULL in its column until
+    // the reindex job fills it, so they land in the NULL group and the counts
+    // read as an answer (#485 review). Refused whatever `exposeIndexColumns`
+    // says, since the key was served there before #485 too.
+    const idx = model.indexByField.get(f);
+    if (idx?.building === true) {
+      throw new FieldsealNotSupported(
+        `${model.model}.${f}: \`groupBy\` over the blind index "${idx.indexId}" ` +
+          `on ${model.model}.${idx.source}, which is declared building, returns ` +
+          `wrong groups presented without error. A building index answers no ` +
+          `lookup (spec §7.8): rows written before it was declared hold NULL in ` +
+          `${f} until the reindex job fills them (tools/backfill/PROCEDURE.md ` +
+          `§13), so they are counted in the NULL group. Run the reindex job and ` +
+          `drop \`building\` from the declaration first, or group by a serving ` +
+          `index.`,
+      );
+    }
   }
 }
 
