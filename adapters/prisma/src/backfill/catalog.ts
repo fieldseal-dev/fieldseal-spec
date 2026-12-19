@@ -11,6 +11,7 @@
  */
 
 import { Db, quote, quoteTable } from "./db.ts";
+import type { ColumnType } from "./legacytypes.ts";
 import { BackfillError } from "./procedure.ts";
 
 export interface Catalog {
@@ -19,6 +20,8 @@ export interface Catalog {
   readonly columns: ReadonlyMap<string, string>;
   /** The primary key's columns, in key order. Empty for a table with none. */
   readonly primaryKey: readonly string[];
+  /** Postgres only: each column's type as the legacy-type check reads it (#456). Empty on SQLite. */
+  readonly types: ReadonlyMap<string, ColumnType>;
 }
 
 export async function readCatalog(db: Db, table: { readonly name: string; readonly schema: string | null }): Promise<Catalog> {
@@ -32,12 +35,20 @@ export async function readCatalog(db: Db, table: { readonly name: string; readon
       exists: rows.length > 0,
       columns: new Map(rows.map((r) => [String(r["name"]), String(r["type"]).toLowerCase()])),
       primaryKey: key,
+      types: new Map(),
     };
   }
   const schema = [table.schema];
+  // `pg_type` for whether a user-defined type is an enum, which `information_schema` does not say (#456).
   const columns = await db.query(
-    "SELECT column_name AS name, data_type AS type FROM information_schema.columns " +
-      "WHERE table_schema = COALESCE(CAST(? AS TEXT), current_schema()) AND table_name = ?",
+    "SELECT c.column_name AS name, c.data_type AS type, c.udt_name AS udt, " +
+      "CAST(c.datetime_precision AS INTEGER) AS dtp, " +
+      "CASE WHEN c.domain_name IS NULL THEN 0 ELSE 1 END AS is_domain, " +
+      "CASE WHEN t.typtype = 'e' THEN 1 ELSE 0 END AS is_enum " +
+      "FROM information_schema.columns c " +
+      "LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = c.udt_schema " +
+      "LEFT JOIN pg_catalog.pg_type t ON t.typnamespace = n.oid AND t.typname = c.udt_name " +
+      "WHERE c.table_schema = COALESCE(CAST(? AS TEXT), current_schema()) AND c.table_name = ?",
     [...schema, table.name],
   );
   const key = await db.query(
@@ -54,6 +65,18 @@ export async function readCatalog(db: Db, table: { readonly name: string; readon
     exists: columns.length > 0,
     columns: new Map(columns.map((r) => [String(r["name"]), String(r["type"]).toLowerCase()])),
     primaryKey: key.map((r) => String(r["name"])),
+    types: new Map(
+      columns.map((r) => [
+        String(r["name"]),
+        {
+          dataType: String(r["type"]).toLowerCase(),
+          udtName: String(r["udt"]),
+          datetimePrecision: r["dtp"] === null || r["dtp"] === undefined ? null : Number(r["dtp"]),
+          isEnum: Number(r["is_enum"]) === 1,
+          isDomain: Number(r["is_domain"]) === 1,
+        },
+      ]),
+    ),
   };
 }
 

@@ -29,6 +29,7 @@ import {
 import { sha256Hex } from "./confighash.ts";
 import { type KeyKind, type Row, scopeValue, type SelectSpec, type TenantKind, tenantBytes } from "./cursor.ts";
 import { Db, quote } from "./db.ts";
+import { dropsMicroseconds, fits, microsecondsNote, mismatchWarning } from "./legacytypes.ts";
 import { BackfillError, PROCEDURE_VERSION } from "./procedure.ts";
 import type * as state from "./state.ts";
 
@@ -40,9 +41,17 @@ export interface TargetPlan {
   readonly column: string;
   /**
    * The legacy plaintext column, for the two-column shape; null in place (§6.1). `type` is its Prisma type, which on
-   * SQLite decides which stored values its ordinary read takes exactly (#435).
+   * SQLite decides which stored values its ordinary read takes exactly (#435). `refusal` is what the Postgres catalog
+   * check found (#456): `mismatch`, a column of another type than the field's, whose every non-NULL value is refused
+   * without being read; `microseconds`, a `DateTime` over a column finer than the millisecond, whose values with a
+   * digit past it are refused; null otherwise, and always on SQLite.
    */
-  readonly source: { readonly field: string; readonly column: string; readonly type: string } | null;
+  readonly source: {
+    readonly field: string;
+    readonly column: string;
+    readonly type: string;
+    readonly refusal: "mismatch" | "microseconds" | null;
+  } | null;
   /** Every index declared on the column, serving and building. */
   readonly indexes: readonly IndexFieldDecl[];
   /** §4's `tenant` member for this column, or null where it is not tenant-bound. */
@@ -83,6 +92,11 @@ export interface Plan {
   readonly scope: Uint8Array | null;
   /** §14.2: what a `clear` run states at start about its select's prefilter; null for every other job. */
   readonly prefilterLine: string | null;
+  /**
+   * What the start prints about the legacy columns' types (#456): a warning for each column of another type than its
+   * field's, and a note for each `DateTime` over a column finer than the millisecond. Names and types only, no value.
+   */
+  readonly legacyLines: readonly string[];
 }
 
 /**
@@ -246,13 +260,16 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
 
   // The legacy source columns: plaintext columns of the model, never an encrypted or index column.
   const reserved = new Set([...model.encrypted.map((e) => e.field), ...model.indexes.map((i) => i.field)]);
-  const sourceOf = new Map<string, { field: string; column: string; type: string }>();
+  const sourceOf = new Map<
+    string,
+    { field: string; column: string; type: string; kind: "scalar" | "enum"; refusal: "mismatch" | "microseconds" | null }
+  >();
   for (const [field, legacy] of Object.entries(input.sources)) {
     const info = columnOf.get(legacy);
     if (info === undefined || reserved.has(legacy)) {
       throw new BackfillError(`--source ${field}=${legacy}: ${legacy} is not a plaintext column of ${name}.`);
     }
-    sourceOf.set(field, { field: legacy, column: info.column, type: info.type });
+    sourceOf.set(field, { field: legacy, column: info.column, type: info.type, kind: info.kind, refusal: null });
   }
 
   // §13.1: each column's one target index, read from the declarations.
@@ -357,6 +374,23 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
     ...[...clearOf.values()].flat().map((t) => ({ field: t.decl.field, column: t.column })),
   ];
   checkCatalog(name, physical.table, mapKey, catalog, needed);
+
+  // PROCEDURE §6.3 step 1, BF-68, #456: on Postgres, each legacy column's type against its field's Prisma type. A
+  // mismatch refuses the column's values, not the run, so that a run over several columns converts the others.
+  const legacyLines: string[] = [];
+  for (const [field, source] of sourceOf) {
+    const type = catalog.types.get(source.column);
+    if (type === undefined) continue;
+    if (!fits(source.type, source.kind, type)) {
+      source.refusal = "mismatch";
+      legacyLines.push(
+        mismatchWarning(name, source, { field, valueType: encrypted.get(field)?.valueType ?? "string" }, type),
+      );
+    } else if (dropsMicroseconds(source.type, type)) {
+      source.refusal = "microseconds";
+      legacyLines.push(microsecondsNote(name, source, type));
+    }
+  }
   if (mapKey.length !== 1) {
     throw new BackfillError(
       `${name} has a composite primary key (${mapKey.map((k) => k.column).join(", ")}). PROCEDURE §5.1 allows one, ` +
@@ -432,7 +466,9 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
       decl,
       columnUuid,
       column: columnOf.get(n)?.column ?? n,
-      source: sourceOf.get(n) ?? null,
+      source: ((s) => (s === undefined ? null : { field: s.field, column: s.column, type: s.type, refusal: s.refusal }))(
+        sourceOf.get(n),
+      ),
       indexes: model.indexes.filter((i) => i.source === n),
       tenant: members[columnUuid] ?? null,
       target: targetOf.get(n) ?? null,
@@ -494,6 +530,7 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
         storage: t.decl.storage,
         sourceColumn: t.source?.column ?? null,
         sourceType: t.source?.type ?? null,
+        sourceRefusal: t.source?.refusal ?? null,
         indexColumn: t.target?.column ?? null,
         clearColumns: t.clear.map((c) => c.column),
       })),
@@ -508,6 +545,7 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
           ? "prefilter: none (every row is in the scope)"
           : `prefilter: an equality on ${tenant?.column ?? "?"} in the select; each selected row is then compared ` +
             "with the scope byte for byte, and a row outside it is skipped (PROCEDURE §14.2)",
+    legacyLines,
   };
   return plan;
 }

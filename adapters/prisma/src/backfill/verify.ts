@@ -68,6 +68,7 @@ import { type Row, selectBatch, selectRows, storedBytes, tenantBytes } from "./c
 import type { FrontendClient, TxClient } from "./define.ts";
 import { classify, errorCode, isDatabaseError } from "./encrypt.ts";
 import { readLegacy, Unreadable } from "./legacy.ts";
+import { fromText, REFUSED } from "./legacytypes.ts";
 import type { Limits } from "./limits.ts";
 import type { Plan, TargetPlan } from "./plan.ts";
 import { BackfillError } from "./procedure.ts";
@@ -337,7 +338,8 @@ async function sampleRow(
   isCiphertext: (bytes: Uint8Array) => boolean,
 ): Promise<boolean> {
   const postgres = client.db.dialect === "postgres";
-  const names = plan.targets.flatMap((t) => (t.source === null ? [] : [t.source.field]));
+  // A legacy column of another type than its field's is not read: its values are failures (#456).
+  const names = plan.targets.flatMap((t) => (t.source === null || t.source.refusal === "mismatch" ? [] : [t.source.field]));
   return await client.prisma.$transaction(
     async (tx: TxClient) => {
       const delegate = tx[delegateName(plan.modelName)] as Delegate;
@@ -422,14 +424,15 @@ async function sampleValue(
     return;
   }
   result.decrypted += 1;
-  if (target.source === null || record === null) return;
+  if (target.source === null) return;
   // §8: a legacy value the read would take as another value is a failure, as `encrypt` records it, and not compared
-  // (#435): the comparison would be against the same wrong read the run sealed.
+  // (#435, #456): the comparison would be against the same wrong read the run sealed.
   if (row.legacyRefused[i] === true) {
     fail(result, "RENDERING_REFUSED");
     return;
   }
-  const legacyValue = record[target.source.field];
+  if (record === null) return;
+  let legacyValue = record[target.source.field];
   // §8: a legacy value the conversion refuses is a failure with its code, not a mismatch (#420).
   if (legacyValue instanceof Unreadable) {
     fail(result, legacyValue.code);
@@ -440,6 +443,15 @@ async function sampleValue(
     result.compared += 1;
     result.mismatched += 1;
     return;
+  }
+  // The strict conversion `encrypt` makes of a `String` legacy value (#456): a text it refuses is a failure, never a
+  // comparison.
+  if (target.source.type === "String" && typeof legacyValue === "string") {
+    legacyValue = fromText(target.decl.valueType, legacyValue);
+    if (legacyValue === REFUSED) {
+      fail(result, "RENDERING_REFUSED");
+      return;
+    }
   }
   let same: boolean;
   try {

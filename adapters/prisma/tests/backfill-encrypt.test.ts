@@ -514,16 +514,16 @@ describe.skipIf(BACKEND !== "sqlite")("#435, BF-68: a legacy value the client re
   });
 });
 
-describe.skipIf(BACKEND !== "postgres")("BF-68 on Postgres: a legacy column of the attribute's own type (open for one of another type, #456)", () => {
+describe.skipIf(BACKEND !== "postgres")("BF-68 on Postgres: a legacy column of the attribute's own type (one of another type: backfill-legacy-types.test.ts, #456)", () => {
   afterAll(async () => {
     await admin.$executeRawUnsafe(`DELETE FROM "typed_rows"`);
   });
 
-  it("BF-68 is not applicable over the fixture's Postgres tables: each legacy column's type is its attribute's own and the database enforces it, so every stored value is of that type and the read changes none", async () => {
-    // PROCEDURE §6.3 step 1 and BF-68: not applicable where every stored legacy value is of the attribute's type and
-    // the database enforces it. Here each legacy column of Typed is of its Prisma type's own Postgres type. This test
-    // says nothing of a Prisma attribute mapped over a column of another type, which the fixture does not have: that
-    // case is open on Postgres, against #456.
+  it("BF-68 over the fixture's Postgres tables: each legacy column's type is its attribute's own and the database enforces it, so every stored value is of that type and the read changes none", async () => {
+    // PROCEDURE §6.3 step 1 and BF-68: where every stored legacy value is of the attribute's type and the database
+    // enforces it, the read changes none. Here each legacy column of Typed is of its Prisma type's own Postgres type,
+    // so the start check of #456 finds no mismatch and prints nothing. A Prisma attribute mapped over a column of
+    // another type, which the fixture declares nowhere, is refused, value by value: backfill-legacy-types.test.ts.
     const columns = await admin.$queryRawUnsafe<Record<string, unknown>[]>(
       `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'typed_rows' AND column_name LIKE 'legacy_%' ORDER BY column_name`,
     );
@@ -572,6 +572,7 @@ describe.skipIf(BACKEND !== "postgres")("BF-68 on Postgres: a legacy column of t
     ];
     expect(await runBackfill(run, { definition: definition(), ...o })).toBe(0);
     expect(o.err).toEqual([]);
+    expect(o.out.filter((l) => l.startsWith("warning:") || l.startsWith("note:"))).toEqual([]);
     expect(reportOf(o.out)).toMatchObject({ status: "complete", rows_scanned: 3, values_written: 10, values_failed: 0, values_null: 5 });
     const read = async (id: number) => (await app["typed"]!["findUnique"]!({ where: { id } }))!;
     expect(await read(1)).toMatchObject({ num: 12, big: 1152921504606846976n, flag: true, ratio: 1.5, at: new Date("2020-01-02T03:04:05.678Z") });

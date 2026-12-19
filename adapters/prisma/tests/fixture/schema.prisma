@@ -422,3 +422,71 @@ model DataItem {
   holder   Holder  @relation(fields: [holderId], references: [id])
   holderId String
 }
+
+// #456's cases: on Postgres a legacy field over a column of another type than its Prisma type's. The fixture declares
+// each legacy column with its field's own type, and `backfill-legacy-types.test.ts` changes a column's type with
+// `ALTER TABLE` for a case and back after it, since Prisma never declares such a column itself. One legacy field of
+// each type the check names, each feeding a target whose write path takes it; its own table, so the other models' runs
+// and census are unchanged.
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-00000000010e")
+model Mistyped {
+  id           Int       @id
+  /// @fieldseal(encrypted, as: "int", column_uuid: "018f3c2e-0000-7000-8000-000000000027")
+  num          Bytes?
+  legacyNum    Int?      @map("legacy_num")
+  /// @fieldseal(encrypted, as: "int", column_uuid: "018f3c2e-0000-7000-8000-000000000028")
+  big          Bytes?
+  legacyBig    BigInt?   @map("legacy_big")
+  /// @fieldseal(encrypted, as: "decimal", column_uuid: "018f3c2e-0000-7000-8000-000000000029")
+  amount       Bytes?
+  legacyAmount Decimal?  @map("legacy_amount")
+  /// @fieldseal(encrypted, as: "float", column_uuid: "018f3c2e-0000-7000-8000-00000000002a")
+  ratio        Bytes?
+  legacyRatio  Float?    @map("legacy_ratio")
+  /// @fieldseal(encrypted, as: "boolean", column_uuid: "018f3c2e-0000-7000-8000-00000000002b")
+  flag         Bytes?
+  legacyFlag   Boolean?  @map("legacy_flag")
+  /// @fieldseal(encrypted, as: "datetime", column_uuid: "018f3c2e-0000-7000-8000-00000000002c")
+  at           Bytes?
+  legacyAt     DateTime? @map("legacy_at")
+  /// @fieldseal(encrypted, as: "date", column_uuid: "018f3c2e-0000-7000-8000-00000000002d")
+  day          Bytes?
+  legacyDay    DateTime? @map("legacy_day")
+  /// @fieldseal(encrypted, as: "string", column_uuid: "018f3c2e-0000-7000-8000-00000000002e")
+  name         Bytes?
+  legacyName   String?   @map("legacy_name")
+  /// @fieldseal(encrypted, as: "bytes", column_uuid: "018f3c2e-0000-7000-8000-00000000002f")
+  blob         Bytes?
+  legacyBlob   Bytes?    @map("legacy_blob")
+  /// @fieldseal(encrypted, as: "string", column_uuid: "018f3c2e-0000-7000-8000-000000000030")
+  shade        Bytes?
+  legacyShade  Shade?    @map("legacy_shade")
+
+  @@map("mistyped_rows")
+}
+
+enum Shade {
+  light
+  dark
+}
+
+// #456's supported path: a `String` legacy field over a text column, feeding an `int`, `decimal`, `date` or
+// `datetime` target through the backfill's strict conversion, which refuses every text but one spelling of each value.
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-00000000010f")
+model Texted {
+  id           Int     @id
+  /// @fieldseal(encrypted, as: "int", column_uuid: "018f3c2e-0000-7000-8000-000000000031")
+  num          Bytes?
+  legacyNum    String? @map("legacy_num")
+  /// @fieldseal(encrypted, as: "decimal", column_uuid: "018f3c2e-0000-7000-8000-000000000032")
+  amount       Bytes?
+  legacyAmount String? @map("legacy_amount")
+  /// @fieldseal(encrypted, as: "date", column_uuid: "018f3c2e-0000-7000-8000-000000000033")
+  day          Bytes?
+  legacyDay    String? @map("legacy_day")
+  /// @fieldseal(encrypted, as: "datetime", column_uuid: "018f3c2e-0000-7000-8000-000000000034")
+  at           Bytes?
+  legacyAt     String? @map("legacy_at")
+
+  @@map("texted_rows")
+}
