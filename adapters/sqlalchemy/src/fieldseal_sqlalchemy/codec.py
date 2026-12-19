@@ -171,6 +171,11 @@ def render_decimal(d: Decimal) -> bytes:
         return b"0"
     stripped = digits.rstrip("0")
     exp += len(digits) - len(stripped)
+    if len(stripped) + exp > 131072 or -exp > 16383:
+        # §3.6's bound, before any zero is written: "1E+999999999" is 12 bytes.
+        raise FieldsealNotSupported(
+            "a decimal is limited to 131,072 integer and 16,383 fractional "
+            "digits (spec §3.6, Postgres numeric's limits)")
     if exp >= 0:
         body = stripped + "0" * exp
     else:
@@ -239,7 +244,7 @@ def parse(kind: str, raw: bytes, *, label: str | None = None,
 
 
 _INT = re.compile(r"0|-?[1-9][0-9]*")
-_DECIMAL = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]*[1-9])?")
+_DECIMAL = re.compile(r"-?(0|[1-9][0-9]{0,131071})(\.[0-9]{0,16382}[1-9])?")
 _FLOAT = re.compile(r"-?[0-9]+(\.[0-9]+)?(e[+-][0-9]+)?")
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _DATETIME = re.compile(

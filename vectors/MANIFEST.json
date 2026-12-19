@@ -1,77 +1,77 @@
 {
-  "vector_suite_version": "0.12.0-provisional",
+  "vector_suite_version": "0.13.0-provisional",
   "spec_version": "0.1-draft",
   "provisional": true,
   "provisional_note": "Every suite identifier here is in the reserved 0xFF00-0xFFFF provisional range (spec §4.8). These vectors are built against constructions marked [PROVISIONAL] in the specification and adopted under Gate 0a; they are not a stable release and the expected values may change when Gate 0b closes.",
   "files": [
     {
       "path": "blind-index/argon2id.json",
-      "sha256": "900b402df8703aa54c2bd65a0e3559cf2f5d010c8ef1711b586834a30be1894a",
+      "sha256": "e40a007b0c795fc68e71f60fd4bd645f76adb486c931114e2d3a4533c2cc54b4",
       "bytes": 30669
     },
     {
       "path": "blind-index/hmac-sha512.json",
-      "sha256": "223d693bec325b4d8b625201594dd2e16f9ac63f4206bd801ee8029c4703c5aa",
+      "sha256": "690a58b30c638607acec878cba0b42b92a0b786a88beb9eee3b80ed8318e93d7",
       "bytes": 33943
     },
     {
       "path": "commitment/ff01.json",
-      "sha256": "052c1b6a28115c66b92bbc7a45e25643dccf99f4874b82f498717b5f5d78821e",
+      "sha256": "4a9c4966ab08e026a4a60ade5d833780807766715dda9141e117bb5d1eb5b3b0",
       "bytes": 1539
     },
     {
       "path": "context/canonical.json",
-      "sha256": "8b49d4d75ce4e552f03891d812521e56f0f73ff01bfc19e75134f7d06a67c01f",
+      "sha256": "8a1a301084777792ee9502ec2f40f09b1cc515324009a574904e2c74e01587fd",
       "bytes": 77256
     },
     {
       "path": "envelope/ff01.json",
-      "sha256": "b8e1144edd1d80df243c50639f5b30c20b576d9b540eaa03969c5c9b4d867b7a",
+      "sha256": "59c51032a25fcb8a67b544ec42e124db225c768325822864b9fd619391d7370c",
       "bytes": 96295
     },
     {
       "path": "errors/crypto.json",
-      "sha256": "4d5366facdd9a68a100ecb6ea90ea640cf375e035f7fb06c50a52128f305b85e",
+      "sha256": "cf53aa07a13d1fd8464d3ca6bb6fa0de2397f0cd6645cb71026a396f28990d54",
       "bytes": 20159
     },
     {
       "path": "errors/format.json",
-      "sha256": "d49feaf360699cb1791078a7aa0b42c6387976d6c12fb861ca1c057c038711c1",
+      "sha256": "526ff71aaa08c41b1f56114b32773c9afa90628aa90e83283b1bd81f68fc4f65",
       "bytes": 55650
     },
     {
       "path": "errors/policy.json",
-      "sha256": "f86941f250a848d9335a44a9e89581bdf837a7c9c4c4b97c25d5be7c319f3deb",
+      "sha256": "e81f2045d73655528ea99b9ab33dc71ef797f5f16e6928eff79978044604f183",
       "bytes": 199052
     },
     {
       "path": "kdf/index-key.json",
-      "sha256": "e7190cde779fcc58c715baf6acc0067bd377002955e3fb32d9712d6ac46cbf4b",
+      "sha256": "b047e39b0bfca0b9a64f008d4d8d6e42745a281fc848a03878f9c9143d0ef2b3",
       "bytes": 41586
     },
     {
       "path": "kdf/record-key.json",
-      "sha256": "d3528b26a365518772aed81bbedc3b335da0451204d1420b013acd53a8679b71",
+      "sha256": "fcb980fb9544b865eac80a489ed77f19252bf7e9d3caac6ef23ba6059cc52aa3",
       "bytes": 55823
     }
   ],
   "adapter_files": [
     {
       "path": "codec/logical-types.json",
-      "sha256": "5eef4a8a548e332ed346ca33fb9875cc5adbc3751cc6212f4de0899ba1251e5c",
-      "bytes": 42043
+      "sha256": "6240498d6cfe418caf56e392c7369688bb24f70013dcefd883d44388f1f2abca",
+      "bytes": 422092
     }
   ],
   "adapter_files_note": "Pinned families that bind adapters rather than cores (spec §3.6). A core's conformance run iterates `files` only; an adapter's run iterates `files` through its core and `adapter_files` itself.",
   "support": [
     {
       "path": "cross/corpus.json",
-      "sha256": "190d33473dcf2ad422c430554a735f485df795031d99f6fd94f90ba95d493bc0",
+      "sha256": "31ebb25a3b9832a36a3c590484f9a2e3d5ed435c2fd4a18ee9bab3596e2cf833",
       "bytes": 44776
     },
     {
       "path": "keys/test-keys.json",
-      "sha256": "3bc038e6679836e70455fc6147e870bcc0f43ceb1774db0265ff40ac9cc7c963",
+      "sha256": "8d67df56c781868d0525cbc1ecf251b9b0fc034e7bf8b22a466a67d75f010c46",
       "bytes": 1424
     }
   ],

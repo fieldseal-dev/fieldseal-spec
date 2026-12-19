@@ -122,7 +122,7 @@ def test_every_skip_is_a_capability_skip() -> None:
     """A skip for any reason but a missing capability would be a vector this
     adapter silently does not run (docs/08 §5 item 7)."""
     skipped = [v["id"] for v in VECS if set(v["requires"]) - CAPABILITIES]
-    assert len(VECS) == 124 and len(skipped) == 4, (len(VECS), skipped)
+    assert len(VECS) == 133 and len(skipped) == 4, (len(VECS), skipped)
 
 
 @pytest.mark.parametrize("inner", [

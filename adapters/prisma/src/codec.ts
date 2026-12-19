@@ -33,7 +33,10 @@ import { FieldsealNotSupported } from "./errors.ts";
 import type { EncryptedFieldDecl } from "./fieldmap.ts";
 
 const INT = /^(0|-?[1-9][0-9]*)$/;
-const DECIMAL_CANONICAL = /^-?(0|[1-9][0-9]*)(\.[0-9]*[1-9])?$/;
+const DECIMAL_CANONICAL = /^-?(0|[1-9][0-9]{0,131071})(\.[0-9]{0,16382}[1-9])?$/;
+/** Spec §3.6's decimal bound: Postgres numeric's limits. */
+const MAX_INT_DIGITS = 131072;
+const MAX_FRAC_DIGITS = 16383;
 /** Decimal notation a caller may write: sign, digits, point, exponent. */
 const DECIMAL_INPUT = /^([+-]?)([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]+))?$/;
 const FLOAT = /^-?[0-9]+(\.[0-9]+)?(e[+-][0-9]+)?$/;
@@ -72,7 +75,7 @@ export function toBytes(value: unknown, decl: EncryptedFieldDecl, label: string)
       const text = decimalText(value);
       if (text === null) break;
       const canon = canonicalDecimal(text);
-      if (canon === null) throw refuseWrite(label, "decimal", "the value is not a finite decimal");
+      if (canon === null) throw refuseWrite(label, "decimal", "the value is not a finite decimal within 131,072 integer and 16,383 fractional digits");
       return enc(canon);
     }
     case "float":
@@ -234,10 +237,13 @@ function decimalText(value: unknown): string | null {
   if (
     typeof value === "object" && value !== null &&
     typeof (value as { toFixed?: unknown }).toFixed === "function" &&
-    typeof (value as { isFinite?: unknown }).isFinite === "function"
+    typeof (value as { isFinite?: unknown }).isFinite === "function" &&
+    typeof (value as { decimalPlaces?: unknown }).decimalPlaces === "function"
   ) {
-    const d = value as { toFixed(): string; isFinite(): boolean };
-    return d.isFinite() ? d.toFixed() : "NaN";
+    const d = value as { toFixed(): string; isFinite(): boolean; e: number; decimalPlaces(): number };
+    if (!d.isFinite()) return "NaN";
+    // §3.6's bound before toFixed(), which would write every zero of 1e100000000.
+    return d.e >= MAX_INT_DIGITS || d.decimalPlaces() > MAX_FRAC_DIGITS ? "NaN" : d.toFixed();
   }
   return null;
 }
@@ -258,6 +264,7 @@ function canonicalDecimal(text: string): string | null {
   const stripped = digits.replace(/0+$/, "");
   exp += digits.length - stripped.length;
   digits = stripped;
+  if (digits.length + exp > MAX_INT_DIGITS || -exp > MAX_FRAC_DIGITS) return null; // before any repeat()
   let body: string;
   if (exp >= 0) {
     body = digits + "0".repeat(exp);
