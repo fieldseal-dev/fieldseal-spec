@@ -4,6 +4,8 @@
 [![PyPI: fieldseal-django](https://img.shields.io/pypi/v/fieldseal-django?label=pypi%20fieldseal-django)](https://pypi.org/project/fieldseal-django/)
 [![npm: @fieldseal/core](https://img.shields.io/npm/v/%40fieldseal%2Fcore?label=npm%20%40fieldseal%2Fcore)](https://www.npmjs.com/package/@fieldseal/core)
 [![npm: @fieldseal/prisma](https://img.shields.io/npm/v/%40fieldseal%2Fprisma?label=npm%20%40fieldseal%2Fprisma)](https://www.npmjs.com/package/@fieldseal/prisma)
+[![Maven Central: dev.fieldseal:fieldseal-core](https://img.shields.io/maven-central/v/dev.fieldseal/fieldseal-core?label=maven%20fieldseal-core)](https://central.sonatype.com/artifact/dev.fieldseal/fieldseal-core)
+[![Maven Central: dev.fieldseal:fieldseal-hibernate](https://img.shields.io/maven-central/v/dev.fieldseal/fieldseal-hibernate?label=maven%20fieldseal-hibernate)](https://central.sonatype.com/artifact/dev.fieldseal/fieldseal-hibernate)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="www/static/brand/fieldseal-mark-dark.svg">
