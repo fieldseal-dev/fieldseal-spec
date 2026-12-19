@@ -59,7 +59,7 @@ def parse_int(b: bytes) -> int:
 
 # -- decimal ------------------------------------------------------------------
 
-_DECIMAL = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]*[1-9])?")
+_DECIMAL = re.compile(r"-?(0|[1-9][0-9]{0,131071})(\.[0-9]{0,16382}[1-9])?")
 
 
 def render_decimal(d: Decimal) -> bytes:
@@ -75,6 +75,11 @@ def render_decimal(d: Decimal) -> bytes:
     stripped = digits.rstrip("0")
     exp += len(digits) - len(stripped)
     digits = stripped
+    if len(stripped) + exp > 131072 or -exp > 16383:
+        # §3.6's bound, before any zero is written: "1E+999999999" is 12 bytes.
+        raise Refused(
+            "a decimal is limited to 131,072 integer and 16,383 fractional "
+            "digits (spec §3.6, Postgres numeric's limits)")
     if exp >= 0:
         body = digits + "0" * exp
     else:

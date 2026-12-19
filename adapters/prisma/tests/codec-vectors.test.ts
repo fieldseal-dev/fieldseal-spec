@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Decimal } from "@prisma/client/runtime/client";
 import { describe, expect, it } from "vitest";
 import { fromBytes, toBytes } from "../src/codec.ts";
 import { FieldsealNotSupported } from "../src/errors.ts";
@@ -157,7 +158,7 @@ describe("spec §3.6 vectors (MANIFEST.adapter_files)", () => {
 
   it("skips only for a capability JavaScript lacks (docs/08 §5 item 7)", () => {
     const skipped = VECS.filter((v) => v.requires.some((c) => !CAPABILITIES.has(c))).map((v) => v.id);
-    expect(VECS.length).toBe(124);
+    expect(VECS.length).toBe(133);
     expect(skipped.length).toBe(4);
   });
 });
@@ -174,9 +175,22 @@ describe("§3.6 cases the vectors state only in one direction", () => {
     expect(() => toBytes(0.1, decl("decimal"), "v")).toThrow(FieldsealNotSupported);
   });
 
-  it("a Prisma.Decimal-shaped value is taken through its exact toFixed()", () => {
-    const fake = { isFinite: () => true, toFixed: () => "12345678901234567.890" };
-    expect(Buffer.from(toBytes(fake, decl("decimal"), "v")).toString()).toBe("12345678901234567.89");
+  it("a Prisma.Decimal is rendered exactly", () => {
+    const d = new Decimal("12345678901234567.890");
+    expect(Buffer.from(toBytes(d, decl("decimal"), "v")).toString()).toBe("12345678901234567.89");
+  });
+
+  it("a Prisma.Decimal beyond §3.6's bound is refused, naming the bound, before it is rendered (#481)", () => {
+    for (const v of ["1e100000000", "1e131072", "1e-16384"]) {
+      expect(() => toBytes(new Decimal(v), decl("decimal"), "v")).toThrow(/limited to 131,072 integer/);
+    }
+    expect(toBytes(new Decimal("1e131071"), decl("decimal"), "v").length).toBe(131072);
+    expect(toBytes(new Decimal("-1e-16383"), decl("decimal"), "v").length).toBe(16386);
+  });
+
+  it("a read past §3.6's integer bound is refused; no vector pins it (#481)", () => {
+    expect(fromBytes(Buffer.from("1" + "0".repeat(131071)), decl("decimal"), "v")).toBe("1" + "0".repeat(131071));
+    expect(() => fromBytes(Buffer.from("1" + "0".repeat(131072)), decl("decimal"), "v")).toThrow(FieldsealNotSupported);
   });
 
   it("an unsafe integer number is refused for an int column; a bigint is not", () => {

@@ -42,7 +42,7 @@ final class Codec {
     }
 
     private static final Pattern INT = Pattern.compile("0|-?[1-9][0-9]*");
-    private static final Pattern DECIMAL = Pattern.compile("-?(0|[1-9][0-9]*)(\\.[0-9]*[1-9])?");
+    private static final Pattern DECIMAL = Pattern.compile("-?(0|[1-9][0-9]{0,131071})(\\.[0-9]{0,16382}[1-9])?");
     private static final Pattern FLOAT =
             Pattern.compile("-?(0|[1-9][0-9]*)(\\.[0-9]+)?(e[+-][0-9]+)?");
     private static final Pattern DATE = Pattern.compile("([0-9]{4})-([0-9]{2})-([0-9]{2})");
@@ -134,8 +134,16 @@ final class Codec {
         return s.getBytes(StandardCharsets.UTF_8);
     }
 
-    private static String renderDecimal(BigDecimal d) {
-        return d.signum() == 0 ? "0" : d.stripTrailingZeros().toPlainString();
+    private String renderDecimal(BigDecimal d) {
+        if (d.signum() == 0) {
+            return "0";
+        }
+        BigDecimal s = d.stripTrailingZeros();
+        // spec §3.6's bound (Postgres numeric's limits), before toPlainString writes the zeros
+        if ((long) s.precision() - s.scale() > 131072 || s.scale() > 16383) {
+            throw refuse("a decimal is limited to 131,072 integer and 16,383 fractional digits");
+        }
+        return s.toPlainString();
     }
 
     private String renderFloat(double x) {

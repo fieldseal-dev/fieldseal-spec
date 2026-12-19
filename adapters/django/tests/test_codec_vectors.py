@@ -122,7 +122,7 @@ def test_every_skip_is_a_capability_skip() -> None:
     """A skip for any reason but a missing capability would be a vector this
     adapter silently does not run (docs/08 §5 item 7)."""
     skipped = [v["id"] for v in VECS if set(v["requires"]) - CAPABILITIES]
-    assert len(VECS) == 124 and len(skipped) == 4, (len(VECS), skipped)
+    assert len(VECS) == 133 and len(skipped) == 4, (len(VECS), skipped)
 
 
 @pytest.mark.parametrize("inner", [
@@ -153,6 +153,14 @@ def test_equal_decimals_index_identically() -> None:
     f = FIELDS["decimal"]
     assert codec.to_bytes(f, Decimal("1.5")) == codec.to_bytes(f, Decimal("1.50")) \
         == codec.to_bytes(f, "1.500") == b"1.5"
+
+
+def test_a_read_past_the_integer_bound_is_refused() -> None:
+    """§3.6's integer bound on read, which no vector pins (#481)."""
+    f = FIELDS["decimal"]
+    assert codec.from_bytes(f, b"1" + b"0" * 131071) == Decimal("1E+131071")
+    with pytest.raises(FieldsealNotSupported):
+        codec.from_bytes(f, b"1" + b"0" * 131072)
 
 
 def test_float_is_refused_for_a_decimal_column() -> None:
