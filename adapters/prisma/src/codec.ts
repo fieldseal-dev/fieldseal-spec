@@ -74,8 +74,8 @@ export function toBytes(value: unknown, decl: EncryptedFieldDecl, label: string)
     case "decimal": {
       const text = decimalText(value);
       if (text === null) break;
-      const canon = canonicalDecimal(text);
-      if (canon === null) throw refuseWrite(label, "decimal", "the value is not a finite decimal within 131,072 integer and 16,383 fractional digits");
+      const canon = canonicalDecimal(text, label);
+      if (canon === null) throw refuseWrite(label, "decimal", "the value is not a finite decimal");
       return enc(canon);
     }
     case "float":
@@ -232,27 +232,27 @@ function renderFloat(x: number): string {
 /** The text of a decimal the caller handed over, or null for a wrong type. */
 function decimalText(value: unknown): string | null {
   if (typeof value === "string") return value;
-  // Prisma.Decimal (decimal.js): toFixed() with no argument is its exact,
-  // exponent-free form. A number is refused: it is a binary64 already.
+  // Prisma.Decimal (decimal.js): toExponential() with no argument is exact and
+  // as long as the digits, so canonicalDecimal applies §3.6's bound before any
+  // zero is written (toFixed() would write all of 1e100000000's). A number is
+  // refused: it is a binary64 already.
   if (
     typeof value === "object" && value !== null &&
-    typeof (value as { toFixed?: unknown }).toFixed === "function" &&
-    typeof (value as { isFinite?: unknown }).isFinite === "function" &&
-    typeof (value as { decimalPlaces?: unknown }).decimalPlaces === "function"
+    typeof (value as { toExponential?: unknown }).toExponential === "function" &&
+    typeof (value as { isFinite?: unknown }).isFinite === "function"
   ) {
-    const d = value as { toFixed(): string; isFinite(): boolean; e: number; decimalPlaces(): number };
-    if (!d.isFinite()) return "NaN";
-    // §3.6's bound before toFixed(), which would write every zero of 1e100000000.
-    return d.e >= MAX_INT_DIGITS || d.decimalPlaces() > MAX_FRAC_DIGITS ? "NaN" : d.toFixed();
+    const d = value as { toExponential(): string; isFinite(): boolean };
+    return d.isFinite() ? d.toExponential() : "NaN";
   }
   return null;
 }
 
 /**
  * Spec §3.6 canonical decimal, by string arithmetic alone -- no binary64 ever
- * touches the digits. Null when `text` is not decimal notation or not finite.
+ * touches the digits. Null when `text` is not decimal notation or not finite;
+ * a value beyond §3.6's bound is refused with its own message.
  */
-function canonicalDecimal(text: string): string | null {
+function canonicalDecimal(text: string, label: string): string | null {
   const m = DECIMAL_INPUT.exec(text);
   if (m === null) return null;
   const [, sign, ip = "", fp = "", e = "0"] = m;
@@ -264,7 +264,9 @@ function canonicalDecimal(text: string): string | null {
   const stripped = digits.replace(/0+$/, "");
   exp += digits.length - stripped.length;
   digits = stripped;
-  if (digits.length + exp > MAX_INT_DIGITS || -exp > MAX_FRAC_DIGITS) return null; // before any repeat()
+  if (digits.length + exp > MAX_INT_DIGITS || -exp > MAX_FRAC_DIGITS) { // before any repeat()
+    throw refuseWrite(label, "decimal", "a decimal is limited to 131,072 integer and 16,383 fractional digits");
+  }
   let body: string;
   if (exp >= 0) {
     body = digits + "0".repeat(exp);

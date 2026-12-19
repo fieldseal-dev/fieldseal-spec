@@ -88,6 +88,16 @@ class CodecVectorsTest {
         assertEquals(4, skipped);
     }
 
+    /** Spec §3.6's integer bound on read, which no vector pins (#481). */
+    @Test
+    void refusesAReadPastTheIntegerBound() {
+        Codec codec = codecFor("decimal");
+        String max = "1" + "0".repeat(131071);
+        assertEquals(new BigDecimal(max), codec.parse(max.getBytes(StandardCharsets.US_ASCII)));
+        byte[] over = ("1" + "0".repeat(131072)).getBytes(StandardCharsets.US_ASCII);
+        assertThrows(FieldsealNotSupportedException.class, () -> codec.parse(over));
+    }
+
     @TestFactory
     Stream<DynamicTest> codec() throws Exception {
         List<DynamicTest> tests = new ArrayList<>();

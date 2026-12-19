@@ -155,6 +155,14 @@ def test_equal_decimals_index_identically() -> None:
         == codec.to_bytes(f, "1.500") == b"1.5"
 
 
+def test_a_read_past_the_integer_bound_is_refused() -> None:
+    """§3.6's integer bound on read, which no vector pins (#481)."""
+    f = FIELDS["decimal"]
+    assert codec.from_bytes(f, b"1" + b"0" * 131071) == Decimal("1E+131071")
+    with pytest.raises(FieldsealNotSupported):
+        codec.from_bytes(f, b"1" + b"0" * 131072)
+
+
 def test_float_is_refused_for_a_decimal_column() -> None:
     with pytest.raises(FieldsealNotSupported, match="not a decimal"):
         codec.to_bytes(FIELDS["decimal"], 0.1)

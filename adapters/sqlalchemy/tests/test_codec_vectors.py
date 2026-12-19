@@ -146,6 +146,13 @@ def test_nothing_is_coerced(kind: str, value: Any) -> None:
         codec.render(kind, value)
 
 
+def test_a_read_past_the_integer_bound_is_refused() -> None:
+    """§3.6's integer bound on read, which no vector pins (#481)."""
+    assert codec.parse("decimal", b"1" + b"0" * 131071) == Decimal("1E+131071")
+    with pytest.raises(FieldsealNotSupported):
+        codec.parse("decimal", b"1" + b"0" * 131072)
+
+
 def test_equal_decimals_render_identically() -> None:
     assert codec.render("decimal", Decimal("1.5")) == codec.render(
         "decimal", Decimal("1.50")) == b"1.5"
