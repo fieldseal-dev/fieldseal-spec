@@ -39,6 +39,7 @@ import {
   resetFixture,
   stateCounts,
   typedLeaks,
+  withoutUuids,
 } from "./backfill-helpers.ts";
 import { fieldsealFieldMap as MAP } from "./fixture/generated/fieldseal-map.ts";
 import { BACKEND, DEK, keyProvider, KEY_ID, loose, makeClient, ph } from "./helpers.ts";
@@ -114,7 +115,9 @@ async function setRaw(table: string, col: string, value: unknown, keyCol: string
 }
 
 /** BF-16: no plaintext, envelope or index value in `text`. */
-async function assertNoLeak(text: string, plaintexts: readonly string[]): Promise<void> {
+async function assertNoLeak(output: string, plaintexts: readonly string[]): Promise<void> {
+  // A two-byte index value can turn up inside a random UUID by chance (#534).
+  const text = withoutUuids(output);
   for (const p of plaintexts) expect(text).not.toContain(p);
   for (const row of (await rawLedger(admin)).values()) {
     for (const v of [row["memo"], row["memoBidx"], row["tag"]]) {
