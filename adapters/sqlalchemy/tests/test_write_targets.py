@@ -199,7 +199,10 @@ def test_other_spellings_of_an_installed_table_are_refused(
     else:
         stmt = sa.update(sa.table("fs_patient", sa.column("email")).join(
             sa.table("y", sa.column("b")), sa.true())).values(email=SECRET)
-    _refused(engine, stmt, match="installed Table")
+    # a Table of another MetaData with the adapter's types carries columns
+    # no install() bound, which the engine guard refuses first (#457)
+    _refused(engine, stmt, match="never bound" if which == "other-metadata"
+             else "installed Table")
     with engine.connect() as c:
         assert c.execute(sa.select(t.c.email)).scalar_one() == "old@x.com"
 

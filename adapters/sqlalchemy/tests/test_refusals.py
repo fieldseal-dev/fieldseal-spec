@@ -518,3 +518,105 @@ def test_an_execution_options_copy_of_an_installed_engine_is_served(
     with copy.connect() as c:
         c.execute(t.insert(), {"id": 1, "email": "a@x.com"})
         assert c.execute(sa.select(t.c.email)).scalar_one() == "a@x.com"
+
+
+# -- tables and columns added after install() (#457) ----------------------
+
+T_LATE = "018f6c2e-6a40-7a1e-9a3b-6c1d2e3f4a70"
+C_LATE = "018f6c2e-6a40-7a1e-9a3b-6c1d2e3f4a71"
+C_NICK = "018f6c2e-6a40-7a1e-9a3b-6c1d2e3f4a72"
+
+
+def _late_table(md: sa.MetaData) -> sa.Table:
+    return sa.Table("fs_late", md,
+                    sa.Column("id", sa.Integer, primary_key=True,
+                              autoincrement=False),
+                    sa.Column("ssn", Encrypted(str, column=C_LATE)),
+                    info=fieldseal_table(T_LATE))
+
+
+@pytest.mark.parametrize("where", ["installed-metadata", "never-installed"])
+def test_a_table_no_install_bound_is_refused(
+        patients: Patients, where: str) -> None:
+    """From the fourth review of #448 (#457): a Table added to the installed
+    MetaData after install() was never bound, and an inline value of another
+    type, which binds through no guard of the adapter's, was stored as
+    written, on SQLite and Postgres. A Table of a MetaData never installed
+    stored it the same way once anything else was installed."""
+    engine, t, _ = patients
+    late = _late_table(t.metadata if where == "installed-metadata"
+                       else sa.MetaData())
+    late.create(engine)  # DDL writes no value and is served
+    try:
+        for stmt, params in [
+                (late.insert().values(
+                    id=1, ssn=sa.literal(SECRET.encode(), sa.LargeBinary)),
+                 None),
+                (late.insert(), {"id": 1, "ssn": SECRET}),
+                (late.update().values(
+                    ssn=sa.literal(SECRET.encode(), sa.LargeBinary)), None),
+                (sa.select(late.c.ssn), None),
+                (sa.select(late.c.id), None),
+                (sa.select(sa.func.count()).select_from(late), None)]:
+            _refused(engine, stmt, params, match="never bound")
+        with engine.connect() as c:
+            assert c.execute(sa.text("SELECT count(*) FROM fs_late")
+                             ).scalar_one() == 0
+        # the installed table is still served
+        with engine.begin() as c:
+            c.execute(t.insert(), {"id": 1, "email": "a@x.com"})
+            assert c.execute(sa.select(t.c.email)).scalar_one() == "a@x.com"
+    finally:
+        late.drop(engine)
+
+
+def test_a_column_added_to_an_installed_table_is_refused(
+        patients: Patients) -> None:
+    """The other half of #457: a column added with extend_existing=True to an
+    installed table is never bound, so `.values(nick=literal(..))` was
+    stored as plaintext. Every statement reaching the table is refused, since
+    the walk checks each of its columns, until the column is declared
+    before install()."""
+    engine, t, _ = patients
+    blob = "BYTEA" if DB == "postgres" else "BLOB"
+    with engine.begin() as c:
+        c.execute(t.insert(), {"id": 1, "email": "old@x.com"})
+        c.exec_driver_sql(f"ALTER TABLE fs_patient ADD COLUMN nick {blob}")
+    sa.Table("fs_patient", t.metadata,
+             sa.Column("nick", Encrypted(str, column=C_NICK)),
+             extend_existing=True)
+    assert "nick" in t.c
+    for stmt, params in [
+            (t.insert().values(
+                id=2, nick=sa.literal(SECRET.encode(), sa.LargeBinary)),
+             None),
+            (t.update().where(t.c.id == 1).values(
+                nick=sa.literal(SECRET.encode(), sa.LargeBinary)), None),
+            (t.insert(), {"id": 2, "email": "b@x.com"}),
+            (sa.select(t), None)]:
+        e = _refused(engine, stmt, params, match="never bound")
+        assert "fs_patient.nick" in str(e)
+    with engine.connect() as c:
+        assert c.execute(sa.text("SELECT count(*) FROM fs_patient "
+                                 "WHERE nick IS NOT NULL")).scalar_one() == 0
+        assert c.execute(sa.text("SELECT count(*) FROM fs_patient")
+                         ).scalar_one() == 1
+
+
+def test_install_binds_every_slot_it_plans(patients: Patients) -> None:
+    """The guard walks no statement while every slot is bound, so a process
+    that declares everything before install() pays nothing for #457's check:
+    install() takes each column it binds off the unbound set, and a slot set
+    back to None goes on it again."""
+    from fieldseal_sqlalchemy.types import UNBOUND
+
+    _, t, _ = patients
+    slots = [t.c[k].type._slot for k in ("email", "email_bidx", "note")]
+    assert not any(s in UNBOUND for s in slots)
+    late = _late_table(sa.MetaData())
+    assert late.c.ssn.type._slot in UNBOUND
+    binding = slots[0].binding
+    slots[0].binding = None
+    assert slots[0] in UNBOUND
+    slots[0].binding = binding
+    assert slots[0] not in UNBOUND
