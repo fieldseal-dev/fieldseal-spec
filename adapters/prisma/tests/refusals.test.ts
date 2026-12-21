@@ -478,6 +478,7 @@ describe("models with no declarations of their own", () => {
         operation: "findMany",
         args: {},
         query: async () => [],
+        __internalParams: { dataPath: [] },
       }),
     ).rejects.toThrow(/not in the field map/);
   });
@@ -505,6 +506,7 @@ describe("models with no declarations of their own", () => {
           reached = true;
           return a;
         },
+        __internalParams: { dataPath: [] },
       }),
     ).rejects.toThrow(FieldsealConfigurationError);
     expect(reached).toBe(false); // refused before anything went to the engine
@@ -519,6 +521,7 @@ describe("models with no declarations of their own", () => {
         operation: "findMany",
         args: {},
         query: async () => [{ id: "p1", visits: [{ id: "v1", reason: new Uint8Array([1]) }] }],
+        __internalParams: { dataPath: [] },
       }),
     ).rejects.toThrow(/Visit.*not in the field map|not in the field map/);
   });

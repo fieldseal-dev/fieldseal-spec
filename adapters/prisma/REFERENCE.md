@@ -115,6 +115,43 @@ There is no `client` option. This extension always builds the index registry
 from the schema, so a supplied client would be a second source for declarations
 that already have one.
 
+## Fluent relation reads (#518)
+
+**A fluent relation read is decrypted and re-verified like an `include`.** A
+call such as `prisma.patient.findUnique({ where: { id } }).visits()` reaches the
+extension as the *parent's* operation, with the relation added as a `select`:
+`{ where: { id }, select: { visits: true } }`, the same arguments as an ordinary
+`select: { visits: true }`. Prisma then unpacks the relation below the
+extension, so the result the extension is handed is the relation's rows, not
+the parent row. Until #518 the read pass walked those rows against the parent's
+shape, found none of its columns, and returned the stored envelope as the value;
+and a filtered fluent read, `.visits({ where: { reason } })`, was rewritten onto
+the index but its §7.5 obligation pointed at a `visits` key the unpacked rows do
+not have, so re-verification was skipped and §7.4 collision rows came back as
+matches.
+
+What tells the two calls apart is not in the arguments: Prisma passes its own
+request parameters beside them as `__internalParams`, an undocumented value whose
+`dataPath` is `[]` for an ordinary call and `["select", "visits"]` for the
+fluent one, with one pair per hop of a chain. The analyse, write and rewrite
+passes keep the operation's own model and arguments, which is what the
+arguments are; the read pass walks the relation's model, and each obligation
+loses the relation chain from the front of its result path. A path the extension
+does not recognise (an `include` segment, a field that is not a relation, an odd
+length, a hop past a list) is refused with `FieldsealNotSupported`, and so is an
+obligation outside the chain, before the statement runs.
+
+**A missing `dataPath` refuses every model query**, with
+`FieldsealConfigurationError` naming the installed `@prisma/client` version. The
+peer range allows Prisma versions this repository's CI never runs, and defaulting
+to `[]` would reopen both defects silently there. `tests/prisma-private-api.test.ts`
+pins the parameter's shape, the unpacked result, batching and composition for
+this repository's own CI. An extension registered before fieldseal that calls
+`query(args)` passes the parameter through unchanged (measured).
+
+`tenantScope`'s wrapper still has no fluent methods: read the relation inside
+the callback, or with `include` / `select` (*Tenant binding* in the README).
+
 ## Tenant binding
 
 **An unresolvable tenant on a tenant-bound column refuses the write.** Falling
@@ -369,6 +406,9 @@ the target matrix in `docs/13` §6.
 | Equality on a column with **no declared index** | 🛑 refused — nothing to rewrite onto | `refuses on a column with no declared index…` |
 | Equality under a **non-identity normalizer** | ⚠️ equality *under that normalizer* — a query for `ada@…` returns a row stored `Ada@Example.COM` (spec §7.5, G19) | `a query for the lowercase value returns the row stored mixed-case` |
 | A relation `where` under `include`/`select` | ✅ rewritten + re-verified in the nested rows, at any depth incl. a to-one hop | `filters the nested rows and re-verifies them`, `verifies through a to-one hop in the path` |
+| **A fluent relation read** (`findUnique(…).visits()`, `.dataText()`, chained, with its own `select`, from `create` / `update`, in a batch or a transaction, under an outer extension) (#518) | ✅ the relation's rows are decrypted against the relation's model, its index siblings stripped, and the read mode and `onPlaintextRead` applied to the relation's fields; a missing parent returns `null` | `to-one: returns the value, as findFirst and include do`, `to-one on a binary column…`, `to-many: decrypts every row and strips the index sibling`, `with its own select…`, `chained: decrypts the last relation of the chain`, `from create: encrypts the write…`, `from update…`, `over a missing parent: returns null…`, `strict: NOT_CIPHERTEXT on the child's legacy value…`, `two different fluent findUnique calls in one Promise.all…`, `a fluent and a plain findUnique of one model in one Promise.all…`, `inside a batch $transaction and an interactive one`, `composed under an outer extension…`, `decrypts and filters under the scope's tenant` |
+| **A relation `where` in a fluent read** (`findUnique(…).visits({ where })`) (#518) | ✅ rewritten + §7.5 re-verified in the returned rows, through a chain too; the sibling stripped unless `exposeIndexColumns`; 🛑 refused when the fluent `select` drops the verified column | `drops the §7.4 collision candidate`, `measures why: with §7.5 off the collision comes back too`, `strips the index sibling from the verified rows`, `with exposeIndexColumns: keeps the sibling…`, `through a chain: drops the collision…`, `refuses a filter on a column the fluent select projects away` |
+| A fluent path the extension cannot read (#518): Prisma's `__internalParams.dataPath` missing or not a list of strings; an `include` segment, a non-relation, an odd length, a hop past a list; an obligation outside the chain | 🛑 `FieldsealConfigurationError` for a missing or malformed `dataPath`, on every model operation and before the query runs, naming the installed `@prisma/client`; `FieldsealNotSupported` for the rest | `refuses a model operation with no __internalParams…`, `refuses a dataPath that is missing…`, `refuses an include segment…`, `refuses an obligation outside the fluent chain…` |
 | Bucketed unindexable values sharing one index value | ✅ separated by §7.5's raw-bytes fallback | `returns only the queried value, though both share one index value` |
 | **`findFirst`/`findFirstOrThrow`** on a rewritten filter | 🛑 refused — the `LIMIT 1` is applied below the extension and cannot be widened (`take` must be 1 or -1) | `names findFirst's invisible LIMIT…`, `measures why findFirst is refused…` |
 | **`count`, `aggregate`, `groupBy`** on a rewritten filter | 🛑 refused — the database answers over the §7.4 bucket; measured overcount 2 vs 1 | `measures why count is refused: it counts the bucket` |

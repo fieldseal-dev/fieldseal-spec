@@ -323,6 +323,8 @@ describe("a stored value that is not an envelope (spec §10.3)", () => {
         operation: "findUnique",
         args: { where: { id: "x" } },
         query: async () => ({ id: "x", nickname: Buffer.from([1, 2, 3]) }),
+        // What Prisma passes beside the args for an ordinary call (#518).
+        __internalParams: { dataPath: [] },
       }),
     ).rejects.toThrow(FieldsealConfigurationError);
   });

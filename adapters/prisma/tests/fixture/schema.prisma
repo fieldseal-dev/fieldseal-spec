@@ -490,3 +490,29 @@ model Texted {
 
   @@map("texted_rows")
 }
+
+// #518: a fluent relation read (`folder.findUnique(…).notes()`) of a tenant-bound child. `Folder` declares nothing, as
+// `Holder` does, so the fluent hop starts on an undeclared model; `tag` is tenant-bound and indexed, so a filtered fluent
+// read derives its lookup under the scope's tenant.
+model Folder {
+  id    String       @id @default(uuid())
+  label String
+  notes FolderNote[]
+}
+
+/// @fieldseal(table_uuid: "018f3c2e-0000-7000-8000-000000000110")
+model FolderNote {
+  id       String  @id @default(uuid())
+  /// @fieldseal(encrypted, tenant_bound, column_uuid: "018f3c2e-0000-7000-8000-000000000035")
+  body     Bytes?
+  /// @fieldseal(encrypted, tenant_bound, column_uuid: "018f3c2e-0000-7000-8000-000000000036")
+  tag      Bytes?
+  /// @fieldseal(index: "tag", index_id: "exact", suite_id: "0xFF01", idf: "hmac-sha512",
+  ///            normalize: "nfc-casefold-v1", truncate_bits: 15,
+  ///            projected_population: 100000)
+  tagBidx  Bytes?
+  folder   Folder  @relation(fields: [folderId], references: [id])
+  folderId String
+
+  @@index([tagBidx])
+}
