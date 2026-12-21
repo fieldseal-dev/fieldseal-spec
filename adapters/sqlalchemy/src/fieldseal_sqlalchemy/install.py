@@ -26,6 +26,7 @@ from sqlalchemy import Column, MetaData, Table, UniqueConstraint, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Mapper, configure_mappers
 from sqlalchemy.sql import visitors
+from sqlalchemy.sql.ddl import ExecutableDDLElement
 from sqlalchemy.sql.dml import Insert, Update
 from sqlalchemy.sql.elements import Label
 from sqlalchemy.sql.selectable import FromClause
@@ -42,7 +43,7 @@ from .hook import (
     named_like_any,
     raw_name,
 )
-from .types import TABLE_INFO_KEY, BlindIndex, Encrypted, IndexColumn
+from .types import TABLE_INFO_KEY, UNBOUND, BlindIndex, Encrypted, IndexColumn
 
 #: The `MetaData` objects already installed, with the client they were bound
 #: to and their hook. One metadata may be installed on several engines (a
@@ -93,6 +94,15 @@ def install(engine: Any, *, metadata: MetaData,
         raise FieldsealConfigurationError(
             "install() takes metadata=<the MetaData holding every Table with "
             f"encrypted columns>, got {type(metadata).__name__}")
+    if _root_engine(sync) is not sync:
+        raise FieldsealConfigurationError(
+            "install() takes the engine create_engine() returned, not an "
+            "execution_options() copy of it. A copy shares its engine's "
+            "installation: once the engine is installed every copy made from "
+            "it is served, and a copy can never be installed for a MetaData "
+            "of its own, since the guard reads the engine it was made from "
+            "(docs/31 §5). Install the engine itself, with every table that "
+            "has encrypted columns in its one MetaData.")
     if sync in _by_engine:
         raise FieldsealConfigurationError(
             "install() was already called on this engine; its hook is "
@@ -223,6 +233,17 @@ OTHER_METADATA = (
     "MetaData installed on this engine. Nothing was executed.")
 
 
+UNBOUND_COLUMN = (
+    "the statement reaches {label}, an encrypted or index column that "
+    "install() never bound: its table or the column was added to the "
+    "MetaData after install() ran (a new Table, or a column added with "
+    "extend_existing=True), or its MetaData was never installed. No hook "
+    "seals or checks a value written to it, so an inline value of another "
+    "type would be stored as plaintext (#457). Declare every table and "
+    "column before install() runs, and install its MetaData on the engine "
+    "(docs/31 §5). Nothing was executed.")
+
+
 def _root_engine(engine: Any) -> Any:
     """The engine an `execution_options()` copy was made from."""
     while getattr(engine, "_proxied", None) is not None:
@@ -235,13 +256,22 @@ def _engine_guard(conn: Any, clauseelement: Any, multiparams: Any,
     """Registered on the `Engine` class once anything is installed: refuse a
     statement that reaches a column bound by an installation other than the
     engine's own: on an engine `install()` never saw, or one installed for
-    another MetaData."""
+    another MetaData. Refuse as well, on any engine, a statement that reaches
+    an encrypted or index column no installation bound (#457): a table or
+    column added to an installed MetaData after `install()`, or one whose
+    MetaData was never installed. Its parameters and reads are refused by the
+    type's guard already; an inline value of another type, `literal(b"...",
+    LargeBinary)`, binds through no such guard and was stored as written."""
     md = _by_engine.get(_root_engine(conn.engine))
     entry = _by_metadata.get(md) if md is not None else None
     own = entry[1] if entry is not None else None
     others = [inst for _, inst in list(_by_metadata.values())
               if inst is not own]
-    if not others:
+    # DDL is served: creating or dropping a table writes no value, and a
+    # MetaData is created before install() binds it
+    unbound = bool(UNBOUND) and not isinstance(clauseelement,
+                                                ExecutableDDLElement)
+    if not others and not unbound:
         return
     refusal = NOT_INSTALLED if own is None else OTHER_METADATA
     for el in visitors.iterate(clauseelement):
@@ -250,9 +280,18 @@ def _engine_guard(conn: Any, clauseelement: Any, multiparams: Any,
         cols = el.c if isinstance(el, FromClause) else (el,)
         for c in cols:
             t = getattr(c, "type", None)
-            if t is not None and _bound(t) and (
+            if not isinstance(t, (Encrypted, IndexColumn)):
+                continue
+            if t._slot.binding is None:
+                if unbound:
+                    raise FieldsealNotSupported(
+                        UNBOUND_COLUMN.format(label=_column_label(c, t)))
+                continue
+            if others and (
                     own is None or id(t._slot.binding) not in own.bindings):
                 raise FieldsealNotSupported(refusal)
+        if not others:
+            continue
         # an untyped stand-in (`sa.table()`, a Table of another MetaData)
         # for an installed table binds through no type; on an installed
         # engine its own hook refuses it, here nothing else would. A
@@ -264,9 +303,13 @@ def _engine_guard(conn: Any, clauseelement: Any, multiparams: Any,
                     raise FieldsealNotSupported(refusal)
 
 
-def _bound(t: Any) -> bool:
-    return isinstance(t, (Encrypted, IndexColumn)) \
-        and t._slot.binding is not None
+def _column_label(c: Any, t: Any) -> str:
+    table = getattr(getattr(c, "table", None), "fullname", None)
+    name = getattr(c, "name", None)
+    kind = type(t).__name__
+    if isinstance(table, str) and isinstance(name, str):
+        return f"{table}.{name} ({kind})"
+    return f"an {kind} column"
 
 
 def _late_mapper(mapper: Any, class_: Any) -> None:
