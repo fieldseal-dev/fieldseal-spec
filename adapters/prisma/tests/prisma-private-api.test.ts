@@ -315,3 +315,140 @@ describe("what $allOperations can see", () => {
     expect(Array.isArray(rows)).toBe(true);
   });
 });
+
+describe("fluent relation reads: __internalParams.dataPath (#518)", () => {
+  // `src/fluent.ts` rests on every assertion here. If one fails, Prisma moved
+  // the fluent path or changed how it unpacks a fluent result, and the read
+  // and re-verify passes must be re-checked by hand: the failure they guard
+  // against is a stored envelope returned as the value, and a filtered
+  // relation read that skips spec §7.5, both silently. The extension refuses
+  // every model operation when `dataPath` is missing, so a user on a moved
+  // Prisma sees an error; this file is what tells *this* repository.
+  // Measured against Prisma 7.10.1, 2026-12-21.
+
+  type Seen = { model: string; args: unknown; dataPath: unknown; result: unknown };
+
+  function recorder(): { seen: Seen[]; client: Record<string, Record<string, (a?: unknown) => any>> } {
+    const seen: Seen[] = [];
+    const client = base.$extends({
+      name: "fluent-spy",
+      query: {
+        async $allOperations({ model, args, query, __internalParams }: never) {
+          const result = await (query as (x: unknown) => Promise<unknown>)(args);
+          seen.push({
+            model: model as unknown as string,
+            args: JSON.parse(JSON.stringify(args)),
+            dataPath: (__internalParams as { dataPath?: unknown } | undefined)?.dataPath,
+            result,
+          });
+          return result;
+        },
+      },
+    } as never) as unknown as Record<string, Record<string, (a?: unknown) => any>>;
+    return { seen, client };
+  }
+
+  async function seedVisit(): Promise<{ patientId: string; visitId: string }> {
+    await base.visit.deleteMany({});
+    await base.referral.deleteMany({});
+    await base.patient.deleteMany({});
+    const p = await base.patient.create({
+      data: {
+        email: Buffer.from("e"),
+        note: Buffer.from("n"),
+        age: Buffer.from("1"),
+        plainName: "fluent",
+        visits: { create: [{ reason: Buffer.from("r") }] },
+      } as never,
+    });
+    const v = await base.visit.findFirstOrThrow({ where: { patientId: p.id } });
+    return { patientId: p.id, visitId: v.id };
+  }
+
+  it("an ordinary relation select arrives with dataPath [] and the parent row as its result", async () => {
+    const { patientId } = await seedVisit();
+    const { seen, client } = recorder();
+    await client["patient"]!["findUnique"]!({ where: { id: patientId }, select: { visits: true } });
+    expect(seen[0]!.dataPath).toEqual([]);
+    expect(seen[0]!.result).toHaveProperty("visits");
+  });
+
+  it("a fluent call arrives as the parent's operation with identical args, and dataPath names the relation", async () => {
+    const { patientId } = await seedVisit();
+    const { seen, client } = recorder();
+    await client["patient"]!["findUnique"]!({ where: { id: patientId } }).visits();
+    expect(seen[0]!.model).toBe("Patient");
+    expect(seen[0]!.args).toEqual({ where: { id: patientId }, select: { visits: true } });
+    expect(seen[0]!.dataPath).toEqual(["select", "visits"]);
+  });
+
+  it("query(args) resolves to the unpacked relation, not the parent row", async () => {
+    // The read and re-verify passes are pointed at the relation for this reason.
+    const { patientId, visitId } = await seedVisit();
+    const { seen, client } = recorder();
+    await client["patient"]!["findUnique"]!({ where: { id: patientId } }).visits();
+    await client["visit"]!["findUnique"]!({ where: { id: visitId } }).patient();
+    expect(Array.isArray(seen[0]!.result)).toBe(true);
+    expect((seen[0]!.result as Array<Record<string, unknown>>)[0]).toHaveProperty("reason");
+    expect(seen[1]!.result).toHaveProperty("plainName");
+    expect(seen[1]!.result).not.toHaveProperty("patient");
+  });
+
+  it("a fluent call's own args nest under the select, and a chain accumulates select pairs", async () => {
+    const { visitId } = await seedVisit();
+    const { seen, client } = recorder();
+    await client["visit"]!["findUnique"]!({ where: { id: visitId } })
+      .patient()
+      .visits({ where: { id: visitId } });
+    expect(seen[0]!.dataPath).toEqual(["select", "patient", "select", "visits"]);
+    expect(seen[0]!.args).toEqual({
+      where: { id: visitId },
+      select: { patient: { select: { visits: { where: { id: visitId } } } } },
+    });
+  });
+
+  it("a fluent call over a missing parent resolves to null", async () => {
+    const { seen, client } = recorder();
+    await client["patient"]!["findUnique"]!({ where: { id: "nope" } }).visits();
+    expect(seen[0]!.dataPath).toEqual(["select", "visits"]);
+    expect(seen[0]!.result).toBeNull();
+  });
+
+  it("findUnique calls batched in one tick each carry their own dataPath", async () => {
+    const { patientId, visitId } = await seedVisit();
+    const { seen, client } = recorder();
+    await Promise.all([
+      client["patient"]!["findUnique"]!({ where: { id: patientId } }).visits(),
+      client["visit"]!["findUnique"]!({ where: { id: visitId } }).patient(),
+      client["patient"]!["findUnique"]!({ where: { id: patientId } }),
+    ]);
+    const paths = seen.map((s) => `${s.model}:${JSON.stringify(s.dataPath)}`).sort();
+    expect(paths).toEqual(['Patient:["select","visits"]', "Patient:[]", 'Visit:["select","patient"]']);
+  });
+
+  it("an outer extension that calls query(args) with one argument passes the dataPath through", async () => {
+    // fieldseal is registered last, so it is the inner one here.
+    const { patientId } = await seedVisit();
+    const paths: unknown[] = [];
+    const client = base
+      .$extends({
+        name: "outer",
+        query: {
+          async $allOperations({ args, query }: never) {
+            return (query as (x: unknown) => Promise<unknown>)(args);
+          },
+        },
+      } as never)
+      .$extends({
+        name: "inner",
+        query: {
+          async $allOperations({ args, query, __internalParams }: never) {
+            paths.push((__internalParams as { dataPath?: unknown } | undefined)?.dataPath);
+            return (query as (x: unknown) => Promise<unknown>)(args);
+          },
+        },
+      } as never) as unknown as Record<string, Record<string, (a?: unknown) => any>>;
+    await client["patient"]!["findUnique"]!({ where: { id: patientId } }).visits();
+    expect(paths).toEqual([["select", "visits"]]);
+  });
+});
