@@ -41,6 +41,7 @@ import {
   resetFixture,
   rewriteConfig,
   runIdOf,
+  withoutUuids,
   stateCounts,
 } from "./backfill-helpers.ts";
 import { fieldsealFieldMap as MAP } from "./fixture/generated/fieldseal-map.ts";
@@ -570,7 +571,10 @@ describe("reindex", () => {
     const stateText = JSON.stringify([await stateRun(runId), await failures(runId)], (_k, v) =>
       typeof v === "bigint" ? String(v) : v instanceof Uint8Array ? Buffer.from(v).toString("hex") : v,
     );
-    const text = o.all() + stateText;
+    // Run ids and row keys are random UUIDs, and a two-byte index value can turn up inside one by chance (#534).
+    const text = withoutUuids(o.all() + stateText);
+    // The check's own control: a UUID is taken out, and a value beside it is not.
+    expect(withoutUuids("0a0b 00000000-0000-4000-8000-00000a0b0000")).toBe("0a0b <uuid>");
     for (let i = 0; i < 3; i += 1) expect(text).not.toContain(emailOf(i));
     for (const v of values) {
       expect(text).not.toContain(v);
@@ -743,7 +747,7 @@ describe("the sample check (§13.5)", () => {
         : `SELECT name FROM sqlite_master WHERE name LIKE 'fieldseal_backfill_%'`,
     );
     expect(tables).toEqual([]);
-    const text = o.all();
+    const text = withoutUuids(o.all());
     for (let i = 0; i < 6; i += 1) expect(text).not.toContain(emailOf(i));
     for (const row of before.values()) for (const v of [row["email"], row["emailBidxV2"]]) if (v !== null) expect(text).not.toContain(v);
   });
