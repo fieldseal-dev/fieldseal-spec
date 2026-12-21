@@ -52,6 +52,12 @@ conformant implementation can read, including the
 - **Node 24.7 or later**, and **Prisma 7.10 or later, below 8**
   (`@prisma/client` and the `prisma` CLI). Pin both: the `prisma` CLI's
   `latest` tag currently points at an 8.0 release candidate.
+  The extension reads one undocumented value Prisma passes to every query
+  (`__internalParams.dataPath`, which marks a fluent relation read such as
+  `findUnique(…).posts()`). If a Prisma version stops passing it, every model
+  query is refused with `FieldsealConfigurationError` naming that version,
+  rather than reading fluent relations wrong
+  ([#518](https://github.com/fieldseal-dev/fieldseal-spec/issues/518)).
 - CI runs the test suite on **PostgreSQL and SQLite**.
 - **`prisma generate` does not run this generator on Windows.** With Prisma
   7.10 and Node 24, Prisma fails to start it (`spawn … ENOENT`). Run
@@ -543,12 +549,14 @@ identifier only decrypts under the same one.
 
 The extension can only re-check rows that come back to it. In Prisma that is
 the top-level `where` of `findMany`, and a relation `where` under `include` or
-`select`. Anywhere the database computes the answer itself, it is refused:
+`select`, or in a fluent relation read such as
+`prisma.patient.findUnique({ where: { id } }).visits({ where: { reason } })`.
+Anywhere the database computes the answer itself, it is refused:
 
 | Works | Refused |
 |---|---|
 | `findMany` with `equals` or `in` on an indexed field | `findFirst`, `findUnique` |
-| A relation `where` under `include` / `select` | `count`, `aggregate`, `groupBy` with such a filter |
+| A relation `where` under `include` / `select`, or in a fluent relation read (`findUnique(…).visits({ where })`) | `count`, `aggregate`, `groupBy` with such a filter |
 | `where: { field: null }` and `{ not: null }` | `update`, `updateMany`, `delete`, `deleteMany`, `upsert` with such a filter |
 | Reading the field after filtering on another one | `take`, `skip`, `cursor`, `distinct` beside such a filter |
 | `_count` over an encrypted field (it reads no bytes) | `OR` including the field; `not`, `notIn`, `NOT`, `none`, `isNot` |

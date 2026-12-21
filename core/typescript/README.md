@@ -226,8 +226,8 @@ provider the tenant, and then a read by primary key fails.
 | `writeSuite` | The suite new values are written under: `0xff01`. Required. |
 | `readMode` | `"strict"` (default) throws `NOT_CIPHERTEXT` for anything that is not an envelope. `"permissive"` returns it unchanged, and `"readonly"` does the same and refuses writes. Both are for migrating a column that still holds plaintext, and warn while active. |
 | `indexes` | Blind-index declarations; see above. |
-| `onWarning` | A callback for warnings, such as a static provider outside tests. |
-| `metrics` | Optional callbacks, `plaintextReads()` and `decryptErrors(code)`, to feed your own counters. They are called synchronously and not guarded: a callback that throws makes the `decrypt` call throw its error, and a returned promise is not awaited, so catch inside the callback. |
+| `onWarning` | A callback for warnings, such as a static provider outside tests. The warnings given at construction are not guarded: one that throws fails the constructor. The per-read `"plaintext-read"` warning and the `"metrics-hook-failed"` report are: a throw or a rejected promise changes nothing `decrypt` returns or raises, and the client's first such failure goes to `console.error`, naming the warning kind and the error's type, never its message. |
+| `metrics` | Optional callbacks, `plaintextReads()` and `decryptErrors(code)`, to feed your own counters. Each must be a function when given, and `metrics` an object; anything else is refused at construction. They are called synchronously, and a returned promise is not awaited. A callback that throws or rejects does not change what `decrypt` returns or raises: that call goes uncounted, and the client's first failure of each callback is reported through `onWarning` as `"metrics-hook-failed"`, naming the callback and the error's type, never its message. Later failures are not reported (since [#542](https://github.com/fieldseal-dev/fieldseal-spec/issues/542)). |
 
 **Arming.** `encrypt()` and `rotate()` throw `SUITE_PROVISIONAL` until you arm
 provisional use: pass `{ armProvisionalSuites: true }` as the *second*

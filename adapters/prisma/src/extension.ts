@@ -19,6 +19,12 @@
  *   7. READ     decrypt declared columns in the result tree
  *   8. RE-VERIFY discharge the obligations: drop §7.4 collision rows
  *
+ * A fluent relation read (`findUnique(…).posts()`, #518) runs steps 3-6 on the
+ * operation's own model and args, and steps 7-8 on the relation it returns:
+ * Prisma unpacks the relation below the extension, so the result is the
+ * relation's rows. `fluent.ts` reads which relation from Prisma's
+ * `__internalParams.dataPath`, and refuses every operation when that is gone.
+ *
  * Steps 5 and 8 land together, deliberately: a rewrite without re-verification
  * returns collision rows as matches, which is the wrong-answer failure this
  * adapter exists to refuse. Step 3 keeps refusing equality wherever step 8
@@ -50,6 +56,7 @@ import { buildClient, type ClientOptions, type ScopedOverride } from "./client.t
 import { buildContext, type ContextOptions, type TenantResolver } from "./context.ts";
 import { deriveIndex } from "./derive.ts";
 import { FieldsealConfigurationError, FieldsealNotSupported } from "./errors.ts";
+import { fluentTarget, rerootObligations } from "./fluent.ts";
 import {
   FIELD_MAP_VERSION,
   type FieldMap,
@@ -162,6 +169,11 @@ export interface FieldsealExtensionOptions {
  * `$queryRaw` / `$executeRaw` are client-level, so they never reach it.
  * `docs/13` §2's pipeline step 1 -- "model === undefined (raw ops)" -- is only
  * reachable from here. Measured against Prisma 7.10.0, 2026-08-27.
+ *
+ * `__internalParams` is Prisma's own request parameters, passed beside `args`
+ * and not part of its documented surface. Only its `dataPath` is read
+ * (`fluent.ts`, #518); it is typed `unknown` and narrowed there, so no Prisma
+ * type is imported for it.
  */
 export interface QueryExtension {
   readonly name: string;
@@ -171,6 +183,7 @@ export interface QueryExtension {
       operation: string;
       args: unknown;
       query: (args: unknown) => Promise<unknown>;
+      __internalParams?: unknown;
     }): Promise<unknown>;
   };
 }
@@ -215,10 +228,9 @@ export function fieldsealExtension(opts: FieldsealExtensionOptions): QueryExtens
       }
     } catch (reportError) {
       // This guard covers the adapter's own warning only, whether `onWarning`
-      // throws or is async and rejects. A throwing `onWarning` on a core
-      // warning (such as "plaintext-read") still rejects the query, and a
-      // rejecting one is left as it was: that is the core's behaviour,
-      // unchanged.
+      // throws or is async and rejects. An `onWarning` that fails on a core
+      // warning (such as "plaintext-read") is the core's to contain, which it
+      // does since #542.
       console.error(failure.message, error, reportError);
     }
   };
@@ -244,7 +256,7 @@ export function fieldsealExtension(opts: FieldsealExtensionOptions): QueryExtens
   const extension: QueryExtension = {
     name: "fieldseal",
     query: {
-      async $allOperations({ model, operation, args, query }) {
+      async $allOperations({ model, operation, args, query, __internalParams }) {
           // 1. Raw operations: `model` is undefined and the SQL is opaque.
           if (model === undefined) {
             if (opts.strictRaw === true) {
@@ -279,6 +291,13 @@ export function fieldsealExtension(opts: FieldsealExtensionOptions): QueryExtens
                 `pipeline for every encrypted model it relates to.`,
             );
           }
+
+          // A fluent relation read (#518): which relation's rows `query(args)`
+          // will resolve to. Read before any work, and for every model
+          // operation, because a Prisma that stopped passing the path must
+          // fail loudly rather than reopen the envelope return and the skipped
+          // §7.5 check (`fluent.ts`).
+          const fluent = fluentTarget(__internalParams, resolved, operation, map);
 
           // The ledger is what makes L4 need no second walk: `context.ts`
           // reports every context a pass builds, index-key siblings included,
@@ -353,6 +372,18 @@ export function fieldsealExtension(opts: FieldsealExtensionOptions): QueryExtens
             writePass.ledger,
           );
 
+          // A fluent call's result is the relation's rows, so the obligations,
+          // recorded against the args tree, are re-rooted at it -- before the
+          // statement runs, so that a refusal writes nothing, and with the
+          // caller's args handed back as they came.
+          let toVerify: Obligation[];
+          try {
+            toVerify = rerootObligations(obligations, fluent);
+          } catch (e) {
+            argsJournal.rollback();
+            throw e;
+          }
+
           // 6. The await a sync adapter cannot do. `warm.ts` has already used
           //    it if a key was missing; the query engine has not acquired a
           //    connection yet, so nothing was held open across it.
@@ -379,8 +410,9 @@ export function fieldsealExtension(opts: FieldsealExtensionOptions): QueryExtens
           const resultJournal = new Journal();
           return await runPass(
             () => {
-              // 7. Decrypt.
-              const decrypted = applyReads(resolved, result, {
+              // 7. Decrypt, against the model whose rows came back: the
+              //    operation's own, or a fluent call's relation (#518).
+              const decrypted = applyReads(fluent.model, result, {
                 client,
                 map,
                 operation,
@@ -393,9 +425,11 @@ export function fieldsealExtension(opts: FieldsealExtensionOptions): QueryExtens
               // 8. Discharge the obligations: a blind index is a filter, never
               //    an answer (spec §7.5). Nothing is recorded inside
               //    candidateScope().
-              return obligations.length === 0
+              //    A fluent read over a missing parent returns no rows at
+              //    all, so there is nothing to verify.
+              return toVerify.length === 0 || (fluent.chain.length > 0 && decrypted == null)
                 ? decrypted
-                : verifyResult(decrypted, obligations, resultJournal);
+                : verifyResult(decrypted, toVerify, resultJournal);
             },
             resultJournal,
             client,
