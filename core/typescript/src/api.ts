@@ -609,8 +609,6 @@ export class Fieldseal {
   }
 
   // -------------------------------------------------------------------------
-
-  // -------------------------------------------------------------------------
   // Hooks on the value path (#542)
   //
   // `onWarning` on a per-read warning and both `metrics` callbacks run after
