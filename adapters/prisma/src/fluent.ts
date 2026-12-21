@@ -166,9 +166,8 @@ function readDataPath(
       `\`select\`: the two arrive with identical arguments, and the fluent one's ` +
       `result is the relation's rows, not the parent's. Without it the extension ` +
       `would return stored envelopes as values and skip spec §7.5 ` +
-      `re-verification, silently, so every query is refused instead. The ` +
-      `adapter was verified against @prisma/client 7.10.1; use that version, ` +
-      `and report the one above as an issue. If another ` +
+      `re-verification, silently, so every query is refused instead. Report ` +
+      `the version above as an issue. If another ` +
       `extension calls fieldseal's \`$allOperations\` directly, it must pass ` +
       `Prisma's \`__internalParams\` through unchanged.`,
   );
