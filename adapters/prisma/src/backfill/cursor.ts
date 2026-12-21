@@ -272,6 +272,25 @@ export function legacyRefusedSql(prismaType: string | null, column: string): str
   }
 }
 
+/**
+ * On Postgres, the condition on a two-column legacy column that holds when its value is one the catalog check refuses
+ * (#456), or null where it refuses none. `mismatch`: the column's type is not one the field's Prisma type reads as
+ * itself (`legacytypes.ts`), so every non-NULL value is refused, the ones Prisma would happen to read correctly
+ * included. `microseconds`: a `DateTime` over a `timestamp` or `timestamptz` finer than the millisecond, which Prisma
+ * reads to the millisecond and truncates with no error (`03:04:05.678123` as `03:04:05.678`); a value with a non-zero
+ * digit past the millisecond is refused.
+ */
+export function legacyRefusedPgSql(refusal: "mismatch" | "microseconds" | null, column: string): string | null {
+  switch (refusal) {
+    case "mismatch":
+      return `${column} IS NOT NULL`;
+    case "microseconds":
+      return `${column} IS NOT NULL AND ${column} <> date_trunc('milliseconds', ${column})`;
+    default:
+      return null;
+  }
+}
+
 /** What a select needs to know of a plan. */
 export interface SelectSpec {
   readonly table: { readonly name: string; readonly schema: string | null };
@@ -282,6 +301,11 @@ export interface SelectSpec {
     readonly sourceColumn: string | null;
     /** The legacy column's Prisma type, for `legacyRefusedSql` (#435); null in place. */
     readonly sourceType?: string | null;
+    /**
+     * On Postgres, what the catalog check found of the legacy column (#456): `mismatch` refuses each non-NULL value,
+     * `microseconds` each value with a non-zero digit past the millisecond. Null or absent: nothing is refused.
+     */
+    readonly sourceRefusal?: "mismatch" | "microseconds" | null;
     /** A `reindex` run's target index column, read as a stored value (PROCEDURE §13.2); null otherwise. */
     readonly indexColumn?: string | null;
     /** A `clear` run's index columns, one per declared index, read as stored values (PROCEDURE §14.1). */
@@ -304,8 +328,10 @@ export interface Row {
   /** For each target, whether its legacy source column is NULL (null when the target is in place). */
   readonly sourceNull: readonly (boolean | null)[];
   /**
-   * For each target, whether its legacy value is stored in a way its Prisma type's ordinary read does not take exactly
-   * (`legacyRefusedSql`, #435). Always false on Postgres and in place.
+   * For each target, whether its legacy value is one its Prisma type's ordinary read does not take exactly: on SQLite
+   * by its storage class (`legacyRefusedSql`, #435); on Postgres any non-NULL value of a column of another type than
+   * the field's, and a value with a digit past the millisecond under a `DateTime` (`legacyRefusedPgSql`, #456). Always
+   * false in place.
    */
   readonly legacyRefused: readonly boolean[];
   /** The stored value of the tenant column, or null when the run has none. */
@@ -386,7 +412,9 @@ async function select(
     select.push(stored(`c${String(i)}`, t.column));
     if (t.sourceColumn !== null) {
       select.push(`CASE WHEN ${quote(t.sourceColumn)} IS NULL THEN 1 ELSE 0 END AS ${quote(`s${String(i)}`)}`);
-      const refused = sqlite ? legacyRefusedSql(t.sourceType ?? null, quote(t.sourceColumn)) : null;
+      const refused = sqlite
+        ? legacyRefusedSql(t.sourceType ?? null, quote(t.sourceColumn))
+        : legacyRefusedPgSql(t.sourceRefusal ?? null, quote(t.sourceColumn));
       if (refused !== null) select.push(`CASE WHEN ${refused} THEN 1 ELSE 0 END AS ${quote(`r${String(i)}`)}`);
     }
     if (t.indexColumn !== undefined && t.indexColumn !== null) select.push(stored(`x${String(i)}`, t.indexColumn));

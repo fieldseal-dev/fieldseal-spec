@@ -403,6 +403,23 @@ Either edit gives an `as: "string"` field UTF-8 bytes it can read. For any
 other value type, or if you would rather not edit migrations, keep the old
 column and use the two-column shape (`--source`).
 
+**Map a legacy field with its column's own type.** In the two-column shape the
+backfill reads the legacy field through Prisma, which reads a column by the
+field's Prisma type, whatever the column holds. On Postgres, a field over a
+column of another type can read as another value with no error: an `Int` over a
+`text` column reads `'12.5'` as 12, `''` as 0 and `'0x10'` as 16. So at start
+`encrypt`, `resume` and `verify` compare each legacy column's type in the
+database with its field's type, and for a pair they do not list they print a
+warning naming both, and refuse every value of that column with
+`RENDERING_REFUSED`, leaving it as it is; the run's other columns convert. If
+your legacy values are text, map the legacy field as `String`, the column's own
+type: for an `as: "int"`, `"decimal"`, `"date"` or `"datetime"` field the
+backfill then takes one strict spelling of each value (`21`, `21.9`,
+`2024-02-29`, `2024-02-29T08:30:00Z` with an offset) and refuses the rest, so
+`'12.5'` is refused rather than sealed as 12. A `DateTime` over a `timestamp`
+column finer than the millisecond refuses each value with a digit past the
+millisecond, which Prisma would drop. `docs/13` §10.8 lists the pairs.
+
 **Loading the module.** The bin `import()`s it, and a `.ts` module loads through
 Node's type stripping (Node 24.7 or later), which works only if every relative
 import it reaches names its `.ts` file, the generated client's included. The
