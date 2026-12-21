@@ -35,6 +35,8 @@
  * costs an ordinary query nothing while Prisma keeps passing it.
  */
 
+import { createRequire } from "node:module";
+
 import { FieldsealConfigurationError, FieldsealNotSupported } from "./errors.ts";
 import { relationTarget, type ResolvedMap, type ResolvedModel } from "./fieldmap.ts";
 import type { Obligation } from "./visitor/rewrite.ts";
@@ -194,22 +196,13 @@ function unexpected(
 }
 
 /**
- * The installed `@prisma/client` version, for the error above only. Looked up
- * when the error is raised, never on the query path, and through
- * `process.getBuiltinModule` so that loading this module imports nothing a
- * non-Node runtime lacks.
+ * The installed `@prisma/client` version, for the error above only: looked up
+ * when the error is raised, never on the query path. The package is a peer
+ * dependency, so it resolves from here as it does from the generated client.
  */
 function prismaVersion(): string {
   try {
-    const mod = (
-      globalThis as {
-        process?: { getBuiltinModule?: (id: string) => unknown };
-      }
-    ).process?.getBuiltinModule?.("node:module") as
-      | { createRequire: (from: string) => (id: string) => unknown }
-      | undefined;
-    if (mod === undefined) return "unknown";
-    const pkg = mod.createRequire(import.meta.url)("@prisma/client/package.json") as {
+    const pkg = createRequire(import.meta.url)("@prisma/client/package.json") as {
       version?: unknown;
     };
     return typeof pkg.version === "string" ? pkg.version : "unknown";
