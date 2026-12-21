@@ -130,6 +130,15 @@ MUTATIONS = [
      "        if (ctx != null) {\n            requireContextWithinBound(ctx);\n        }\n"
      "        return switch (EnvelopeCodec.frontOfDecrypt(envelope)) {\n",
      [CORE + "*LargeContextTest", VEC + "*ClientVectorsTest"], "red"),
+    # #279 (docs/issues/G05-error-precedence.md): on decrypt this core checks the bound at the
+    # context step, after the allow-list. Spec §9 leaves that free; checking the bound right after
+    # recognition, as the TypeScript core does, turns SUITE_NOT_ALLOWED into CONTEXT_LENGTH_EXCEEDED.
+    ("g14 client: decrypt checks the bound before the allow-list", M / "Fieldseal.java",
+     "        Suite suite = p.suite();\n        if (!allowed.permits(suite.id())) {\n",
+     "        Suite suite = p.suite();\n        if (ctx != null) {\n"
+     "            requireContextWithinBound(ctx);\n        }\n"
+     "        if (!allowed.permits(suite.id())) {\n",
+     [CORE + "*LargeContextTest"], "red"),
     ("s4b client: SUITE_PROVISIONAL before MODE_VIOLATION", M / "Fieldseal.java",
      "        refuseInReadonly(\"encrypt\");\n        requireArmed();\n",
      "        requireArmed();\n        refuseInReadonly(\"encrypt\");\n",

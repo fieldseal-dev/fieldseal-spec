@@ -13,6 +13,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import dev.fieldseal.core.errors.CommitmentInvalidError;
 import dev.fieldseal.core.errors.ContextLengthExceededError;
 import dev.fieldseal.core.errors.FieldsealError;
+import dev.fieldseal.core.internal.envelope.BufferLimits;
+import dev.fieldseal.core.internal.envelope.SyntheticOperand;
+import dev.fieldseal.core.internal.registry.Registry;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -149,6 +152,51 @@ class LargeContextTest {
             }
             assertTrue(p.calls.isEmpty(), mode + ": provider reached: " + p.calls);
         }
+    }
+
+    /**
+     * Where {@code decrypt} refuses an over-bound field, against the steps before it (#279;
+     * docs/issues/G05-error-precedence.md). Spec §9 leaves the bound's place relative to
+     * recognition and the allow-list free, so this pins this core's position, not a required one:
+     * at the context step, after the allow-list. In every read mode, with a 4,097-byte {@code
+     * row_id} or {@code tenant_id}, the reserved {@code fmt_ver} is {@code UNKNOWN_FORMAT_VERSION},
+     * an over-long envelope is the decrypt-side {@code LENGTH_EXCEEDED} and a recognized {@code
+     * 0xFF02} envelope, never allow-listed, is {@code SUITE_NOT_ALLOWED}; only an allow-listed
+     * envelope reaches the bound. Within the context step the bound precedes the index check: an
+     * over-bound context that names an index is {@code CONTEXT_LENGTH_EXCEEDED}, not {@code
+     * INVALID_ARGUMENT}. No case reaches the provider. The TypeScript core refuses the bound right
+     * after recognition instead, before all three of those codes.
+     */
+    @Test
+    void decryptRefusesAnOverBoundFieldOnlyAfterTheAllowList() {
+        byte[] reserved = new byte[111];
+        reserved[0] = 0x02;
+        byte[] ff02 = Arrays.copyOf(SyntheticOperand.header(Registry.FF02),
+                (int) BufferLimits.fixedOverhead(Registry.FF02));
+        for (ReadMode mode : List.of(ReadMode.STRICT, ReadMode.PERMISSIVE, ReadMode.READONLY)) {
+            Fixtures.SpyProvider p = new Fixtures.SpyProvider();
+            byte[] env = client(new Fixtures.SpyProvider()).encrypt(PT, atMax(1, 1));
+            Fieldseal fs = builder(p).readMode(mode)
+                    .indexes(List.of(Fixtures.emailIndex().build())).build();
+            for (FieldContext over : List.of(sized(MAX, MAX + 1, 1, 1), sized(MAX + 1, MAX, 1, 1))) {
+                String at = mode + ", tenant_id " + over.tenantIdLength() + ", row_id "
+                        + over.rowIdLength();
+                assertEquals("UNKNOWN_FORMAT_VERSION",
+                        codeOf(() -> fs.decrypt(reserved, over)), at);
+                assertEquals("LENGTH_EXCEEDED", codeOf(() -> fs.decrypt(SyntheticOperand.strict(
+                        BufferLimits.fixedOverhead(Registry.FF01) + (1L << 31),
+                        SyntheticOperand.ff01Header()), over)), at);
+                assertEquals("SUITE_NOT_ALLOWED", codeOf(() -> fs.decrypt(ff02, over)), at);
+                assertEquals("CONTEXT_LENGTH_EXCEEDED", codeOf(() -> fs.decrypt(env, over)), at);
+                assertEquals("CONTEXT_LENGTH_EXCEEDED",
+                        codeOf(() -> fs.decrypt(env, over.forIndex("email-eq"))), at);
+            }
+            assertTrue(p.calls.isEmpty(), mode + ": provider reached: " + p.calls);
+        }
+    }
+
+    private static String codeOf(Executable call) {
+        return assertThrows(FieldsealError.class, call).code();
     }
 
     /** The 70,000-byte fields this test used to accept (S8): refused now, as any over the bound. */
