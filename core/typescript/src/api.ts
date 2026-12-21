@@ -17,6 +17,7 @@ import {
   validateConfig,
   type ArmingOptions,
   type FieldsealConfig,
+  type Metrics,
   type ReadMode,
   type ValidatedConfig,
   type Warning,
@@ -65,14 +66,16 @@ export class Fieldseal {
   constructor(config: FieldsealConfig, arming: ArmingOptions = {}) {
     this.#cfg = validateConfig(config, arming);
     // Construction-time warnings go through the hook, never a log side effect
-    // (docs/09 §8.2), so embedders can escalate them to a hard failure.
+    // (docs/09 §8.2), so embedders can escalate them to a hard failure. These
+    // three are deliberately NOT contained (#542): an `onWarning` that throws
+    // here fails construction, loudly, before any value is involved.
     if (this.#cfg.keyProvider.developmentOnly === true && process.env[TEST_MODE_ENV] !== "1") {
-      this.#warn("static-key-provider", "StaticKeyProvider is for test and development use only (spec §8); this process is not in test configuration");
+      this.#cfg.onWarning({ kind: "static-key-provider", message: "StaticKeyProvider is for test and development use only (spec §8); this process is not in test configuration" });
     }
     if (this.#cfg.readMode === "permissive") {
-      this.#warn("permissive-mode", "read mode 'permissive' is active: non-envelope input is returned as plaintext; migration use only (spec §10.3)");
+      this.#cfg.onWarning({ kind: "permissive-mode", message: "read mode 'permissive' is active: non-envelope input is returned as plaintext; migration use only (spec §10.3)" });
     } else if (this.#cfg.readMode === "readonly") {
-      this.#warn("readonly-mode", "read mode 'readonly' is active: non-envelope input is returned as plaintext and ciphertext-producing operations are refused (spec §10.3)");
+      this.#cfg.onWarning({ kind: "readonly-mode", message: "read mode 'readonly' is active: non-envelope input is returned as plaintext and ciphertext-producing operations are refused (spec §10.3)" });
     }
     INTERNALS.set(this, {
       encryptWithMaterials: (pt, ctx, seed, nonce) => this.#encryptPipeline("encrypt", pt, ctx, seed, nonce),
@@ -262,9 +265,11 @@ export class Fieldseal {
     const rec = recognize(input);
     if (rec.kind === "not-ciphertext") {
       if (this.#cfg.readMode === "strict") throw new NotCiphertextError(rec.detail);
-      // permissive and readonly: pass-through, with the §10.3 warning and metric.
+      // permissive and readonly: pass-through, with the §10.3 warning and
+      // metric. Both hooks run after the outcome is fixed and are contained
+      // (#542): a throw or a rejection in either changes nothing returned.
       this.#warn("plaintext-read", `non-envelope input returned as-is in read mode '${this.#cfg.readMode}' (${rec.detail})`);
-      this.#cfg.metrics.plaintextReads?.();
+      this.#metric("plaintextReads");
       return copyOut(input);
     }
     // Spec §6.1 (G14): the 4,096-byte bound on tenant_id and row_id, once
@@ -605,14 +610,107 @@ export class Fieldseal {
 
   // -------------------------------------------------------------------------
 
+  // -------------------------------------------------------------------------
+  // Hooks on the value path (#542)
+  //
+  // `onWarning` on a per-read warning and both `metrics` callbacks run after
+  // the outcome is fixed, so none of them may change it: every thrown value is
+  // caught (JavaScript has no Error/Exception split to draw a line on), and a
+  // thenable return gets a rejection handler, so an `async` hook's rejection
+  // is neither awaited nor left unhandled. A failing `metrics` callback is
+  // reported once per method per client through `onWarning` as
+  // "metrics-hook-failed"; a failing `onWarning` cannot report through
+  // itself, so its first failure per client goes to `console.error`. Neither
+  // report carries the error's message, only its type.
+
+  /** Methods of `metrics` whose failure this client has reported. */
+  readonly #metricFailuresReported = new Set<keyof Metrics>();
+  #warnFailureReported = false;
+
   #warn(kind: Warning["kind"], message: string): void {
-    this.#cfg.onWarning({ kind, message });
+    const onFailure = (e: unknown): void => this.#warnFailed(kind, e);
+    try {
+      guardThenable(this.#cfg.onWarning({ kind, message }), onFailure);
+    } catch (e) {
+      onFailure(e);
+    }
+  }
+
+  #warnFailed(kind: Warning["kind"], e: unknown): void {
+    if (this.#warnFailureReported) return;
+    this.#warnFailureReported = true;
+    try {
+      console.error(
+        `fieldseal: onWarning failed on a "${kind}" warning (${errorType(e)}); the operation's outcome is unchanged. ` +
+          `Later onWarning failures on this client are not reported.`,
+      );
+    } catch {
+      // Nothing left to report through.
+    }
+  }
+
+  #metric(method: keyof Metrics, code?: string): void {
+    const onFailure = (e: unknown): void => this.#metricFailed(method, e);
+    try {
+      const metrics = this.#cfg.metrics;
+      const returned: unknown = method === "plaintextReads" ? metrics.plaintextReads?.() : metrics.decryptErrors?.(code as string);
+      guardThenable(returned, onFailure);
+    } catch (e) {
+      onFailure(e);
+    }
+  }
+
+  #metricFailed(method: keyof Metrics, e: unknown): void {
+    if (this.#metricFailuresReported.has(method)) return;
+    this.#metricFailuresReported.add(method);
+    this.#warn(
+      "metrics-hook-failed",
+      `metrics.${method} failed (${errorType(e)}); the operation's outcome is unchanged and this call went uncounted. ` +
+        `Later failures of metrics.${method} on this client are not reported.`,
+    );
   }
 
   #count<E extends FieldsealError>(e: E): E {
-    this.#cfg.metrics.decryptErrors?.(e.code);
+    this.#metric("decryptErrors", e.code);
     return e;
   }
+}
+
+/**
+ * Attach `onRejected` to a thenable a hook returned (the Prisma adapter's
+ * `isThenable` shape, copied: the core cannot import from an adapter). A
+ * `then` that is a throwing getter, or that throws when called, is handed to
+ * `onRejected` too, so nothing a hook returns can escape.
+ */
+function guardThenable(returned: unknown, onRejected: (e: unknown) => void): void {
+  if ((typeof returned !== "object" && typeof returned !== "function") || returned === null) return;
+  try {
+    const then: unknown = (returned as { then?: unknown }).then;
+    if (typeof then === "function") then.call(returned, undefined, onRejected);
+  } catch (e) {
+    onRejected(e);
+  }
+}
+
+/**
+ * The type of a thrown value, for a report that must not itself throw: the
+ * constructor's name for a non-null object with a function `constructor` and
+ * a non-empty string `name`, otherwise `typeof`. Never the message, which can
+ * carry data.
+ */
+function errorType(e: unknown): string {
+  try {
+    if (typeof e === "object" && e !== null) {
+      const ctor: unknown = (e as { constructor?: unknown }).constructor;
+      if (typeof ctor === "function") {
+        const name: unknown = (ctor as { name?: unknown }).name;
+        if (typeof name === "string" && name !== "") return name;
+      }
+    }
+  } catch {
+    // A throwing getter or a revoked Proxy: fall back to typeof.
+  }
+  return typeof e;
 }
 
 function errorMessage(e: unknown): string {

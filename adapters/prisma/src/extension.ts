@@ -215,10 +215,9 @@ export function fieldsealExtension(opts: FieldsealExtensionOptions): QueryExtens
       }
     } catch (reportError) {
       // This guard covers the adapter's own warning only, whether `onWarning`
-      // throws or is async and rejects. A throwing `onWarning` on a core
-      // warning (such as "plaintext-read") still rejects the query, and a
-      // rejecting one is left as it was: that is the core's behaviour,
-      // unchanged.
+      // throws or is async and rejects. An `onWarning` that fails on a core
+      // warning (such as "plaintext-read") is the core's to contain, which it
+      // does since #542.
       console.error(failure.message, error, reportError);
     }
   };
