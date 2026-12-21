@@ -13,7 +13,12 @@ import { getSuite, isRegistered } from "./registry.ts";
 export type ReadMode = "strict" | "permissive" | "readonly";
 export const READ_MODES: readonly ReadMode[] = ["strict", "permissive", "readonly"];
 
-export type WarningKind = "static-key-provider" | "permissive-mode" | "readonly-mode" | "plaintext-read";
+/**
+ * `"metrics-hook-failed"` (#542): a `metrics` callback threw or its promise
+ * rejected. Reported once per method per client; the operation's outcome is
+ * unchanged.
+ */
+export type WarningKind = "static-key-provider" | "permissive-mode" | "readonly-mode" | "plaintext-read" | "metrics-hook-failed";
 
 export interface Warning {
   readonly kind: WarningKind;
@@ -128,6 +133,18 @@ export function validateConfig(config: FieldsealConfig, arming: ArmingOptions = 
   if (config.onWarning !== undefined && typeof config.onWarning !== "function") {
     throw new ConfigurationError("config.onWarning must be a function");
   }
+  // #542: the value path contains whatever a metrics callback throws, so a
+  // malformed `metrics` would otherwise surface only as a hook failure on
+  // every read. Refuse it here, as `onWarning` is refused above.
+  const metrics: Metrics = config.metrics === undefined ? {} : config.metrics;
+  if (metrics === null || typeof metrics !== "object") {
+    throw new ConfigurationError("config.metrics must be an object");
+  }
+  for (const member of ["plaintextReads", "decryptErrors"] as const) {
+    if (metrics[member] !== undefined && typeof metrics[member] !== "function") {
+      throw new ConfigurationError(`config.metrics.${member} must be a function when given`);
+    }
+  }
   const armedByArg = arming.armProvisionalSuites === true;
   return {
     keyProvider: kp,
@@ -136,7 +153,7 @@ export function validateConfig(config: FieldsealConfig, arming: ArmingOptions = 
     readMode: mode,
     indexes,
     onWarning,
-    metrics: config.metrics ?? {},
+    metrics,
     provisionalArmed: armedByArg || provisionalArmedByEnv(),
   };
 }
