@@ -227,7 +227,7 @@ provider the tenant, and then a read by primary key fails.
 | `readMode` | `"strict"` (default) throws `NOT_CIPHERTEXT` for anything that is not an envelope. `"permissive"` returns it unchanged, and `"readonly"` does the same and refuses writes. Both are for migrating a column that still holds plaintext, and warn while active. |
 | `indexes` | Blind-index declarations; see above. |
 | `onWarning` | A callback for warnings, such as a static provider outside tests. |
-| `metrics` | Optional callbacks, `plaintextReads()` and `decryptErrors(code)`, to feed your own counters. |
+| `metrics` | Optional callbacks, `plaintextReads()` and `decryptErrors(code)`, to feed your own counters. They are called synchronously and not guarded: a callback that throws makes the `decrypt` call throw its error, and a returned promise is not awaited, so catch inside the callback. |
 
 **Arming.** `encrypt()` and `rotate()` throw `SUITE_PROVISIONAL` until you arm
 provisional use: pass `{ armProvisionalSuites: true }` as the *second*
