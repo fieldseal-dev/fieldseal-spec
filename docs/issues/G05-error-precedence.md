@@ -37,7 +37,7 @@ The proposed machine above has no context step, and the three shipped cores put 
 
 ### The context length bound (G14), since 2026-12-01
 
-Spec §6.1 bounds `tenant_id` and `row_id` at 4,096 bytes each and refuses a longer one with `CONTEXT_LENGTH_EXCEEDED`, a spec §9 code. §9 puts it outside the decrypt-path ordering and leaves its place relative to recognition free, apart from one rule: non-envelope input is passed through in `permissive` and `readonly` whatever the context holds. All three cores keep that rule, and all three refuse an over-bound field on a valid envelope before key acquisition. They differ on where, and so on what an envelope that also fails an earlier check gets:
+Spec §6.1 bounds `tenant_id` and `row_id` at 4,096 bytes each and refuses a longer one with `CONTEXT_LENGTH_EXCEEDED`, a spec §9 code. §9 says it "sits outside the decrypt-path error ordering" and leaves its place relative to recognition unconstrained, so where it falls against the later steps, the allow-list included, is each core's choice, as docs/09 §3.2 says of the context step. There is one rule: non-envelope input is passed through in `permissive` and `readonly` whatever the context holds. All three cores keep that rule, and all three refuse an over-bound field on a valid envelope before key acquisition. They differ on where, and so on what an envelope that also fails an earlier check gets:
 
 | Core | Where `decrypt` refuses an over-bound field | Where in the code | Tests |
 |---|---|---|---|
@@ -45,7 +45,7 @@ Spec §6.1 bounds `tenant_id` and `row_id` at 4,096 bytes each and refuses a lon
 | Java | **At the context step**, after `SUITE_NOT_ALLOWED`: null first, then the bound, then the index check. | `Fieldseal.java`, `requireAnyContext` → `requireContextWithinBound`, reached from `open`'s `requireContext(ctx)` | `LargeContextTest.decryptRefusesAnOverBoundFieldOnlyAfterTheAllowList` (added 2026-12-21), with the refusal and the pass-through in the rest of `LargeContextTest` |
 | Python | **At the context step**, after `SUITE_NOT_ALLOWED`: not a `FieldContext` first, then the bound. `FieldContext` construction does not refuse it. | `api.py`, `_require_context` → `check_context_lengths` (`context.py`) | `test_parity.py::test_where_this_core_refuses_an_over_bound_context` |
 
-Spec §9 allows every one of these ("for an input that fails two of them an implementation may report either code"), and no vector pairs the bound with another refusal, so none is a conformance failure. It is still a user-visible difference, and unlike the rows above it involves a §9 code rather than an implementation-local one.
+Spec §9 allows every one of these, since the bound "sits outside the decrypt-path error ordering", and no vector pairs the bound with another refusal, so none is a conformance failure. It is still a user-visible difference, and unlike the rows above it involves a §9 code rather than an implementation-local one.
 
 ### What a caller sees
 
@@ -61,8 +61,9 @@ The same call, made against each core with the same client configuration:
 | Reserved-version input, `row_id` of 4,097 bytes | `CONTEXT_LENGTH_EXCEEDED` | `UNKNOWN_FORMAT_VERSION` | `UNKNOWN_FORMAT_VERSION` |
 | Envelope under a suite not on the allow-list, `row_id` of 4,097 bytes | `CONTEXT_LENGTH_EXCEEDED` | `SUITE_NOT_ALLOWED` | `SUITE_NOT_ALLOWED` |
 | Valid envelope, `row_id` of 4,097 bytes | `CONTEXT_LENGTH_EXCEEDED` | `CONTEXT_LENGTH_EXCEEDED` | `CONTEXT_LENGTH_EXCEEDED` |
+| Valid envelope, index-purpose context, `row_id` of 4,097 bytes | `INVALID_ARGUMENT` | `CONTEXT_LENGTH_EXCEEDED` | `CONTEXT_LENGTH_EXCEEDED` |
 
-Each cell follows from the rows above and the tests they cite; the last three rows are the G14 subsection's.
+Each cell follows from the rows above and the tests they cite; the last four rows are the G14 subsection's. In the last one TypeScript's shape check refuses the purpose before its length check runs, while Java and Python check the bound before the purpose (`LargeContextTest.decryptRefusesAnOverBoundFieldOnlyAfterTheAllowList`, `test_where_this_core_refuses_an_over_bound_context`).
 
 What this shows a reviewer:
 
@@ -71,7 +72,7 @@ What this shows a reviewer:
 - **Only Python consults the key provider before refusing, and only for an index-purpose context.** That matters if a provider call is observable (a KMS request, a cache use counted against a budget).
 - **TypeScript is the only core where a bad context changes the `permissive` outcome for non-envelope bytes.** It raises where the others return the value as-is. An over-bound field does not do this in any core.
 - **TypeScript checks the context in two places.** Its shape check is the first step and its length check comes right after recognition, while Java and Python make both checks at one step after the allow-list. So a single shared position, if Gate 0b picks one, also has to say whether the length bound moves with it.
-- **Which errors the metrics hook counts agrees.** In all three cores the implementation-local codes (`INVALID_ARGUMENT`, `CONFIGURATION_ERROR`) are not counted as decrypt errors and `CONTEXT_LENGTH_EXCEEDED` is (docs/09 §2), so the different positions change which code is counted, not whether one is.
+- **The metrics hook follows the positions.** In all three cores the implementation-local codes (`INVALID_ARGUMENT`, `CONFIGURATION_ERROR`) are not counted as decrypt errors, and `CONTEXT_LENGTH_EXCEEDED` and the other §9 codes are (docs/09 §2). So for the over-bound rows the positions change which code is counted, not whether one is. Where TypeScript's shape check answers first, they also change whether anything is counted: TypeScript counts nothing, while Java and Python count a §9 code (`UNKNOWN_FORMAT_VERSION` for reserved-version input) or, for a non-envelope in `permissive`, a plaintext read.
 
 ## Justification
 

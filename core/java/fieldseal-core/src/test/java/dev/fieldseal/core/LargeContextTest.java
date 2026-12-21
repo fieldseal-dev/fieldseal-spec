@@ -156,9 +156,10 @@ class LargeContextTest {
 
     /**
      * Where {@code decrypt} refuses an over-bound field, against the steps before it (#279;
-     * docs/issues/G05-error-precedence.md). Spec §9 leaves the bound's place relative to
-     * recognition and the allow-list free, so this pins this core's position, not a required one:
-     * at the context step, after the allow-list. In every read mode, with a 4,097-byte {@code
+     * docs/issues/G05-error-precedence.md). Spec §9 puts the bound outside the decrypt-path error
+     * ordering, so its place against recognition and the allow-list is each core's choice (docs/09
+     * §3.2), and this pins this core's position, not a required one: at the context step, after
+     * the allow-list. In every read mode, with a 4,097-byte {@code
      * row_id} or {@code tenant_id}, the reserved {@code fmt_ver} is {@code UNKNOWN_FORMAT_VERSION},
      * an over-long envelope is the decrypt-side {@code LENGTH_EXCEEDED} and a recognized {@code
      * 0xFF02} envelope, never allow-listed, is {@code SUITE_NOT_ALLOWED}; only an allow-listed
@@ -178,7 +179,8 @@ class LargeContextTest {
             byte[] env = client(new Fixtures.SpyProvider()).encrypt(PT, atMax(1, 1));
             Fieldseal fs = builder(p).readMode(mode)
                     .indexes(List.of(Fixtures.emailIndex().build())).build();
-            for (FieldContext over : List.of(sized(MAX, MAX + 1, 1, 1), sized(MAX + 1, MAX, 1, 1))) {
+            for (FieldContext over
+                    : List.of(sized(MAX, MAX + 1, 1, 1), sized(MAX + 1, MAX, 1, 1))) {
                 String at = mode + ", tenant_id " + over.tenantIdLength() + ", row_id "
                         + over.rowIdLength();
                 assertEquals("UNKNOWN_FORMAT_VERSION",
