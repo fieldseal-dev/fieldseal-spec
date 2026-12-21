@@ -29,6 +29,7 @@ return nothing, which spec §10.2 forbids.
 from __future__ import annotations
 
 import uuid as _uuid
+import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
@@ -167,10 +168,31 @@ class _Slot(Generic[_B]):
     would otherwise keep `None` for good; every copy shares the one slot.
     """
 
-    __slots__ = ("binding",)
+    __slots__ = ("_binding", "__weakref__")
 
     def __init__(self) -> None:
-        self.binding: _B | None = None
+        self._binding: _B | None = None
+        UNBOUND.add(self)
+
+    @property
+    def binding(self) -> _B | None:
+        return self._binding
+
+    @binding.setter
+    def binding(self, value: _B | None) -> None:
+        self._binding = value
+        if value is None:
+            UNBOUND.add(self)
+        else:
+            UNBOUND.discard(self)
+
+
+#: Every live slot that `install()` has not bound. Once anything is
+#: installed, the engine guard refuses a statement reaching one of these
+#: (`install._engine_guard`, #457), and walks no statement while it is empty,
+#: so an application that declares everything before `install()` pays nothing
+#: for the check.
+UNBOUND: weakref.WeakSet[_Slot[Any]] = weakref.WeakSet()
 
 
 class Sealed:

@@ -95,6 +95,18 @@ export function reportOf(out: readonly string[]): Record<string, any> {
   return JSON.parse(line) as Record<string, any>;
 }
 
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
+
+/**
+ * `text` with every UUID replaced by `<uuid>`, for a BF-16 search (#534). A run id is a random UUID the tool makes up,
+ * and so is the key of a fixture row made with `@default(uuid())`; neither carries a value. A 15-bit index value is two
+ * bytes, and its four hex digits turn up inside a random UUID by chance (seen: `0a0b` inside a run id), so a search
+ * over text that still holds UUIDs fails at random. Django's `assert_no_leak` takes run ids out the same way.
+ */
+export function withoutUuids(text: string): string {
+  return text.replace(UUID, "<uuid>");
+}
+
 export function runIdOf(out: readonly string[]): string {
   const m = /^run ([0-9a-f-]{36}): job /.exec(out.find((l) => l.startsWith("run ") && l.includes(": job ")) ?? "");
   if (m?.[1] === undefined) throw new Error(`no run id in:\n${out.join("\n")}`);
@@ -134,7 +146,7 @@ export async function dropStateTables(base: PrismaClient): Promise<void> {
 }
 
 /** The tables the backfill tests plant rows in on the shared fixture database. */
-const PLANTED_TABLES = ["ledger_rows", "text_keyed", "bin_tenant", "uuid_keyed", "pair_rows", "Rebuild", "reindex_rows", "verified_rows", "priced_rows", "typed_rows"] as const;
+const PLANTED_TABLES = ["ledger_rows", "text_keyed", "bin_tenant", "uuid_keyed", "pair_rows", "Rebuild", "reindex_rows", "verified_rows", "priced_rows", "typed_rows", "mistyped_rows", "texted_rows"] as const;
 
 /**
  * Leave the shared fixture database as the fixture build made it: the state tables dropped and every table a test
@@ -315,5 +327,6 @@ export async function typedLeaks(base: PrismaClient, text: string, plain: readon
   const dump = JSON.stringify(tables, (_k, v: unknown) =>
     typeof v === "bigint" ? v.toString() : v instanceof Uint8Array ? Buffer.from(v).toString("hex") : v,
   );
-  return [...new Set(needles.filter((n) => text.includes(n) || dump.includes(n)))];
+  const haystack = withoutUuids(`${text}\n${dump}`);
+  return [...new Set(needles.filter((n) => haystack.includes(n)))];
 }

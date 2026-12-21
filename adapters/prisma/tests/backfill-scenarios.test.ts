@@ -37,6 +37,7 @@ import {
   reportOf,
   rewriteConfig,
   runIdOf,
+  withoutUuids,
   sameStored,
   stateCounts,
   resetFixture,
@@ -565,7 +566,10 @@ describe("nothing sensitive in output or state (BF-16)", () => {
     }
     return out;
   }
-  const leaks = (haystack: string, needles: readonly string[]): string[] => needles.filter((n) => n.length > 6 && haystack.includes(n));
+  const leaks = (haystack: string, needles: readonly string[]): string[] => {
+    const text = withoutUuids(haystack);
+    return needles.filter((n) => n.length > 6 && text.includes(n));
+  };
 
   it("BF-16 no value, envelope or index value appears in any output or in any state table, including after a database error", async () => {
     await init();

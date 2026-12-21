@@ -481,6 +481,43 @@ def test_install_takes_an_async_engine(md: sa.MetaData, tmp_path: Any) -> None:
         install(engine.sync_engine, metadata=md, client=client_kwargs())
 
 
+@pytest.mark.parametrize("root_installed", [True, False])
+def test_install_refuses_an_execution_options_copy(
+        make_engine: Callable[..., Engine], md: sa.MetaData,
+        root_installed: bool) -> None:
+    """#457: a copy shares its engine's installation, and the guard reads the
+    engine it was made from, so a copy installed for a MetaData of its own
+    could never serve it. install() now says so instead of accepting it."""
+    patient_table(md)
+    engine = make_engine()
+    if root_installed:
+        install(engine, metadata=md, client=client_kwargs())
+    copy = engine.execution_options(isolation_level="AUTOCOMMIT")
+    other = sa.MetaData()
+    sa.Table("fs_ledger", other,
+             sa.Column("id", sa.Integer, primary_key=True,
+                       autoincrement=False),
+             sa.Column("ssn", Encrypted(str, column=C_NOTE)),
+             info=fieldseal_table("018f6c2e-6a40-7a1e-9a3b-6c1d2e3f4a60"))
+    for target in (md, other):
+        with pytest.raises(FieldsealConfigurationError,
+                           match="execution_options"):
+            install(copy, metadata=target, client=client_kwargs())
+
+
+def test_install_refuses_an_execution_options_copy_of_an_async_engine(
+        md: sa.MetaData, tmp_path: Any) -> None:
+    pytest.importorskip("aiosqlite")
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    patient_table(md)
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/a.sqlite",
+                                 hide_parameters=True)
+    with pytest.raises(FieldsealConfigurationError, match="execution_options"):
+        install(engine.execution_options(isolation_level="AUTOCOMMIT"),
+                metadata=md, client=client_kwargs())
+
+
 def test_install_refuses_other_objects(md: sa.MetaData) -> None:
     with pytest.raises(FieldsealConfigurationError):
         install(object(), metadata=md, client=client_kwargs())

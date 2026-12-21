@@ -377,6 +377,7 @@ async function encrypt(
       );
     }
   }
+  for (const line of plan.legacyLines) out(line);
   const run = await newRun(client, plan, out, env.hooks);
   return await drive(client, plan, run, limits, false, env, out);
 }
@@ -525,6 +526,7 @@ async function verify(
     tenant: typeof v["tenant"] === "string" ? v["tenant"] : null,
     job: "verify",
   });
+  for (const line of plan.legacyLines) out(line);
   const result = await runVerify(client, plan, {
     inPlace,
     n,
@@ -570,6 +572,7 @@ async function resume(
   const job = JOBS.find((j) => j === run.job);
   if (job === undefined || job === "encrypt") {
     const plan = await planFor(client.internals, client.db, run, scope);
+    for (const line of plan.legacyLines) out(line);
     return await drive(client, plan, run, limits, true, env, out);
   }
   const own = await buildClient(await definition.build({ job }));

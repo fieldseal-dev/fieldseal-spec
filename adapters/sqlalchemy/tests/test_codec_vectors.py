@@ -107,7 +107,7 @@ def test_every_skip_is_a_capability_skip() -> None:
     """A skip for any reason but a missing capability would be a vector this
     adapter silently does not run (docs/08 §5 item 7)."""
     skipped = [v["id"] for v in VECS if set(v["requires"]) - CAPABILITIES]
-    assert len(VECS) == 124 and len(skipped) == 4, (len(VECS), skipped)
+    assert len(VECS) == 133 and len(skipped) == 4, (len(VECS), skipped)
 
 
 @pytest.mark.parametrize("t", [uuid.UUID, dt.time, dt.timedelta, dict, list,
@@ -144,6 +144,13 @@ def test_nothing_is_coerced(kind: str, value: Any) -> None:
     contract, so a value of another type is refused, not converted."""
     with pytest.raises(FieldsealNotSupported):
         codec.render(kind, value)
+
+
+def test_a_read_past_the_integer_bound_is_refused() -> None:
+    """§3.6's integer bound on read, which no vector pins (#481)."""
+    assert codec.parse("decimal", b"1" + b"0" * 131071) == Decimal("1E+131071")
+    with pytest.raises(FieldsealNotSupported):
+        codec.parse("decimal", b"1" + b"0" * 131072)
 
 
 def test_equal_decimals_render_identically() -> None:

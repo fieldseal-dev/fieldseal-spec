@@ -68,6 +68,7 @@ import { type Row, selectBatch, selectRows, storedBytes, tenantBytes } from "./c
 import type { FrontendClient, TxClient } from "./define.ts";
 import { classify, errorCode, isDatabaseError } from "./encrypt.ts";
 import { readLegacy, Unreadable } from "./legacy.ts";
+import { legacyFieldsToRead, legacyValue, REFUSED } from "./legacytypes.ts";
 import type { Limits } from "./limits.ts";
 import type { Plan, TargetPlan } from "./plan.ts";
 import { BackfillError } from "./procedure.ts";
@@ -337,7 +338,8 @@ async function sampleRow(
   isCiphertext: (bytes: Uint8Array) => boolean,
 ): Promise<boolean> {
   const postgres = client.db.dialect === "postgres";
-  const names = plan.targets.flatMap((t) => (t.source === null ? [] : [t.source.field]));
+  // A legacy column of another type than its field's is not read: its values are failures (#456).
+  const names = legacyFieldsToRead(plan.targets);
   return await client.prisma.$transaction(
     async (tx: TxClient) => {
       const delegate = tx[delegateName(plan.modelName)] as Delegate;
@@ -422,30 +424,47 @@ async function sampleValue(
     return;
   }
   result.decrypted += 1;
-  if (target.source === null || record === null) return;
+  if (target.source === null) return;
   // §8: a legacy value the read would take as another value is a failure, as `encrypt` records it, and not compared
-  // (#435): the comparison would be against the same wrong read the run sealed.
+  // (#435, #456): the comparison would be against the same wrong read the run sealed.
   if (row.legacyRefused[i] === true) {
     fail(result, "RENDERING_REFUSED");
     return;
   }
-  const legacyValue = record[target.source.field];
-  // §8: a legacy value the conversion refuses is a failure with its code, not a mismatch (#420).
-  if (legacyValue instanceof Unreadable) {
-    fail(result, legacyValue.code);
+  if (record === null) {
+    // No legacy field was read: every source of this sample is a column of another type than its field's (#456).
+    // Its NULL is the select's, which is always read, so a value over a NULL legacy column is the mismatch it is
+    // when a well-typed source in the same run reads the record.
+    if (row.sourceNull[i] === true) {
+      result.compared += 1;
+      result.mismatched += 1;
+    }
     return;
   }
-  if (legacyValue === null || legacyValue === undefined) {
+  let legacy = record[target.source.field];
+  // §8: a legacy value the conversion refuses is a failure with its code, not a mismatch (#420).
+  if (legacy instanceof Unreadable) {
+    fail(result, legacy.code);
+    return;
+  }
+  if (legacy === null || legacy === undefined) {
     // The legacy column is NULL and the target holds a value: they disagree, and there is nothing to convert.
     result.compared += 1;
     result.mismatched += 1;
+    return;
+  }
+  // The strict conversion `encrypt` makes of a `String` legacy value (#456): a text it refuses is a failure, never a
+  // comparison.
+  legacy = legacyValue(target.source, target.decl.valueType, legacy);
+  if (legacy === REFUSED) {
+    fail(result, "RENDERING_REFUSED");
     return;
   }
   let same: boolean;
   try {
     // What the extension's write visitor encrypts: the legacy value as the adapter's write path converts it
     // (§6.3 step 2). A refusal is a failure with its code, never a mismatch, and carries no value.
-    same = rendersAlike(target, legacyValue, value, label);
+    same = rendersAlike(target, legacy, value, label);
   } catch (e) {
     fail(result, errorCode(e));
     return;

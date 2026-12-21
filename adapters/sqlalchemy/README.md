@@ -102,6 +102,8 @@ is refused: flush before leaving the scope, or use one `Session` per tenant.
 | an engine whose logger is at DEBUG (`echo="debug"`), which logs result rows | 🛑 refused at `install()` and at every statement |
 | a statement on an engine `install()` never saw, or installed for another `MetaData`, that touches a table with encrypted or index columns bound elsewhere (`select(t.c.id)` and `count()` over it included) | 🛑 refused |
 | a class mapped to an installed table after `install()`, with an FS-S007, FS-S008 or FS-S009 finding | 🛑 refused at every `configure_mappers()`, so it never serves a query |
+| a statement on any engine that reaches an encrypted or index column no `install()` bound: a `Table` added to the installed `MetaData` after `install()`, a column added with `extend_existing=True`, or a table of a `MetaData` never installed, once anything is installed | 🛑 refused, every statement over such a table included; DDL is served |
+| `install()` on an `execution_options()` copy of an engine | 🛑 refused: install the engine itself, and every copy of it is served |
 
 Not built: the lockfile and its command (§2.4, FS-S010), equality lookups and
 their re-verification (§3), `contexts()` and warm-up (§7), the backfill
@@ -115,6 +117,10 @@ frontend, the cross producer, and the coverage report (§6).
   through its typed `Table` or class, or writes it through an untyped
   stand-in named like it; an untyped `text()` there is served with no hook
   and no startup checks.
+- **Declare every table and column before `install()`.** A `Table` or a
+  column added to the installed `MetaData` afterwards is never bound, and
+  every statement reaching it is refused until the process starts again
+  with it declared before `install()`.
 - **`connection.exec_driver_sql()`, an untyped `text()` and
   `literal_column()` cannot be intercepted**: they store what they are given.
 - **Some SQL over an encrypted column runs silently**, because the statement
