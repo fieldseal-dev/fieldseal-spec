@@ -25,6 +25,8 @@
  * value by value (`legacyRefusedSql`, #435), whatever the column's declared type.
  */
 
+import { DATE, utc } from "../codec.ts";
+
 /** A legacy column as the Postgres catalog describes it (`information_schema.columns`, `pg_type`). */
 export interface ColumnType {
   /** `data_type`, lowercased: `text`, `integer`, `timestamp without time zone`, `user-defined`, ... */
@@ -104,6 +106,28 @@ export function dropsMicroseconds(prismaType: string, column: ColumnType): boole
 }
 
 /**
+ * The note for a `String` over a `character(n)` column feeding a `TEXT_TARGETS` field: the pair reads each value as
+ * itself, padding included, and the strict conversion then refuses the padding, so the run says why beforehand.
+ */
+export function paddingNote(
+  model: string,
+  legacy: { readonly field: string; readonly column: string },
+  target: { readonly field: string; readonly valueType: string },
+): string {
+  return (
+    `note: ${model}.${legacy.field} is a String, and its column ${legacy.column} is character(n), which pads each ` +
+    `value to its length. The conversion to ${target.field}'s \`as: "${target.valueType}"\` refuses the padding, so ` +
+    "each padded value is RENDERING_REFUSED and left as it is: trim the values into a varchar or text column first " +
+    "(#456)."
+  );
+}
+
+/** Whether a `String` legacy field over this column feeds a target through the strict conversion with padding. */
+export function padsTextPath(prismaType: string, valueType: string, column: ColumnType): boolean {
+  return prismaType === "String" && column.dataType === "character" && TEXT_TARGETS.has(valueType);
+}
+
+/**
  * The start-time warning for a mismatched legacy column, naming the field, the column and both types, and no value,
  * with the one advice that works for the pair.
  */
@@ -160,20 +184,22 @@ export const REFUSED: unique symbol = Symbol("refused");
 
 const INTEGER = /^-?[0-9]+$/;
 const DECIMAL = /^-?[0-9]+(\.[0-9]+)?$/;
-const DATE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/;
 const DATETIME =
   /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:[0-9]{2})$/;
 
-/** The instant of a calendar day and time in UTC, or null where a field is out of range or the day does not exist. */
-function utc(y: number, mo: number, d: number, h: number, mi: number, s: number, ms: number): Date | null {
-  if (y < 1 || mo < 1 || mo > 12 || d < 1 || h > 23 || mi > 59 || s > 59) return null;
-  const at = new Date(0);
-  // setUTCFullYear, not Date.UTC: Date.UTC maps a year from 0 to 99 to 1900 onwards.
-  at.setUTCFullYear(y, mo - 1, d);
-  at.setUTCHours(h, mi, s, ms);
-  // A day the month does not have rolls over (`2025-02-29` to March 1): refused, not taken.
-  if (at.getUTCFullYear() !== y || at.getUTCMonth() !== mo - 1 || at.getUTCDate() !== d) return null;
-  return at;
+/**
+ * A legacy value as `encrypt` writes it and `verify` compares it, in one place so that the two cannot drift: a
+ * `String` legacy field's text through `fromText`, or `REFUSED`; any other value as the read returned it.
+ */
+export function legacyValue(source: { readonly type: string }, valueType: string, value: unknown): unknown {
+  return source.type === "String" && typeof value === "string" ? fromText(valueType, value) : value;
+}
+
+/** The legacy fields a batch or a sample reads: a column of another type than its field's is not read at all. */
+export function legacyFieldsToRead(
+  targets: readonly { readonly source: { readonly field: string; readonly refusal: string | null } | null }[],
+): string[] {
+  return targets.flatMap((t) => (t.source === null || t.source.refusal === "mismatch" ? [] : [t.source.field]));
 }
 
 /**

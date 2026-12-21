@@ -40,7 +40,8 @@ const MAX_FRAC_DIGITS = 16383;
 /** Decimal notation a caller may write: sign, digits, point, exponent. */
 const DECIMAL_INPUT = /^([+-]?)([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]+))?$/;
 const FLOAT = /^-?[0-9]+(\.[0-9]+)?(e[+-][0-9]+)?$/;
-const DATE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/;
+/** A calendar date's text, `YYYY-MM-DD`; the backfill's strict text conversion takes it too (#456). */
+export const DATE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/;
 const DATETIME = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})\.([0-9]{6})Z$/;
 const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -303,8 +304,8 @@ function inYearRange(d: Date): boolean {
   return y >= 1 && y <= 9999;
 }
 
-/** A UTC Date from components, or null unless every component survives. */
-function utc(y: number, mo: number, d: number, h: number, mi: number, s: number, ms: number): Date | null {
+/** A UTC Date from components, or null unless every component survives. The backfill's strict text conversion uses it too (#456). */
+export function utc(y: number, mo: number, d: number, h: number, mi: number, s: number, ms: number): Date | null {
   if (y < 1) return null;
   const out = new Date(0);
   // setUTCFullYear, not Date.UTC: Date.UTC maps years 0-99 to 1900-1999.

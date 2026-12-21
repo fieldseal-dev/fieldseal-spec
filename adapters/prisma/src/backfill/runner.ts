@@ -17,7 +17,7 @@ import { type Row, decodeKey, encodeKey, selectBatch, tenantBytes } from "./curs
 import { classify, errorCode, isDatabaseError, isRecordNotFound, type ValueClass } from "./encrypt.ts";
 import { classifyIndex, derive, type IndexClass, writeIndex } from "./reindex.ts";
 import { readLegacy, Unreadable } from "./legacy.ts";
-import { fromText, REFUSED } from "./legacytypes.ts";
+import { legacyFieldsToRead, legacyValue, REFUSED } from "./legacytypes.ts";
 import { type Hooks, type Limits } from "./limits.ts";
 import { inScope, type Plan, type TargetPlan } from "./plan.ts";
 import { BackfillError } from "./procedure.ts";
@@ -407,7 +407,7 @@ export class Runner {
   ): Promise<Map<string, Record<string, unknown>>> {
     const p = this.plan;
     // A legacy column of another type than its field's is not read at all: each of its values is refused (#456).
-    const names = p.targets.flatMap((t) => (t.source === null || t.source.refusal === "mismatch" ? [] : [t.source.field]));
+    const names = legacyFieldsToRead(p.targets);
     const keys: string[] = [];
     rows.forEach((row, k) => {
       if (p.targets.some((t, i) => t.source !== null && kinds[k]![i] === "pending")) keys.push(row.key);
@@ -523,10 +523,8 @@ export class Runner {
       if (value instanceof Unreadable) return value.code;
       // A `String` legacy field feeding an `int`, `decimal`, `date` or `datetime` target: one strict spelling of each
       // value, and every other refused, rather than a lenient parse that seals another value (#456).
-      if (target.source.type === "String" && typeof value === "string") {
-        value = fromText(target.decl.valueType, value);
-        if (value === REFUSED) return "RENDERING_REFUSED";
-      }
+      value = legacyValue(target.source, target.decl.valueType, value);
+      if (value === REFUSED) return "RENDERING_REFUSED";
     }
     // The envelope and every declared index sibling go in this one statement; `select` names the key only, so that
     // a failed read of the result cannot count a written value as failed (docs/13 §10.4).

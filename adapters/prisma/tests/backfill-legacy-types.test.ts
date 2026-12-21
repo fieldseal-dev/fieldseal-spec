@@ -425,17 +425,20 @@ describe.skipIf(BACKEND !== "postgres")("#456, BF-68 on Postgres: a legacy field
     for (const v of ["678123", "6785", "901234"]) expect(o.all()).not.toContain(v);
   });
 
-  it("BF-68 (#456): verify's sample counts a value of a mismatched column as a failure, never a comparison", async () => {
-    await plant([{ legacy_num: "12" }, { legacy_num: "13" }, { legacy_num: "14" }]);
+  it("BF-68 (#456): verify's sample counts a value of a mismatched column as a failure, never a comparison, and a value over its NULL as a mismatch", async () => {
+    await plant([{ legacy_num: "12" }, { legacy_num: "13" }, { legacy_num: "14" }, { legacy_num: "15" }]);
     expect((await backfill(["encrypt", "Mistyped", "--source", "num=legacyNum", ...RUN])).code).toBe(0);
+    // Row 4's legacy value is removed after the run, so its sealed target sits over a NULL legacy column: a mismatch,
+    // whether or not the run reads any legacy field (the review of #537).
+    await admin.$executeRawUnsafe(`UPDATE "mistyped_rows" SET "legacy_num" = NULL WHERE "id" = 4`);
     // The legacy column becomes text after the run, with the same values: read through `Int`, each would compare equal.
     await retype("legacy_num", "text", `"legacy_num"::text`);
     const { code, o } = await backfill(["verify", "Mistyped", "--columns", "num", "--source", "num=legacyNum", "--sample", "100", ...RUN.slice(0, 2)], true);
     expect(code).toBe(1);
     expect(o.out.filter((l) => l.startsWith("warning:"))).toHaveLength(1);
-    expect(o.err.join("\n")).toContain("verify's sample found 0 mismatch(es) and 3 failure(s).");
+    expect(o.err.join("\n")).toContain("verify's sample found 1 mismatch(es) and 3 failure(s).");
     const num = (reportOf(o.out)["columns"] as Record<string, any>[]).find((c) => c["column"] === "num")!;
-    expect(num["sample"]).toMatchObject({ sampled: 3, decrypted: 3, compared: 0, mismatched: 0, failed_by_code: { RENDERING_REFUSED: 3 } });
+    expect(num["sample"]).toMatchObject({ sampled: 4, decrypted: 4, compared: 1, mismatched: 1, failed_by_code: { RENDERING_REFUSED: 3 } });
   });
 
   it("BF-68 (#456): verify's sample counts a DateTime with a digit past the millisecond as a failure, not a match against Prisma's read", async () => {
@@ -448,6 +451,26 @@ describe.skipIf(BACKEND !== "postgres")("#456, BF-68 on Postgres: a legacy field
     expect(code).toBe(1);
     const at = (reportOf(o.out)["columns"] as Record<string, any>[]).find((c) => c["column"] === "at")!;
     expect(at["sample"]).toMatchObject({ sampled: 2, decrypted: 2, compared: 1, mismatched: 0, failed_by_code: { RENDERING_REFUSED: 1 } });
+  });
+
+  it("BF-68 (#456): a String over character(n) feeding a text-path target says at start why its padded values are refused", async () => {
+    await admin.$executeRawUnsafe(`DELETE FROM "texted_rows"`);
+    await admin.$executeRawUnsafe(`ALTER TABLE "texted_rows" ALTER COLUMN "legacy_num" TYPE char(8) USING NULL`);
+    try {
+      await admin.$executeRawUnsafe(`INSERT INTO "texted_rows" ("id", "legacy_num") VALUES (1, '21'), (2, '12345678')`);
+      const { code, o } = await backfill(["encrypt", "Texted", "--source", "num=legacyNum", ...RUN]);
+      expect(code).toBe(0);
+      expect(o.out.filter((l) => l.startsWith("warning:"))).toEqual([]);
+      const notes = o.out.filter((l) => l.startsWith("note:"));
+      expect(notes).toHaveLength(1);
+      expect(notes[0]).toContain("Texted.legacyNum is a String, and its column legacy_num is character(n)");
+      expect(notes[0]).toContain("trim the values into a varchar or text column first");
+      // `'21'` reads as `'21      '`, which the strict conversion refuses; a value that fills the column converts.
+      expect(reportOf(o.out)).toMatchObject({ values_written: 1, values_failed: 1, failures_by_code: { RENDERING_REFUSED: 1 } });
+    } finally {
+      await admin.$executeRawUnsafe(`DELETE FROM "texted_rows"`);
+      await admin.$executeRawUnsafe(`ALTER TABLE "texted_rows" ALTER COLUMN "legacy_num" TYPE text USING NULL`);
+    }
   });
 
   it("BF-68 (#456): a domain is not in the table, whatever its base type, so a String over a domain over text is refused", async () => {

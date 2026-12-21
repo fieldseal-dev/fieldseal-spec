@@ -29,7 +29,7 @@ import {
 import { sha256Hex } from "./confighash.ts";
 import { type KeyKind, type Row, scopeValue, type SelectSpec, type TenantKind, tenantBytes } from "./cursor.ts";
 import { Db, quote } from "./db.ts";
-import { dropsMicroseconds, fits, microsecondsNote, mismatchWarning } from "./legacytypes.ts";
+import { dropsMicroseconds, fits, microsecondsNote, mismatchWarning, paddingNote, padsTextPath } from "./legacytypes.ts";
 import { BackfillError, PROCEDURE_VERSION } from "./procedure.ts";
 import type * as state from "./state.ts";
 
@@ -389,6 +389,8 @@ export async function buildPlan(internals: ExtensionInternals, db: Db, input: Pl
     } else if (dropsMicroseconds(source.type, type)) {
       source.refusal = "microseconds";
       legacyLines.push(microsecondsNote(name, source, type));
+    } else if (padsTextPath(source.type, encrypted.get(field)?.valueType ?? "string", type)) {
+      legacyLines.push(paddingNote(name, source, { field, valueType: encrypted.get(field)?.valueType ?? "string" }));
     }
   }
   if (mapKey.length !== 1) {
