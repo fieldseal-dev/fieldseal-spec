@@ -2,7 +2,7 @@
 title: "Fieldseal"
 ---
 
-## Latest release: v0.3.1 (experimental)
+## Latest release: v0.4.0 (experimental)
 
 > **Not independently reviewed, not for production data.** The format may change
 > before 1.0, and data written now may have to be re-encrypted if review changes
@@ -15,15 +15,22 @@ evaluation and feedback:
 - TypeScript/Node: `npm install @fieldseal/core` · Prisma: `npm install @fieldseal/prisma`
 - Java: `dev.fieldseal:fieldseal-core` · Hibernate: `dev.fieldseal:fieldseal-hibernate` (Maven Central)
 
-**0.3.1 publishes the Java core and the Hibernate adapter for the first time.**
-They need JDK 21; the adapter is for Hibernate ORM 7.4. For the Python and
-TypeScript packages, 0.3.1 has no code changes from 0.3.0. If you are coming
-from 0.2.1, read *Upgrading from 0.2.1* in the
-[0.3.0 release notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.3.0)
-first: 0.3.0 has breaking changes in all four of those packages, including a
-4,096-byte limit on `tenant_id` and `row_id` that applies when decrypting too.
-Upgrade each adapter together with its core. The `argon2` extra on the Python
-core is what Argon2id blind indexes need; leave it out only if you use none.
+**If you use the Prisma adapter, read *Upgrading from 0.3.1* in the
+[release notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.4.0)
+first.** 0.4.0 fixes two cases where it gave wrong results with no error:
+fluent relation reads, such as `findUnique(…).posts()`, returned the stored
+ciphertext as the value, and a backfill from a PostgreSQL column of another type
+could store a wrong value. Upgrading does not repair data already written that
+way. In the TypeScript core, a failing metrics or warning hook no longer fails a
+read. Every adapter now limits the size of a decimal, at PostgreSQL `numeric`'s
+own limits. The envelope format and the cipher suites are the same as in 0.3.1.
+
+Upgrade each adapter together with its core. If you are coming from 0.2.1, read
+the [0.3.0 release notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.3.0)
+too: they list breaking changes in the Python and TypeScript packages. The Java
+packages need JDK 21, and the Hibernate adapter is for Hibernate ORM 7.4. The
+`argon2` extra on the Python core is what Argon2id blind indexes need; leave it
+out only if you use none.
 
 All three cores pass the same 180 test vectors, and each decrypts what the
 others encrypt: CI checks this on every run, and the release process checked it
@@ -31,7 +38,7 @@ again on the published packages. That shows the implementations agree with each
 other and with the specification. It does not show that the design is sound.
 That needs independent cryptographic review, which is the gate on 1.0.
 
-[Release notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.3.1) ·
+[Release notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.4.0) ·
 [How to review the design](/docs/reviewer-brief/)
 
 ## The problem
