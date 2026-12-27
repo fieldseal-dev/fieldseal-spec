@@ -93,7 +93,7 @@
     "@prisma/generator-helper": "7.10.1",
     "@prisma/internals": "7.10.1",
     "@types/node": "^24.3.0",
-    "prisma": "7.10.1",
+    "prisma": "8.0.1",
     "typescript": "~5.9.3",
     "vitest": "^4.1.12"
   },
