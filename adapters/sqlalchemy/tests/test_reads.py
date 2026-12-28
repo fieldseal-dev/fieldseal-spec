@@ -165,6 +165,33 @@ REFUSED: dict[str, Shape] = {
     "a subquery of column()": lambda P, V: _derived(P),
     "loader criteria, column()": lambda P, V: sa.select(P.id).options(
         with_loader_criteria(P, sa.column("email") == SECRET)),
+    # a name in an inner select list does not hide the outer column
+    "column() of the outer table, in IN": lambda P, V: sa.select(P.id).where(
+        P.plain.in_(sa.select(sa.column("email")).select_from(V))),
+    "column() of the outer table, a scalar": lambda P, V: sa.select(
+        P.id, sa.select(sa.column("email")).select_from(V).limit(1)
+        .scalar_subquery()),
+    "column() of the outer table, labelled": lambda P, V: sa.select(
+        P.id, sa.select(sa.column("email").label("email")).select_from(V)
+        .limit(1).scalar_subquery()),
+    "column() of the outer table, beside a label": lambda P, V: sa.select(
+        P.id).where(sa.exists(sa.select(V.id.label("email")).where(
+            sa.column("email") == SECRET))),
+    # a window and GROUP BY mean the table's column, not a label
+    "window order column(), beside a label": lambda P, V: sa.select(
+        P.id.label("email"),
+        sa.func.row_number().over(order_by=sa.column("email"))),
+    "window order 'email', beside a label": lambda P, V: sa.select(
+        P.id.label("email"), sa.func.row_number().over(order_by="email")),
+    "window partition column(), beside a label": lambda P, V: sa.select(
+        P.id.label("email"),
+        sa.func.count().over(partition_by=sa.column("email"))),
+    "group_by column(), beside a label": lambda P, V: sa.select(
+        sa.literal(1).label("email"), sa.func.count()).select_from(
+            P).group_by(sa.column("email")),
+    "group_by 'email', beside a label": lambda P, V: sa.select(
+        sa.literal(1).label("email"), sa.func.count()).select_from(
+            P).group_by("email"),
     # a label in another case does not hide the column
     "order_by 'email' beside a label EMAIL": lambda P, V: sa.select(
         P.id.label("EMAIL"), P.email).order_by("email"),
@@ -288,6 +315,9 @@ def test_a_column_of_no_table_that_reads_nothing_encrypted_is_served(
              [1, 2, 3, 4]),
             (sa.select(sa.func.count(sa.column("email"))).select_from(P),
              [3]),
+            (sa.select(P.id).where(P.plain.in_(sa.select(
+                sa.column("plain")).select_from(clinic.Visit))).order_by(P.id),
+             [1, 2, 4]),
             # a text() statement's columns are its own, not the table's
             (sa.select(P.id).where(P.plain.in_(sa.text(
                 "SELECT 'x'").columns(sa.column("email", sa.String)))), [2])):

@@ -671,27 +671,31 @@ class _Walk:
 
     def _named(self, name: str, how: Read, where: str, spelled: str) -> None:
         """A column known only by its name, a string label or a `column()`
-        of no table. The innermost statement that has the name decides; a sort
-        key looks at the select list first, anything else at the FROMs."""
+        of no table. The innermost statement that has the name decides. A
+        statement's own sort key means its select list first; anywhere else,
+        a window and `GROUP BY` included, a name means a column of the FROMs,
+        and one in the select list does not end the search."""
         for stmt in reversed(self._around):
-            scopes = [_selected(stmt, name), _from_named(stmt, name)]
-            if how is not Read.KEY:
-                scopes.reverse()
-            hits = scopes[0]
-            if not any(name in _names(c) for c in hits):
-                hits = hits + scopes[1]  # another case: either may be meant
+            shown, read = _selected(stmt, name), _from_named(stmt, name)
+            first, then = (shown, read) if where in _SORTED else (read, shown)
+            found = any(name in _names(c) for c in first)
+            if not found or (how is Read.KEY and where not in _SORTED):
+                hits = first + then  # either may be meant
+            else:
+                hits = first
             for c in hits:
                 if guarded_type(c) and not (how is Read.KEY and isinstance(
                         c.type, IndexColumn)):
                     raise _refusal(c, f"is read in {where}, named by "
                                       f"{spelled}")
-            if hits:
+            if found or (where in _SORTED and hits):
                 return
 
 
 # -- helpers ---------------------------------------------------------------
 
 
+_SORTED = ("ORDER BY", "DISTINCT ON")  # where a name means a label first
 _COMPARED = "a subquery whose rows the database compares"
 _OUTER = ("in the condition of an outer join, where a wrong match hides the "
           "row's absence")
