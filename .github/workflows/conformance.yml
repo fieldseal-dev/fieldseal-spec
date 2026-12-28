@@ -1,32 +1,17 @@
 name: Conformance
 
 on:
-  # Not `main`: a push there is a promotion's merge commit, whose files the
-  # promotion PR just ran this workflow on (`main` holds nothing `dev` lacks),
-  # and the release tag runs it again before anything is published. The
-  # nightly `schedule` below still runs on `main`, the default branch.
-  push:
-    branches: [dev]
-    paths:
-      - "core/**"
-      - "adapters/**"
-      - "vectors/**"
-      - "tools/vector-gen/**"
-      - "tools/ucd-gen/**"
-      - "tools/release/**"
-      - "tools/conformance/**"
-      - "tools/backfill/**"
-      - "examples/**"
-      - "bench/backfill-rate/**"
-      - "bench/tools/**"
-      - "bench/adapter-overhead/**"
-      - ".github/workflows/conformance.yml"
+  # No `push`: a push to `dev` or `main` is a merge whose pull request already
+  # ran this workflow, and the promotion PR runs it on `dev` as a whole before
+  # `main` gets it. With `push` on, one merge into `dev` ran everything twice
+  # on the same commit while a promotion PR was open. The release tag runs it
+  # again before anything is published, and the nightly `schedule` below runs
+  # on `main`, the default branch.
   # No `paths:` on pull requests (#474). `conformance-ok` at the end of this
   # file is meant to be the required check on `main` and `dev` (a ruleset the
   # owner turns on; until then nothing is required), and a required check whose
   # workflow a path filter skipped is never reported, so the pull request
   # waits on it forever. A docs-only pull request pays for a full run instead.
-  # `push` keeps its filter: nothing requires a check on a push.
   pull_request:
   # release.yml calls this workflow on the tagged commit, and its `publish`
   # job needs the call to pass, so nothing is published from a commit whose
@@ -59,8 +44,9 @@ env:
   # A matrix cannot read `env`, so `cross-produce`'s `impl` list is the one
   # other copy, and that check is what keeps the two from drifting.
   CROSS_PRODUCERS: "python typescript java django prisma hibernate"
-  # The Java core's JDK (docs/27 §1): floor 21, pinned to one patch on push
-  # and PR. `java-core` floats to the latest 21 on the nightly (docs/14 §5).
+  # The Java core's JDK (docs/27 §1): floor 21, pinned to one patch on pull
+  # requests and the release tag. `java-core` floats to the latest 21 on the
+  # nightly (docs/14 §5).
   JAVA_VERSION: "21.0.12"
 
 jobs:
@@ -183,10 +169,9 @@ jobs:
       # dependencies, so its jobs fetched them from Maven Central on every
       # run and failed on HTTP 429. This key changes with the project's own
       # build files, a new key starts from the previous entry, and
-      # actions/cache saves from any branch, so a push to dev warms the
-      # pull requests that target it. The same step stands before every
-      # Gradle run below; the Hibernate key also hashes core/java, which that
-      # build includes.
+      # the nightly on `main` saves the entry every pull request can restore.
+      # The same step stands before every Gradle run below; the Hibernate key
+      # also hashes core/java, which that build includes.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
