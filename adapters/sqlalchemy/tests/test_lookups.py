@@ -7,6 +7,7 @@ the re-verification is tested on a bucket and not on a stand-in.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 from collections.abc import Callable, Iterator
 from itertools import count
@@ -15,8 +16,16 @@ from uuid import UUID
 
 import pytest
 import sqlalchemy as sa
-from fieldseal import FieldContext, Fieldseal
-from fieldseal.errors import CommitmentInvalid
+from fieldseal import FieldContext, Fieldseal, IndexDeclaration
+from fieldseal.cache import CachePolicy
+from fieldseal.errors import CommitmentInvalid, KeyUnavailable
+from fieldseal.keyprovider import (
+    EnvelopeKeyProvider,
+    InMemoryKeyDirectory,
+    WrappedIndexKey,
+    WrappedKeySet,
+    WrappedKeyVersion,
+)
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import InvalidRequestError, StatementError
@@ -711,10 +720,113 @@ def test_a_tenant_bound_lookup_needs_the_tenant_filter(
         c.execute(t.insert(), [{"id": 3, "tenant": "globex", "note": other}])
     q = sa.select(t.c.id, t.c.note).where(t.c.note == "SECRET")
     with Session(engine) as s, tenant_scope("acme"):
-        with pytest.raises(CommitmentInvalid):
+        with pytest.raises(CommitmentInvalid) as e:
             s.execute(q).all()
+        assert e.value.code == "COMMITMENT_INVALID"
+        names_the_filter(e)
         assert s.execute(q.where(t.c.tenant == "acme")).all() \
             == [(1, "SECRET")]
+        # Only the lookup's error says so: a plain read across tenants fails
+        # for a reason the hint would not describe.
+        with pytest.raises(CommitmentInvalid) as e:
+            s.execute(sa.select(t.c.note)).all()
+        assert FILTER not in str(e.value)
+
+
+FILTER = "Filter on your own plaintext tenant column"
+
+
+def names_the_filter(e: pytest.ExceptionInfo[Any]) -> None:
+    message = str(e.value)
+    assert "another tenant's row" in message
+    assert message.count(FILTER) == 1
+    assert "SECRET" not in message
+
+
+class _Wrapper:
+    async def unwrap(self, wrapped: bytes, scope: bytes) -> bytes:
+        return bytes(b ^ 0x55 for b in wrapped)
+
+
+def test_an_unloaded_tenants_key_names_the_filter_too(
+        md: sa.MetaData, make_engine: Callable[..., Engine]) -> None:
+    """With an envelope provider that has loaded only this tenant's keys, the
+    other tenant's row is `KEY_UNAVAILABLE`, which reads like a key-service
+    problem (#556)."""
+
+    def keys(scope: bytes, n: int) -> WrappedKeySet:
+        return WrappedKeySet(
+            scope=scope,
+            versions=(WrappedKeyVersion(
+                1, bytes([n]) * 16, bytes([n + 1]) * 32),),
+            active_version=1,
+            index_keys=(WrappedIndexKey(1, bytes([n + 2]) * 32),))
+
+    def context(tenant: str) -> FieldContext:
+        return FieldContext(
+            table_uuid=UUID(T_PATIENT).bytes, column_uuid=UUID(C_NOTE).bytes,
+            purpose="encrypt", tenant_id=tenant.encode(), row_id=None)
+
+    def client(*loaded: str) -> dict[str, Any]:
+        provider = EnvelopeKeyProvider(
+            wrapper=_Wrapper(),
+            directory=InMemoryKeyDirectory(
+                [keys(b"acme", 1), keys(b"globex", 11)]),
+            cache=CachePolicy(max_age=dt.timedelta(minutes=5),
+                              max_uses=1_000_000, capacity=16))
+        asyncio.run(provider.warm([
+            c for tenant in loaded for c in (
+                context(tenant), context(tenant).for_index("exact"))]))
+        return {**client_kwargs(), "key_provider": provider}
+
+    t = sa.Table(
+        "fs_note", md, sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("tenant", sa.String(50)),
+        sa.Column("note", Encrypted(str, column=C_NOTE, tenant_bound=True)),
+        sa.Column("note_bidx", IndexColumn(email_index(source="note"))),
+        info=fieldseal_table(T_PATIENT))
+    engine = make_engine()
+    md.drop_all(engine)
+    md.create_all(engine)
+    # The other tenant's row is another process's: a client with both
+    # tenants' keys seals it, and it is stored as bytes.
+    both = Fieldseal(**client("acme", "globex"), indexes=[
+        IndexDeclaration(
+            table_uuid=UUID(T_PATIENT).bytes, column_uuid=UUID(C_NOTE).bytes,
+            index_id="exact", suite_id=0xFF01, idf="hmac-sha512",
+            normalize="nfc-casefold-v1", truncate_bits=15,
+            projected_population=100_000)])
+
+    def index(tenant: str, value: str) -> bytes:
+        return both.blind_index(value, context(tenant).for_index("exact"))
+
+    wanted = index("acme", "SECRET")
+    other = next(v for v in (f"SECRET-{n}" for n in count())
+                 if index("globex", v) == wanted)
+    with engine.begin() as c:
+        c.execute(sa.text(
+            "insert into fs_note (id, tenant, note, note_bidx) "
+            "values (2, 'globex', :note, :bidx)"),
+            {"note": both.encrypt(other.encode(), context("globex")),
+             "bidx": wanted})
+    install(engine, metadata=md, client=client("acme"))
+    q = sa.select(t.c.id, t.c.note).where(t.c.note == "SECRET")
+    with Session(engine) as s:
+        with tenant_scope("acme"):
+            s.execute(t.insert(), [
+                {"id": 1, "tenant": "acme", "note": "SECRET"}])
+            s.commit()
+            with pytest.raises(KeyUnavailable) as e:
+                s.execute(q).all()
+            assert e.value.code == "KEY_UNAVAILABLE"
+            names_the_filter(e)
+            assert s.execute(q.where(t.c.tenant == "acme")).all() \
+                == [(1, "SECRET")]
+        # Here the lookup itself has no key: no row was read.
+        with tenant_scope("globex"), pytest.raises(KeyUnavailable) as e:
+            s.execute(q).all()
+        assert FILTER not in str(e.value)
+    md.drop_all(engine)
 
 
 def test_each_value_is_derived_once_per_execution(
