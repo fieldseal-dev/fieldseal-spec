@@ -19,11 +19,12 @@ from fieldseal import (
     first_unassigned,
     normalize,
 )
-from fieldseal.errors import InvalidArgument
+from fieldseal.errors import CommitmentInvalid, InvalidArgument, KeyUnavailable
 
 from . import codec
 from .context import require_tenant
 from .errors import FieldsealUnindexable
+from .tenantlookup import note_tenant_bound_read
 
 
 @dataclass(eq=False)
@@ -78,7 +79,12 @@ class ColumnBinding:
         """
         ctx = self.context()
         decrypted = self.client.is_ciphertext(raw)
-        plaintext = self.client.decrypt(raw, ctx)
+        try:
+            plaintext = self.client.decrypt(raw, ctx)
+        except (CommitmentInvalid, KeyUnavailable) as e:
+            if self.tenant_bound:
+                note_tenant_bound_read(e)
+            raise
         return codec.parse(self.kind, plaintext, label=self.label,
                            decrypted=decrypted)
 

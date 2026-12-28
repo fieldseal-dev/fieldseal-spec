@@ -217,7 +217,9 @@ stores a short keyed hash of the encrypted field's value. `findMany({ where:
 { email: v } })` is rewritten to look for `v`'s hash instead. The hash is
 deliberately truncated, so unrelated values share hashes: the database returns
 a few extra rows, and the extension decrypts every candidate and drops the
-ones that do not match before you see them.
+ones that do not match before you see them. On a `tenant_bound` field, a lookup
+also needs your own tenant filter: see
+[*Filter every lookup by tenant*](#filter-every-lookup-by-tenant).
 
 The index field must be `Bytes?` (optional), should have an `@@index`, and
 must not be `@unique` or `@id`: the generator refuses those. Its value is
@@ -515,6 +517,33 @@ await tenantScope("tenant-a", async () => {
 A write to a tenant-bound field with no tenant is refused. A row written for
 one tenant fails to decrypt under another: the binding is cryptographic, not a
 filter.
+
+### Filter every lookup by tenant
+
+**When you look up a tenant-bound field, filter on your own tenant field in the
+same `where`.** Here it is a plaintext field named `tenantId`:
+
+```ts
+await tenantScope(tenant, () =>
+  prisma.patient.findMany({ where: { email: "ada@example.com" as never, tenantId: tenant } }),
+);
+```
+
+Index values are short on purpose, so another tenant's row can have the same
+one by chance. The database returns that row too, it cannot be decrypted under
+the tenant in scope, and the whole query throws, even when the tenant's own row
+is there. It happens more often as the other tenants' rows grow: with 20,000 of
+them at `truncate_bits: 15`, 143 of 300 lookups failed without the filter and
+none with it. A lookup for a value nobody has fails as often. The same goes for
+a relation `where` under `include` or in a fluent read.
+
+The error's code is `COMMITMENT_INVALID`, or `KEY_UNAVAILABLE` when the key
+provider has not loaded the other tenant's keys. Its message names the missing
+filter as the likely cause. With `warmOnKeyMiss`, each such `KEY_UNAVAILABLE`
+also unwraps the current tenant's keys again before it is thrown. The extension
+cannot add the filter, because it does not know which field holds your tenant,
+and it does not skip the row, because a damaged row fails the same way and would
+then read as "not found".
 
 A query the callback returns without awaiting, `tenantScope("tenant-b", () =>
 prisma.patient.create(…))`, runs under that scope's tenant, also inside another

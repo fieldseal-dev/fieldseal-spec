@@ -174,8 +174,16 @@ MUTATIONS = [
     ("finder: its query does not carry its scope's token", M / "FieldsealQueries.java",
      "        query.setComment(scope.token());", "", [T + "*FinderTest"], "red"),
     ("scope: any statement on a thread with an open scope is permitted", M / "FinderScope.java",
-     "        return comment != null && OPEN.get().contains(comment);",
+     "        return comment != null\n"
+     "                && OPEN.get().stream().anyMatch(scope -> scope.token.equals(comment));",
      "        return !OPEN.get().isEmpty();", [T + "*QueryRefusalTest"], "red"),
+    # ---- the tenant filter in a failed lookup's error (docs/29 §3.1, #556) ------------------
+    ("tenant lookup: the error does not name the filter", M / "FieldsealQueries.java",
+     "                throw TenantLookup.named(e);", "                throw e;",
+     [T + "*TenantLookupTest"], "red"),
+    ("tenant lookup: an error of the flush gets the hint too", M / "FinderScope.java",
+     "        return failedRead == e;", "        return true;",
+     [T + "*TenantLookupTest"], "red"),
     # Criteria plans are not cached by default, so the finder's query is translated on every
     # run with or without the call; it is kept so that enabling that cache cannot leak the scope.
     ("finder: its query plan may be cached", M / "FieldsealQueries.java",

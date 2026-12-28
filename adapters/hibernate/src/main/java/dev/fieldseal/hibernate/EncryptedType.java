@@ -1,6 +1,8 @@
 package dev.fieldseal.hibernate;
 
+import dev.fieldseal.core.FieldContext;
 import dev.fieldseal.core.Fieldseal;
+import dev.fieldseal.core.errors.FieldsealError;
 import java.io.Serializable;
 import java.math.BigDecimal;
 import java.sql.PreparedStatement;
@@ -107,7 +109,15 @@ public final class EncryptedType implements UserType<Object> {
             return null;
         }
         Binding b = bound();
-        return b.spec.read(b.client, stored, b.spec.context(options.getSession()));
+        FieldContext context = b.spec.context(options.getSession());
+        try {
+            return b.spec.read(b.client, stored, context);
+        } catch (FieldsealError e) {
+            if (b.spec.tenantBound) {
+                FinderScope.readFailed(e);
+            }
+            throw e;
+        }
     }
 
     @Override

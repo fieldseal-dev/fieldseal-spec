@@ -240,7 +240,9 @@ encrypted column, the adapter stores a short keyed hash of each value in the
 `_bidx` column. `filter(email=v)` hashes `v` the same way and looks for
 matching hashes. The hash is deliberately truncated, so unrelated values share
 hashes: the database returns a few extra rows, and the adapter decrypts every
-candidate and drops the ones that do not match before you see them.
+candidate and drops the ones that do not match before you see them. On a
+tenant-bound column, a lookup also needs your own tenant filter: see
+[*Filter every lookup by tenant*](#filter-every-lookup-by-tenant).
 
 The options decide what counts as a match, how hard the hashes are to attack,
 and how much the index reveals. Choose them before the first write: changing
@@ -472,6 +474,29 @@ with tenant_scope(b"tenant-a"):
 A write to a tenant-bound column with no tenant set is refused. A row written
 for one tenant fails to decrypt under another: the binding is cryptographic,
 not a filter.
+
+### Filter every lookup by tenant
+
+**When you look up a tenant-bound column, filter on your own tenant column in
+the same query.** Here it is a plaintext field named `tenant_id`:
+
+```python
+with tenant_scope(tenant):
+    Patient.objects.get(email="ada@example.com", tenant_id=tenant)
+```
+
+Index values are short on purpose, so another tenant's row can have the same
+one by chance. The database returns that row too, it cannot be decrypted under
+the tenant in scope, and the whole query raises, even when the tenant's own row
+is there. It happens more often as the other tenants' rows grow: with 20,000 of
+them at `truncate_bits=15`, 132 of 300 lookups failed without the filter and
+none with it. A lookup for a value nobody has fails as often.
+
+The error is `CommitmentInvalid`, or `KeyUnavailable` when the key provider has
+not loaded the other tenant's keys. Its message names the missing filter as the
+likely cause. The adapter cannot add the filter, because it does not know which
+column holds your tenant, and it does not skip the row, because a damaged row
+fails the same way and would then read as "not found".
 
 For requests, subclass `TenantMiddleware` to return each request's tenant, and
 list it before any middleware that touches a tenant-bound column:

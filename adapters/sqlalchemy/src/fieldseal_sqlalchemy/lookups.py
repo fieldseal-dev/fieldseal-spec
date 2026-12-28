@@ -40,6 +40,7 @@ from sqlalchemy.sql.selectable import Select
 from .binding import IndexBinding
 from .errors import FieldsealNotSupported
 from .reads import Bucket, Term, bare, check_reads, cuts, result_columns
+from .tenantlookup import naming_the_tenant_filter
 from .types import DERIVED, Lookup, LookupValue, _label_of
 
 #: The caller's request for the unverified bucket (spec §10.2's hatch).
@@ -164,11 +165,13 @@ def verify(state: Any) -> Any:
                        {binding.equality(v.value) for v in term.lookups}))
 
     single = _single_entity(state, stmt)
-    result = state.invoke_statement(
-        statement=stmt.add_columns(*columns),
-        execution_options={_VERIFYING: frozenset(
-            v for term in terms for v in term.lookups)})
-    return _filtered(result, len(columns), checks, single)
+    with naming_the_tenant_filter(any(
+            binding.source.tenant_bound for _, binding, _ in checks)):
+        result = state.invoke_statement(
+            statement=stmt.add_columns(*columns),
+            execution_options={_VERIFYING: frozenset(
+                v for term in terms for v in term.lookups)})
+        return _filtered(result, len(columns), checks, single)
 
 
 def _source(term: Term) -> Any:

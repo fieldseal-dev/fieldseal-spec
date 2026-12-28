@@ -56,13 +56,14 @@ above) makes it equal the plaintext count exactly, so it is served.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 from django.db import models
 from django.db.models.query import ValuesIterable
 
 from .errors import FieldsealNotSupported
+from .tenantlookup import naming_the_tenant_filter
 
 #: The positions a wider index bucket *narrows* rather than widens, named for
 #: the refusal message. `.candidates()` does not lift either (G24, [#100]):
@@ -93,10 +94,10 @@ class _Bucketed:
     parameter for it.
     """
 
-    __slots__ = ()
+    __slots__ = ("field",)
 
-
-_BUCKETED = _Bucketed()
+    def __init__(self, field: Any) -> None:
+        self.field = field
 
 
 def _embedded_index_query(value: Any, bucket_only: bool = False,
@@ -277,6 +278,9 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         self._fieldseal_obligations: tuple[_Obligation, ...] = ()
         self._fieldseal_verify = True
         self._fieldseal_indexed = False
+        # A blind index over a tenant-bound column answered a term here, so
+        # another tenant's row can be among the candidates (#556).
+        self._fieldseal_tenant_lookup = False
         # True only inside `bulk_update`, which derives each index itself and
         # then reaches `update()` through Django with `Case` expressions for
         # the column and its index together (#240).
@@ -302,6 +306,7 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         clone._fieldseal_obligations = self._fieldseal_obligations
         clone._fieldseal_verify = self._fieldseal_verify
         clone._fieldseal_indexed = self._fieldseal_indexed
+        clone._fieldseal_tenant_lookup = self._fieldseal_tenant_lookup
         clone._fieldseal_indexes_derived = self._fieldseal_indexes_derived
         clone._mark_query()
         return clone
@@ -449,10 +454,12 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
             # the right is built whole before the name is rebound.
             clone._fieldseal_obligations = (*self._fieldseal_obligations, *found)
         if walked:
-            # Every entry, obligation or `_BUCKETED` marker, means the blind
+            # Every entry, obligation or `_Bucketed` marker, means the blind
             # index answered a term here; `_bucketed` reads it back off the
             # `verify` flag.
             clone._fieldseal_indexed = True
+            clone._fieldseal_tenant_lookup = self._fieldseal_tenant_lookup or any(
+                w.field._is_tenant_bound() for w in walked)
             clone._mark_query()
         return clone
 
@@ -554,7 +561,7 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
             # record, and every refusal below it is the caller's to accept.
             # The marker still goes back, because an embedding position has
             # to know these rows came out of a bucket.
-            return _BUCKETED
+            return _Bucketed(field)
         if lookup == "in":
             value = kwargs[key] = list(value)
         return self._obligation(field, lookup, value, key)
@@ -883,7 +890,7 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
                     self._refuse_traversal(key, field)
                 continue  # see `_predicate`: the lookup layer owns this one
             if not verifying:
-                out.append(_BUCKETED)
+                out.append(_Bucketed(field))
                 continue
             if reason is not None:
                 absent = self._bucket_absence(field, lookup, key)
@@ -980,7 +987,8 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         body still matches Django's, so an upstream change fails the build.
         """
         if self._result_cache is None:
-            rows: list[Any] = list(self._iterable_class(self))
+            with naming_the_tenant_filter(self._fieldseal_tenant_lookup):
+                rows: list[Any] = list(self._iterable_class(self))
             if self._verifying:
                 rows = [row for row in rows if self._matches(row)]
             self._result_cache = rows
@@ -1032,9 +1040,10 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         cached = self._result_cache
         if cached is not None:
             return bool(cached)
-        for row in self._iterable_class(self):
-            if self._matches(row):
-                return True
+        with naming_the_tenant_filter(self._fieldseal_tenant_lookup):
+            for row in self._iterable_class(self):
+                if self._matches(row):
+                    return True
         return False
 
     def get(self, *args: Any, **kwargs: Any) -> Any:
@@ -1093,9 +1102,10 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         cached = qs._result_cache
         if cached is not None:
             return cached[0] if cached else None
-        for row in qs._iterable_class(qs):
-            if qs._matches(row):
-                return row
+        with naming_the_tenant_filter(qs._fieldseal_tenant_lookup):
+            for row in qs._iterable_class(qs):
+                if qs._matches(row):
+                    return row
         return None
 
     def iterator(self, chunk_size: int | None = None) -> Any:
@@ -1107,17 +1117,25 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         stays a stream; failing rows are dropped as they pass.
         """
         rows = super().iterator(chunk_size=chunk_size)
+        if self._fieldseal_tenant_lookup:
+            rows = self._streamed(rows)
         if not self._verifying:
             return rows
         return (row for row in rows if self._matches(row))
+
+    @staticmethod
+    def _streamed(rows: Iterator[Any]) -> Iterator[Any]:
+        with naming_the_tenant_filter(True):
+            yield from rows
 
     async def aiterator(self, chunk_size: int = 2000) -> AsyncIterator[Any]:
         """`aiterator()` is the one async method not delegating to its sync
         twin (`aget`, `afirst`, `acount`... all wrap the overrides above), so
         it gets the same treatment as `iterator()` directly."""
-        async for row in super().aiterator(chunk_size=chunk_size):
-            if not self._verifying or self._matches(row):
-                yield row
+        with naming_the_tenant_filter(self._fieldseal_tenant_lookup):
+            async for row in super().aiterator(chunk_size=chunk_size):
+                if not self._verifying or self._matches(row):
+                    yield row
 
     # -- refusals ----------------------------------------------------------
 
