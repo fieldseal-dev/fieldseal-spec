@@ -2,7 +2,7 @@
 
 ## Current status
 
-**This project is pre-alpha. The specification has not been independently reviewed and no implementation exists. Do not use it in production.**
+**This project is pre-alpha. Neither the specification nor any implementation has been independently reviewed. The published packages are experimental pre-1.0 releases, for evaluation and feedback only. Do not use them in production.**
 
 An independent security review of the specification and at least one implementation is a **release gate for v1.0**, not a nice-to-have. The most relevant precedent: 37signals had a professional audit of their Rails encryption work and it found a deterministic-encryption flaw requiring emergency remediation days before launch, at a company with unusual engineering depth.
 

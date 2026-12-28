@@ -71,13 +71,15 @@ becomes a one-way door into a single language ecosystem.
    database cell, a frozen cipher-suite registry, a key hierarchy, a blind-index
    construction with a declared leakage budget, and a key-provider interface.
    With machine-readable test vectors.
-2. **Reference implementations** -- a core library per language (Python,
-   TypeScript, Java, .NET, Go) that all pass the same vectors, plus thin per-ORM
-   adapters. Core knows nothing about SQL; adapters know nothing about
+2. **Reference implementations** -- a core library per language that all pass the
+   same vectors (Python, TypeScript and Java today; .NET and Go are planned),
+   plus thin per-ORM adapters. Core knows nothing about SQL; adapters know nothing about
    cryptography.
 3. **An operational playbook** -- threat model, data-classification gate,
    zero-downtime migration, key-rotation runbook, KMS-outage degradation modes,
-   and published benchmarks.
+   and published benchmarks. Part of it exists today: the migration and
+   key-rotation tooling in the three released adapters. The standalone threat
+   model, the KMS-outage runbook and the benchmark results are still to come.
 
 ![Two implementations in different languages, each an application and ORM adapter over a Fieldseal core, share one database row. Core A seals the encrypted column and writes the blind index; core B opens the same envelope and queries the same index. Both cores unwrap tenant keys from the KMS in warm(), and both must pass the same pinned test vectors.](/figures/spec-overview.svg)
 
