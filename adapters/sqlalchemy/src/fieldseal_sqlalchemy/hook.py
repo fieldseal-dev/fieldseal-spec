@@ -52,6 +52,7 @@ from sqlalchemy.sql.util import find_tables
 
 from .binding import ColumnBinding, IndexBinding
 from .errors import FieldsealNotSupported
+from .lookups import approve
 from .reads import check_reads
 from .types import IndexValue, Sealed
 
@@ -278,7 +279,7 @@ class Installation:
             if state is not None:
                 self._check_statement(clauseelement, state, is_insert)
         if not isinstance(clauseelement, ExecutableDDLElement):
-            check_reads(clauseelement)
+            approve(check_reads(clauseelement), execution_options)
         if state is None:
             return clauseelement, multiparams, params
         if multiparams:

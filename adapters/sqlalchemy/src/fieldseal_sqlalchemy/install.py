@@ -24,7 +24,7 @@ from fieldseal import (
 )
 from sqlalchemy import Column, MetaData, Table, UniqueConstraint, event
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import Mapper, configure_mappers
+from sqlalchemy.orm import Mapper, Session, configure_mappers
 from sqlalchemy.sql import visitors
 from sqlalchemy.sql.ddl import ExecutableDDLElement
 from sqlalchemy.sql.dml import Insert, Update
@@ -43,6 +43,7 @@ from .hook import (
     named_like_any,
     raw_name,
 )
+from .lookups import verify
 from .reads import check_expression
 from .types import TABLE_INFO_KEY, UNBOUND, BlindIndex, Encrypted, IndexColumn
 
@@ -215,6 +216,8 @@ def _register(sync: Engine, metadata: MetaData, inst: Installation) -> None:
         event.listen(Engine, "before_execute", _engine_guard)
     if not event.contains(Mapper, "mapper_configured", _late_mapper):
         event.listen(Mapper, "mapper_configured", _late_mapper)
+    if not event.contains(Session, "do_orm_execute", verify):
+        event.listen(Session, "do_orm_execute", verify)
 
 
 NOT_INSTALLED = (
@@ -654,10 +657,10 @@ def _check_mapper(mapper: Any, orm: _OrmView, findings: _Findings) -> None:
 
 def _join_reads_bytes(join: Any) -> bool:
     try:
-        check_expression(join)
+        # a lookup too: the ORM would add it after the check, unverified
+        return bool(check_expression(join))
     except FieldsealNotSupported:
         return True
-    return False
 
 
 def _check_client_registry(client: Fieldseal, declared: Mapping[Any, Any],

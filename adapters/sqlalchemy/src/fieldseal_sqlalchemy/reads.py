@@ -27,16 +27,39 @@ included: an element with no rule of its own passes "refused" to everything
 under it. An index column is served in the same positions, and in ordering,
 grouping and `DISTINCT` as well (spec §7.10's row for the sibling column).
 
+**Lookup terms.** The same walk collects every lookup term (`E == v` and
+`E.in_(vs)`, rewritten onto the index by the comparator) with what may be done
+with it. A term matches a bucket, a superset of the answer (spec §7.5), so
+where it stands decides whether that superset can be narrowed:
+
+- `Bucket.VERIFIED`: under `AND` in the statement's own `WHERE`, or in an
+  inner join's condition. Every returned row satisfies it, so the session
+  listener can decrypt and drop the collisions.
+- `Bucket.BY_REQUEST`: under `OR`, in `EXISTS`, an `IN` subquery, a subquery
+  in `FROM`, or a branch of a `UNION` or `INTERSECT`. The rows cannot be
+  checked, but a wider match still gives a wider answer, so
+  `fieldseal_candidates` lifts the refusal.
+- `Bucket.NEVER`: anywhere a wider match can give a *narrower* answer, or
+  writes to it, or where this module cannot tell. Spec §10.2 (G24) forbids a
+  hatch there, and requires the message not to name one.
+
+A position with no rule of its own is `NEVER`, for the reason above.
+
+**What the ORM adds later.** A loader option's criteria join the statement, or
+one it leads to, only when the ORM compiles it, so they are read from the
+option here. A relationship's own join condition is checked at startup
+(FS-S012).
+
 **What the walk cannot see**, documented in the README: the text of `text()`
-and `literal_column()`, and what the ORM adds when it compiles the statement
-(loader criteria, a joined eager load's join). A relationship's own join
-condition is checked at startup instead (FS-S012).
+and `literal_column()`.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from enum import Enum
+from contextlib import contextmanager
+from dataclasses import dataclass
+from enum import Enum, IntEnum
 from typing import Any
 
 from sqlalchemy import Table
@@ -50,6 +73,7 @@ from sqlalchemy.sql.elements import (
     BooleanClauseList,
     Case,
     Cast,
+    ClauseElement,
     ClauseList,
     ColumnClause,
     Grouping,
@@ -77,11 +101,38 @@ from sqlalchemy.sql.selectable import (
     SelectStatementGrouping,
     TextualSelect,
     _CompoundSelectKeyword,
-    _MemoizedSelectEntities,
 )
 
 from .errors import FieldsealNotSupported
-from .types import Encrypted, IndexColumn, _ColumnComparison, _label_of
+from .types import (
+    Encrypted,
+    IndexColumn,
+    Lookup,
+    LookupValue,
+    _ColumnComparison,
+    _label_of,
+)
+
+
+class Bucket(IntEnum):
+    """What may be done with the bucket a lookup term matches. A position
+    under another takes the stricter of the two."""
+
+    VERIFIED = 0
+    BY_REQUEST = 1
+    NEVER = 2
+
+
+@dataclass(frozen=True)
+class Term:
+    """One lookup term in a statement."""
+
+    #: the index column it compares, of the table or alias it was built on
+    column: Any
+    lookups: tuple[LookupValue, ...]
+    bucket: Bucket
+    #: the position that made it less than VERIFIED
+    why: str
 
 
 class Read(Enum):
@@ -98,17 +149,72 @@ _COMPARING = {k for k in _CompoundSelectKeyword
               if k is not _CompoundSelectKeyword.UNION_ALL}
 
 
-def check_reads(stmt: Any) -> None:
+def check_reads(stmt: Any) -> list[Term]:
     """Refuse the statement if any encrypted or index column in it stands in
     a position that is not served, or if a hand-typed encrypted parameter
-    stands anywhere a write does not put it."""
-    _Walk().visit(stmt, Read.RESULT, "the select list")
+    stands anywhere a write does not put it. Returns its lookup terms."""
+    walk = _Walk()
+    walk.visit(stmt, Read.RESULT, "the select list")
+    return walk.terms
 
 
-def check_expression(expr: Any) -> None:
+def check_expression(expr: Any) -> list[Term]:
     """The same rule for a bare SQL expression, a relationship's join
     condition (FS-S012), as a predicate."""
-    _Walk().visit(expr, Read.VALUE, "a join condition")
+    walk = _Walk()
+    walk.visit(expr, Read.VALUE, "a join condition")
+    return walk.terms
+
+
+#: Functions of one row. Any other name may be an aggregate, whose answer the
+#: database computes over the whole bucket.
+_SCALAR = frozenset((
+    "abs", "ceil", "ceiling", "char_length", "coalesce", "concat",
+    "current_date", "current_time", "current_timestamp", "date", "date_trunc",
+    "extract", "floor", "greatest", "least", "left", "length", "localtime",
+    "localtimestamp", "lower", "ltrim", "now", "nullif", "random", "replace",
+    "right", "round", "rtrim", "strftime", "substr", "substring", "trim",
+    "upper"))
+
+
+def computes(el: Any) -> str | None:
+    """The first function in an expression that may answer over several rows,
+    or a window. A subquery inside it answers over its own rows."""
+    if isinstance(el, Over):
+        return "a window function"
+    if isinstance(el, FunctionElement):
+        name = str(getattr(el, "name", type(el).__name__))
+        if name.lower() not in _SCALAR or tuple(
+                getattr(el, "packagenames", ())):
+            return f"{name}()"
+    if isinstance(el, (Select, CompoundSelect, TextualSelect)) \
+            or _is_from(el):
+        return None
+    for child in el.get_children():
+        hit = computes(child)
+        if hit is not None:
+            return hit
+    return None
+
+
+def cuts(select: Any, nested: bool = False) -> str | None:
+    """What makes a select's rows depend on how many rows matched, so that a
+    wider bucket can push a right row out of it, or None."""
+    if select._limit_clause is not None or select._offset_clause is not None \
+            or select._fetch_clause is not None:
+        return "LIMIT or OFFSET"
+    if isinstance(select, Select):
+        # inside a subquery, a plain DISTINCT drops only equal rows
+        if select._distinct and (not nested or select._distinct_on
+                                 or select._pre_columns_clause is not None):
+            return "DISTINCT"
+        if select._group_by_clauses:
+            return "GROUP BY"
+        for el in (*select._raw_columns, *select._order_by_clauses):
+            hit = computes(el)
+            if hit is not None:
+                return hit
+    return None
 
 
 def encrypted_label(el: Any) -> str:
@@ -157,15 +263,37 @@ class _Walk:
 
     def __init__(self) -> None:
         #: a CTE is reached once per reference, and a recursive one from
-        #: inside itself, so each is walked once per way of reading it
-        self._seen: set[tuple[int, Read]] = set()
+        #: inside itself, so each is walked once per way of using it
+        self._seen: set[tuple[int, Bucket]] = set()
         #: the selects around the current element, for a string label
         self._around: list[Any] = []
+        self.terms: list[Term] = []
+        self._bucket = Bucket.VERIFIED
+        self._why = ""
+
+    @contextmanager
+    def _at(self, bucket: Bucket, why: str) -> Iterator[None]:
+        """Everything visited inside stands at `bucket` or stricter."""
+        before = self._bucket, self._why
+        if bucket > self._bucket:
+            self._bucket, self._why = bucket, why
+        try:
+            yield
+        finally:
+            self._bucket, self._why = before
 
     # -- statements -------------------------------------------------------
 
     def _dml(self, stmt: Any) -> None:
         kind = type(stmt).__name__.upper()
+        why = ("in a DELETE, which would delete every row of the bucket"
+               if kind == "DELETE" else
+               f"in an {kind}, which would write every row of the bucket")
+        self._options(stmt)
+        with self._at(Bucket.NEVER, why):
+            self._dml_parts(stmt, kind)
+
+    def _dml_parts(self, stmt: Any, kind: str) -> None:
         handled: list[Any] = [stmt.table]
         for el in _flat(stmt._returning):
             self.visit(el, Read.RESULT, "RETURNING")
@@ -218,17 +346,24 @@ class _Walk:
                              SelectStatementGrouping)):
             self._rows(el, how, where)
         elif _is_from(el):
-            self._from(el, how)
+            self._from(el)
         elif isinstance(el, FromStatement):
+            self._options(el)
             for col in _flat(el._raw_columns):
                 self.visit(col, how, where)
-            self.visit(el.element, how, where)
+            with self._at(Bucket.BY_REQUEST, "in a from_statement()"):
+                self.visit(el.element, how, where)
         elif isinstance(el, Exists):
-            for child in el.get_children():
-                self.visit(child, Read.UNREAD, "EXISTS")
+            with self._at(Bucket.BY_REQUEST, "inside EXISTS"):
+                for child in el.get_children():
+                    self.visit(child, Read.UNREAD, "EXISTS")
         elif isinstance(el, ScalarSelect):
-            self.visit(el.element, how, where if how is not Read.VALUE else
-                       "a subquery whose rows the database compares")
+            if how is Read.UNREAD:  # EXISTS holds its select in one
+                self.visit(el.element, how, where)
+                return
+            with self._at(Bucket.NEVER, "in a scalar subquery"):
+                self.visit(el.element, how, where if how is not Read.VALUE
+                           else _COMPARED)
         elif isinstance(el, (Grouping, Label)):
             self.visit(el.element, how, where)
         elif isinstance(el, _label_reference):
@@ -236,10 +371,28 @@ class _Walk:
         elif isinstance(el, _textual_label_reference):
             self._string_label(el, where)
         elif isinstance(el, LambdaElement):
-            for child in el.get_children():
-                self.visit(child, how, where)
+            with self._at(Bucket.BY_REQUEST, "in a lambda statement"):
+                for child in el.get_children():
+                    self.visit(child, how, where)
         elif isinstance(el, BinaryExpression) and _null_test(el):
             pass
+        elif isinstance(el, BinaryExpression) and _is_term(el):
+            self._term(el)
+        elif isinstance(el, BinaryExpression) \
+                and el.operator is operators.in_op \
+                and _is_subquery(el.right):
+            self._rest(el, (el.right,), _inside(el, where))
+            inner = el.right.element if isinstance(el.right, ScalarSelect) \
+                else el.right
+            with self._at(Bucket.BY_REQUEST, "in an IN subquery"):
+                self.visit(inner, Read.VALUE, _COMPARED)
+        elif isinstance(el, BooleanClauseList) \
+                and el.operator in (operators.and_, operators.or_):
+            under_or = el.operator is operators.or_ and len(el.clauses) > 1
+            with self._at(Bucket.BY_REQUEST if under_or else self._bucket,
+                          "under OR"):
+                for child in el.clauses:
+                    self.visit(child, how, _inside(el, where))
         elif isinstance(el, UnaryExpression) and how is Read.KEY \
                 and el.modifier is not None:
             # desc(), asc(), nulls_last(): still the key itself
@@ -261,11 +414,27 @@ class _Walk:
             self._rest(el, (), _inside(el, where))
 
     def _rest(self, el: Any, handled: Iterable[Any], where: str) -> None:
-        """Everything with no rule of its own: the bytes are read."""
+        """Everything with no rule of its own: the bytes are read, and a
+        lookup there may be negated or counted."""
         done = {id(h) for h in handled}
-        for child in el.get_children():
-            if id(child) not in done:
-                self.visit(child, Read.VALUE, where)
+        negated = isinstance(el, UnaryExpression) \
+            and el.operator is operators.inv
+        with self._at(Bucket.NEVER, "under a negation" if negated
+                      else f"in {where}"):
+            for child in el.get_children():
+                if id(child) not in done:
+                    self.visit(child, Read.VALUE, where)
+
+    def _term(self, el: Any) -> None:
+        """`index = lookup` or `index IN (lookups)`, as the comparator built
+        it, or with the operator turned by a negation."""
+        value = el.right.value
+        lookups = tuple(value) if isinstance(value, (list, tuple)) \
+            else (value,)
+        bucket, why = self._bucket, self._why
+        if el.operator not in (operators.eq, operators.in_op):
+            bucket, why = Bucket.NEVER, "under a negation"
+        self.terms.append(Term(el.left, lookups, bucket, why))
 
     def _column(self, el: Any, how: Read, where: str) -> None:
         if not guarded_type(el) or how in (Read.RESULT, Read.UNREAD):
@@ -275,6 +444,11 @@ class _Walk:
         raise _refusal(el, f"is read in {where}")
 
     def _parameter(self, el: Any) -> None:
+        if isinstance(el.type, Lookup):
+            raise FieldsealNotSupported(
+                "a lookup's parameter was taken out of the comparison it was "
+                "built in. Build the predicate with `==` or `in_()` on the "
+                "encrypted column (docs/31 §3.1). Nothing was executed.")
         if not guarded_type(el):
             return
         raise FieldsealNotSupported(
@@ -314,6 +488,7 @@ class _Walk:
                 self.visit(col, how, where)
             self._rest(el, el.column_args, "a text() statement")
             return
+        self._options(el)
         self._around.append(el)
         if isinstance(el, CompoundSelect):
             self._compound(el, how, where)
@@ -324,8 +499,9 @@ class _Walk:
     def _keys(self, el: Any) -> list[Any]:
         for part, name in ((el._order_by_clauses, "ORDER BY"),
                            (el._group_by_clauses, "GROUP BY")):
-            for key in part:
-                self.visit(key, Read.KEY, name)
+            with self._at(Bucket.NEVER, f"in {name}"):
+                for key in part:
+                    self.visit(key, Read.KEY, name)
         return [*el._order_by_clauses, *el._group_by_clauses]
 
     def _compound(self, el: Any, how: Read, where: str) -> None:
@@ -334,21 +510,35 @@ class _Walk:
             where = f"the select list of a {el.keyword.value}"
         elif how is Read.RESULT:
             _check_branches(el)
-        for part in el.selects:
-            self.visit(part, how, where)
+        minus = el.keyword in (_CompoundSelectKeyword.EXCEPT,
+                               _CompoundSelectKeyword.EXCEPT_ALL)
+        cut = cuts(el, nested=True) if len(self._around) > 1 else None
+        with self._at(Bucket.NEVER if minus or cut else Bucket.BY_REQUEST,
+                      f"in a subquery with {cut}" if cut and not minus else
+                      f"in a branch of {el.keyword.value}"):
+            for part in el.selects:
+                self.visit(part, how, where)
         self._rest(el, [*el.selects, *self._keys(el)],
                    "a clause of the statement")
 
     def _select(self, el: Any, how: Read, where: str) -> None:
+        cut = "HAVING" if el._having_criteria else (
+            cuts(el, nested=True) if len(self._around) > 1 else None)
+        with self._at(Bucket.NEVER if cut else self._bucket,
+                      f"in a {'sub' if len(self._around) > 1 else ''}query "
+                      f"with {cut}"):
+            self._select_parts(el, how, where)
+
+    def _select_parts(self, el: Any, how: Read, where: str) -> None:
         for col in el._raw_columns:
             if _is_from(col):
                 if how is Read.VALUE:
                     for c in col.c:
                         self.visit(c, how, where)
-                self._from(col, how)
+                self._from(col)
             else:
-                self.visit(col, how, where)
-        # Postgres' DISTINCT ON: `select.distinct(...)`, and 2.1's extension
+                with self._at(Bucket.NEVER, "in the select list"):
+                    self.visit(col, how, where)
         for key in el._distinct_on:
             self.visit(key, Read.KEY, "DISTINCT ON")
         ext = el._pre_columns_clause
@@ -356,14 +546,42 @@ class _Walk:
             isinstance(e, DistinctOnClause) for e in visitors.iterate(ext)))
         if el._distinct and not on and how is Read.RESULT:
             self._distinct(el)
+        for cond in el._where_criteria:
+            self.visit(cond, Read.VALUE, "WHERE")
+        handled = [*el._raw_columns, *el._distinct_on, *el._where_criteria,
+                   *self._keys(el), *self._joins(el)]
         # `with_only_columns()` after a join() keeps the old select list here
         # for its joins alone; it reaches nothing.
-        memo = [m for m in el._memoized_select_entities
-                if isinstance(m, _MemoizedSelectEntities)]
-        for m in memo:
-            self._rest(m, m._raw_columns, "a join condition")
-        self._rest(el, [*el._raw_columns, *el._distinct_on, *memo,
-                        *self._keys(el)], "a condition of the statement")
+        for memo in el._memoized_select_entities:
+            handled += [memo, *self._joins(memo)]
+        for frm in el.get_children():
+            if _is_from(frm) and not any(frm is h for h in handled):
+                handled.append(frm)
+                self._from(frm)
+        self._rest(el, handled, "HAVING" if el._having_criteria
+                   else "a clause of the statement")
+
+    def _joins(self, el: Any) -> list[Any]:
+        """The joins `Select.join()` recorded, each an entity or a
+        relationship, whose own condition the ORM has already spelled out.
+        A FULL join makes the rows of every join before it optional too."""
+        done = []
+        full = any(flags["full"] for *_, flags in el._setup_joins)
+        for target, onclause, left, flags in el._setup_joins:
+            outer = flags["isouter"] or full
+            with self._at(Bucket.NEVER if outer else self._bucket, _OUTER):
+                for part in (target, onclause, left):
+                    while not isinstance(part, ClauseElement) \
+                            and hasattr(part, "__clause_element__"):
+                        part = part.__clause_element__()
+                    if part is None or isinstance(part, str):
+                        continue
+                    done.append(part)
+                    if _is_from(part):
+                        self._from(part)
+                    else:
+                        self.visit(part, Read.VALUE, "a join condition")
+        return done
 
     def _distinct(self, el: Any) -> None:
         """`SELECT DISTINCT` compares every selected column. It is exact over
@@ -386,25 +604,44 @@ class _Walk:
             raise _refusal(c, "is read in SELECT DISTINCT without its "
                               "table's primary key beside it")
 
-    def _from(self, el: Any, how: Read) -> None:
+    def _from(self, el: Any) -> None:
         """A `FROM`: a subquery there hands its columns on, and what the
         statement then does with them is checked where it does it."""
         if isinstance(el, Join):
-            self._from(el.left, how)
-            self._from(el.right, how)
-            self.visit(el.onclause, Read.VALUE, "a join condition")
+            with self._at(Bucket.NEVER if el.full else self._bucket, _OUTER):
+                self._from(el.left)
+            with self._at(Bucket.NEVER if el.full or el.isouter
+                          else self._bucket, _OUTER):
+                self._from(el.right)
+                self.visit(el.onclause, Read.VALUE, "a join condition")
         elif _is_table(el):
             return
         elif isinstance(el, AliasedReturnsRows):
-            mark = (id(bare(el)), Read.RESULT)
+            mark = (id(bare(el)), self._bucket)
             if mark in self._seen:
                 return
             self._seen.add(mark)
             inner = el.element
-            self.visit(inner, Read.RESULT, "a subquery's select list")
+            with self._at(Bucket.BY_REQUEST, "in a subquery or a CTE"):
+                self.visit(inner, Read.RESULT, "a subquery's select list")
             self._rest(el, (inner,), "a FROM clause")
         else:
             self._rest(el, (), "a FROM clause")
+
+    def _options(self, stmt: Any) -> None:
+        """What a loader option adds to the statement, or to one it leads to,
+        when the ORM compiles it: `with_loader_criteria()`, and a
+        relationship's `and_()` under `joinedload()` or its kin. A lookup
+        there would run where nothing re-verifies it."""
+        for option in getattr(stmt, "_with_options", ()):
+            criteria = [getattr(option, "where_criteria", None)] + [
+                c for part in getattr(option, "context", ())
+                for c in getattr(part, "_extra_criteria", None) or ()]
+            with self._at(Bucket.NEVER, "in the criteria of a loader option, "
+                                        "which no check follows"):
+                for c in criteria:
+                    if _element(c):
+                        self.visit(c, Read.VALUE, "a loader option's criteria")
 
     # -- string labels ----------------------------------------------------
 
@@ -434,6 +671,21 @@ class _Walk:
 
 
 # -- helpers ---------------------------------------------------------------
+
+
+_COMPARED = "a subquery whose rows the database compares"
+_OUTER = ("in the condition of an outer join, where a wrong match hides the "
+          "row's absence")
+
+
+def _is_term(el: Any) -> bool:
+    return isinstance(el.right, BindParameter) \
+        and isinstance(el.right.type, Lookup)
+
+
+def _is_subquery(el: Any) -> bool:
+    return isinstance(el, (ScalarSelect, Select, CompoundSelect,
+                           SelectStatementGrouping))
 
 
 def _element(value: Any) -> bool:

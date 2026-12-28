@@ -23,6 +23,7 @@ from sqlalchemy.orm import (
     selectinload,
     subqueryload,
     undefer,
+    with_loader_criteria,
 )
 
 from fieldseal_sqlalchemy import FieldsealNotSupported
@@ -91,6 +92,13 @@ REFUSED: dict[str, Shape] = {
         sa.literal(SECRET) == P.email),
     "filter clause": lambda P, V: sa.select(sa.func.count(P.id).filter(
         sa.literal(SECRET) == P.email)),
+    # what the ORM adds when it compiles the statement
+    "loader criteria": lambda P, V: sa.select(P).options(
+        with_loader_criteria(P, sa.literal(SECRET) == P.email)),
+    "loader criteria, a lambda": lambda P, V: sa.select(P).options(
+        with_loader_criteria(P, lambda c: c.plain == c.email)),
+    "a joined load's condition": lambda P, V: sa.select(V).options(
+        joinedload(V.patient.and_(sa.literal(SECRET) == P.email))),
     # selected inside a comparison's operand
     "in a subquery of E": lambda P, V: sa.select(V.id).where(
         V.room.in_(sa.select(P.email))),

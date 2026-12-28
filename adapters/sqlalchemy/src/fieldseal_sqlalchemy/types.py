@@ -19,29 +19,41 @@ tenant or a client. What `install()` attaches (`_slot`) is not an
 `__init__` parameter, and the tenant is read at bind and result time, so one
 cached statement serves every tenant.
 
-**Lookups are not built yet.** The equality rewrite onto the serving index and
-its re-verification (`docs/31` §3) are the next increment. Until then each
-comparator refuses every operator but the NULL tests, when the expression is
-built: an `==` that reached the database would compare envelope bytes and
-return nothing, which spec §10.2 forbids.
+**Lookups (`docs/31` §3.1).** `E == v` and `E.in_(vs)` build the same
+predicate over the source's **serving** index column, with each plaintext held
+in a `LookupValue` under the private `Lookup` type; `I == v` on that index
+column builds the identical predicate. Nothing is derived when the expression
+is built, and nothing at bind time either: the engine hook derives each
+lookup it has checked (`lookups.py`) and `Lookup` binds only that, as
+`Encrypted` binds only what the hook sealed. So a lookup the hook did not see
+cannot run, and an index is derived once per execution, which is what an
+Argon2id index costs. Every other operator is refused when the expression is
+built: one that reached the database would compare envelope bytes and return
+nothing, which spec §10.2 forbids.
 """
 
 from __future__ import annotations
 
 import uuid as _uuid
 import weakref
+from collections.abc import Iterable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from fieldseal.blindindex import CardinalityOverride
+from sqlalchemy import Table
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import operators
 from sqlalchemy.sql.elements import (
     BinaryExpression,
     BindParameter,
+    ClauseElement,
     ColumnClause,
     Null,
 )
+from sqlalchemy.sql.selectable import Alias
 from sqlalchemy.types import LargeBinary, TypeDecorator
 
 from . import codec
@@ -86,13 +98,71 @@ _NULL_OPS = (operators.is_, operators.is_not, operators.eq, operators.ne)
 
 def _refuse_operator(label: str, op: Any) -> FieldsealNotSupported:
     name = getattr(op, "__name__", repr(op))
+    if op in (operators.ne, operators.not_in_op):
+        # Spec §10.2 (G24): not liftable, and the message must not name the
+        # hatch that lifts other refusals.
+        return FieldsealNotSupported(
+            f"`{name}` on {label}: a blind index matches a bucket of values, "
+            "so excluding a match would drop rows that hold other values and "
+            "nothing could put them back (spec §7.10, §10.2). Find the rows "
+            "that match with `==` or `in_()`, then exclude their primary "
+            "keys.")
     return FieldsealNotSupported(
         f"`{name}` on {label}: a column holding envelopes cannot be compared, "
         "ordered, grouped or passed to a function in SQL, because the "
         "database sees only ciphertext under a fresh nonce (spec §10.2). "
-        "`== None`, `is_(None)` and `is_not(None)` are served. Equality "
-        "lookups through the blind index (docs/31 §3) are not built in this "
-        "version of the adapter.")
+        "`== value` and `in_([values])` are served through the column's "
+        "blind index, and `== None`, `is_(None)` and `is_not(None)` exactly. "
+        "For a range or a pattern, read the rows and filter in Python after "
+        "decryption (spec §7.10).")
+
+
+class LookupValue:
+    """One plaintext a query looks for, and the index it is looked up in.
+
+    Compared and hashed by identity: the hook approves this very object for
+    one execution. Its `repr` does not show the value."""
+
+    __slots__ = ("value", "slot")
+
+    def __init__(self, value: Any, slot: _Slot[IndexBinding]) -> None:
+        self.value = value
+        self.slot = slot
+
+    def __repr__(self) -> str:
+        return "<fieldseal lookup value>"
+
+
+#: What the hook derived for the statement now executing, by lookup value.
+#: Replaced at every statement on an installed engine, so it never outlives
+#: the one it was derived for, its tenant included.
+DERIVED: ContextVar[Mapping[LookupValue, bytes]] = ContextVar(
+    "fieldseal_sqlalchemy_derived", default=MappingProxyType({}))
+
+
+class Lookup(TypeDecorator[Any]):
+    """The type of a lookup's bind parameter: binds the index value the hook
+    derived for it, and refuses anything else (`docs/31` §3.1)."""
+
+    impl = LargeBinary
+    cache_ok = True
+
+    def process_bind_param(self, value: Any, dialect: Dialect) -> Any:
+        derived = DERIVED.get().get(value) if isinstance(value, LookupValue) \
+            else None
+        if derived is None:
+            raise FieldsealNotSupported(
+                "a lookup on an encrypted column reached the database without "
+                "passing the adapter's statement check: the statement ran on "
+                "an engine install() never touched, or the lookup was added "
+                "to it after the check. Put the lookup in the select's own "
+                "where() (docs/31 §3.1).")
+        return derived
+
+    def process_literal_param(self, value: Any, dialect: Dialect) -> str:
+        raise FieldsealNotSupported(
+            "a lookup value cannot be rendered inline with literal_binds "
+            "(docs/31 §2.1)")
 
 
 class _ColumnComparison(BinaryExpression[Any]):
@@ -139,7 +209,9 @@ def _is_column(other: tuple[Any, ...]) -> bool:
 
 class _GuardedComparator(TypeDecorator.Comparator[Any]):
     """Lets the NULL tests through, defers a column-to-column `==`/`!=` to
-    compile time (`_ColumnComparison`), and refuses every other operator."""
+    compile time (`_ColumnComparison`), rewrites `==` and `in_()` over plain
+    values onto the index `_index()` names, and refuses every other
+    operator."""
 
     def _label(self) -> str:
         return _label_of(self.type)
@@ -149,7 +221,59 @@ class _GuardedComparator(TypeDecorator.Comparator[Any]):
             return super().operate(op, *other, **kwargs)
         if op in (operators.eq, operators.ne) and _is_column(other):
             return _ColumnComparison(self.expr, other[0], op)
+        if op is operators.eq and len(other) == 1:
+            index = self._index()
+            return _predicate(index, op, self._value(other[0], index))
+        if op is operators.in_op and len(other) == 1:
+            index = self._index()
+            return _predicate(index, op, [
+                self._value(v, index) for v in self._members(other[0])])
         raise _refuse_operator(self._label(), op)
+
+    def _index(self) -> Any:
+        """The index column a lookup on this column compares."""
+        raise NotImplementedError
+
+    def _table_column(self) -> Any:
+        """The column itself, of an installed table or an alias of it. A
+        subquery's or a CTE's column, or a label, is refused: its index would
+        have to come from the same row, which nothing there says."""
+        col = self.expr._deannotate()
+        table = getattr(col, "table", None)
+        while isinstance(table, Alias):
+            table = table.element
+        if not isinstance(col, ColumnClause) or not isinstance(table, Table):
+            raise FieldsealNotSupported(
+                f"a lookup on {self._label()} through a subquery, a CTE or a "
+                "label. Put the lookup on the table or the mapped class "
+                "itself, inside the subquery (docs/31 §3.1).")
+        return col
+
+    def _value(self, value: Any, index: Any) -> LookupValue:
+        if value is None:
+            raise FieldsealNotSupported(
+                f"None among the values of in_() on {self._label()}: SQL's IN "
+                "never matches NULL. Use `is_(None)` for the rows without a "
+                "value (docs/31 §3.1).")
+        if isinstance(value, ClauseElement) \
+                or hasattr(value, "__clause_element__"):
+            raise FieldsealNotSupported(
+                f"a lookup on {self._label()} takes a plain Python value, not "
+                f"a SQL expression ({type(value).__name__}): the index is "
+                "derived from the plaintext in Python, and the database never "
+                "has it (docs/31 §3.1).")
+        return LookupValue(value, index.type._slot)
+
+    def _members(self, values: Any) -> list[Any]:
+        if isinstance(values, (str, bytes, Mapping)) \
+                or isinstance(values, ClauseElement) \
+                or hasattr(values, "__clause_element__") \
+                or not isinstance(values, Iterable):
+            raise FieldsealNotSupported(
+                f"in_() on {self._label()} takes a list of plain Python "
+                f"values, not {type(values).__name__}: each is looked up "
+                "through the blind index (docs/31 §3.1).")
+        return list(values)
 
     def reverse_operate(self, op: Any, other: Any, **kwargs: Any) -> Any:
         if op in _NULL_OPS and _is_null((other,)):
@@ -157,6 +281,59 @@ class _GuardedComparator(TypeDecorator.Comparator[Any]):
         if op in (operators.eq, operators.ne) and _is_column((other,)):
             return _ColumnComparison(other, self.expr, op)
         raise _refuse_operator(self._label(), op)
+
+
+def _predicate(index: Any, op: Any, value: Any) -> Any:
+    """`index = value` or `index IN (values)`, built by SQLAlchemy's own
+    operators, under the comparator that would refuse them."""
+    return TypeDecorator.Comparator.operate(
+        index.comparator, op, BindParameter(
+            None, value, type_=Lookup(), unique=True,
+            expanding=op is operators.in_op))
+
+
+class _EncryptedComparator(_GuardedComparator):
+    """`docs/31` §3.1, L2 (b): a lookup is rewritten onto the serving index.
+
+    The index is found from the declarations of the column's own table, so an
+    expression may be built before `install()` runs, as one at module level
+    is. Executed without `install()`, it is refused."""
+
+    def _index(self) -> Any:
+        col = self._table_column()
+        building = False
+        for sibling in col.table.c:
+            if not isinstance(sibling.type, IndexColumn) \
+                    or sibling.type.declaration.source != col.key:
+                continue
+            if not sibling.type.declaration.building:
+                return sibling
+            building = True
+        if building:
+            raise _still_building(self._label())
+        raise FieldsealNotSupported(
+            f"a lookup on {self._label()}, which declares no blind index. "
+            "Declare an IndexColumn(BlindIndex(source=...)) beside it, or "
+            "read the rows and compare in Python after decryption (docs/31 "
+            "§3.1).")
+
+
+class _IndexComparator(_GuardedComparator):
+    """`docs/31` §3.1, L2 (a): `index == plaintext`, the same predicate."""
+
+    def _index(self) -> Any:
+        col = self._table_column()
+        if col.type.declaration.building:
+            raise _still_building(self._label())
+        return col
+
+
+def _still_building(label: str) -> FieldsealNotSupported:
+    return FieldsealNotSupported(
+        f"a lookup on {label}, whose blind index is declared building=True: "
+        "rows the reindex has not reached hold NULL there, so the answer "
+        "would be short. It is served once the index is switched to serving "
+        "(tools/backfill/PROCEDURE.md §13.4, docs/31 §2.3).")
 
 
 class _Slot(Generic[_B]):
@@ -233,7 +410,7 @@ class Encrypted(TypeDecorator[Any]):
 
     impl = LargeBinary
     cache_ok = True
-    comparator_factory = _GuardedComparator
+    comparator_factory = _EncryptedComparator
 
     def __init__(self, value_type: type[Any], column: str,
                  tenant_bound: bool = False) -> None:
@@ -353,7 +530,7 @@ class IndexColumn(TypeDecorator[Any]):
 
     impl = LargeBinary
     cache_ok = True
-    comparator_factory = _GuardedComparator
+    comparator_factory = _IndexComparator
 
     def __init__(self, declaration: BlindIndex) -> None:
         if not isinstance(declaration, BlindIndex):
