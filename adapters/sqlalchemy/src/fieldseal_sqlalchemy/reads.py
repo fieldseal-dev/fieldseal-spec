@@ -80,6 +80,7 @@ from sqlalchemy.sql.elements import (
     Label,
     Null,
     Over,
+    TextClause,
     Tuple,
     TypeCoerce,
     UnaryExpression,
@@ -182,6 +183,10 @@ def computes(el: Any) -> str | None:
     or a window. A subquery inside it answers over its own rows."""
     if isinstance(el, Over):
         return "a window function"
+    raw = el.text if isinstance(el, TextClause) else (
+        el.name if getattr(el, "is_literal", False) else "")
+    if "(" in raw:  # raw SQL: any call in it may be an aggregate
+        return "a function in raw SQL text"
     if isinstance(el, FunctionElement):
         name = str(getattr(el, "name", type(el).__name__))
         if name.lower() not in _SCALAR or tuple(
@@ -265,7 +270,8 @@ class _Walk:
         #: a CTE is reached once per reference, and a recursive one from
         #: inside itself, so each is walked once per way of using it
         self._seen: set[tuple[int, Bucket]] = set()
-        #: the selects around the current element, for a string label
+        #: the statements around the current element, for a column known
+        #: only by its name
         self._around: list[Any] = []
         self.terms: list[Term] = []
         self._bucket = Bucket.VERIFIED
@@ -290,8 +296,10 @@ class _Walk:
                if kind == "DELETE" else
                f"in an {kind}, which would write every row of the bucket")
         self._options(stmt)
+        self._around.append(stmt)
         with self._at(Bucket.NEVER, why):
             self._dml_parts(stmt, kind)
+        self._around.pop()
 
     def _dml_parts(self, stmt: Any, kind: str) -> None:
         handled: list[Any] = [stmt.table]
@@ -437,7 +445,11 @@ class _Walk:
         self.terms.append(Term(el.left, lookups, bucket, why))
 
     def _column(self, el: Any, how: Read, where: str) -> None:
-        if not guarded_type(el) or how in (Read.RESULT, Read.UNREAD):
+        if how in (Read.RESULT, Read.UNREAD):
+            return
+        if not guarded_type(el):
+            if el.table is None and not el.is_literal:
+                self._named(el.name, how, where, f"column({el.name!r})")
             return
         if how is Read.KEY and isinstance(el.type, IndexColumn):
             return
@@ -650,24 +662,24 @@ class _Walk:
         against the select's columns and then its FROMs. Resolved here the
         same way; where one name fits several columns, any encrypted one
         refuses it."""
-        name = el.element
-        if not self._around:
-            return
-        select = self._around[-1]
-        cols = list(result_columns(select))
-        for c in cols:
-            if isinstance(c, Label) and c.name == name:
-                hits = [c]
-                break
-        else:
-            hits = [c for c in cols if name in _names(c)]
-            if not hits and isinstance(select, Select):
-                hits = [c for f in select.get_final_froms()
-                        for t in _tables(f) for c in t.c if name in _names(c)]
-        for c in hits:
-            if isinstance(getattr(c, "type", None), Encrypted):
-                raise _refusal(c, f"is read in {where}, named by the string "
-                                  f"{name!r}")
+        self._named(el.element, Read.KEY, where, f"the string {el.element!r}")
+
+    def _named(self, name: str, how: Read, where: str, spelled: str) -> None:
+        """A column known only by its name, a string label or a `column()`
+        of no table. The innermost statement that has the name decides; a sort
+        key looks at the select list first, anything else at the FROMs."""
+        for stmt in reversed(self._around):
+            scopes = [_selected(stmt, name), _from_named(stmt, name)]
+            if how is not Read.KEY:
+                scopes.reverse()
+            hits = scopes[0] or scopes[1]
+            for c in hits:
+                if guarded_type(c) and not (how is Read.KEY and isinstance(
+                        c.type, IndexColumn)):
+                    raise _refusal(c, f"is read in {where}, named by "
+                                      f"{spelled}")
+            if hits:
+                return
 
 
 # -- helpers ---------------------------------------------------------------
@@ -740,6 +752,30 @@ def _names(c: Any) -> set[str]:
     """Every name a string can reach a column by."""
     return {n for n in (getattr(c, "name", None), getattr(c, "key", None),
                         getattr(c, "_tq_label", None)) if n}
+
+
+def _match(c: Any, name: str) -> bool:
+    """Case is ignored, as SQLite does even for a quoted name."""
+    return name.lower() in {n.lower() for n in _names(c)}
+
+
+def _selected(stmt: Any, name: str) -> list[Any]:
+    """What `name` means in a select list. A label hides the columns."""
+    hits = [c for c in result_columns(stmt) if _match(c, name)]
+    return [c for c in hits if isinstance(c, Label)][:1] or hits
+
+
+def _from_named(stmt: Any, name: str) -> list[Any]:
+    """The columns called `name` in the tables a statement reads."""
+    if isinstance(stmt, Select):
+        froms = list(stmt.get_final_froms())
+    elif isinstance(stmt, (Insert, Update, Delete)):
+        froms = [stmt.table, *(f for w in getattr(stmt, "_where_criteria", ())
+                               for f in w._from_objects)]
+    else:
+        return []
+    return [c for f in froms for t in _tables(f) for c in t.c
+            if _match(c, name)]
 
 
 def _check_branches(el: Any) -> None:

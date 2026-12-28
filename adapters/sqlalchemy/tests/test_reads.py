@@ -128,6 +128,31 @@ REFUSED: dict[str, Shape] = {
         sa.select(P.email), sa.select(P.email)).order_by("email"),
     "window order 'email'": lambda P, V: sa.select(
         P.email, sa.func.row_number().over(order_by="email")),
+    # a column() of no table, which the database resolves by its name
+    "order_by column()": lambda P, V: sa.select(P.id).order_by(
+        sa.column("email")),
+    "group_by column()": lambda P, V: sa.select(
+        sa.func.count()).select_from(P).group_by(sa.column("email")),
+    "column() == v": lambda P, V: sa.select(P.id).where(
+        sa.column("email") == SECRET),
+    "column() == v, another case": lambda P, V: sa.select(P.id).where(
+        sa.column("EMAIL") == SECRET),
+    "a function of column()": lambda P, V: sa.select(P.id).where(
+        sa.func.lower(sa.column("email")) == SECRET),
+    "column() of a joined table": lambda P, V: sa.select(V.id).join(
+        V.patient).where(sa.column("email") == SECRET),
+    "column() of the outer select": lambda P, V: sa.select(P.id).where(
+        sa.exists(sa.select(V.id).where(V.room == sa.column("email")))),
+    "column() naming a label": lambda P, V: sa.select(
+        P.email.label("e")).order_by(sa.column("e")),
+    "column() naming the index": lambda P, V: sa.select(P.id).where(
+        sa.column("email_bidx") == b"\x00\x01"),
+    "update by column()": lambda P, V: sa.update(P).where(
+        sa.column("email") == SECRET).values(plain="r"),
+    "update a plain column from column()": lambda P, V: sa.update(P).values(
+        plain=sa.column("email")),
+    "delete by column()": lambda P, V: sa.delete(P).where(
+        sa.column("email") == SECRET),
     # set operations
     "union": lambda P, V: sa.union(sa.select(P.email), sa.select(P.email)),
     "intersect": lambda P, V: sa.intersect(
@@ -234,6 +259,20 @@ def test_a_parameter_typed_as_encrypted_is_refused(clinic: Clinic) -> None:
 
 
 # -- what stays served ------------------------------------------------------
+
+
+def test_a_column_of_no_table_that_reads_nothing_encrypted_is_served(
+        clinic: Clinic) -> None:
+    P = clinic.Patient
+    for stmt, want in (
+            (sa.select(P.id).where(sa.column("plain") == "x"), [2]),
+            (sa.select(P.id).where(sa.column("email").is_(None)), [4]),
+            (sa.select(P.id.label("email")).order_by(sa.column("email")),
+             [1, 2, 3, 4]),
+            (sa.select(sa.func.count(sa.column("email"))).select_from(P),
+             [3])):
+        assert _rows(clinic, stmt) == [(n,) for n in want]
+    _rows(clinic, sa.select(P.id).order_by(sa.column("email_bidx")))
 
 
 def _rows(clinic: Clinic, stmt: Any) -> list[Any]:

@@ -82,7 +82,7 @@ with Session(engine) as session:
 
 Each is rewritten onto the column's blind index. An index value is shared by
 several values on purpose (spec §7.4), so the database returns a **bucket**,
-and the adapter decrypts it and returns only the rows that match. Three things
+and the adapter decrypts it and returns only the rows that match. Four things
 follow:
 
 - **Equality is the index's own.** Under the default `nfc-casefold-v1`,
@@ -95,6 +95,12 @@ follow:
 - **Pagination on a lookup is refused,** because `LIMIT` would count rows the
   check then drops. Read the rows, which one bucket bounds, and slice them in
   Python. Counting, grouping and `OR` are the same.
+- **On a `tenant_bound` column, filter on your plaintext tenant column too:**
+  `where(P.ssn == v, P.tenant_id == tenant)`. Another tenant's row can share
+  the bucket by chance, and it cannot be decrypted under this tenant, so
+  without the filter the whole query fails with `CommitmentInvalid`, more
+  often as the table grows. The adapter does not know your tenant column, and
+  it does not skip such a row, because a damaged row looks the same.
 
 `execution_options(fieldseal_candidates=True)` returns the unverified bucket,
 for a caller that checks each row itself. It does not lift a negation, a
@@ -145,7 +151,7 @@ primary keys.
 | a lookup for a value the index cannot take | 🛑 refused under `on_unindexable="refuse"`; ✅ verified by raw bytes under `"bucket"` |
 | any other operator on `E` or `I` (`E > value`, `E.like(...)`, `E.desc()`, …), or a lookup whose operand is a SQL expression | 🛑 refused when built |
 | `E == other_column` in SQL | 🛑 refused |
-| `E` read by the database: `order_by(E)` or `order_by("email")`, `group_by`, a function, a window, `literal(v) == E`, `plain == E`, `cast(E, …) == v`, `tuple_(…)`, `plain.in_(select(E))`, `union(select(E), …)`, and any other position than a column that reaches the result, `IS [NOT] NULL` or a plain `count(E)` | 🛑 refused |
+| `E` read by the database: `order_by(E)`, `order_by("email")` or `order_by(column("email"))`, `group_by`, a function, a window, `literal(v) == E`, `plain == E`, `cast(E, …) == v`, `tuple_(…)`, `plain.in_(select(E))`, `union(select(E), …)`, and any other position than a column that reaches the result, `IS [NOT] NULL` or a plain `count(E)` | 🛑 refused |
 | `select(E).distinct()` | 🛑 refused, unless the table's primary key is selected with it (`select(P).distinct()` ✅) |
 | `literal_binds` with an encrypted, index or lookup value | 🛑 refused |
 | a refusal's message | ✅ no row values: raised in the hook, and `hide_parameters=True` is required |
@@ -175,7 +181,13 @@ report (§6).
   `literal_column()` cannot be intercepted**: they store what they are given,
   and what they compare or order is envelope bytes. That includes a `text()`
   or `literal_column()` fragment inside a statement the adapter otherwise
-  checks: `order_by(text("email"))` runs, in envelope order.
+  checks: `order_by(text("email"))` runs, in envelope order. Beside a lookup,
+  a fragment with a parenthesis is refused without `fieldseal_candidates`,
+  since it may count the bucket; any other fragment, a `LIMIT` in
+  `order_by(text(...))` included, runs over the bucket unseen.
+- **A read through an untyped stand-in is not checked**:
+  `sa.table("patient", sa.column("email"))` returns and compares envelope
+  bytes. Read through the installed `Table` or the mapped class.
 - **An Argon2id index costs 10 to 100 ms for each value looked up** (spec
   §7.3), once per execution, in the thread or the event loop that runs the
   query; `in_()` pays it per value.

@@ -11,10 +11,12 @@ import datetime as dt
 from collections.abc import Callable, Iterator
 from itertools import count
 from typing import Any
+from uuid import UUID
 
 import pytest
 import sqlalchemy as sa
-from fieldseal import Fieldseal
+from fieldseal import FieldContext, Fieldseal
+from fieldseal.errors import CommitmentInvalid
 from sqlalchemy import event
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import InvalidRequestError, StatementError
@@ -356,6 +358,10 @@ BY_REQUEST: dict[str, Shape] = {
         P.email, sa.func.max(P.id)).where(P.email == V1).group_by(P.id),
     "group by": lambda P, V: sa.select(P.id, P.email).where(
         P.email == V1).group_by(P.id),
+    "a raw SQL count": lambda P, V: sa.select(P.email, sa.literal_column(
+        "count(*) OVER ()")).where(P.email == V1),
+    "a text() count": lambda P, V: sa.select(P.email, sa.text(
+        "count(*) OVER ()")).where(P.email == V1),
     "window": lambda P, V: sa.select(P.email, sa.func.row_number().over(
         order_by=P.id)).where(P.email == V1),
     "the source not selected": lambda P, V: sa.select(P.id).where(
@@ -475,6 +481,15 @@ def test_a_scalar_function_is_not_an_aggregate(clinic: Clinic) -> None:
             P.email == "ann@x.com").order_by(sa.func.lower(P.plain))).all()
         assert sorted(got, key=str) == [("ann@x.com", "X"),
                                         ("ann@x.com", None)]
+
+
+def test_raw_sql_that_calls_nothing_is_not_an_aggregate(
+        clinic: Clinic) -> None:
+    P = clinic.Patient
+    with Session(clinic.engine) as s:
+        assert s.execute(sa.select(P.email, sa.literal_column("1")).where(
+            P.email == "ann@x.com").order_by(sa.text("fs_patient.id"))
+            ).all() == [("ann@x.com", 1)] * 2
 
 
 # -- operands and declarations ------------------------------------------------
@@ -638,6 +653,7 @@ def notes(make_engine: Callable[..., Engine], md: sa.MetaData
           ) -> Iterator[tuple[Engine, sa.Table, Fieldseal]]:
     t = sa.Table(
         "fs_note", md, sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("tenant", sa.String(50)),
         sa.Column("note", Encrypted(str, column=C_NOTE, tenant_bound=True)),
         sa.Column("note_bidx", IndexColumn(email_index(source="note"))),
         info=fieldseal_table(T_PATIENT))
@@ -648,7 +664,8 @@ def notes(make_engine: Callable[..., Engine], md: sa.MetaData
     with engine.begin() as c:
         for n, tenant in enumerate(("acme", "globex"), 1):
             with tenant_scope(tenant):
-                c.execute(t.insert(), [{"id": n, "note": "SECRET"}])
+                c.execute(t.insert(), [
+                    {"id": n, "tenant": tenant, "note": "SECRET"}])
     yield engine, t, client
     md.drop_all(engine)
 
@@ -656,18 +673,48 @@ def notes(make_engine: Callable[..., Engine], md: sa.MetaData
 def test_one_cached_statement_serves_two_tenants(
         notes: tuple[Engine, sa.Table, Fieldseal]) -> None:
     engine, t, _ = notes
-    q = sa.select(t.c.id, t.c.note).where(t.c.note == "SECRET")
+
+    def q(tenant: str) -> Any:
+        return sa.select(t.c.id, t.c.note).where(
+            t.c.note == "SECRET", t.c.tenant == tenant)
+
     with Session(engine) as s:
         hits = []
         event.listen(engine, "before_cursor_execute", lambda c, cu, st, pa,
                      context, m: hits.append(context.cache_hit.name))
         for tenant, want in (("acme", 1), ("globex", 2), ("acme", 1)):
             with tenant_scope(tenant):
-                assert s.execute(q).all() == [(want, "SECRET")]
+                assert s.execute(q(tenant)).all() == [(want, "SECRET")]
         assert hits[1:] == ["CACHE_HIT", "CACHE_HIT"]
-        refused(lambda: s.execute(q), match="no tenant is set")
-        refused(lambda: s.execute(q, execution_options=BUCKET),
+        refused(lambda: s.execute(q("acme")), match="no tenant is set")
+        refused(lambda: s.execute(q("acme"), execution_options=BUCKET),
                 match="no tenant is set")
+
+
+def test_a_tenant_bound_lookup_needs_the_tenant_filter(
+        notes: tuple[Engine, sa.Table, Fieldseal]) -> None:
+    """An index value is short, so another tenant's row can share the bucket.
+    It cannot be decrypted under this tenant, and is not dropped in silence,
+    which would hide a damaged row too: the statement has to leave it out."""
+    engine, t, client = notes
+
+    def index(tenant: str, value: str) -> bytes:
+        return client.blind_index(value, FieldContext(
+            table_uuid=UUID(T_PATIENT).bytes, column_uuid=UUID(C_NOTE).bytes,
+            purpose="encrypt", tenant_id=tenant.encode(),
+            row_id=None).for_index("exact"))
+
+    wanted = index("acme", "SECRET")
+    other = next(v for v in (f"SECRET-{n}" for n in count())
+                 if index("globex", v) == wanted)
+    with engine.begin() as c, tenant_scope("globex"):
+        c.execute(t.insert(), [{"id": 3, "tenant": "globex", "note": other}])
+    q = sa.select(t.c.id, t.c.note).where(t.c.note == "SECRET")
+    with Session(engine) as s, tenant_scope("acme"):
+        with pytest.raises(CommitmentInvalid):
+            s.execute(q).all()
+        assert s.execute(q.where(t.c.tenant == "acme")).all() \
+            == [(1, "SECRET")]
 
 
 def test_each_value_is_derived_once_per_execution(
