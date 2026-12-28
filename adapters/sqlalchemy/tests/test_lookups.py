@@ -716,8 +716,12 @@ def test_a_lookup_the_hook_never_saw_does_not_bind(clinic: Clinic) -> None:
     for this execution."""
     P = clinic.Patient
     bind = (P.email == SECRET).right
-    assert ids(clinic, sa.select(P).where(P.email == "bob@x.com")) == [1]
-    for value in (bind.value, SECRET, b"\x00\x01", None):
+    mine = sa.select(P).where(P.email == "bob@x.com")
+    assert ids(clinic, mine) == [1]
+    # nor one it derived for an earlier statement
+    assert ids(clinic, sa.select(P).where(P.id == 1)) == [1]
+    spent = mine._where_criteria[0].right.value
+    for value in (spent, bind.value, SECRET, b"\x00\x01", None):
         with pytest.raises(FieldsealNotSupported, match="without passing") \
                 as e:
             bind.type.process_bind_param(value, clinic.engine.dialect)
