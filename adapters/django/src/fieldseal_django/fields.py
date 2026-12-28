@@ -28,13 +28,14 @@ from django.db.models.expressions import Case
 from django.db.models.fields import NOT_PROVIDED
 from django.db.models.functions import Cast
 from django.db.models.sql.compiler import SQLInsertCompiler, SQLUpdateCompiler
-from fieldseal.errors import InvalidArgument
+from fieldseal.errors import CommitmentInvalid, InvalidArgument, KeyUnavailable
 
 from . import codec, unindexable
 from .context import build_context
 from .declarations import BlindIndex, parse_uuid
 from .errors import FieldsealConfigurationError, FieldsealNotSupported
 from .signals import record_plaintext_read
+from .tenantlookup import note_tenant_bound_read
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from fieldseal import FieldContext
@@ -783,7 +784,12 @@ class Encrypted(models.Field):
                     raise
         else:
             blob = _to_bytes_from_db(value)
-        plain = client.decrypt(blob, ctx)
+        try:
+            plain = client.decrypt(blob, ctx)
+        except (CommitmentInvalid, KeyUnavailable) as e:
+            if ctx.tenant_id is not None:
+                note_tenant_bound_read(e)
+            raise
         # Spec §10.3's pass-through, per model and field (`docs/12` §4,
         # #246): `decrypt` returned, and its operand was not an envelope, is
         # exactly the read the core just counted -- a reserved version
