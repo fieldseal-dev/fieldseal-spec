@@ -515,8 +515,8 @@ without that hint:
 
 - A row loaded by `prefetch_related`, except under `iterator()`.
 - A lookup inside another query, as in
-  `filter(pk__in=Patient.objects.filter(email=v).candidates())`, or on the
-  right of `&` or `|`. The filter belongs in the inner lookup.
+  `filter(pk__in=Patient.objects.filter(email=v).candidates())`. The filter
+  belongs in the inner lookup.
 
 The adapter cannot add the filter, because it does not know which column holds
 your tenant. It does not skip the row either, because a damaged row can fail
@@ -634,12 +634,20 @@ determinable for that column (`docs/12` §7).
 | | `update()` and `delete()` on a query filtered on the column |
 | | Lookup expressions passed positionally, such as `filter(Exact(F("field"), v))`; use `filter(field=v)` |
 | | Filtering, ordering or grouping through an `annotate()` or `alias()` name for the column |
+| `qs & other`: both sides' filters are re-checked | `qs \| other` and `qs ^ other` when either side filters on the column |
 
 Counts, `exists()` and `get()` answer for the verified rows, not the
 candidates. Slicing is refused because the database would apply `LIMIT` before
 the re-check; to paginate, fetch the verified rows and page through them in
 Python. If you need the unchecked candidates, `.candidates()` returns them and
 says so; it does not lift the refusals on negation or ordering.
+
+`qs | other` is refused because a row may be there only for the other side, so
+the re-check cannot decide it. For several values of one column use
+`filter(field__in=[a, b])`; otherwise fetch the verified rows and combine their
+primary keys, `other | Model.objects.filter(pk__in=[o.pk for o in qs])`.
+Starting from `Model.objects.none()` is fine. `.candidates()` on one side of
+`&` leaves the other side's re-check on.
 
 Two more things do not go through the adapter:
 

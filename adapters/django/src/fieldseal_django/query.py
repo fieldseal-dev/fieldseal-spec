@@ -60,7 +60,8 @@ from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 from django.db import models
-from django.db.models.query import ValuesIterable
+from django.db.models.query import EmptyQuerySet, ValuesIterable
+from django.db.models.sql import Query
 
 from .errors import FieldsealNotSupported
 from .tenantlookup import naming_the_tenant_filter
@@ -127,13 +128,46 @@ def _embedded_index_query(value: Any, bucket_only: bool = False,
         if expressions_only and isinstance(node, models.QuerySet):
             continue
         query = getattr(node, "query", node)
-        if getattr(query, "fieldseal_indexed", False) and not (
-                bucket_only and getattr(query, "fieldseal_verify", True)):
+        indexed = getattr(query, "fieldseal_indexed", False)
+        if bucket_only:
+            # The default is for a queryset pickled before the third mark
+            # existed (#558): what the first two said on their own.
+            indexed = getattr(query, "fieldseal_bucketed", indexed and not
+                              getattr(query, "fieldseal_verify", True))
+        if indexed:
             return query
         getter = getattr(node, "get_source_expressions", None)
         if getter is not None:
             stack.extend(getter())
     return None
+
+
+def _reaches_index(query: Any, embedded: bool = False) -> bool:
+    """Whether `query`'s WHERE compares a blind-index column.
+
+    Read off the compiled-to-be lookups rather than off the queryset's marks,
+    because `&`, `|` and `^` are handed operands that may carry none: a plain
+    Django queryset (`Model._base_manager`), and a `.candidates()` queryset
+    filtered through a relation back onto its own model, which is the lookup
+    layer's to judge. `embedded` also descends into subqueries, which is what a
+    subtractive position has to ask (`_refuse_bucket_operand`).
+    """
+    from .fields import _IndexedLookup
+
+    stack = list(query.where.children)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, Query):
+            if embedded:
+                stack.extend(node.where.children)
+                stack.extend(node.combined_queries)
+            continue
+        if isinstance(node, _IndexedLookup):
+            return True
+        getter = getattr(node, "get_source_expressions", None)
+        if getter is not None:
+            stack.extend(getter())
+    return False
 
 
 class _Obligation:
@@ -314,17 +348,17 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         return clone
 
     def _mark_query(self) -> None:
-        """Mirror the two flags onto `self.query`, where an *embedded* copy
-        of this queryset can still be asked about them.
+        """Mirror the flags onto `self.query`, where an *embedded* copy of
+        this queryset can still be asked about them.
 
         `filter(x__in=qs)` hands Django the queryset and Django calls its
         `resolve_expression`; `Exists(qs)` and `Subquery(qs)` take `qs.query`
         in their constructor and never touch the queryset again, so a mark
         that lived only on the queryset would be invisible to every
-        expression route. `Query.clone()` copies `__dict__`, so both marks
+        expression route. `Query.clone()` copies `__dict__`, so the marks
         survive the clone `Subquery.__init__` takes.
 
-        The *presence* of the pair carries a second fact, which is what
+        The *presence* of the marks carries a second fact, which is what
         `fields._IndexedLookup` reads at compile time: this `Query` belongs
         to a queryset that has the §7.5 layer. An unmarked `Query` is one no
         queryset of ours ever held -- `Model._base_manager` builds exactly
@@ -343,6 +377,7 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         """
         self.query.fieldseal_indexed = self._fieldseal_indexed
         self.query.fieldseal_verify = self._fieldseal_verify
+        self.query.fieldseal_bucketed = self._bucketed
 
     # -- the opt-out (docs/12 §3.2, decision C) ----------------------------
 
@@ -392,8 +427,12 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         will run here, `_bucketed` says it will not and the rows are
         approximate. A `.candidates()` queryset that never touched a blind
         index is neither -- it is exact, and embedding it anywhere is fine.
+
+        Asked of `_verifying` and not of the `verify` flag: `plain & cands`
+        keeps the left side's flag, so it is a bucket on a queryset that
+        would still verify a later `filter()` (#558).
         """
-        return self._fieldseal_indexed and not self._fieldseal_verify
+        return self._fieldseal_indexed and not self._verifying
 
     # -- recording obligations --------------------------------------------
 
@@ -1840,6 +1879,156 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
                         "blind index selected (`.candidates()`)."
                     )
         return super()._combinator_query(combinator, *other_qs, all=all)
+
+    # -- `&`, `|` and `^` (#558) -------------------------------------------
+    #
+    # Django builds each from a clone of the *left* queryset and merges the
+    # right one's WHERE into its `Query`. Everything this class keeps outside
+    # the `Query` therefore came from the left side alone: `plain & lookup`
+    # lost the right side's obligations and served the bucket, to reads,
+    # `update()` and `delete()` alike, while `lookup | plain` applied the
+    # left side's to rows the right side matched and dropped them.
+    #
+    # The rule is the one `_q_obligations` applies to the same operators
+    # inside a `Q`: under AND every row satisfies both sides, so both sides'
+    # obligations hold and are kept; under OR a row may be there because of
+    # the other side, so no obligation can decide it and the combination is
+    # refused, unless each filtered side is `.candidates()`; XOR subtracts,
+    # so it is refused over a bucket too (G24, [#100]).
+    #
+    # `none()` on either side is Django's to answer, before any of this: it
+    # returns one of the operands as it stands, which is exact for all three
+    # operators, and `qs = Model.objects.none(); qs |= ...` is how a union is
+    # usually started.
+
+    def __and__(self, other: Any) -> Any:
+        if self._is_trivial_operand(other):
+            return super().__and__(other)
+        self._refuse_unlayered_operand("&", other)
+        return self._carry_operands(super().__and__(other), other)
+
+    def __or__(self, other: Any) -> Any:
+        if self._is_trivial_operand(other):
+            return super().__or__(other)
+        self._refuse_unlayered_operand("|", other)
+        for qs in (self, other):
+            if isinstance(qs, FieldsealQuerySet) and qs._verifying:
+                raise FieldsealNotSupported(
+                    "`|` is not available with a queryset filtered by an "
+                    "encrypted column. A candidate row may be present "
+                    "because the other side matched, so spec §7.5 "
+                    "re-verification cannot decide it without evaluating "
+                    "both filters in Python: keeping the check would drop "
+                    "rows the other side matched, and dropping it would "
+                    "serve §7.4 collisions as matches (spec §10.2, #558). "
+                    "Two values of one column are one lookup, "
+                    "filter(col__in=[a, b]). Otherwise materialize the "
+                    "verified rows first and combine their primary keys "
+                    "(other | Model.objects.filter(pk__in=[o.pk for o in "
+                    "qs])), or combine .candidates() and take on §7.5 "
+                    "yourself."
+                )
+        left: Any = self
+        if not self.query.can_filter():
+            # Django's own two refusals, before the re-rooting below hides
+            # what they read: a `union()`, or a `values()`, on this side.
+            self._check_operator_queryset(other, "|")
+            self._merge_sanity_check(other)
+            # Django re-roots a sliced left side on `_base_manager`, a plain
+            # queryset: the result would have no layer to carry the marks.
+            left = self.__class__(model=self.model, using=self._db,
+                                  hints=self._hints)
+            left._fieldseal_verify = self._fieldseal_verify
+            left = left.filter(pk__in=self.values("pk"))
+        return self._carry_operands(
+            super(FieldsealQuerySet, left).__or__(other), other)
+
+    def __xor__(self, other: Any) -> Any:
+        if not self._is_trivial_operand(other):
+            self._refuse_xor(other)
+        return super().__xor__(other)
+
+    def __rxor__(self, other: Any) -> Any:
+        """`plain_django_queryset ^ self`.
+
+        Python asks the right side first when its class derives from the
+        left's. `&` and `|` need no such method: the result is a plain
+        queryset, and the lookup layer refuses an encrypted filter on one
+        (`fields._IndexedLookup._refuse_unlayered`). A bucket *embedded* in
+        an operand (`cands[:n]`) passes that check, which is right for those
+        two and not for XOR.
+        """
+        if not isinstance(other, models.QuerySet):
+            return NotImplemented
+        if not self._is_trivial_operand(other):
+            self._refuse_xor(other)
+        return other.__xor__(self)
+
+    def _is_trivial_operand(self, other: Any) -> bool:
+        """Django answers these alone: `none()`, or not a queryset at all."""
+        return (not isinstance(other, models.QuerySet)
+                or isinstance(self, EmptyQuerySet)
+                or isinstance(other, EmptyQuerySet))
+
+    def _refuse_unlayered_operand(self, op: str, other: Any) -> None:
+        """Refuse a plain Django queryset filtered by an encrypted column.
+
+        On its own it is refused when it compiles (#118). Merged into this
+        queryset its WHERE compiles under this queryset's marks and passes
+        that check, with no obligation recorded and, for an `exclude()`,
+        with G24's refusal never asked.
+        """
+        if (isinstance(other, FieldsealQuerySet)
+                or not _reaches_index(other.query)):
+            return
+        raise FieldsealNotSupported(
+            f"`{op}` combines this queryset with one that filters on an "
+            "encrypted column and carries no fieldseal layer "
+            "(`Model._base_manager`, or a QuerySet built directly). That "
+            "filter was never walked, so nothing recorded what spec §7.5 "
+            "has to re-verify, and the combination would serve the §7.4 "
+            "bucket as the answer (spec §10.2, #558). Build that side from "
+            f"`{self.model.__name__}.objects`" + (
+                ", and for `|` from its .candidates() or from the primary "
+                "keys of its verified rows." if op == "|" else ".")
+        )
+
+    def _refuse_xor(self, other: Any) -> None:
+        if (_reaches_index(self.query, embedded=True)
+                or _reaches_index(other.query, embedded=True)):
+            self._refuse_subtractive(
+                "`^` is not available with a queryset filtered by an "
+                f"encrypted column: it is {_XOR}."
+            )
+
+    def _carry_operands(self, combined: Any, other: Any) -> Any:
+        """Put on `combined` what both operands know; `self` is the left.
+
+        A side under `.candidates()` contributes no obligation, whichever
+        came first, `filter()` or `.candidates()`. The other side's still
+        hold: nobody opted out of those. With none from either side the left
+        side's `verify` flag stands, and `_bucketed` says what the rows are.
+        """
+        sides = [qs for qs in (self, other)
+                 if isinstance(qs, FieldsealQuerySet)]
+        obligations = tuple(ob for qs in sides if qs._verifying
+                            for ob in qs._fieldseal_obligations)
+        if obligations:
+            projected = self._projection_method(combined)
+            if projected is None and combined.query.select:
+                # `values()` on the right: Django takes its columns and not
+                # the row type, so the rows would be built from the wrong ones.
+                projected = self._projection_method(other)
+            if projected is not None:
+                self._refuse_projection(projected, before_filter=True)
+            combined._fieldseal_verify = True
+        combined._fieldseal_obligations = obligations
+        combined._fieldseal_indexed = any(
+            qs._fieldseal_indexed or _reaches_index(qs.query) for qs in sides)
+        combined._fieldseal_tenant_lookup = any(
+            qs._fieldseal_tenant_lookup for qs in sides)
+        combined._mark_query()
+        return combined
 
     @staticmethod
     def _projection_method(qs: Any) -> str | None:

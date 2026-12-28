@@ -1279,11 +1279,14 @@ class _IndexedLookup(models.Lookup):
         cannot do it from here whatever its index mark says. `.candidates()`
         (`verify = False`) is untouched -- `filter(...__in=qs.candidates())`
         is the shape three refusal messages recommend, and bucket semantics
-        embed fine in a positive position.
+        embed fine in a positive position. So is a combination that holds
+        such a bucket and no obligation (`plain | bucket`, #558): its `verify`
+        stands for the filters still to come.
         """
         query = compiler.query
         if not (getattr(query, "subquery", False)
-                and getattr(query, "fieldseal_verify", False)):
+                and getattr(query, "fieldseal_verify", False)
+                and not getattr(query, "fieldseal_bucketed", False)):
             return
         field = self.lhs.output_field
         owner = field.model._meta.concrete_model
