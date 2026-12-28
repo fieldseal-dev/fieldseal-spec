@@ -1,9 +1,9 @@
 """Field-level encryption for SQLAlchemy 2.1 (`docs/31`).
 
 EXPERIMENTAL, NOT INDEPENDENTLY REVIEWED, NOT FOR PRODUCTION DATA. This
-version is the value path only: encrypted columns are sealed on write,
-decrypted on read, and their blind indexes derived, but they cannot yet be
-queried by equality (`docs/31` §3), and the lockfile (§2.4) is not built.
+version seals encrypted columns on write, decrypts them on read, derives their
+blind indexes and serves equality lookups through them, re-verified (`docs/31`
+§3). The lockfile (§2.4) is not built.
 
 AD-1 (spec §11.3): this package contains no cryptography. Every value-path
 operation is a call into `fieldseal`, made in `binding.py`.

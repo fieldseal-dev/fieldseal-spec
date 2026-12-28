@@ -2,10 +2,9 @@
 
 > **EXPERIMENTAL, NOT INDEPENDENTLY REVIEWED, NOT FOR PRODUCTION DATA.** The
 > format may change before 1.0, and data may need re-encrypting. This version
-> is the first increment of [`docs/31`](../../docs/31-adapter-sqlalchemy.md):
-> it encrypts and decrypts, but **encrypted columns cannot be queried yet**,
-> and the lockfile that guards declarations against silent change is not
-> built. It is not published.
+> builds [`docs/31`](../../docs/31-adapter-sqlalchemy.md)'s value path and its
+> equality lookups; **the lockfile that guards declarations against silent
+> change is not built**. It is not published.
 
 Field-level encryption for SQLAlchemy 2.1 (2.1 only), on the Python core
 `fieldseal`. This package contains no cryptography (spec §11.3, AD-1): every
@@ -72,6 +71,54 @@ seals at flush, so a value assigned under one tenant and flushed under another
 is refused: flush before leaving the scope, or use one `Session` per tenant.
 `Session.merge()` is the exception (see Hazards).
 
+## Look up a value
+
+```python
+with Session(engine) as session:
+    session.scalars(select(Patient).where(Patient.email == "ada@example.com")).all()
+    session.scalars(select(Patient).where(Patient.email.in_(["ada@example.com", "bo@example.com"]))).all()
+    session.scalars(select(Patient).where(Patient.email_bidx == "ada@example.com")).all()  # the same query
+```
+
+Each is rewritten onto the column's blind index. An index value is shared by
+several values on purpose (spec §7.4), so the database returns a **bucket**,
+and the adapter decrypts it and returns only the rows that match. Four things
+follow:
+
+- **Equality is the index's own.** Under the default `nfc-casefold-v1`,
+  `ada@example.com` finds `Ada@Example.com` (spec §7.5). The column has that
+  one equality and no other.
+- **Run lookups through a `Session` or an `AsyncSession`,** and select the
+  entity, or its columns with the encrypted one among them, with the lookups
+  under `AND`. A Core `connection.execute()` has no step that could check the
+  rows, so a lookup there is refused.
+- **Pagination on a lookup is refused,** because `LIMIT` would count rows the
+  check then drops. Read the rows, which one bucket bounds, and slice them in
+  Python. Counting, grouping and `OR` are the same.
+- **On a `tenant_bound` column, filter on your plaintext tenant column too:**
+  `where(P.ssn == v, P.tenant_id == tenant)`. Another tenant's row can share
+  the bucket by chance, and it cannot be decrypted under this tenant, so
+  without the filter the whole query fails with `CommitmentInvalid`, more
+  often as the table grows. The adapter does not know your tenant column, and
+  it does not skip such a row, because a damaged row looks the same.
+
+`execution_options(fieldseal_candidates=True)` returns the unverified bucket,
+for a caller that checks each row itself. It does not lift a negation, a
+`DELETE` or an `UPDATE` by a lookup, or any other shape where a wrong match
+would change the answer beyond repair: find the rows first, then use their
+primary keys.
+
+### What a query cannot do (spec §7.10)
+
+| Operation | Supported | Instead |
+|---|---|---|
+| Equality, `IN` | Yes | |
+| `!=`, `NOT IN`, `NOT (…)` | No, and no option lifts it: excluding a bucket drops rows that hold other values | find the matching rows, exclude their primary keys |
+| `ORDER BY`, `GROUP BY`, `DISTINCT`, functions and aggregates on the encrypted column | No: every envelope is different | read the rows and do it in Python |
+| a plain `count(column)` | Yes: it reads null-ness only | |
+| Range, `LIKE`, full text | No | a coarse plaintext bucket column, or decrypt and filter a bounded set |
+| Join on encrypted columns, unique constraint, foreign key | No | keep the key in plaintext |
+
 ## What is built
 
 | Path | Behaviour |
@@ -95,9 +142,18 @@ is refused: flush before leaving the scope, or use one `Session` per tenant.
 | entity loads, projections, Core result rows | ✅ decrypts |
 | `AsyncSession`, `AsyncConnection` | ✅ |
 | `E == None`, `E.is_(None)`, `E.is_not(None)` | ✅ served exactly |
-| `E == value`, `E.in_(...)`, `E > value`, `E.like(...)`, `E.desc()` | 🛑 refused when built: lookups (`docs/31` §3) are not built |
-| `E == other_column` in SQL | 🛑 refused when compiled |
-| `literal_binds` with an encrypted or index value | 🛑 refused |
+| `where(E == v)`, `where(E.in_(vs))`, `where(I == v)` through a `Session` or an `AsyncSession`, also in an inner join's condition | ✅ verified: the rows that only collide are dropped |
+| the same with `execution_options(fieldseal_candidates=True)` | ⚠️ the unverified bucket, by request |
+| a lookup on a Core `connection.execute()` | 🛑 refused without `fieldseal_candidates` |
+| a lookup under `OR`, in `EXISTS`, an `IN` subquery, a subquery or a CTE, a `UNION` or an `INTERSECT`; with `LIMIT`, `OFFSET`, `DISTINCT`, `GROUP BY`, an aggregate or a window; streamed; or in a select that does not return the encrypted column | 🛑 refused without `fieldseal_candidates` |
+| a lookup negated, in `EXCEPT`, an outer join's condition, `HAVING`, `CASE`, a scalar or a cut-off subquery, a loader option, or an `UPDATE` or `DELETE` | 🛑 refused whatever the options say |
+| a building index in any lookup, or a source with no serving index | 🛑 refused |
+| a lookup for a value the index cannot take | 🛑 refused under `on_unindexable="refuse"`; ✅ verified by raw bytes under `"bucket"` |
+| any other operator on `E` or `I` (`E > value`, `E.like(...)`, `E.desc()`, …), or a lookup whose operand is a SQL expression | 🛑 refused when built |
+| `E == other_column` in SQL | 🛑 refused |
+| `E` read by the database: `order_by(E)`, `order_by("email")` or `order_by(column("email"))`, `group_by`, a function, a window, `literal(v) == E`, `plain == E`, `cast(E, …) == v`, `tuple_(…)`, `plain.in_(select(E))`, `union(select(E), …)`, and any other position than a column that reaches the result, `IS [NOT] NULL` or a plain `count(E)` | 🛑 refused |
+| `select(E).distinct()` | 🛑 refused, unless the table's primary key is selected with it (`select(P).distinct()` ✅) |
+| `literal_binds` with an encrypted, index or lookup value | 🛑 refused |
 | a refusal's message | ✅ no row values: raised in the hook, and `hide_parameters=True` is required |
 | an engine whose logger is at DEBUG (`echo="debug"`), which logs result rows | 🛑 refused at `install()` and at every statement |
 | a statement on an engine `install()` never saw, or installed for another `MetaData`, that touches a table with encrypted or index columns bound elsewhere (`select(t.c.id)` and `count()` over it included) | 🛑 refused |
@@ -105,9 +161,9 @@ is refused: flush before leaving the scope, or use one `Session` per tenant.
 | a statement on any engine that reaches an encrypted or index column no `install()` bound: a `Table` added to the installed `MetaData` after `install()`, a column added with `extend_existing=True`, or a table of a `MetaData` never installed, once anything is installed | 🛑 refused, every statement over such a table included; DDL is served |
 | `install()` on an `execution_options()` copy of an engine | 🛑 refused: install the engine itself, and every copy of it is served |
 
-Not built: the lockfile and its command (§2.4, FS-S010), equality lookups and
-their re-verification (§3), `contexts()` and warm-up (§7), the backfill
-frontend, the cross producer, and the coverage report (§6).
+Not built: the lockfile and its command (§2.4, FS-S010), `contexts()` and
+warm-up (§7), the backfill frontend, the cross producer, and the coverage
+report (§6).
 
 ## Hazards
 
@@ -122,15 +178,21 @@ frontend, the cross producer, and the coverage report (§6).
   every statement reaching it is refused until the process starts again
   with it declared before `install()`.
 - **`connection.exec_driver_sql()`, an untyped `text()` and
-  `literal_column()` cannot be intercepted**: they store what they are given.
-- **Some SQL over an encrypted column runs silently**, because the statement
-  check of `docs/31` §3.3 is not built: a bare `order_by(E)`,
-  `select(...).distinct()` over it, `func.lower(E)`, and a comparison built
-  from the other side or through a wrapper, `literal(v) == E`, `P.id == E`,
-  `cast(E, String) == v`, `type_coerce(E, ...) == v`,
-  `tuple_(P.id, E) == tuple_(...)` and `plain.in_(select(E))`, each of which
-  sends `v` as a query parameter and matches nothing. None of these writes;
-  each returns envelope order or no rows.
+  `literal_column()` cannot be intercepted**: they store what they are given,
+  and what they compare or order is envelope bytes. That includes a `text()`
+  or `literal_column()` fragment inside a statement the adapter otherwise
+  checks: `order_by(text("email"))` runs, in envelope order. Beside a lookup,
+  a fragment with a parenthesis is refused without `fieldseal_candidates`,
+  since it may count the bucket; any other fragment, a `LIMIT` in
+  `order_by(text(...))` included, runs over the bucket unseen.
+- **A read through an untyped stand-in is not checked**:
+  `sa.table("patient", sa.column("email"))` returns and compares envelope
+  bytes. Read through the installed `Table` or the mapped class.
+- **An Argon2id index costs 10 to 100 ms for each value looked up** (spec
+  §7.3), once per execution, in the thread or the event loop that runs the
+  query; `in_()` pays it per value.
+- **Query logs are sensitive.** A lookup sends the index value, and which
+  index values are asked for, and how often, leaks (spec §2.3).
 - **Row logging is checked, other logging is not.** At DEBUG SQLAlchemy logs
   every decrypted result row; the adapter refuses that, but an application
   that logs the values it reads logs plaintext (spec §2.3).

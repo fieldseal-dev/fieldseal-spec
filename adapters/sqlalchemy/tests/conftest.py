@@ -8,13 +8,14 @@ import gc
 import os
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 import sqlalchemy as sa
 from fieldseal import Fieldseal
 from fieldseal.keyprovider import StaticKeyProvider
 from sqlalchemy.engine import Engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from fieldseal_sqlalchemy import (
     BlindIndex,
@@ -116,3 +117,64 @@ def patients(md: sa.MetaData, make_engine: Callable[..., Engine]
     client = install(engine, metadata=md, client=client_kwargs())
     yield engine, t, client
     md.drop_all(engine)
+
+
+class Clinic(NamedTuple):
+    """The mapped twin of `patient_table`, with a plain child table."""
+
+    engine: Engine
+    Patient: Any
+    Visit: Any
+    client: Fieldseal
+    metadata: sa.MetaData
+
+
+def clinic_classes(**index: Any) -> tuple[Any, Any, Any]:
+    class Base(DeclarativeBase):
+        pass
+
+    class Patient(Base):
+        __tablename__ = "fs_patient"
+        __table_args__ = {"info": fieldseal_table(T_PATIENT)}
+        id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+        email: Mapped[str | None] = mapped_column(
+            Encrypted(str, column=C_EMAIL))
+        email_bidx: Mapped[bytes | None] = mapped_column(
+            IndexColumn(email_index(**index)))
+        plain: Mapped[str | None] = mapped_column(sa.String(50))
+        visits: Mapped[list["Visit"]] = relationship(
+            back_populates="patient", order_by="Visit.id")
+
+    class Visit(Base):
+        __tablename__ = "fs_visit"
+        id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+        patient_id: Mapped[int] = mapped_column(sa.ForeignKey("fs_patient.id"))
+        room: Mapped[str | None] = mapped_column(sa.String(50))
+        patient: Mapped[Patient] = relationship(back_populates="visits")
+
+    return Base, Patient, Visit
+
+
+@pytest.fixture
+def clinic(make_engine: Callable[..., Engine]) -> Iterator[Clinic]:
+    """Three patients, two of them holding one email, and three visits."""
+    Base, Patient, Visit = clinic_classes()
+    engine = make_engine()
+    md = Base.metadata
+    md.drop_all(engine)
+    md.create_all(engine)
+    client = install(engine, metadata=md, client=client_kwargs())
+    with engine.begin() as c:
+        c.execute(sa.insert(Patient.__table__), [
+            {"id": 1, "email": "bob@x.com", "plain": "bob@x.com"},
+            {"id": 2, "email": "ann@x.com", "plain": "x"},
+            {"id": 3, "email": "ann@x.com", "plain": None},
+            {"id": 4, "email": None, "plain": "none"}])
+        c.execute(sa.insert(Visit.__table__), [
+            {"id": 1, "patient_id": 2, "room": "ann@x.com"},
+            {"id": 2, "patient_id": 2, "room": "b"},
+            {"id": 3, "patient_id": 1, "room": "c"}])
+    yield Clinic(engine, Patient, Visit, client, md)
+    md.drop_all(engine)
+    Base.registry.dispose()
+    gc.collect()

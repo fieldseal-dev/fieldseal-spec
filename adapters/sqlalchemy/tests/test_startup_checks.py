@@ -372,6 +372,34 @@ def test_s007_relationship_ordered_by_an_encrypted_column(
     assert "Owner.pets" in findings[0][1] and "Pet.name" in findings[0][1]
 
 
+def test_s012_relationship_joining_on_an_encrypted_column(
+        engine: Engine, registries: list[Any]) -> None:
+    """The ORM adds the join when it compiles the statement, after the
+    statement check has run, so it is refused where it is declared."""
+    Base = _base(registries)
+
+    class Owner(Base):
+        __tablename__ = "owner"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        nick: Mapped[str] = mapped_column(sa.String(10))
+        pets: Mapped[list["Pet"]] = relationship(
+            primaryjoin="foreign(Owner.nick) == Pet.name", viewonly=True)
+        named: Mapped[list["Pet"]] = relationship(
+            primaryjoin="and_(Owner.id == foreign(Pet.owner_id), "
+                        "Pet.name.is_not(None))", viewonly=True)
+
+    class Pet(Base):
+        __tablename__ = "pet"
+        __table_args__ = {"info": fieldseal_table(T_PATIENT)}
+        id: Mapped[int] = mapped_column(primary_key=True)
+        owner_id: Mapped[int] = mapped_column()
+        name: Mapped[str] = mapped_column(Encrypted(str, column=C_EMAIL))
+
+    findings = _findings(engine, Base.metadata)
+    assert _ids(findings) == ["FS-S012"]
+    assert "Owner.pets" in findings[0][1] and "Pet.name" in findings[0][1]
+
+
 def test_s008_inheritance(engine: Engine, registries: list[Any]) -> None:
     Base = _base(registries)
 

@@ -24,7 +24,7 @@ from fieldseal import (
 )
 from sqlalchemy import Column, MetaData, Table, UniqueConstraint, event
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import Mapper, configure_mappers
+from sqlalchemy.orm import Mapper, Session, configure_mappers
 from sqlalchemy.sql import visitors
 from sqlalchemy.sql.ddl import ExecutableDDLElement
 from sqlalchemy.sql.dml import Insert, Update
@@ -43,6 +43,8 @@ from .hook import (
     named_like_any,
     raw_name,
 )
+from .lookups import verify
+from .reads import check_expression
 from .types import TABLE_INFO_KEY, UNBOUND, BlindIndex, Encrypted, IndexColumn
 
 #: The `MetaData` objects already installed, with the client they were bound
@@ -214,6 +216,8 @@ def _register(sync: Engine, metadata: MetaData, inst: Installation) -> None:
         event.listen(Engine, "before_execute", _engine_guard)
     if not event.contains(Mapper, "mapper_configured", _late_mapper):
         event.listen(Mapper, "mapper_configured", _late_mapper)
+    if not event.contains(Session, "do_orm_execute", verify):
+        event.listen(Session, "do_orm_execute", verify)
 
 
 NOT_INSTALLED = (
@@ -634,12 +638,29 @@ def _check_mapper(mapper: Any, orm: _OrmView, findings: _Findings) -> None:
                     f"{orm.label(c)}; the database sees only ciphertext, so "
                     "any SQL over it is wrong without an error (docs/31 §3)."))
     for rel in mapper.relationships:
+        for join in (rel.primaryjoin, rel.secondaryjoin):
+            if join is not None and _join_reads_bytes(join):
+                labels = ", ".join(sorted({orm.label(c)
+                                           for c in _reads(join)}))
+                findings.add("FS-S012", (
+                    f"{name}.{rel.key} joins on {labels}: each envelope is "
+                    "fresh, so the join matches nothing with no error, and "
+                    "the ORM adds it to a statement after the adapter has "
+                    "checked it (docs/31 §3.3). Join on a plaintext key."))
         for expr in rel.order_by or ():
             for c in _reads(expr):
                 findings.add("FS-S007", (
                     f"{name}.{rel.key} orders by {orm.label(c)}; ordering "
                     "by ciphertext returns rows in an order unrelated to the "
                     "values (docs/31 §3.2)."))
+
+
+def _join_reads_bytes(join: Any) -> bool:
+    try:
+        # a lookup too: the ORM would add it after the check, unverified
+        return bool(check_expression(join))
+    except FieldsealNotSupported:
+        return True
 
 
 def _check_client_registry(client: Fieldseal, declared: Mapping[Any, Any],

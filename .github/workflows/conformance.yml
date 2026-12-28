@@ -449,7 +449,7 @@ jobs:
           python -m mypy --strict src/fieldseal_django
 
   sqlalchemy-adapter:
-    name: SQLAlchemy adapter (value path) on SQLite and Postgres
+    name: SQLAlchemy adapter (L1 + L2) on SQLite and Postgres
     runs-on: ubuntu-24.04
     # Both backends and the async leg (aiosqlite, asyncpg), as docs/31 §8
     # requires. The SQLAlchemy version comes from the adapter's own pin

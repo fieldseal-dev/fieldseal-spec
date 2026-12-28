@@ -15,7 +15,7 @@ import sqlalchemy as sa
 from fieldseal import Fieldseal
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import CompileError, StatementError
+from sqlalchemy.exc import CompileError, InvalidRequestError
 
 from fieldseal_sqlalchemy import (
     Encrypted,
@@ -218,14 +218,16 @@ def test_a_plain_value_on_an_uninstalled_engine_is_refused(
 
 
 def test_a_typed_text_bind_is_refused(patients: Patients) -> None:
+    """The statement check names it first (`docs/31` §3.3), and the guard
+    under it still refuses the value."""
     engine, t, _ = patients
     stmt = sa.text("INSERT INTO fs_patient (id, email) VALUES (1, :e)"
                    ).bindparams(sa.bindparam("e", type_=t.c.email.type))
-    with pytest.raises(StatementError) as e:
-        with engine.begin() as c:
-            c.execute(stmt, {"e": SECRET})
-    assert isinstance(e.value.orig, FieldsealNotSupported)
-    assert "SECRET" not in str(e.value)
+    _refused(engine, stmt, {"e": SECRET}, match="outside the values")
+    for col in (t.c.email, t.c.email_bidx):
+        with pytest.raises(FieldsealNotSupported) as e:
+            col.type.process_bind_param(SECRET, engine.dialect)
+        assert "SECRET" not in str(e.value)
 
 
 @pytest.mark.parametrize("col", ["email", "email_bidx"])
@@ -241,22 +243,50 @@ def test_literal_binds_are_refused(patients: Patients, col: str) -> None:
     assert isinstance(e.value.__cause__, FieldsealNotSupported)
 
 
-@pytest.mark.parametrize("expr", [
-    lambda c: c == "a@x.com",
-    lambda c: c.in_(["a@x.com"]),
-    lambda c: c.like("a%"),
-    lambda c: c.desc(),
-    lambda c: c > "a",
-    lambda c: "a@x.com" == c,
-], ids=["eq", "in", "like", "desc", "gt", "reverse-eq"])
+OPERATORS: dict[str, Callable[[Any], Any]] = {
+    "!=": lambda c: c != SECRET,
+    "not_in": lambda c: c.not_in([SECRET]),
+    "is_distinct_from": lambda c: c.is_distinct_from(SECRET),
+    "is_not_distinct_from": lambda c: c.is_not_distinct_from(SECRET),
+    "is_": lambda c: c.is_(sa.true()),
+    "<": lambda c: c < SECRET, "<=": lambda c: c <= SECRET,
+    ">": lambda c: c > SECRET, ">=": lambda c: c >= SECRET,
+    "reversed <": lambda c: SECRET < c,
+    "between": lambda c: c.between(SECRET, SECRET),
+    "like": lambda c: c.like(SECRET), "ilike": lambda c: c.ilike(SECRET),
+    "not_like": lambda c: c.not_like(SECRET),
+    "startswith": lambda c: c.startswith(SECRET),
+    "endswith": lambda c: c.endswith(SECRET),
+    "contains": lambda c: c.contains(SECRET),
+    "icontains": lambda c: c.icontains(SECRET),
+    "regexp_match": lambda c: c.regexp_match(SECRET),
+    "regexp_replace": lambda c: c.regexp_replace(SECRET, SECRET),
+    "match": lambda c: c.match(SECRET),
+    "+": lambda c: c + SECRET, "reversed +": lambda c: SECRET + c,
+    "concat": lambda c: c.concat(SECRET),
+    "op()": lambda c: c.op("~")(SECRET),
+    "bool_op()": lambda c: c.bool_op("~")(SECRET),
+    "desc": lambda c: c.desc(), "asc": lambda c: c.asc(),
+    "nulls_first": lambda c: c.nulls_first(),
+    "distinct": lambda c: c.distinct(),
+    "collate": lambda c: c.collate("C"),
+    "any_": lambda c: c.any_(), "all_": lambda c: c.all_(),
+}
+
+
+@pytest.mark.filterwarnings("ignore:.*OperatorClass:DeprecationWarning")
+@pytest.mark.parametrize("name", OPERATORS)
 @pytest.mark.parametrize("col", ["email", "email_bidx"])
-def test_operators_other_than_null_tests_are_refused(
-        patients: Patients, col: str, expr: Callable[[Any], Any]) -> None:
-    """Lookups (`docs/31` §3) are not built in this version, so the
-    comparator refuses everything but the NULL tests."""
+def test_every_operator_but_equality_is_refused_when_built(
+        patients: Patients, col: str, name: str) -> None:
+    """`docs/31` §3.1: `==`, `in_` and the NULL tests are the whole surface.
+    2.1's own operator classes stop some first on a binary column; either
+    way nothing is built."""
     _, t, _ = patients
-    with pytest.raises(FieldsealNotSupported, match="not built"):
-        expr(t.c[col])
+    with pytest.raises((FieldsealNotSupported, InvalidRequestError)) as e:
+        OPERATORS[name](t.c[col])
+    assert "SECRET" not in str(e.value)
+    assert "fieldseal_candidates" not in str(e.value)
 
 
 @pytest.mark.parametrize("expr", [
