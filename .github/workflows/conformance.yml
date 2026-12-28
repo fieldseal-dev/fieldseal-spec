@@ -645,23 +645,25 @@ jobs:
           echo "confighash.ts holds its one import and its two functions."
 
       # GHSA-7589-6fvf-x4pw: @prisma/config (7.10.0, 7.10.1) pins effect
-      # 3.20.0, and both Prisma trees override it to >= 3.22.5. The floor the
-      # check asserts is the first version the advisory calls fixed (effect
-      # 3.22.1), not the override's lower bound: a lockfile between 3.22.1 and
-      # 3.22.4 still passes, because it is not vulnerable. A floor nothing
-      # asserts is dropped by the first stray `npm install`, and only
-      # `npm audit` or Dependabot notices, days later.
+      # 3.20.0, and both Prisma trees override it to >= 3.22.5.
+      # GHSA-f763-mv98-7rv9: prisma 7.10.1 pins mysql2 3.24.4, and both trees
+      # override it to >= 3.25.0. The floor each check asserts is the first
+      # version its advisory calls fixed (effect 3.22.1, mysql2 3.25.0), not
+      # the override's lower bound: an effect between 3.22.1 and 3.22.4 still
+      # passes, because it is not vulnerable. A floor nothing asserts is
+      # dropped by the first stray `npm install`, and only `npm audit` or
+      # Dependabot notices, days later.
       # Reads the lockfiles, so it needs no install, and each package.json,
       # because a lockfile at a safe version says nothing about whether the
       # override that put it there survives the next `npm install`. It also
       # fails once prisma stops pulling a package in, because its override is
       # then dead and should go -- see the `//` note in either package.json.
-      - name: The effect override is in force
+      - name: The effect and mysql2 overrides are in force
         if: matrix.db == 'sqlite'
         run: |
           node -e '
             let bad = 0;
-            const floors = { effect: [3, 22, 1] };
+            const floors = { effect: [3, 22, 1], mysql2: [3, 25, 0] };
             const below = (v, f) => { const n = v.split(".").map(Number); for (let i = 0; i < 3; i++) if (n[i] !== f[i]) return n[i] < f[i]; return false; };
             for (const dir of ["adapters/prisma", "examples/patient-directory/prisma"]) {
               const pkgs = require(`./${dir}/package-lock.json`).packages;
