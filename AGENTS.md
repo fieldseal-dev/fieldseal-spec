@@ -14,7 +14,7 @@ everything that would be in it is below, and applies unchanged.
 
 **Fieldseal** is a portable specification and reference implementations for transparent field-level encryption-at-rest at the data-access layer.
 
-**Current status:** Pre-alpha design work (Phase 0 of 3). The specification is a working draft that has not been independently reviewed. The Phase 0 exit gate was split on 2026-08-22 (`docs/01-prd.md` §8): **Gate 0a** (spec gaps resolved or provisionally resolved and marked; registry on provisional suite identifiers) permits implementation and is closed; **Gate 0b** (two credentialed cryptographic reviewers) permits freezing the format and is still open. Phase 1 code may therefore begin, but nothing may be frozen, published as stable or at 1.0, or offered for production adoption. Experimental pre-1.0 releases for evaluation are permitted under the five conditions in `docs/01-prd.md` §8 (added 2026-09-18); a release that misses any of them breaches Gate 0b. See `docs/01-prd.md` for the complete roadmap and success metrics.
+**Current status:** Pre-alpha, in Phase 2 of 3 (`docs/26-phase-2-plan.md`). Phase 1 is done: two cores, two adapters and a demo. Phase 2 has added the Java core and the Hibernate adapter, both released, and SQLAlchemy is in progress. The specification is a working draft that has not been independently reviewed. The Phase 0 exit gate was split on 2026-08-22 (`docs/01-prd.md` §8): **Gate 0a** (spec gaps resolved or provisionally resolved and marked; registry on provisional suite identifiers) permits implementation and is closed; **Gate 0b** (two credentialed cryptographic reviewers) permits freezing the format and is still open. Implementation is therefore permitted, but nothing may be frozen, published as stable or at 1.0, or offered for production adoption. Experimental pre-1.0 releases for evaluation are permitted under the five conditions in `docs/01-prd.md` §8 (added 2026-09-18); a release that misses any of them breaches Gate 0b. See `docs/01-prd.md` for the complete roadmap and success metrics.
 
 **Central claim:** A value encrypted by implementation A in one language is decryptable by implementation B in another language using the same key. This is verified through machine-readable test vectors (cross-implementation round trips in CI). If this claim fails, the project has failed — everything else is secondary.
 
@@ -66,14 +66,15 @@ adapters/
                           Postgres in CI, and the committed declaration lockfile with its
                           command; unpublished, no backfill frontend yet;
                           zero cryptographic code, asserted by a CI grep
-  efcore/  gorm/  typeorm/   README placeholders (Phase 1+)
+  efcore/  gorm/  typeorm/   README placeholders (efcore and gorm are Phase 2; typeorm is deferred)
 tools/
-  vector-gen/             the vector generator (standalone; imports neither core)
-  ucd-gen/                generates the vendored Unicode tables for both cores and
+  vector-gen/             the vector generator (standalone; imports no core)
+  ucd-gen/                generates the vendored Unicode tables for every core and
                           the vector generator from the published UCD (docs/09 §7.1);
                           CI re-runs it with --check, so a hand edit fails the build
-  release/                builds, checks and smoke-tests the four packages PRD §8 lets the
+  release/                builds, checks and smoke-tests the seven packages PRD §8 lets the
                           project publish as experimental pre-1.0 releases; publishes nothing
+  conformance/            the N-report result-id comparison and the AD-1 grep CI runs
   figures/                extracts the static SVGs in docs/figures/ from Archify-rendered
                           diagrams; the JSON sources sit beside the SVGs
   brand/                  generates the logo mark, favicons and touch icon in
@@ -131,6 +132,8 @@ docs/
                           refusals, coverage matrix), updated as built
   30-benchmarks.md        the benchmark methodology (WS-Q, PRD DO-4): what bench/ measures,
                           on what hardware, how it is summarised and disclosed
+  31-adapter-sqlalchemy.md SQLAlchemy adapter design (docs/04 §2 checked, refusals, coverage
+                          matrix), updated as built
 www/                      the fieldseal.dev site: Hugo, hand-written templates, no
                           theme and no third-party JavaScript. docs/ is synced in by
                           www/scripts/sync-docs.py; .github/workflows/pages.yml builds
@@ -172,7 +175,7 @@ From `CONTRIBUTING.md`:
 
 **Review focus:** The highest-value contributions right now are:
 1. **Cryptographic review** of the spec (especially open questions in §13 and contested claims in §14)
-2. **Answers to open questions** (§13.1–§13.6 block Phase 1)
+2. **Answers to open questions** (§13.1 and §13.2 are decided only provisionally; both block freezing, not implementation)
 3. **ORM analysis corrections** (several claims in `docs/04-orm-adapter-notes.md` were not verified against source)
 4. **Compliance mapping gaps** (§8 of that document lists what could not be verified)
 
@@ -201,7 +204,7 @@ These are stated in the spec and MUST NOT be omitted in any discussion:
 
 The cross-implementation test vectors are the entire point of the project. From `vectors/README.md`:
 
-**Layout (planned):**
+**Layout:**
 - `envelope/` — encrypt/decrypt round trips per suite
 - `kdf/` — key derivation verification
 - `context/` — canonical context encoding
@@ -277,12 +280,12 @@ When starting on this codebase:
 
 ---
 
-## Code and the Split Gate (Phase 0 → Phase 1)
+## Code and the Split Gate
 
-This repository contains the specification, its documentation, the vector generator, two Phase 1 cores (`core/python`, `core/typescript`), the first Phase 2 core (`core/java`), two Phase 1 adapters (`adapters/django`, `adapters/prisma`), the first Phase 2 adapter (`adapters/hibernate`), the second in progress (`adapters/sqlalchemy`: the value path, equality lookups and the declaration lockfile, unpublished), the backfill procedure (`tools/backfill/PROCEDURE.md`) with three frontends, the Django adapter's, the Prisma adapter's (its four jobs and `verify`, since 2026-12-11) and the Hibernate adapter's (its four jobs and `verify`, since 2026-12-12), one demonstration application (`examples/patient-directory`) and the fieldseal.dev site; the remaining adapters, the other backfill frontends, `tools/leakage-estimator` and the benchmark programme's measurements are not started (its methodology, `docs/30`, is written, and its first harness, W4 through the Django adapter under `bench/adapter-overhead/`, is built with no result published). The Phase 0 exit gate is split (`docs/01-prd.md` §8): **Gate 0a** authorizes implementation and is closed; **Gate 0b** — independent cryptographic review — authorizes freezing and remains open. Phase 1 work may start. When implementations are written:
+This repository contains the specification, its documentation, the vector generator, two Phase 1 cores (`core/python`, `core/typescript`), the first Phase 2 core (`core/java`), two Phase 1 adapters (`adapters/django`, `adapters/prisma`), the first Phase 2 adapter (`adapters/hibernate`), the second in progress (`adapters/sqlalchemy`: the value path, equality lookups and the declaration lockfile, unpublished), the backfill procedure (`tools/backfill/PROCEDURE.md`) with three frontends, the Django adapter's, the Prisma adapter's (its four jobs and `verify`, since 2026-12-11) and the Hibernate adapter's (its four jobs and `verify`, since 2026-12-12), one demonstration application (`examples/patient-directory`) and the fieldseal.dev site; the remaining adapters, the other backfill frontends, `tools/leakage-estimator` and the benchmark programme's measurements are not started (its methodology, `docs/30`, is written, and its first harness, W4 through the Django adapter under `bench/adapter-overhead/`, is built with no result published). The Phase 0 exit gate is split (`docs/01-prd.md` §8): **Gate 0a** authorizes implementation and is closed; **Gate 0b** — independent cryptographic review — authorizes freezing and remains open. For every implementation, built or to come:
 
-- Core libraries will be in `core/{python,typescript,java,dotnet,go}` and MUST pass the shared test vectors in CI.
-- ORM adapters will be in `adapters/{django,sqlalchemy,...}` and MUST contain zero cryptographic code.
+- Core libraries are in `core/{python,typescript,java,dotnet,go}` and MUST pass the shared test vectors in CI.
+- ORM adapters are in `adapters/{django,sqlalchemy,...}` and MUST contain zero cryptographic code.
 - Tools will live in `tools/{leakage-estimator,backfill}` and will be resumable, rate-limited, and idempotent.
 - Benchmarks will be in `bench/` with honest measurement (not estimation) of latency, throughput, and storage.
 
