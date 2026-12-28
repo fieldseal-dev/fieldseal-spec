@@ -16,6 +16,7 @@ import dev.fieldseal.core.keyprovider.KeyMaterial;
 import dev.fieldseal.core.keyprovider.KeyProvider;
 import dev.fieldseal.core.keyprovider.KeyRequest;
 import dev.fieldseal.hibernate.fixture.Member;
+import dev.fieldseal.hibernate.fixture.Pal;
 import dev.fieldseal.hibernate.fixture.ScopedMember;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -41,7 +42,8 @@ import org.junit.jupiter.api.Test;
 class TenantLookupTest {
     private static final int B_ROWS = 400;
     private static final String CAUSE = "another tenant's row";
-    private static final String FILTER = "@TenantId";
+    private static final String FILTER = "filter on your own plaintext tenant attribute";
+    private static final String OWN_KEY = "a key of the session's tenant is not available";
 
     private static String ofB(int i) {
         return "b-" + i + "@example.com";
@@ -101,13 +103,23 @@ class TenantLookupTest {
     }
 
     private static void assertNamed(FieldsealError e) {
-        assertTrue(e.getMessage().contains(CAUSE), e.getMessage());
-        assertEquals(e.getMessage().indexOf(FILTER), e.getMessage().lastIndexOf(FILTER));
-        assertTrue(e.getMessage().contains(FILTER), e.getMessage());
-        assertFalse(e.getMessage().contains("@example.com"), e.getMessage());
-        // The core's own error, with its own message and stack.
-        assertSame(e.getClass(), e.getCause().getClass());
-        assertFalse(e.getCause().getMessage().contains(FILTER));
+        String message = e.getMessage();
+        int filter = message.indexOf(FILTER);
+        assertTrue(filter > 0, message);
+        assertEquals(filter, message.lastIndexOf(FILTER));
+        assertTrue(message.contains("@TenantId"), message);
+        assertFalse(message.contains("@example.com"), message);
+        // Another tenant's row is blamed on a condition the reader can check, since the query may
+        // already have the filter; a missing key of the tenant's own comes before it.
+        assertTrue(message.indexOf(CAUSE) > filter, message);
+        int ownKey = message.indexOf(OWN_KEY);
+        if (e instanceof KeyUnavailableError) {
+            assertTrue(ownKey > 0 && ownKey < filter, message);
+        } else {
+            assertEquals(-1, ownKey, message);
+        }
+        // It points at the read, as the core's error does.
+        assertFalse(e.getStackTrace()[0].getClassName().endsWith("TenantLookup"));
     }
 
     @Test
@@ -189,6 +201,63 @@ class TenantLookupTest {
         }
     }
 
+    private static Pal pal(Session s, String index, String value) {
+        return FieldsealQueries.of(s, Pal.class).whereIndex(index, value).where("tenantId", "a")
+                .first().orElseThrow();
+    }
+
+    /** Neither the lookup nor the damaged column need be tenant-bound for a read to fail. */
+    @Test
+    void aLookupOrAColumnThatIsNotTenantBoundSaysNothing() {
+        try (SessionFactory sf = TestSupport.sessionFactory(Pal.class)) {
+            as(sf, "b", s -> {
+                s.persist(new Pal("b0", "b", "b@example.com", "shared"));
+                return null;
+            });
+            as(sf, "a", s -> {
+                s.persist(new Pal("a0", "a", "a@example.com", "mine"));
+                return null;
+            });
+            CommitmentInvalidError lookup = assertThrows(CommitmentInvalidError.class,
+                    () -> as(sf, "a", s -> FieldsealQueries.of(s, Pal.class)
+                            .whereIndex("nicknameIndex", "shared").list()));
+            assertFalse(lookup.getMessage().contains(FILTER), lookup.getMessage());
+
+            as(sf, "a", s -> {
+                byte[] sealed = s.createNativeQuery(
+                        "select nickname from Pal where id = 'a0'", byte[].class).getSingleResult();
+                sealed[sealed.length - 1] ^= 1;
+                return s.createNativeMutationQuery("update Pal set nickname = :v where id = 'a0'")
+                        .setParameter("v", sealed).executeUpdate();
+            });
+            CommitmentInvalidError column = assertThrows(CommitmentInvalidError.class,
+                    () -> as(sf, "a", s -> pal(s, "emailIndex", "a@example.com")));
+            assertFalse(column.getMessage().contains(FILTER), column.getMessage());
+        }
+    }
+
+    /** The matched row is the tenant's own and the filter is written; its association is not. */
+    @Test
+    void aRelatedRowOfAnotherTenantIsNamedAsOne() {
+        try (SessionFactory sf = TestSupport.sessionFactory(Pal.class)) {
+            as(sf, "b", s -> {
+                s.persist(new Pal("b0", "b", "b@example.com", "theirs"));
+                return null;
+            });
+            as(sf, "a", s -> {
+                s.persist(new Pal("a0", "a", "a@example.com", "mine"));
+                return null;
+            });
+            assertEquals("a0", as(sf, "a", s -> pal(s, "emailIndex", "a@example.com")).id);
+            as(sf, "a", s -> s.createNativeMutationQuery(
+                    "update Pal set friend_id = 'b0' where id = 'a0'").executeUpdate());
+            CommitmentInvalidError e = assertThrows(CommitmentInvalidError.class,
+                    () -> as(sf, "a", s -> pal(s, "emailIndex", "a@example.com")));
+            assertNamed(e);
+            assertTrue(e.getMessage().contains("A related row loaded with it"), e.getMessage());
+        }
+    }
+
     /**
      * Each tenant's own DEK, found by the envelope's key id, as a key service does; one the
      * process has not loaded is missing. The shipped envelope provider takes its candidates from
@@ -196,6 +265,7 @@ class TenantLookupTest {
      */
     private static final class ByKeyId implements KeyProvider {
         final Set<String> loaded = new HashSet<>(Set.of("a", "b"));
+        RuntimeException down;
 
         private static byte[] of(String tenant, int length, int salt) {
             byte[] b = new byte[length];
@@ -222,6 +292,9 @@ class TenantLookupTest {
 
         @Override
         public List<byte[]> decryptionKeys(EnvelopeHeader header) {
+            if (down != null) {
+                throw down;
+            }
             return List.of(require(String.valueOf((char) header.keyId()[0]), 0));
         }
 
@@ -257,6 +330,31 @@ class TenantLookupTest {
                                 .whereIndex("emailIndex", "absent@example.com").list();
                     }));
             assertFalse(write.getMessage().contains(FILTER), write.getMessage());
+        }
+    }
+
+    /** A caller that asks why a key was missing finds the provider's exception where it was. */
+    @Test
+    void theKeyProvidersOwnExceptionStaysTheCause() {
+        ByKeyId keys = new ByKeyId();
+        Map<String, Object> settings = new HashMap<>(TestSupport.baseSettings());
+        FieldsealSettings.apply(settings, (FieldsealConfigurer) b -> b.keyProvider(keys).allowedSuites(Set.of(0xFF01))
+                .writeSuite(0xFF01).armProvisionalSuites(true).onWarning(w -> {}));
+        try (SessionFactory sf = TestSupport.build(settings, Member.class)) {
+            as(sf, "a", s -> {
+                s.persist(new Member("a", "ada@example.com"));
+                return null;
+            });
+            keys.down = new IllegalStateException("the key service is down");
+            KeyUnavailableError plain = assertThrows(KeyUnavailableError.class, () -> as(sf, "a",
+                    s -> s.createSelectionQuery("from Member", Member.class).getResultList()));
+            assertSame(keys.down, plain.getCause());
+            assertFalse(plain.getMessage().contains(FILTER), plain.getMessage());
+            KeyUnavailableError lookup = assertThrows(KeyUnavailableError.class, () -> as(sf, "a",
+                    s -> FieldsealQueries.of(s, Member.class).whereIndex("emailIndex", "ada@example.com")
+                            .where("tenantId", "a").list()));
+            assertSame(keys.down, lookup.getCause());
+            assertNamed(lookup);
         }
     }
 }

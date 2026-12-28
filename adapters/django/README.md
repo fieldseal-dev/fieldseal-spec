@@ -461,14 +461,24 @@ warm in each worker instead, so the warmed keys are not copied into all of them.
 
 ## Tenant binding
 
-Set `FieldsealMeta(table_uuid=..., tenant_bound=True)`, then write and read
-inside a tenant scope:
+Set `FieldsealMeta(table_uuid=..., tenant_bound=True)`, and keep the tenant in
+a plaintext column of your own, which lookups filter on:
+
+```python
+class Patient(models.Model):
+    tenant_id = models.CharField(max_length=50, db_index=True)
+    ...                                                   # as in the Quickstart
+    fieldseal = FieldsealMeta(table_uuid="…", tenant_bound=True)
+```
+
+Then write and read inside a tenant scope:
 
 ```python
 from fieldseal_django import tenant_scope
 
-with tenant_scope(b"tenant-a"):
-    Patient.objects.create(name="Ada Lovelace", email="ada@example.com")
+tenant = "tenant-a"
+with tenant_scope(tenant):
+    Patient.objects.create(tenant_id=tenant, name="Ada Lovelace", email="ada@example.com")
 ```
 
 A write to a tenant-bound column with no tenant set is refused. A row written
@@ -478,7 +488,7 @@ not a filter.
 ### Filter every lookup by tenant
 
 **When you look up a tenant-bound column, filter on your own tenant column in
-the same query.** Here it is a plaintext field named `tenant_id`:
+the same query.** Here it is the `tenant_id` above:
 
 ```python
 with tenant_scope(tenant):
@@ -492,11 +502,25 @@ is there. It happens more often as the other tenants' rows grow: with 20,000 of
 them at `truncate_bits=15`, 132 of 300 lookups failed without the filter and
 none with it. A lookup for a value nobody has fails as often.
 
+A row loaded with the matched one, by `select_related` or `prefetch_related`,
+fails the same way when it is another tenant's. If its table has a tenant-bound
+column, filter that table too, as in `filter(patient__tenant_id=tenant)` or the
+queryset of a `Prefetch`.
+
 The error is `CommitmentInvalid`, or `KeyUnavailable` when the key provider has
-not loaded the other tenant's keys. Its message names the missing filter as the
-likely cause. The adapter cannot add the filter, because it does not know which
-column holds your tenant, and it does not skip the row, because a damaged row
-fails the same way and would then read as "not found".
+not loaded the other tenant's keys. Its message says to check for the filter
+first, and what else it can be when the filter is there: a damaged row, or a
+key of your own tenant that is not available. Two cases raise the same error
+without that hint:
+
+- A row loaded by `prefetch_related`, except under `iterator()`.
+- A lookup inside another query, as in
+  `filter(pk__in=Patient.objects.filter(email=v).candidates())`, or on the
+  right of `&` or `|`. The filter belongs in the inner lookup.
+
+The adapter cannot add the filter, because it does not know which column holds
+your tenant. It does not skip the row either, because a damaged row can fail
+the same way, and would then read as "not found".
 
 For requests, subclass `TenantMiddleware` to return each request's tenant, and
 list it before any middleware that touches a tenant-bound column:

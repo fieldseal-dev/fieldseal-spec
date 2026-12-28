@@ -86,9 +86,9 @@ class TenantDoc(models.Model):
 
     # Indexed *and* tenant-bound: the index path's half of the binding. The
     # tenant enters the index context exactly as it enters the envelope's, so
-    # one value in two tenants is two index values and a lookup is scoped to
-    # the tenant it runs under (spec §5.2, §7.2). Nullable so the rows the
-    # other tenant tests write need not carry one.
+    # one value in two tenants is two index values (spec §5.2, §7.2). Another
+    # tenant's row can still share one by chance (#556). Nullable so the rows
+    # the other tenant tests write need not carry one.
     handle = Encrypted(
         models.CharField(max_length=100),
         column_uuid=COL_HANDLE,

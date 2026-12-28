@@ -23,6 +23,7 @@ from fieldseal.errors import CommitmentInvalid, KeyUnavailable
 from fieldseal.keyprovider import (
     EnvelopeKeyProvider,
     InMemoryKeyDirectory,
+    StaticKeyProvider,
     WrappedIndexKey,
     WrappedKeySet,
     WrappedKeyVersion,
@@ -30,6 +31,10 @@ from fieldseal.keyprovider import (
 
 from fieldseal_django import tenant_scope
 from fieldseal_django.apps import get_client, reset_client
+from fieldseal_django.tenantlookup import (
+    naming_the_tenant_filter,
+    note_tenant_bound_read,
+)
 
 from .models import TenantMixed
 from .models import TenantTextInPlace as Doc
@@ -38,7 +43,8 @@ pytestmark = pytest.mark.django_db
 
 EACH = 400
 CAUSE = "another tenant's row"
-FILTER = "Filter on your own plaintext tenant column"
+FILTER = "filter on your own plaintext tenant column"
+OWN_KEY = "a key of the tenant in scope is not available"
 
 
 def _index(tenant: str, value: str) -> bytes:
@@ -79,6 +85,14 @@ def _named(excinfo) -> None:
     assert CAUSE in message and FILTER in message
     assert message.count(FILTER) == 1
     assert "@example.com" not in message
+    # Another tenant's row is blamed on a condition the reader can check, since
+    # the query may already have the filter; a missing key of the tenant's own
+    # comes before it.
+    assert message.index(FILTER) < message.index(CAUSE)
+    if excinfo.value.code == "KEY_UNAVAILABLE":
+        assert message.index(OWN_KEY) < message.index(FILTER)
+    else:
+        assert OWN_KEY not in message
 
 
 READS = {
@@ -167,15 +181,50 @@ def test_the_async_iterator_names_it(value):
 def test_a_read_that_is_not_such_a_lookup_says_nothing(value):
     """The hint is the lookup's: a plain read across tenants, and a lookup on
     a column that is not tenant-bound, keep the core's message."""
-    with pytest.raises(CommitmentInvalid) as e:
-        list(Doc.objects.all())
-    assert FILTER not in str(e.value)
+    for read in (list, lambda qs: list(qs.iterator())):
+        with pytest.raises(CommitmentInvalid) as e:
+            read(Doc.objects.all())
+        assert FILTER not in str(e.value)
 
     with tenant_scope("b"):
         TenantMixed.objects.create(tenant=2, a="shared", b="secret")
     with pytest.raises(CommitmentInvalid) as e:
         list(TenantMixed.objects.filter(a="shared"))
     assert FILTER not in str(e.value)
+
+
+def test_a_damaged_column_that_is_not_tenant_bound_says_nothing():
+    """The same lookup, and its own row: `a` is not tenant-bound, so no
+    tenant can be why it does not decrypt."""
+    with tenant_scope("a"):
+        row = TenantMixed.objects.create(tenant=1, a="shared", b="secret")
+        table = connection.ops.quote_name(TenantMixed._meta.db_table)
+        with connection.cursor() as c:
+            c.execute(f"SELECT a FROM {table} WHERE id = %s", [row.pk])
+            sealed = bytearray(bytes(c.fetchone()[0]))
+            sealed[-1] ^= 1
+            c.execute(f"UPDATE {table} SET a = %s WHERE id = %s",
+                      [bytes(sealed), row.pk])
+        with pytest.raises(CommitmentInvalid) as e:
+            list(TenantMixed.objects.filter(b="secret", tenant=1))
+    assert FILTER not in str(e.value)
+
+
+def test_a_lookup_inside_a_lookup_says_it_once():
+    """A prefetched lookup runs while the outer queryset is being read."""
+    error = CommitmentInvalid("message")
+    with pytest.raises(CommitmentInvalid) as e, naming_the_tenant_filter(True):
+        with naming_the_tenant_filter(True):
+            note_tenant_bound_read(error)
+            raise error
+    _named(e)
+
+
+def test_a_queryset_pickled_before_the_flag_existed_still_works(value):
+    old = Doc.objects.filter(tenant="a")
+    vars(old).pop("_fieldseal_tenant_lookup", None)
+    assert old.order_by("pk").count() == 2
+    assert [d.secret for d in old.filter(secret=value)] == [value]
 
 
 # -- KEY_UNAVAILABLE ---------------------------------------------------------
@@ -194,11 +243,11 @@ def _keys(scope: bytes, n: int) -> WrappedKeySet:
         index_keys=(WrappedIndexKey(1, bytes([n + 2]) * 32),))
 
 
-def _provider() -> EnvelopeKeyProvider:
+def _provider(max_uses: int = 1_000_000) -> EnvelopeKeyProvider:
     return EnvelopeKeyProvider(
         wrapper=_Wrapper(),
         directory=InMemoryKeyDirectory([_keys(b"a", 1), _keys(b"b", 11)]),
-        cache=CachePolicy(max_age=timedelta(minutes=5), max_uses=1_000_000,
+        cache=CachePolicy(max_age=timedelta(minutes=5), max_uses=max_uses,
                           capacity=16))
 
 
@@ -243,3 +292,83 @@ def test_a_key_missing_for_the_lookup_itself_says_nothing(only_a_loaded):
     with tenant_scope("b"), pytest.raises(KeyUnavailable) as e:
         list(Doc.objects.filter(secret="b-1@example.com"))
     assert FILTER not in str(e.value)
+
+
+def test_the_tenants_own_missing_key_is_named_first(settings):
+    """Only A's rows and the right filter: A's data key is used up while its
+    index key stays, so there is no other tenant's row to blame."""
+    with override_settings(FIELDSEAL={
+            **settings.FIELDSEAL, "KEY_PROVIDER": lambda: _provider(3)}):
+        try:
+            reset_client()
+            _warm("a")
+            with tenant_scope("a"):
+                for _ in range(3):
+                    Doc.objects.create(tenant="a", secret="ada@example.com")
+                with pytest.raises(KeyUnavailable) as e:
+                    list(Doc.objects.filter(
+                        secret="ada@example.com", tenant="a"))
+            _named(e)
+        finally:
+            reset_client()
+
+
+class _Down(StaticKeyProvider):
+    """Raises one stored error each time, as a circuit breaker can."""
+
+    error: KeyUnavailable | None = None
+
+    def decryption_keys(self, *args, **kwargs):
+        if self.error is not None:
+            raise self.error
+        return super().decryption_keys(*args, **kwargs)
+
+
+def test_an_error_the_provider_raises_again_is_not_changed(settings):
+    provider = _Down(key_id=b"\1" * 16, tenant_dek=b"\2" * 32,
+                     tenant_index_key=b"\3" * 32)
+    with override_settings(FIELDSEAL={
+            **settings.FIELDSEAL, "KEY_PROVIDER": lambda: provider}):
+        try:
+            reset_client()
+            with tenant_scope("a"):
+                Doc.objects.create(tenant="a", secret="ada@example.com")
+                stored = KeyUnavailable("the key service is down")
+                stored.__cause__ = cause = TimeoutError()
+                provider.error = stored
+                with pytest.raises(KeyUnavailable) as e:
+                    list(Doc.objects.filter(
+                        secret="ada@example.com", tenant="a"))
+                _named(e)
+                assert e.value.__cause__ is cause
+                assert e.traceback[-1].name == "decryption_keys"
+                with pytest.raises(KeyUnavailable) as e:
+                    list(Doc.objects.all())
+                assert e.value is stored
+                assert FILTER not in str(stored)
+        finally:
+            reset_client()
+
+
+def test_an_error_noted_by_an_earlier_read_is_not_named_later(settings):
+    """The provider's one stored error fails a tenant-bound column first, and
+    then a lookup on a column that is not, which no tenant filter would help."""
+    provider = _Down(key_id=b"\1" * 16, tenant_dek=b"\2" * 32,
+                     tenant_index_key=b"\3" * 32)
+    with override_settings(FIELDSEAL={
+            **settings.FIELDSEAL, "KEY_PROVIDER": lambda: provider}):
+        try:
+            reset_client()
+            with tenant_scope("a"):
+                Doc.objects.create(tenant="a", secret="ada@example.com")
+                TenantMixed.objects.create(tenant=1, a="shared", b="secret")
+                provider.error = stored = KeyUnavailable("down")
+                with pytest.raises(KeyUnavailable):
+                    list(Doc.objects.all())
+                with pytest.raises(KeyUnavailable) as e:
+                    # `a` is read first, and is not tenant-bound.
+                    list(TenantMixed.objects.filter(b="secret", tenant=1))
+                assert e.value is stored
+                assert FILTER not in str(stored)
+        finally:
+            reset_client()

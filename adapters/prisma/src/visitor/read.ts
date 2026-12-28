@@ -25,7 +25,7 @@ import { buildContext, type ContextOptions } from "../context.ts";
 import { FieldsealConfigurationError } from "../errors.ts";
 import { relationTarget, type ResolvedMap, type ResolvedModel } from "../fieldmap.ts";
 import type { Journal } from "../journal.ts";
-import { nameTenantFilter } from "../tenantlookup.ts";
+import { namingTenantFilter } from "../tenantlookup.ts";
 
 export interface ReadCtx {
   readonly client: Fieldseal;
@@ -122,8 +122,7 @@ function readNode(
     try {
       plain = ctx.client.decrypt(envelope, fieldCtx);
     } catch (e) {
-      if (looked && enc.tenantBound) nameTenantFilter(e);
-      throw e;
+      throw looked && enc.tenantBound ? namingTenantFilter(e) : e;
     }
 
     // The per-field form of the core's plaintext-read count (spec §10.3): model
