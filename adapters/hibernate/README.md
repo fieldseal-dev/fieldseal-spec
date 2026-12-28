@@ -70,6 +70,26 @@ List<Patient> hits = FieldsealQueries.of(session, Patient.class)
 
 A blind index is a filter, not an answer: it deliberately matches some rows whose value is different (spec §7.4). The finder decrypts what the index returns and drops those rows, so what `list()`, `count()`, `first()` and `exists()` return is exact. `whereIndexIn` matches any of several values. `.candidates()` returns the unfiltered match set, if you will filter it yourself.
 
+**On a `tenantBound` attribute, a lookup needs your own tenant filter.** Map your plaintext tenant attribute with Hibernate's `@TenantId`, and Hibernate adds the filter to the finder's query itself:
+
+```java
+@TenantId
+public String tenantId;
+```
+
+Without `@TenantId`, write it in every lookup:
+
+```java
+List<Patient> hits = FieldsealQueries.of(session, Patient.class)
+        .whereIndex("emailIndex", "ada@example.com")
+        .where("tenantId", tenant)
+        .list();
+```
+
+Index values are short on purpose, so another tenant's row can have the same one by chance. The database returns that row too, it cannot be decrypted under the session's tenant, and the whole lookup throws, even when the tenant's own row is there. It happens more often as the other tenants' rows grow: with 20,000 of them at `truncateBits = 15`, 146 of 300 lookups failed without the filter and none with it, written or from `@TenantId`. A lookup for a value nobody has fails as often.
+
+The error is `CommitmentInvalidError`, or `KeyUnavailableError` from a key provider that looks keys up by the envelope's key id and does not hold the other tenant's. Its message names the missing filter as the likely cause. The adapter does not skip the row, because a damaged row fails the same way and would then read as "not found".
+
 **A building index is refused here**, naming the index that serves the column; see *Rebuilding an index*.
 
 **HQL and Criteria cannot compare an encrypted column, and are refused if they try.** Every envelope is randomized, so `where p.email = :e` would match nothing. `is null`, `is not null`, a plain `count(p.email)` and `select p.email` are served.
@@ -148,6 +168,7 @@ Every row cites the tests that prove it. `scripts/coverage_report.py` reads this
 | a value spec §3.6 does not admit | 🛑 refused | `ValuePathTest.aNanosecondInstantIsRefusedNotTruncated`, `ValuePathTest.anUnpairedSurrogateIsRefused`, `CodecVectorsTest.codec` |
 | a tenant-bound column | ✅ bound to the session's tenant identifier; 🛑 refused with none, with an empty one (#484), or with one that is not a `String` or `byte[]` | `ValuePathTest.aTenantBoundColumnBindsTheSessionsTenant`, `ValuePathTest.aTenantBoundColumnWithNoTenantFailsClosedOnWrite`, `ValuePathTest.aTenantBoundColumnWithNoTenantFailsClosedOnRead`, `ValuePathTest.aTenantBoundColumnReadUnderAnotherTenantIsRefused`, `ValuePathTest.anEmptyTenantIsRefusedOnWrite`, `ValuePathTest.anEmptyTenantIsRefusedOnRead`, `ValuePathTest.aTenantThatIsNotAStringOrBytesIsRefused` |
 | `FieldsealQueries…list/count/first/exists` | ✅ exact: collisions dropped | `FinderTest.aCollidingRowIsDroppedByVerification`, `FinderTest.countFirstAndExistsAreVerified`, `FinderTest.anOrdinaryEqualityIsAndedInSql`, `FinderTest.theNormalizerDecidesEquality`, `FinderTest.aStatelessSessionCanUseTheFinder`, `FinderTest.aTenantBoundIndexIsDerivedUnderTheSessionsTenant` |
+| a lookup on a `tenantBound` attribute that another tenant's row collides with (#556) | 🛑 raises `COMMITMENT_INVALID` or `KEY_UNAVAILABLE`, naming the missing tenant filter; ✅ the right rows with `.where("tenantId", …)`, or with `@TenantId` and nothing written | `TenantLookupTest.theErrorNamesTheTenantFilterAndTheFilterReturnsTheRow`, `TenantLookupTest.aValueNobodyHasFailsTheSameWay`, `TenantLookupTest.aTenantIdAttributeFiltersTheFinderItself`, `TenantLookupTest.aReadThatIsNotSuchALookupSaysNothing`, `TenantLookupTest.anUnloadedTenantsKeyNamesTheFilterToo` |
 | `whereIndexIn` | ✅ membership, verified per value | `FinderTest.membershipIsVerifiedPerValue` |
 | `.candidates()` | ⚠️ the unfiltered match set, by request | `FinderTest.candidatesReturnTheBucket` |
 | a building index (`building = true`, spec §7.8) | ✅ derived on every write under its own declaration, and `NULL` exactly when its source is, except on a row the rebuild has not reached, which the row's next write fills | `BuildingIndexTest.aWriteDerivesEveryIndexUnderItsOwnDeclaration`, `BuildingIndexTest.everySiblingIsNullExactlyWhenItsSourceIs`, `BuildingIndexTest.aWriteOfARowTheRebuildHasNotReachedFillsItsBuildingIndex`, `BuildingIndexTest.aStatelessUpdateFillsTheBuildingIndex` |
@@ -199,6 +220,8 @@ Every row cites the tests that prove it. `scripts/coverage_report.py` reads this
 A value containing a character the pinned Unicode tables (17.0.0) do not define can be encrypted but not fingerprinted by `NFC_CASEFOLD_V1`. With `onUnindexable = REFUSE` (the default) the write fails with `FieldsealUnindexableException`, which names the character and its position so you can tell the user; it is a gap in the system's tables, not a fault in the value. With `onUnindexable = BUCKET` the row is stored under the column's reserved index value and is still found, at a cost: those rows are visible as one unusually frequent index value, and anyone who can write to the column can make that bucket, and so every lookup against it, larger. `BUCKET` requires `unindexableOverride` with a reason, an approver and a date. See `docs/12` §10 for choosing per column.
 
 ## Tenant identifiers
+
+A lookup on a tenant-bound attribute also needs a tenant filter: see *Finding rows by an encrypted value*.
 
 A tenant identifier is at most 4,096 bytes once encoded (spec §6.1). The core refuses a longer one with the error code `CONTEXT_LENGTH_EXCEEDED` on every read, write and lookup, before any key is fetched. UUIDs, integers, slugs and tenant paths are far below that. If your natural tenant identifier can be longer, bind a stable, collision-resistant surrogate as the session's tenant identifier instead, such as its SHA-256 digest (32 bytes), and use the same surrogate everywhere, because a value written under one identifier only decrypts under the same one.
 
