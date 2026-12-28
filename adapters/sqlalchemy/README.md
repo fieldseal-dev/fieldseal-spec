@@ -166,11 +166,14 @@ follow:
 - **On a `tenant_bound` column, filter on your plaintext tenant column too:**
   `where(P.ssn == v, P.tenant_id == tenant)`. Another tenant's row can share
   the bucket by chance, and it cannot be decrypted under this tenant, so
-  without the filter the whole query fails, more often as the table grows. The
-  error is `CommitmentInvalid`, or `KeyUnavailable` when the key provider has
-  not loaded the other tenant's keys, and it names the missing filter as the
-  likely cause. The adapter does not know your tenant column, and it does not
-  skip such a row, because a damaged row looks the same.
+  without the filter the whole query fails, more often as the table grows. A
+  row loaded with the matched one, by `selectinload` or `joinedload`, fails the
+  same way when it is another tenant's, so filter its table too. The error is
+  `CommitmentInvalid`, or `KeyUnavailable` when the key provider has not loaded
+  the other tenant's keys. Except under `fieldseal_candidates`, its message
+  says to check for the filter first, and what else it can be when the filter
+  is there. The adapter does not know your tenant column, and it does not skip
+  such a row, because a damaged row can look the same.
 
 `execution_options(fieldseal_candidates=True)` returns the unverified bucket,
 for a caller that checks each row itself. It does not lift a negation, a

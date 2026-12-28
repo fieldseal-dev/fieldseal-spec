@@ -273,14 +273,16 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
     #: attribute and shadows nothing at runtime.
     _result_cache: list[Any] | None
 
+    #: A blind index over a tenant-bound column answered a term here, so another
+    #: tenant's row can be among the candidates (#556). On the class, so that a
+    #: queryset pickled before the attribute existed still has it.
+    _fieldseal_tenant_lookup = False
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._fieldseal_obligations: tuple[_Obligation, ...] = ()
         self._fieldseal_verify = True
         self._fieldseal_indexed = False
-        # A blind index over a tenant-bound column answered a term here, so
-        # another tenant's row can be among the candidates (#556).
-        self._fieldseal_tenant_lookup = False
         # True only inside `bulk_update`, which derives each index itself and
         # then reaches `update()` through Django with `Case` expressions for
         # the column and its index together (#240).

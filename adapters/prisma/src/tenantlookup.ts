@@ -8,22 +8,36 @@
  * tenant in scope: `COMMITMENT_INVALID`, or `KEY_UNAVAILABLE` where the
  * provider has not loaded that tenant's keys. Neither message says what to do.
  *
- * The row is not skipped. A damaged row, or one whose key is not loaded, raises
- * the same two errors, and skipping would turn it into "not found".
+ * The row is not skipped. A damaged row, or one whose key is not loaded, can
+ * raise the same two errors, and skipping would turn it into "not found". For
+ * the same reason the hint is conditional: it blames another tenant's row only
+ * for a query without the filter, and names what else it can be. The failing
+ * row may also be a related one, loaded with the row the lookup matched.
  */
 
 import { FieldsealError } from "@fieldseal/core";
 
 import type { RewriteIntent } from "./visitor/rewrite.ts";
 
-export const TENANT_FILTER_HINT =
-  ` -- raised while decrypting a row that a lookup on a tenant_bound field ` +
-  `matched. The likely cause is another tenant's row: its blind-index value ` +
-  `can equal the one looked up by chance (spec §7.4), and it cannot be ` +
-  `decrypted under the tenant in scope. Filter on your own plaintext tenant ` +
-  `field in the same \`where\`, as in \`{ email: value, tenantId: tenant }\`. If ` +
-  `the query already does, the row is damaged or its key is not available, ` +
-  `which look the same from here (docs/13 §3).`;
+const LOOKUP = " -- raised by a query that looks up a tenant_bound field. ";
+const ROW =
+  `another tenant's row: its blind-index value can equal the one looked up by ` +
+  `chance (spec §7.4), and it cannot be decrypted under the tenant in scope. ` +
+  `If the filter is missing, add it to the same \`where\`, as in ` +
+  `\`{ email: value, tenantId: tenant }\`. A related row loaded with it can be ` +
+  `another tenant's too, and needs its own filter. If every model the query ` +
+  `reads is filtered, `;
+
+const HINTS = {
+  COMMITMENT_INVALID:
+    `${LOOKUP}If that query does not filter on your own plaintext tenant field, ` +
+    `the likely cause is ${ROW}the row is damaged or was written under another ` +
+    `key (docs/13 §3).`,
+  KEY_UNAVAILABLE:
+    `${LOOKUP}Either a key of the tenant in scope is not available, or that ` +
+    `query does not filter on your own plaintext tenant field and met ${ROW}it ` +
+    `is the key, or a damaged row (docs/13 §3).`,
+} as const;
 
 /** The models whose rows a lookup on a `tenant_bound` field chose. */
 export function tenantLookups(intents: readonly RewriteIntent[]): ReadonlySet<string> {
@@ -31,18 +45,32 @@ export function tenantLookups(intents: readonly RewriteIntent[]): ReadonlySet<st
 }
 
 /**
- * Add the hint to a decrypt error, in place: the caller rethrows the same
- * object, so its class, `code` and own fields are the core's. V8 copied the
- * message into `stack` when the error was made, and that copy is what a log or
- * an uncaught error prints, so it is changed too.
+ * What to throw for a decrypt error in a row such a lookup read: a copy that
+ * says the hint after its message, with the same class, `code` and own fields.
+ * Any other error comes back as it is.
+ *
+ * A copy, because the object may not be ours to change: a key provider can
+ * throw one stored error every time, or a frozen one, and the next read that
+ * throws it need not be a lookup. `stack` starts with the message, and it is
+ * what a log or an uncaught error prints, so the copy's says the hint too.
  */
-export function nameTenantFilter(error: unknown): void {
-  if (!(error instanceof FieldsealError)) return;
-  if (error.code !== "COMMITMENT_INVALID" && error.code !== "KEY_UNAVAILABLE") return;
-  const before = error.message;
-  if (before.includes(TENANT_FILTER_HINT)) return;
-  error.message = before + TENANT_FILTER_HINT;
-  if (typeof error.stack === "string" && before !== "") {
-    error.stack = error.stack.replace(before, () => error.message);
+export function namingTenantFilter(error: unknown): unknown {
+  if (!(error instanceof FieldsealError)) return error;
+  if (error.code !== "COMMITMENT_INVALID" && error.code !== "KEY_UNAVAILABLE") return error;
+  const { message, stack } = error;
+  const named = new FieldsealError(error.code, message + HINTS[error.code]);
+  Object.setPrototypeOf(named, Object.getPrototypeOf(error) as object);
+  for (const key of Reflect.ownKeys(error)) {
+    if (key === "message" || key === "stack") continue;
+    Object.defineProperty(named, key, {
+      value: Reflect.get(error, key),
+      enumerable: Object.prototype.propertyIsEnumerable.call(error, key),
+      writable: true,
+      configurable: true,
+    });
   }
+  if (typeof stack === "string") {
+    named.stack = message === "" ? stack : stack.replace(message, () => named.message);
+  }
+  return named;
 }

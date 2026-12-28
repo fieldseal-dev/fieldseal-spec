@@ -77,7 +77,7 @@ A blind index is a filter, not an answer: it deliberately matches some rows whos
 public String tenantId;
 ```
 
-Without `@TenantId`, write it in every lookup:
+Without `@TenantId`, write it in every lookup, as here for an `email` declared with `tenantBound = true`:
 
 ```java
 List<Patient> hits = FieldsealQueries.of(session, Patient.class)
@@ -86,9 +86,9 @@ List<Patient> hits = FieldsealQueries.of(session, Patient.class)
         .list();
 ```
 
-Index values are short on purpose, so another tenant's row can have the same one by chance. The database returns that row too, it cannot be decrypted under the session's tenant, and the whole lookup throws, even when the tenant's own row is there. It happens more often as the other tenants' rows grow: with 20,000 of them at `truncateBits = 15`, 146 of 300 lookups failed without the filter and none with it, written or from `@TenantId`. A lookup for a value nobody has fails as often.
+Index values are short on purpose, so another tenant's row can have the same one by chance. The database returns that row too, it cannot be decrypted under the session's tenant, and the whole lookup throws, even when the tenant's own row is there. It happens more often as the other tenants' rows grow: with 20,000 of them at `truncateBits = 15`, 146 of 300 lookups failed without the filter and none with it, written or from `@TenantId`. A lookup for a value nobody has fails as often. A row that an `EAGER` association loads with the matched one fails the same way when it is another tenant's.
 
-The error is `CommitmentInvalidError`, or `KeyUnavailableError` from a key provider that looks keys up by the envelope's key id and does not hold the other tenant's. Its message names the missing filter as the likely cause. The adapter does not skip the row, because a damaged row fails the same way and would then read as "not found".
+The error is `CommitmentInvalidError`, or `KeyUnavailableError` from a key provider that looks keys up by the envelope's key id and does not hold the other tenant's. Its message says to check for the filter first, and what else it can be when the filter is there: a damaged row, or a key of your own tenant that is not available. The adapter does not skip the row, because a damaged row can fail the same way, and would then read as "not found".
 
 **A building index is refused here**, naming the index that serves the column; see *Rebuilding an index*.
 
@@ -168,7 +168,7 @@ Every row cites the tests that prove it. `scripts/coverage_report.py` reads this
 | a value spec §3.6 does not admit | 🛑 refused | `ValuePathTest.aNanosecondInstantIsRefusedNotTruncated`, `ValuePathTest.anUnpairedSurrogateIsRefused`, `CodecVectorsTest.codec` |
 | a tenant-bound column | ✅ bound to the session's tenant identifier; 🛑 refused with none, with an empty one (#484), or with one that is not a `String` or `byte[]` | `ValuePathTest.aTenantBoundColumnBindsTheSessionsTenant`, `ValuePathTest.aTenantBoundColumnWithNoTenantFailsClosedOnWrite`, `ValuePathTest.aTenantBoundColumnWithNoTenantFailsClosedOnRead`, `ValuePathTest.aTenantBoundColumnReadUnderAnotherTenantIsRefused`, `ValuePathTest.anEmptyTenantIsRefusedOnWrite`, `ValuePathTest.anEmptyTenantIsRefusedOnRead`, `ValuePathTest.aTenantThatIsNotAStringOrBytesIsRefused` |
 | `FieldsealQueries…list/count/first/exists` | ✅ exact: collisions dropped | `FinderTest.aCollidingRowIsDroppedByVerification`, `FinderTest.countFirstAndExistsAreVerified`, `FinderTest.anOrdinaryEqualityIsAndedInSql`, `FinderTest.theNormalizerDecidesEquality`, `FinderTest.aStatelessSessionCanUseTheFinder`, `FinderTest.aTenantBoundIndexIsDerivedUnderTheSessionsTenant` |
-| a lookup on a `tenantBound` attribute that another tenant's row collides with (#556) | 🛑 raises `COMMITMENT_INVALID` or `KEY_UNAVAILABLE`, naming the missing tenant filter; ✅ the right rows with `.where("tenantId", …)`, or with `@TenantId` and nothing written | `TenantLookupTest.theErrorNamesTheTenantFilterAndTheFilterReturnsTheRow`, `TenantLookupTest.aValueNobodyHasFailsTheSameWay`, `TenantLookupTest.aTenantIdAttributeFiltersTheFinderItself`, `TenantLookupTest.aReadThatIsNotSuchALookupSaysNothing`, `TenantLookupTest.anUnloadedTenantsKeyNamesTheFilterToo` |
+| a lookup on a `tenantBound` attribute that another tenant's row collides with (#556) | 🛑 raises `COMMITMENT_INVALID` or `KEY_UNAVAILABLE`, naming the missing tenant filter; ✅ the right rows with `.where("tenantId", …)`, or with `@TenantId` and nothing written | `TenantLookupTest.theErrorNamesTheTenantFilterAndTheFilterReturnsTheRow`, `TenantLookupTest.aValueNobodyHasFailsTheSameWay`, `TenantLookupTest.aTenantIdAttributeFiltersTheFinderItself`, `TenantLookupTest.aReadThatIsNotSuchALookupSaysNothing`, `TenantLookupTest.anUnloadedTenantsKeyNamesTheFilterToo`, `TenantLookupTest.aLookupOrAColumnThatIsNotTenantBoundSaysNothing`, `TenantLookupTest.aRelatedRowOfAnotherTenantIsNamedAsOne`, `TenantLookupTest.theKeyProvidersOwnExceptionStaysTheCause` |
 | `whereIndexIn` | ✅ membership, verified per value | `FinderTest.membershipIsVerifiedPerValue` |
 | `.candidates()` | ⚠️ the unfiltered match set, by request | `FinderTest.candidatesReturnTheBucket` |
 | a building index (`building = true`, spec §7.8) | ✅ derived on every write under its own declaration, and `NULL` exactly when its source is, except on a row the rebuild has not reached, which the row's next write fills | `BuildingIndexTest.aWriteDerivesEveryIndexUnderItsOwnDeclaration`, `BuildingIndexTest.everySiblingIsNullExactlyWhenItsSourceIs`, `BuildingIndexTest.aWriteOfARowTheRebuildHasNotReachedFillsItsBuildingIndex`, `BuildingIndexTest.aStatelessUpdateFillsTheBuildingIndex` |

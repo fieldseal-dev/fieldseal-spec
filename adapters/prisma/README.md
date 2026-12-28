@@ -503,14 +503,18 @@ it. Data with no tenant reads either way. With `warmOnKeyMiss: false`, call
 
 ## Tenant binding
 
-Mark a field `tenant_bound`, then write and read inside a tenant scope, or
-pass a `tenant` resolver:
+Mark a field `tenant_bound`, and keep the tenant in a plaintext field of your
+own, which lookups filter on (`tenantId String` here). Then write and read
+inside a tenant scope, or pass a `tenant` resolver:
 
 ```ts
 import { tenantScope } from "@fieldseal/prisma";
 
-await tenantScope("tenant-a", async () => {
-  await prisma.patient.create({ data: { name: "Ada Lovelace" as never, email: "ada@example.com" as never } });
+const tenant = "tenant-a";
+await tenantScope(tenant, async () => {
+  await prisma.patient.create({
+    data: { tenantId: tenant, name: "Ada Lovelace" as never, email: "ada@example.com" as never },
+  });
 });
 ```
 
@@ -521,7 +525,7 @@ filter.
 ### Filter every lookup by tenant
 
 **When you look up a tenant-bound field, filter on your own tenant field in the
-same `where`.** Here it is a plaintext field named `tenantId`:
+same `where`.** Here it is the `tenantId` above:
 
 ```ts
 await tenantScope(tenant, () =>
@@ -535,15 +539,20 @@ the tenant in scope, and the whole query throws, even when the tenant's own row
 is there. It happens more often as the other tenants' rows grow: with 20,000 of
 them at `truncate_bits: 15`, 143 of 300 lookups failed without the filter and
 none with it. A lookup for a value nobody has fails as often. The same goes for
-a relation `where` under `include` or in a fluent read.
+a relation `where` under `include` or in a fluent read, and a related row loaded
+with the matched one fails the same way when it is another tenant's: give that
+`include` a `where` on its own tenant field too.
 
 The error's code is `COMMITMENT_INVALID`, or `KEY_UNAVAILABLE` when the key
-provider has not loaded the other tenant's keys. Its message names the missing
-filter as the likely cause. With `warmOnKeyMiss`, each such `KEY_UNAVAILABLE`
-also unwraps the current tenant's keys again before it is thrown. The extension
-cannot add the filter, because it does not know which field holds your tenant,
-and it does not skip the row, because a damaged row fails the same way and would
-then read as "not found".
+provider has not loaded the other tenant's keys. Its message says to check for
+the filter first, and what else it can be when the filter is there: a damaged
+row, or a key of your own tenant that is not available. With `warmOnKeyMiss`,
+each such `KEY_UNAVAILABLE` also unwraps the current tenant's keys again before
+it is thrown.
+
+The extension cannot add the filter, because it does not know which field holds
+your tenant. It does not skip the row either, because a damaged row can fail the
+same way, and would then read as "not found".
 
 A query the callback returns without awaiting, `tenantScope("tenant-b", () =>
 prisma.patient.create(…))`, runs under that scope's tenant, also inside another

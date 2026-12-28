@@ -13,21 +13,27 @@ import { afterAll, beforeEach, describe, expect, it } from "vitest";
 
 import {
   CommitmentInvalidError,
+  type EnvelopeHeader,
   EnvelopeKeyProvider,
   type Fieldseal,
   InMemoryKeyDirectory,
   type KeyProvider,
   KeyUnavailableError,
+  StaticKeyProvider,
 } from "@fieldseal/core";
 
 import { buildContext, indexContext } from "../src/context.ts";
 import { extensionInternals } from "../src/internals.ts";
 import { candidateScope, tenantScope } from "../src/index.ts";
-import { clearDb, loose, makeClient } from "./helpers.ts";
+import { tenantLookups } from "../src/tenantlookup.ts";
+import { applyReads, type ReadCtx } from "../src/visitor/read.ts";
+import type { RewriteIntent } from "../src/visitor/rewrite.ts";
+import { clearDb, DEK, INDEX_KEY, KEY_ID, loose, makeClient } from "./helpers.ts";
 
 const B_ROWS = 400;
 const CAUSE = "another tenant's row";
-const FILTER = "Filter on your own plaintext tenant field";
+const FILTER = "filter on your own plaintext tenant field";
+const OWN_KEY = "a key of the tenant in scope is not available";
 
 const { base, prisma, extension } = makeClient();
 const db = loose(prisma);
@@ -100,12 +106,31 @@ async function failure(run: () => Promise<unknown>): Promise<Error & { code: str
   throw new Error("nothing was raised");
 }
 
-function expectNamed(e: Error): void {
-  expect(e.message).toContain(CAUSE);
+function expectNamed(e: Error & { code: string }): void {
   expect(e.message.split(FILTER)).toHaveLength(2);
   expect(e.message).not.toContain("@example.com");
   // What a log or an uncaught error prints.
-  expect(e.stack).toContain(FILTER);
+  expect(e.stack!.split(FILTER)).toHaveLength(2);
+  expect(e.stack).toMatch(/\n\s+at /);
+  // Another tenant's row is blamed on a condition the reader can check, since
+  // the query may already have the filter; a missing key of the tenant's own
+  // comes before it.
+  const filter = e.message.indexOf(FILTER);
+  expect(e.message.indexOf(CAUSE)).toBeGreaterThan(filter);
+  const own = e.message.indexOf(OWN_KEY);
+  if (e.code === "KEY_UNAVAILABLE") {
+    expect(own).toBeGreaterThan(0);
+    expect(own).toBeLessThan(filter);
+  } else {
+    expect(own).toBe(-1);
+  }
+}
+
+/** Flip the last bit of a stored envelope, which its commitment covers. */
+function damaged(sealed: Uint8Array): Uint8Array<ArrayBuffer> {
+  const bytes = Uint8Array.from(sealed);
+  bytes[bytes.length - 1]! ^= 1;
+  return bytes;
 }
 
 describe("a lookup that another tenant's row collides with (#556)", () => {
@@ -172,6 +197,106 @@ describe("a lookup that another tenant's row collides with (#556)", () => {
     const e = await failure(() => tenantScope("a", () => db["textKeyed"]!["findMany"]!({})));
     expect(e.code).toBe("COMMITMENT_INVALID");
     expect(e.message).not.toContain(FILTER);
+  });
+
+  it("names it for a related row of another tenant, loaded with the tenant's own", async () => {
+    const folder = await db["folder"]!["create"]!({ data: { label: "shared" } });
+    for (const [tenant, tag] of [["a", "mine"], ["b", "theirs"]] as const) {
+      await tenantScope(tenant, () =>
+        db["folderNote"]!["create"]!({ data: { id: `n${tenant}`, tag, folderId: folder.id } }),
+      );
+    }
+    const mine = { where: { tag: "mine", id: "na" } };
+    const find = (args: object) =>
+      tenantScope("a", () => db["folderNote"]!["findMany"]!({ ...mine, ...args }));
+    expect(await find({})).toHaveLength(1);
+    const e = await failure(() => find({ include: { folder: { include: { notes: true } } } }));
+    expectNamed(e);
+    expect(e.message).toContain("A related row loaded with it can be another tenant's too");
+  });
+
+  it("says nothing for a field that is not tenant-bound", async () => {
+    const create = (data: object) =>
+      tenantScope("a", () => db["textKeyed"]!["create"]!({ data }));
+    await create({ id: "a0", region: "a", body: "mine", note: "n" });
+    const { note } = (await base.textKeyed.findFirst({ where: { id: "a0" } }))!;
+    await base.textKeyed.update({
+      where: { id: "a0" },
+      data: { note: Buffer.from(damaged(Buffer.from(note!, "base64"))).toString("base64") },
+    });
+    const where = { body: "mine", region: "a" };
+    const field = await failure(() =>
+      tenantScope("a", () => db["textKeyed"]!["findMany"]!({ where })),
+    );
+    expect(field.code).toBe("COMMITMENT_INVALID");
+    expect(field.message).not.toContain(FILTER);
+  });
+
+  it("counts lookups on tenant-bound fields only, and the rows under them", async () => {
+    const { client, map, contextOptions } = extensionInternals(extension)!;
+    const model = (name: string) => map.byModel.get(name)!;
+    const intent = (name: string, field: string) =>
+      ({ model: model(name), enc: model(name).encrypted.find((e) => e.field === field)! }) as RewriteIntent;
+    expect([...tenantLookups([intent("Patient", "email"), intent("TextKeyed", "body")])]).toEqual([
+      "TextKeyed",
+    ]);
+
+    // No fixture model has a relation to another with a tenant-bound field, so
+    // the read pass is called as the extension calls it: `Folder` stands for
+    // the model looked up, and the note under it is B's.
+    const folder = await db["folder"]!["create"]!({ data: { label: "shared" } });
+    await tenantScope("b", () =>
+      db["folderNote"]!["create"]!({ data: { tag: "theirs", folderId: folder.id } }),
+    );
+    const read = (looked: string) =>
+      failure(async () => {
+        const row = await base.folder.findFirst({ include: { notes: true } });
+        tenantScope("a", () =>
+          applyReads(model("Folder"), row, {
+            client,
+            map,
+            rootArgs: {},
+            operation: "findMany",
+            context: contextOptions,
+            exposeIndexColumns: false,
+            tenantLookups: new Set([looked]),
+          } as unknown as ReadCtx),
+        );
+      });
+    expectNamed(await read("Folder"));
+    expect((await read("Patient")).message).not.toContain(FILTER);
+  });
+
+  it("leaves a stored or frozen error the provider throws as it was", async () => {
+    class Down extends StaticKeyProvider {
+      error: Error | undefined;
+      override decryptionKeys(header: EnvelopeHeader) {
+        if (this.error !== undefined) throw this.error;
+        return super.decryptionKeys(header);
+      }
+    }
+    const keyProvider = new Down({ dek: DEK, indexKey: INDEX_KEY, keyId: KEY_ID });
+    const c = makeClient({ keyProvider });
+    const texts = loose(c.prisma)["textKeyed"]!;
+    await tenantScope("a", () =>
+      texts["create"]!({ data: { id: "a0", region: "a", body: "mine" } }),
+    );
+    const cause = new Error("timeout");
+    for (const stackReadBefore of [true, false]) {
+      const stored = Object.assign(new KeyUnavailableError(KEY_ID, "breaker open"), { cause });
+      if (stackReadBefore) expect(stored.stack).not.toContain(FILTER);
+      keyProvider.error = Object.freeze(stored);
+      const e = await failure(() =>
+        tenantScope("a", () => texts["findMany"]!({ where: { body: "mine", region: "a" } })),
+      );
+      expect(e).toBeInstanceOf(KeyUnavailableError);
+      expect({ ...e }).toEqual({ ...stored });
+      expectNamed(e);
+      const plain = await failure(() => tenantScope("a", () => texts["findMany"]!({})));
+      expect(plain).toBe(stored);
+      expect(`${plain.message}${plain.stack!}`).not.toContain(FILTER);
+    }
+    await c.base.$disconnect();
   });
 });
 

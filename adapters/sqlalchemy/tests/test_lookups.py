@@ -22,6 +22,7 @@ from fieldseal.errors import CommitmentInvalid, KeyUnavailable
 from fieldseal.keyprovider import (
     EnvelopeKeyProvider,
     InMemoryKeyDirectory,
+    StaticKeyProvider,
     WrappedIndexKey,
     WrappedKeySet,
     WrappedKeyVersion,
@@ -54,6 +55,9 @@ from .conftest import (
     C_EMAIL,
     C_NOTE,
     C_SSN,
+    DEK,
+    INDEX_KEY,
+    KEY_ID,
     T_PATIENT,
     Clinic,
     client_kwargs,
@@ -733,14 +737,110 @@ def test_a_tenant_bound_lookup_needs_the_tenant_filter(
         assert FILTER not in str(e.value)
 
 
-FILTER = "Filter on your own plaintext tenant column"
+FILTER = "filter on your own plaintext tenant column"
 
 
 def names_the_filter(e: pytest.ExceptionInfo[Any]) -> None:
     message = str(e.value)
-    assert "another tenant's row" in message
     assert message.count(FILTER) == 1
     assert "SECRET" not in message
+    # Another tenant's row is blamed on a condition the reader can check, since
+    # the query may already have the filter; a missing key of the tenant's own
+    # comes before it.
+    assert message.index(FILTER) < message.index("another tenant's row")
+    own_key = message.find("a key of the tenant in scope is not available")
+    if isinstance(e.value, KeyUnavailable):
+        assert 0 < own_key < message.index(FILTER)
+    else:
+        assert own_key == -1
+
+
+class _Down(StaticKeyProvider):
+    """Raises one stored error each time, as a circuit breaker can."""
+
+    error: KeyUnavailable | None = None
+
+    def decryption_keys(self, *args: Any, **kwargs: Any) -> Any:
+        if self.error is not None:
+            raise self.error
+        return super().decryption_keys(*args, **kwargs)
+
+
+def test_what_the_tenant_hint_is_not_about(
+        md: sa.MetaData, make_engine: Callable[..., Engine]) -> None:
+    """A lookup on a column that is not tenant-bound, a damaged column that is
+    not, and a provider's stored error on a later read keep the core's message.
+    A related row, loaded with a row that is the tenant's own, does not."""
+    registry = sa.orm.registry(metadata=md)
+
+    @registry.mapped
+    class Owner:
+        __tablename__ = "fs_owner"
+        __table_args__ = {"info": fieldseal_table(T_PATIENT)}
+        id = sa.Column(sa.Integer, primary_key=True)
+        tenant = sa.Column(sa.String(50))
+        note = sa.Column(Encrypted(str, column=C_NOTE, tenant_bound=True))
+        note_bidx = sa.Column(IndexColumn(email_index(source="note")))
+        email = sa.Column(Encrypted(str, column=C_EMAIL))
+        email_bidx = sa.Column(IndexColumn(email_index()))
+        kids = sa.orm.relationship("Kid")
+
+    @registry.mapped
+    class Kid:
+        __tablename__ = "fs_kid"
+        __table_args__ = {"info": fieldseal_table(C_SSN)}
+        id = sa.Column(sa.Integer, primary_key=True)
+        owner_id = sa.Column(sa.ForeignKey("fs_owner.id"))
+        note = sa.Column(Encrypted(str, column=C_NOTE, tenant_bound=True))
+
+    provider = _Down(key_id=KEY_ID, tenant_dek=DEK, tenant_index_key=INDEX_KEY)
+    engine = make_engine()
+    md.drop_all(engine)
+    md.create_all(engine)
+    install(engine, metadata=md,
+            client={**client_kwargs(), "key_provider": provider})
+    for n, tenant in enumerate(("acme", "globex"), 1):
+        with tenant_scope(tenant), Session(engine) as s:
+            s.add(Owner(id=n, tenant=tenant, note="SECRET",
+                        email=f"SECRET-{tenant}@x.com"))
+            s.commit()
+    with tenant_scope("globex"), Session(engine) as s:
+        s.add(Kid(id=1, owner_id=1, note="SECRET"))
+        s.commit()
+
+    own = sa.select(Owner).where(Owner.note == "SECRET", Owner.tenant == "acme")
+
+    def fails(q: Any, error: type[Exception] = CommitmentInvalid
+              ) -> pytest.ExceptionInfo[Any]:
+        with tenant_scope("acme"), Session(engine) as s:
+            with pytest.raises(error) as e:
+                s.scalars(q).unique().all()
+        return e
+
+    assert FILTER not in str(fails(sa.select(Owner).where(
+        Owner.email == "SECRET-globex@x.com")).value)
+    for loader in (selectinload, joinedload):
+        names_the_filter(fails(own.options(loader(Owner.kids))))
+
+    provider.error = stored = KeyUnavailable("the key service is down")
+    stored.__cause__ = cause = TimeoutError()
+    e = fails(own, KeyUnavailable)
+    names_the_filter(e)
+    assert e.value.__cause__ is cause
+    assert e.traceback[-1].name == "decryption_keys"
+    assert fails(sa.select(Owner), KeyUnavailable).value is stored
+    assert FILTER not in str(stored)
+    provider.error = None
+
+    raw = Owner.__tablename__
+    with engine.begin() as c:
+        sealed = bytearray(bytes(c.execute(sa.text(
+            f"select email from {raw} where id = 1")).scalar_one()))
+        sealed[-1] ^= 1
+        c.execute(sa.text(f"update {raw} set email = :v where id = 1"),
+                  {"v": bytes(sealed)})
+    assert FILTER not in str(fails(own).value)
+    md.drop_all(engine)
 
 
 class _Wrapper:
