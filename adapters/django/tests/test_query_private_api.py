@@ -327,3 +327,48 @@ def test_exact_none_is_still_rewritten_to_isnull():
         "The NULL-equality path in fieldseal_django.query._predicate "
         "leans on that rewrite; re-verify filter(field=None) end to end."
     )
+
+
+def test_queryset_operators_still_merge_only_the_right_sides_query():
+    """`&`, `|` and `^` are overridden (#558) because Django clones the left
+    queryset and calls `query.combine` with the right one's `Query`. If any
+    of them is built another way, re-check what the result carries: the
+    override copies both sides' obligations onto whatever comes back."""
+    for name in ("__and__", "__or__", "__xor__"):
+        source = inspect.getsource(getattr(QuerySet, name))
+        assert "._chain()" in source and "combined.query.combine(" in source, (
+            f"QuerySet.{name} no longer clones the left side and combines "
+            "the two queries. Re-read it against "
+            "FieldsealQuerySet._carry_operands."
+        )
+        assert "isinstance(other, EmptyQuerySet)" in source, (
+            f"QuerySet.{name} no longer answers none() by itself; "
+            "FieldsealQuerySet._is_djangos_to_answer relies on it."
+        )
+    for name in ("__or__", "__xor__"):
+        assert "_base_manager.filter(pk__in=" in inspect.getsource(
+            getattr(QuerySet, name)), (
+            f"QuerySet.{name} no longer re-roots a sliced side on "
+            "_base_manager. FieldsealQuerySet.__or__ does that itself, to "
+            "keep the marks; check whether it still has to."
+        )
+    assert not hasattr(QuerySet, "__rxor__"), (
+        "QuerySet now defines __rxor__; FieldsealQuerySet.__rxor__ hides it."
+    )
+
+
+def test_a_where_clause_still_exposes_its_lookups():
+    """`_reaches_index` finds an encrypted comparison by walking
+    `query.where` through `children` and `get_source_expressions()`."""
+    from fieldseal_django.query import _reaches_index
+
+    bucket = Patient.objects.filter(email="ada@example.com").candidates()
+    joined = Patient.objects.candidates().filter(
+        visit__patient__email="ada@example.com")
+    nested = Patient.objects.filter(pk__in=bucket)
+    assert _reaches_index(bucket.query)
+    assert _reaches_index(joined.query)
+    assert not _reaches_index(nested.query)
+    assert _reaches_index(nested.query, embedded=True)
+    assert not _reaches_index(
+        Patient.objects.filter(nickname=None).query, embedded=True)
