@@ -510,10 +510,13 @@ queryset of a `Prefetch`.
 The error is `CommitmentInvalid`, or `KeyUnavailable` when the key provider has
 not loaded the other tenant's keys. Its message says to check for the filter
 first, and what else it can be when the filter is there: a damaged row, or a
-key of your own tenant that is not available. A lookup inside another query, as
-in `filter(pk__in=Patient.objects.filter(email=v).candidates())`, or on the
-right of `&` or `|`, raises the same error without that hint; the filter
-belongs in the inner lookup.
+key of your own tenant that is not available. Two cases raise the same error
+without that hint:
+
+- A row loaded by `prefetch_related`, except under `iterator()`.
+- A lookup inside another query, as in
+  `filter(pk__in=Patient.objects.filter(email=v).candidates())`, or on the
+  right of `&` or `|`. The filter belongs in the inner lookup.
 
 The adapter cannot add the filter, because it does not know which column holds
 your tenant. It does not skip the row either, because a damaged row can fail

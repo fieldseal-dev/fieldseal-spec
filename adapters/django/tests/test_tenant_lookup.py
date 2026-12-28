@@ -213,9 +213,9 @@ def test_a_damaged_column_that_is_not_tenant_bound_says_nothing():
 def test_a_lookup_inside_a_lookup_says_it_once():
     """A prefetched lookup runs while the outer queryset is being read."""
     error = CommitmentInvalid("message")
-    note_tenant_bound_read(error)
     with pytest.raises(CommitmentInvalid) as e, naming_the_tenant_filter(True):
         with naming_the_tenant_filter(True):
+            note_tenant_bound_read(error)
             raise error
     _named(e)
 
@@ -344,6 +344,30 @@ def test_an_error_the_provider_raises_again_is_not_changed(settings):
                 assert e.traceback[-1].name == "decryption_keys"
                 with pytest.raises(KeyUnavailable) as e:
                     list(Doc.objects.all())
+                assert e.value is stored
+                assert FILTER not in str(stored)
+        finally:
+            reset_client()
+
+
+def test_an_error_noted_by_an_earlier_read_is_not_named_later(settings):
+    """The provider's one stored error fails a tenant-bound column first, and
+    then a lookup on a column that is not, which no tenant filter would help."""
+    provider = _Down(key_id=b"\1" * 16, tenant_dek=b"\2" * 32,
+                     tenant_index_key=b"\3" * 32)
+    with override_settings(FIELDSEAL={
+            **settings.FIELDSEAL, "KEY_PROVIDER": lambda: provider}):
+        try:
+            reset_client()
+            with tenant_scope("a"):
+                Doc.objects.create(tenant="a", secret="ada@example.com")
+                TenantMixed.objects.create(tenant=1, a="shared", b="secret")
+                provider.error = stored = KeyUnavailable("down")
+                with pytest.raises(KeyUnavailable):
+                    list(Doc.objects.all())
+                with pytest.raises(KeyUnavailable) as e:
+                    # `a` is read first, and is not tenant-bound.
+                    list(TenantMixed.objects.filter(b="secret", tenant=1))
                 assert e.value is stored
                 assert FILTER not in str(stored)
         finally:

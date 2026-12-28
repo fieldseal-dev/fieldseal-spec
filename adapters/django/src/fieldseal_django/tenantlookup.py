@@ -22,12 +22,18 @@ missing key while the lookup itself is being derived does not.
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 from fieldseal.errors import CommitmentInvalid, FieldsealError, KeyUnavailable
 
-_NOTED = "_fieldseal_tenant_bound_read"
+# The last error noted, beside the object and not on it: a key provider can
+# raise one stored error every time, and a mark on it would outlive the read.
+# Weakly, so that the error's frames, and the values in them, are not kept.
+_noted: ContextVar[weakref.ref[FieldsealError] | None] = ContextVar(
+    "fieldseal_tenant_bound_read", default=None)
 
 _LOOKUP = " -- raised by a query that looks up a tenant-bound column. "
 _ROW = (
@@ -54,7 +60,7 @@ _HINTS: dict[type[FieldsealError], str] = {
 
 def note_tenant_bound_read(error: FieldsealError) -> None:
     """Record that `error` came from decrypting a tenant-bound column."""
-    setattr(error, _NOTED, True)
+    _noted.set(weakref.ref(error))
 
 
 def _with_hint(error: FieldsealError, hint: str) -> FieldsealError:
@@ -78,13 +84,14 @@ def naming_the_tenant_filter(tenant_lookup: bool) -> Iterator[None]:
 
     The error that goes on has the core's type, code, traceback and cause.
     """
+    _noted.set(None)
     try:
         yield
     except (CommitmentInvalid, KeyUnavailable) as e:
-        if not tenant_lookup or not getattr(e, _NOTED, False):
+        noted = _noted.get()
+        # A lookup inside this one raises its own copy, which was not noted.
+        if not tenant_lookup or noted is None or noted() is not e:
             raise
-        if e.args and _LOOKUP in str(e.args[0]):
-            raise  # a query inside this one said it
         hint = _HINTS[
             KeyUnavailable if isinstance(e, KeyUnavailable) else CommitmentInvalid]
         named = _with_hint(e, hint)

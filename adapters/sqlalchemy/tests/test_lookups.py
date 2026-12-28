@@ -759,11 +759,17 @@ class _Down(StaticKeyProvider):
     """Raises one stored error each time, as a circuit breaker can."""
 
     error: KeyUnavailable | None = None
+    index_error: KeyUnavailable | None = None
 
     def decryption_keys(self, *args: Any, **kwargs: Any) -> Any:
         if self.error is not None:
             raise self.error
         return super().decryption_keys(*args, **kwargs)
+
+    def index_key(self, *args: Any, **kwargs: Any) -> Any:
+        if self.index_error is not None:
+            raise self.index_error
+        return super().index_key(*args, **kwargs)
 
 
 def test_what_the_tenant_hint_is_not_about(
@@ -830,7 +836,12 @@ def test_what_the_tenant_hint_is_not_about(
     assert e.traceback[-1].name == "decryption_keys"
     assert fails(sa.select(Owner), KeyUnavailable).value is stored
     assert FILTER not in str(stored)
-    provider.error = None
+    # A plain read has just failed on a tenant-bound column with it. A lookup
+    # whose own index key is missing raises it again, and read no row.
+    provider.index_error = stored
+    assert fails(own, KeyUnavailable).value is stored
+    assert FILTER not in str(stored)
+    provider.error = provider.index_error = None
 
     raw = Owner.__tablename__
     with engine.begin() as c:
