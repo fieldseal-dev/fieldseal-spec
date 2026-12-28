@@ -33,6 +33,11 @@ from .conftest import DB, Clinic
 SECRET = "SECRET-7f3a@x.com"
 Shape = Callable[[Any, Any], Any]
 
+def _derived(P: Any) -> Any:
+    sub = sa.select(P.id, sa.column("email")).select_from(P).subquery()
+    return sa.select(sub.c.id).where(sub.c.email == SECRET)
+
+
 #: name -> (P, V) -> statement. `P.email` is encrypted, `P.email_bidx` its
 #: index, everything else plain.
 REFUSED: dict[str, Shape] = {
@@ -153,6 +158,18 @@ REFUSED: dict[str, Shape] = {
         plain=sa.column("email")),
     "delete by column()": lambda P, V: sa.delete(P).where(
         sa.column("email") == SECRET),
+    "select column()": lambda P, V: sa.select(
+        sa.column("email")).select_from(P),
+    "union all over column()": lambda P, V: sa.union_all(
+        sa.select(P.plain), sa.select(sa.column("email")).select_from(P)),
+    "a subquery of column()": lambda P, V: _derived(P),
+    "loader criteria, column()": lambda P, V: sa.select(P.id).options(
+        with_loader_criteria(P, sa.column("email") == SECRET)),
+    # a label in another case does not hide the column
+    "order_by 'email' beside a label EMAIL": lambda P, V: sa.select(
+        P.id.label("EMAIL"), P.email).order_by("email"),
+    "order_by column() beside a label EMAIL": lambda P, V: sa.select(
+        P.id.label("EMAIL")).order_by(sa.column("email")),
     # set operations
     "union": lambda P, V: sa.union(sa.select(P.email), sa.select(P.email)),
     "intersect": lambda P, V: sa.intersect(
@@ -270,7 +287,10 @@ def test_a_column_of_no_table_that_reads_nothing_encrypted_is_served(
             (sa.select(P.id.label("email")).order_by(sa.column("email")),
              [1, 2, 3, 4]),
             (sa.select(sa.func.count(sa.column("email"))).select_from(P),
-             [3])):
+             [3]),
+            # a text() statement's columns are its own, not the table's
+            (sa.select(P.id).where(P.plain.in_(sa.text(
+                "SELECT 'x'").columns(sa.column("email", sa.String)))), [2])):
         assert _rows(clinic, stmt) == [(n,) for n in want]
     _rows(clinic, sa.select(P.id).order_by(sa.column("email_bidx")))
 

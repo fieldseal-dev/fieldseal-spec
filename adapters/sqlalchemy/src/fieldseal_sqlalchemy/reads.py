@@ -445,11 +445,13 @@ class _Walk:
         self.terms.append(Term(el.left, lookups, bucket, why))
 
     def _column(self, el: Any, how: Read, where: str) -> None:
-        if how in (Read.RESULT, Read.UNREAD):
+        if how is Read.UNREAD:
             return
         if not guarded_type(el):
             if el.table is None and not el.is_literal:
                 self._named(el.name, how, where, f"column({el.name!r})")
+            return
+        if how is Read.RESULT:
             return
         if how is Read.KEY and isinstance(el.type, IndexColumn):
             return
@@ -497,7 +499,8 @@ class _Walk:
             return
         if isinstance(el, TextualSelect):
             for col in el.column_args:
-                self.visit(col, how, where)
+                if guarded_type(col):  # any other name is the text's own
+                    self.visit(col, how, where)
             self._rest(el, el.column_args, "a text() statement")
             return
         self._options(el)
@@ -649,11 +652,13 @@ class _Walk:
             criteria = [getattr(option, "where_criteria", None)] + [
                 c for part in getattr(option, "context", ())
                 for c in getattr(part, "_extra_criteria", None) or ()]
+            self._around.append(stmt)
             with self._at(Bucket.NEVER, "in the criteria of a loader option, "
                                         "which no check follows"):
                 for c in criteria:
                     if _element(c):
                         self.visit(c, Read.VALUE, "a loader option's criteria")
+            self._around.pop()
 
     # -- string labels ----------------------------------------------------
 
@@ -672,7 +677,9 @@ class _Walk:
             scopes = [_selected(stmt, name), _from_named(stmt, name)]
             if how is not Read.KEY:
                 scopes.reverse()
-            hits = scopes[0] or scopes[1]
+            hits = scopes[0]
+            if not any(name in _names(c) for c in hits):
+                hits = hits + scopes[1]  # another case: either may be meant
             for c in hits:
                 if guarded_type(c) and not (how is Read.KEY and isinstance(
                         c.type, IndexColumn)):
@@ -760,9 +767,12 @@ def _match(c: Any, name: str) -> bool:
 
 
 def _selected(stmt: Any, name: str) -> list[Any]:
-    """What `name` means in a select list. A label hides the columns."""
+    """What `name` means in a select list. A label of that exact name hides
+    the columns; one in another case does not, since SQLAlchemy and Postgres
+    pass over it."""
     hits = [c for c in result_columns(stmt) if _match(c, name)]
-    return [c for c in hits if isinstance(c, Label)][:1] or hits
+    return [c for c in hits if isinstance(c, Label)
+            and name in _names(c)][:1] or hits
 
 
 def _from_named(stmt: Any, name: str) -> list[Any]:
