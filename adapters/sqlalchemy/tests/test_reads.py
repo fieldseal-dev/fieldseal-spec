@@ -1,0 +1,383 @@
+"""The statement check for reads (`docs/31` §3.3, #553 part 1).
+
+The rule is a list of positions that are served; everything else is refused.
+Each refused shape here ran before the check existed, and all but the
+functions returned a wrong answer with nothing raised.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.orm import (
+    Bundle,
+    Session,
+    aliased,
+    contains_eager,
+    joinedload,
+    load_only,
+    selectinload,
+    subqueryload,
+    undefer,
+)
+
+from fieldseal_sqlalchemy import FieldsealNotSupported
+
+from .conftest import DB, Clinic
+
+SECRET = "SECRET-7f3a@x.com"
+Shape = Callable[[Any, Any], Any]
+
+#: name -> (P, V) -> statement. `P.email` is encrypted, `P.email_bidx` its
+#: index, everything else plain.
+REFUSED: dict[str, Shape] = {
+    # the first rule of the issue: ordering, grouping, functions, windows
+    "order_by": lambda P, V: sa.select(P.id).order_by(P.email),
+    "order_by a label": lambda P, V: sa.select(
+        P.email.label("e")).order_by(P.email.label("e")),
+    "group_by": lambda P, V: sa.select(sa.func.count()).group_by(P.email),
+    "select distinct": lambda P, V: sa.select(P.email).distinct(),
+    "select distinct, key not selected": lambda P, V: sa.select(
+        P.email, P.plain).distinct(),
+    "select distinct, another table's key": lambda P, V: sa.select(
+        P.email, V.id).join(P.visits).distinct(),
+    "distinct(E)": lambda P, V: sa.select(sa.distinct(P.email)),
+    "distinct on": lambda P, V: sa.select(P.id).ext(
+        postgresql.distinct_on(P.email)),
+    "count distinct": lambda P, V: sa.select(
+        sa.func.count(sa.distinct(P.email))),
+    "min": lambda P, V: sa.select(sa.func.min(P.email)),
+    "lower": lambda P, V: sa.select(sa.func.lower(P.email)),
+    "length in where": lambda P, V: sa.select(P.id).where(
+        sa.func.length(P.email) > 3),
+    "function of a cast": lambda P, V: sa.select(
+        sa.func.lower(sa.cast(P.email, sa.String))),
+    "window order": lambda P, V: sa.select(
+        sa.func.row_number().over(order_by=P.email)),
+    "window partition": lambda P, V: sa.select(
+        sa.func.count().over(partition_by=P.email)),
+    "a derived column": lambda P, V: (
+        lambda q: sa.select(q.c.email).order_by(q.c.email))(
+            sa.select(P.email).subquery()),
+    "a CTE's column": lambda P, V: (
+        lambda q: sa.select(q.c.email).order_by(sa.desc(q.c.email)))(
+            sa.select(P.email).cte()),
+    # comparisons the comparator never sees
+    "literal == E": lambda P, V: sa.select(P.id).where(
+        sa.literal(SECRET) == P.email),
+    "plain == E": lambda P, V: sa.select(P.id).where(P.plain == P.email),
+    "id == E": lambda P, V: sa.select(P.id).where(P.id == P.email),
+    "join on E": lambda P, V: sa.select(P.id).join(V, V.room == P.email),
+    "cast(E) == v": lambda P, V: sa.select(P.id).where(
+        sa.cast(P.email, sa.String) == SECRET),
+    "cast(E) like v": lambda P, V: sa.select(P.id).where(
+        sa.cast(P.email, sa.String).like(SECRET)),
+    "type_coerce(E) == v": lambda P, V: sa.select(P.id).where(
+        sa.type_coerce(P.email, sa.String) == SECRET),
+    "type_coerce(E) > v": lambda P, V: sa.select(P.id).where(
+        sa.type_coerce(P.email, sa.String) > SECRET),
+    "tuple": lambda P, V: sa.select(P.id).where(
+        sa.tuple_(P.id, P.email) == sa.tuple_(2, SECRET)),
+    "case": lambda P, V: sa.select(sa.case((P.id == 1, P.email))),
+    "case, compared": lambda P, V: sa.select(P.id).where(
+        sa.literal(SECRET) == sa.case((P.id == 1, P.email), else_=None)),
+    "select a cast": lambda P, V: sa.select(sa.cast(P.email, sa.String)),
+    "coalesce": lambda P, V: sa.select(sa.func.coalesce(P.email, None)),
+    "having": lambda P, V: sa.select(P.id).group_by(P.id).having(
+        sa.literal(SECRET) == P.email),
+    "filter clause": lambda P, V: sa.select(sa.func.count(P.id).filter(
+        sa.literal(SECRET) == P.email)),
+    # selected inside a comparison's operand
+    "in a subquery of E": lambda P, V: sa.select(V.id).where(
+        V.room.in_(sa.select(P.email))),
+    "not in a subquery of E": lambda P, V: sa.select(V.id).where(
+        V.room.not_in(sa.select(P.email))),
+    "scalar subquery of E": lambda P, V: sa.select(V.id).where(
+        V.room == sa.select(P.email).where(P.id == 1).scalar_subquery()),
+    "any() of E": lambda P, V: sa.select(V.id).where(
+        V.room == sa.any_(sa.select(P.email).scalar_subquery())),
+    "inside exists": lambda P, V: sa.select(V.id).where(
+        sa.exists().where(V.room == P.email)),
+    # string labels
+    "order_by 'email'": lambda P, V: sa.select(P.email).order_by("email"),
+    "order_by desc('email')": lambda P, V: sa.select(
+        P.email).order_by(sa.desc("email")),
+    "group_by 'email'": lambda P, V: sa.select(
+        P.email, sa.func.count()).group_by("email"),
+    "order_by 'email' on an entity": lambda P, V: sa.select(
+        P).order_by("email"),
+    "order_by 'email', not selected": lambda P, V: sa.select(
+        P.id).order_by("email"),
+    "order_by a label's string": lambda P, V: sa.select(
+        P.email.label("e")).order_by("e"),
+    "order_by a joined table's string": lambda P, V: sa.select(
+        V.id).join(V.patient).order_by("email"),
+    "order_by a union all's string": lambda P, V: sa.union_all(
+        sa.select(P.email), sa.select(P.email)).order_by("email"),
+    "window order 'email'": lambda P, V: sa.select(
+        P.email, sa.func.row_number().over(order_by="email")),
+    # set operations
+    "union": lambda P, V: sa.union(sa.select(P.email), sa.select(P.email)),
+    "intersect": lambda P, V: sa.intersect(
+        sa.select(P.email), sa.select(P.email).where(P.id > 1)),
+    "except": lambda P, V: sa.except_(
+        sa.select(P.email), sa.select(P.email).where(P.id == 2)),
+    "union, in a subquery": lambda P, V: sa.select(sa.union(
+        sa.select(P.email), sa.select(P.email)).subquery()),
+    "union all inside a union": lambda P, V: sa.union(
+        sa.select(P.email),
+        sa.union_all(sa.select(P.email), sa.select(P.email))),
+    "union all under a plain type": lambda P, V: sa.union_all(
+        sa.select(P.plain), sa.select(P.email)),
+    "union all over a plain column": lambda P, V: sa.union_all(
+        sa.select(P.email), sa.select(P.plain)),
+    # writes that read
+    "delete by a reversed compare": lambda P, V: sa.delete(V).where(
+        sa.literal(SECRET) == P.email, P.id == V.patient_id),
+    "update by a reversed compare": lambda P, V: sa.update(V).values(
+        room="r").where(V.patient_id.in_(
+            sa.select(P.id).where(sa.literal(SECRET) == P.email))),
+    "update a plain column from E": lambda P, V: sa.update(P).values(
+        plain=sa.type_coerce(P.email, sa.String)),
+    "insert a plain column from E": lambda P, V: sa.insert(V).from_select(
+        ["id", "patient_id", "room"],
+        sa.select(P.id + 10, P.id, P.email)),
+    # the index sibling, read as bytes
+    "literal == I": lambda P, V: sa.select(P.id).where(
+        sa.literal(b"\x00\x01", sa.LargeBinary) == P.email_bidx),
+    "cast(I) == v": lambda P, V: sa.select(P.id).where(
+        sa.type_coerce(P.email_bidx, sa.LargeBinary) == b"\x00\x01"),
+    "a function of I": lambda P, V: sa.select(sa.func.min(P.email_bidx)),
+    "intersect of I": lambda P, V: sa.intersect(
+        sa.select(P.email_bidx), sa.select(P.email_bidx)),
+}
+
+
+def refused(run: Callable[[], Any], match: str | None = None
+            ) -> FieldsealNotSupported:
+    """A refusal raised as itself, from the hook, holding no plaintext."""
+    with pytest.raises(FieldsealNotSupported, match=match) as e:
+        run()
+    assert "SECRET" not in str(e.value) and "@x.com" not in str(e.value)
+    assert e.value.__cause__ is None
+    return e.value
+
+
+@pytest.mark.parametrize("name", REFUSED)
+def test_a_position_that_reads_the_bytes_is_refused(
+        clinic: Clinic, name: str) -> None:
+    def stmt() -> Any:  # some are refused as they are built
+        return REFUSED[name](clinic.Patient, clinic.Visit)
+
+    with Session(clinic.engine) as s:
+        refused(lambda: s.execute(stmt()))
+    with clinic.engine.connect() as c:
+        refused(lambda: c.execute(stmt()))
+
+
+@pytest.mark.parametrize("name", ["order_by", "literal == E", "tuple",
+                                  "in a subquery of E", "order_by 'email'"])
+def test_the_same_through_an_alias_and_a_core_table(
+        clinic: Clinic, name: str) -> None:
+    for P in (aliased(clinic.Patient), clinic.Patient.__table__.c,
+              clinic.Patient.__table__.alias().c):
+        stmt = REFUSED[name](P, clinic.Visit)
+        with Session(clinic.engine) as s:
+            refused(lambda stmt=stmt: s.execute(stmt))  # type: ignore[misc]
+
+
+def test_a_lambda_statement_is_walked(clinic: Clinic) -> None:
+    P = clinic.Patient
+    with clinic.engine.connect() as c:
+        refused(lambda: c.execute(sa.lambda_stmt(
+            lambda: sa.select(P.id).order_by(P.email))))
+        assert len(c.execute(sa.lambda_stmt(
+            lambda: sa.select(P.id, P.email))).all()) == 4
+
+
+def test_an_upsert_copying_the_envelope_to_a_plain_column_is_refused(
+        clinic: Clinic) -> None:
+    t = clinic.Patient.__table__
+    ins = (postgresql if DB == "postgres" else sqlite).insert(t)
+    bad = [ins.on_conflict_do_update(
+               index_elements=["id"], set_={"plain": ins.excluded.email}),
+           ins.on_conflict_do_update(
+               index_elements=["id"], set_={"plain": "x"},
+               where=sa.literal(SECRET) == ins.excluded.email)]
+    for stmt in bad:
+        with clinic.engine.connect() as c:
+            refused(lambda stmt=stmt, c=c: c.execute(  # type: ignore[misc]
+                stmt, {"id": 1, "email": "a@x.com"}))
+
+
+def test_a_parameter_typed_as_encrypted_is_refused(clinic: Clinic) -> None:
+    P = clinic.Patient
+    typed = sa.bindparam("e", SECRET, type_=P.__table__.c.email.type)
+    for stmt in (sa.select(P.id).where(P.plain == typed),
+                 sa.text("SELECT id FROM fs_patient WHERE email = :e"
+                         ).bindparams(typed)):
+        with clinic.engine.connect() as c:
+            refused(lambda stmt=stmt, c=c: c.execute(stmt),  # type: ignore[misc]
+                    match="outside the values")
+
+
+# -- what stays served ------------------------------------------------------
+
+
+def _rows(clinic: Clinic, stmt: Any) -> list[Any]:
+    with clinic.engine.connect() as c:
+        return [tuple(r) for r in c.execute(stmt).all()]
+
+
+ALL = ["bob@x.com", "ann@x.com", "ann@x.com", None]
+
+
+def test_a_column_that_reaches_the_result_is_served(clinic: Clinic) -> None:
+    P, V = clinic.Patient, clinic.Visit
+    sub = sa.select(P.id, P.email).subquery()
+    cte = sa.select(P.id, P.email).cte()
+    shapes: dict[str, tuple[Any, list[Any]]] = {
+        "column": (sa.select(P.email).order_by(P.id), ALL),
+        "label": (sa.select(P.email.label("e")).order_by(P.id), ALL),
+        "a subquery's": (sa.select(sub.c.email).order_by(sub.c.id), ALL),
+        "a CTE's": (sa.select(cte.c.email).order_by(cte.c.id), ALL),
+        "a scalar subquery": (
+            sa.select(sa.select(P.email).where(
+                P.id == V.patient_id).correlate(V).scalar_subquery()
+                      ).select_from(V).order_by(V.id),
+            ["ann@x.com", "ann@x.com", "bob@x.com"]),
+        "union all": (
+            sa.union_all(sa.select(P.email).where(P.id == 1),
+                         sa.select(P.email).where(P.id == 2),
+                         sa.select(sa.null())),
+            ["bob@x.com", "ann@x.com", None]),
+        "beside a plain label of its name": (
+            sa.select(P.id.label("email")).order_by("email"), [1, 2, 3, 4]),
+        "string order on a plain column": (
+            sa.select(P.email).order_by("id"), ALL),
+        "grouped by the key": (
+            sa.select(P.email).where(P.id == 1).group_by(P.id),
+            ["bob@x.com"]),
+    }
+    for name, (stmt, want) in shapes.items():
+        assert [r[0] for r in _rows(clinic, stmt)] == want, name
+
+
+def test_a_recursive_cte_is_served(clinic: Clinic) -> None:
+    P = clinic.Patient
+    base = sa.select(P.id, P.email).where(P.id == 1).cte(recursive=True)
+    step = base.union_all(sa.select(P.id, P.email).where(
+        P.id == base.c.id + 1))
+    assert _rows(clinic, sa.select(step.c.email).order_by(step.c.id)) == [
+        (e,) for e in ALL]
+
+
+def test_null_tests_and_plain_counts_are_served(clinic: Clinic) -> None:
+    P = clinic.Patient
+    for cond, want in ((P.email == None, [4]),  # noqa: E711
+                       (P.email.is_(None), [4]),
+                       (P.email.is_not(None), [1, 2, 3]),
+                       (sa.not_(P.email.is_(None)), [1, 2, 3]),
+                       (sa.or_(P.email.is_(None), P.id == 1), [1, 4]),
+                       (P.email_bidx.is_(None), [4])):
+        assert [r[0] for r in _rows(clinic, sa.select(P.id).where(
+            cond).order_by(P.id))] == want
+    assert _rows(clinic, sa.select(
+        sa.func.count(P.email), sa.func.count(P.email_bidx),
+        sa.func.count(P.email).filter(P.id > 1),
+        sa.func.count())) == [(3, 3, 2, 4)]
+    assert _rows(clinic, sa.select(sa.case((P.email.is_(None), 0), else_=1)
+                                   ).order_by(P.id)) == [(1,), (1,), (1,), (0,)]
+
+
+def test_distinct_beside_the_primary_key_is_served(clinic: Clinic) -> None:
+    """Rows equal on the key are one stored row, so its envelopes are equal
+    too: the ORM's `select(Entity).join(...).distinct()` is exact."""
+    P = clinic.Patient
+    with Session(clinic.engine) as s:
+        got = s.scalars(sa.select(P).join(P.visits).distinct()).all()
+        assert sorted(p.id for p in got) == [1, 2]
+        A = aliased(P)
+        got = s.scalars(sa.select(A).join(A.visits).distinct()).all()
+        assert sorted(p.id for p in got) == [1, 2]
+    if DB == "postgres":
+        assert len(_rows(clinic, sa.select(P.email).ext(
+            postgresql.distinct_on(P.plain)))) == 4
+
+
+def test_the_index_column_orders_groups_and_deduplicates(
+        clinic: Clinic) -> None:
+    """Spec §7.10's row for the sibling: it groups by index value."""
+    P = clinic.Patient
+    n = sa.select(sa.func.count(P.id)).group_by(P.email_bidx).order_by(
+        P.email_bidx)
+    assert sorted(r[0] for r in _rows(clinic, n)) == [1, 1, 2]
+    assert len(_rows(clinic, sa.select(P.email_bidx).distinct())) == 3
+
+
+def test_an_exists_select_list_is_never_read(clinic: Clinic) -> None:
+    P, V = clinic.Patient, clinic.Visit
+    inner = sa.select(P.email).where(P.id == V.patient_id, P.id == 1)
+    assert _rows(clinic, sa.select(V.id).where(inner.exists())) == [(3,)]
+    assert _rows(clinic, sa.select(P.id).where(P.visits.any(
+        V.room == "b"))) == [(2,)]
+
+
+def test_the_orms_own_statements_are_served(clinic: Clinic) -> None:
+    P, V = clinic.Patient, clinic.Visit
+    for option in (joinedload(P.visits), selectinload(P.visits),
+                   subqueryload(P.visits)):
+        with Session(clinic.engine) as s:
+            got = s.scalars(sa.select(P).options(option).order_by(
+                P.id)).unique().all()
+            assert [p.email for p in got] == ALL
+            assert [len(p.visits) for p in got] == [1, 2, 0, 0]
+    with Session(clinic.engine) as s:
+        v = s.scalars(sa.select(V).join(V.patient).options(
+            contains_eager(V.patient)).order_by(V.id)).first()
+        assert v is not None and v.patient.email == "ann@x.com"
+        assert s.get(P, 1).email == "bob@x.com"
+        assert s.execute(sa.select(Bundle("b", P.id, P.email)).order_by(
+            P.id)).first()[0].email == "bob@x.com"  # type: ignore[index]
+        assert s.query(P).filter(P.id == 1).first().email == "bob@x.com"
+        assert s.query(P.email).order_by(P.id).limit(2).all() == [
+            ("bob@x.com",), ("ann@x.com",)]
+        assert s.query(P).count() == 4
+        joined = sa.select(P.id, P.email).join(P.visits)
+        assert len(s.execute(joined.with_only_columns(P.id)).all()) == 3
+        lazy = s.scalars(sa.select(P).options(load_only(P.id)).where(
+            P.id == 1)).one()
+        assert lazy.email == "bob@x.com"
+        s.expire_all()
+        assert s.scalars(sa.select(P).options(undefer(P.email)).where(
+            P.id == 2)).one().email == "ann@x.com"
+        assert s.scalars(sa.select(P).from_statement(
+            sa.select(P).where(P.id == 1))).one().email == "bob@x.com"
+        assert s.scalars(sa.select(P).from_statement(sa.text(
+            "SELECT * FROM fs_patient WHERE id = 1"))).one().id == 1
+
+
+def test_returning_and_writes_that_do_not_read_are_served(
+        clinic: Clinic) -> None:
+    P = clinic.Patient
+    with Session(clinic.engine) as s:
+        got = s.scalars(sa.insert(P).returning(P), [
+            {"id": 8, "email": "new@x.com"}]).one()
+        assert got.email == "new@x.com"
+        assert s.execute(sa.update(P).where(P.id == 8).values(plain="q")
+                         .returning(P.email)).all() == [("new@x.com",)]
+        assert s.execute(sa.delete(P).where(P.email.is_(None))
+                         .returning(P.id, P.email)).all() == [(4, None)]
+
+
+def test_statements_over_plain_columns_are_untouched(clinic: Clinic) -> None:
+    V = clinic.Visit
+    q = sa.select(V.room, sa.func.count()).group_by("room").having(
+        sa.func.count() > 0).order_by(sa.desc("room")).limit(5)
+    assert len(_rows(clinic, q)) == 3
+    assert len(_rows(clinic, sa.union(sa.select(V.room), sa.select(
+        V.room)))) == 3

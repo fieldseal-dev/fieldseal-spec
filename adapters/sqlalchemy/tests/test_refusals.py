@@ -15,7 +15,7 @@ import sqlalchemy as sa
 from fieldseal import Fieldseal
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import CompileError, StatementError
+from sqlalchemy.exc import CompileError
 
 from fieldseal_sqlalchemy import (
     Encrypted,
@@ -218,14 +218,16 @@ def test_a_plain_value_on_an_uninstalled_engine_is_refused(
 
 
 def test_a_typed_text_bind_is_refused(patients: Patients) -> None:
+    """The statement check names it first (`docs/31` §3.3), and the guard
+    under it still refuses the value."""
     engine, t, _ = patients
     stmt = sa.text("INSERT INTO fs_patient (id, email) VALUES (1, :e)"
                    ).bindparams(sa.bindparam("e", type_=t.c.email.type))
-    with pytest.raises(StatementError) as e:
-        with engine.begin() as c:
-            c.execute(stmt, {"e": SECRET})
-    assert isinstance(e.value.orig, FieldsealNotSupported)
-    assert "SECRET" not in str(e.value)
+    _refused(engine, stmt, {"e": SECRET}, match="outside the values")
+    for col in (t.c.email, t.c.email_bidx):
+        with pytest.raises(FieldsealNotSupported) as e:
+            col.type.process_bind_param(SECRET, engine.dialect)
+        assert "SECRET" not in str(e.value)
 
 
 @pytest.mark.parametrize("col", ["email", "email_bidx"])

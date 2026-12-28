@@ -43,6 +43,7 @@ from .hook import (
     named_like_any,
     raw_name,
 )
+from .reads import check_expression
 from .types import TABLE_INFO_KEY, UNBOUND, BlindIndex, Encrypted, IndexColumn
 
 #: The `MetaData` objects already installed, with the client they were bound
@@ -634,12 +635,29 @@ def _check_mapper(mapper: Any, orm: _OrmView, findings: _Findings) -> None:
                     f"{orm.label(c)}; the database sees only ciphertext, so "
                     "any SQL over it is wrong without an error (docs/31 §3)."))
     for rel in mapper.relationships:
+        for join in (rel.primaryjoin, rel.secondaryjoin):
+            if join is not None and _join_reads_bytes(join):
+                labels = ", ".join(sorted({orm.label(c)
+                                           for c in _reads(join)}))
+                findings.add("FS-S012", (
+                    f"{name}.{rel.key} joins on {labels}: each envelope is "
+                    "fresh, so the join matches nothing with no error, and "
+                    "the ORM adds it to a statement after the adapter has "
+                    "checked it (docs/31 §3.3). Join on a plaintext key."))
         for expr in rel.order_by or ():
             for c in _reads(expr):
                 findings.add("FS-S007", (
                     f"{name}.{rel.key} orders by {orm.label(c)}; ordering "
                     "by ciphertext returns rows in an order unrelated to the "
                     "values (docs/31 §3.2)."))
+
+
+def _join_reads_bytes(join: Any) -> bool:
+    try:
+        check_expression(join)
+    except FieldsealNotSupported:
+        return True
+    return False
 
 
 def _check_client_registry(client: Fieldseal, declared: Mapping[Any, Any],
