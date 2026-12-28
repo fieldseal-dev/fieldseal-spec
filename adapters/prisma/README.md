@@ -622,6 +622,24 @@ that do not match, and **`deleteMany` deletes the whole bucket**. It does not
 lift the refusals on negation, ordering, grouping or aggregates. Construct the
 operation inside the callback.
 
+On a `tenant_bound` field the bucket can hold **other tenants' rows**. Inside
+`candidateScope`, `updateMany`, `deleteMany`, `count` and a `select` without the
+field decrypt nothing, so without your own tenant filter they can change, delete
+or count another tenant's rows with no error. `updateManyAndReturn` reads the
+field back unless `select` leaves it out, so it can raise **after** the rows are
+changed. Put your tenant field in the `where`, inside your `tenantScope`:
+
+```ts
+await candidateScope(() =>
+  prisma.patient.deleteMany({
+    where: { email: "ada@example.com" as never, tenantId: tenant },
+  }),
+);
+```
+
+That still deletes this tenant's rows that only share the index value. To delete
+the ones that match, read them with `findMany` first and delete by `id`.
+
 ### Raw SQL
 
 `$queryRaw` and `$executeRaw` are not intercepted: their parameters are written
