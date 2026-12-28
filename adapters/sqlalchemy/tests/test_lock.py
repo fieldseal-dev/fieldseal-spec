@@ -5,6 +5,7 @@ adapter's own: the startup half, `index_key_version` and the import."""
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import subprocess
@@ -37,6 +38,7 @@ from .conftest import (
     C_EMAIL,
     C_NOTE,
     C_SSN,
+    DB,
     DEK,
     INDEX_KEY,
     KEY_ID,
@@ -698,6 +700,15 @@ def test_install_requires_a_lockfile(engine: Engine) -> None:
                      client=client_kwargs())
 
 
+def test_the_refusal_that_names_the_call_names_every_argument() -> None:
+    """An engine nobody installed is refused with the call to make, which has
+    to be one that works."""
+    from fieldseal_sqlalchemy.install import NOT_INSTALLED
+    for name, p in inspect.signature(real_install).parameters.items():
+        assert p.default is p.empty
+        assert (name if name == "engine" else f"{name}=") in NOT_INSTALLED
+
+
 def test_install_refuses_a_relative_path(
         engine: Engine, run: Any, path: Path,
         monkeypatch: pytest.MonkeyPatch) -> None:
@@ -797,6 +808,7 @@ def test_the_command_does_not_make_a_directory(run: Any, path: Path) -> None:
     ("fs_app", "is not <module>:<attribute>"),
     (":md", "is not <module>:<attribute>"),
     ("fs_app:", "is not <module>:<attribute>"),
+    (".fs_app:md", "is not <module>:<attribute>"),
     ("fs_nowhere:md", "no module named 'fs_nowhere'"),
     ("fs_app:nope", "no attribute 'nope'"),
     ("fs_app:__name__", "is a str, not a MetaData"),
@@ -896,8 +908,8 @@ def _client() -> dict[str, Any]:
                 tenant_index_key={1: INDEX_KEY, 2: bytes(range(64, 96))})}
 
 
-def _read_back(make_engine: Any, before: sa.MetaData,
-               after: sa.MetaData) -> tuple[Any, Any]:
+def _read_back(make_engine: Any, before: sa.MetaData, after: sa.MetaData,
+               *ddl: str) -> tuple[Any, Any]:
     """Store a row under `before`, then read it and look it up under `after`,
     with a lock that accepts `after`: what the guard stands in front of."""
     a = make_engine()
@@ -912,6 +924,8 @@ def _read_back(make_engine: Any, before: sa.MetaData,
                 with a.begin() as c:
                     c.execute(sa.insert(before.tables["patient"]),
                               [{"id": 1, "email": "Ann@x.com"}])
+                    for statement in ddl:
+                        c.execute(sa.text(statement))
                 real_install(b, metadata=after, lockfile=write_lock(after),
                              client=_client())
                 t = after.tables["patient"]
@@ -934,6 +948,37 @@ def _read_back(make_engine: Any, before: sa.MetaData,
             b.dispose()
     finally:
         before.drop_all(a)
+
+
+def test_what_the_lock_does_not_catch(make_engine: Any, run: Any,
+                                      path: Path) -> None:
+    """Documented, not refused (the README's list, `docs/31` §2.4): an index
+    whose old rows were never derived, or were under another declaration. The
+    command accepts each, the value reads, and a lookup misses the row."""
+    cases: dict[str, tuple[Callable[[], sa.MetaData],
+                           Callable[[], sa.MetaData], tuple[str, ...]]] = {
+        "a first index, not declared building": (
+            lambda: patients(indexed=False),
+            patients,
+            ("ALTER TABLE patient ADD COLUMN email_bidx "
+             + ("BYTEA" if DB == "postgres" else "BLOB"),)),
+        "an index renamed with its declaration": (
+            patients,
+            lambda: patients(bidx="renamed", normalize="identity",
+                             truncate_bits=14),
+            ("ALTER TABLE patient RENAME COLUMN email_bidx TO renamed",)),
+        "a switch to an index nothing filled": (
+            lambda: patients(extra=(sa.Column("v2", sa.LargeBinary),)),
+            lambda: patients(building=True, extra=(sa.Column(
+                "v2", IndexColumn(email_index(index_id="v2"))),)),
+            ()),
+    }
+    for name, (before, after, ddl) in cases.items():
+        path.unlink(missing_ok=True)
+        assert run(before())[0] == 0, name
+        assert run(after())[0] == 0, name
+        assert _read_back(make_engine, before(), after(), *ddl) == (
+            "Ann@x.com", []), name
 
 
 UNREADABLE = ("column uuid", "tenant_bound", "table uuid", "value type")

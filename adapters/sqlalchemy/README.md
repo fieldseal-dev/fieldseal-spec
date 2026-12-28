@@ -113,7 +113,8 @@ holds no secret. Commit it, and ship it with the application.
 | an index's `source` (its UUID or `tenant_bound`), `index_id`, `suite_id`, `idf`, `normalize`, `truncate_bits`, `index_key_version`, `time_cost`, `memory_kib` | 🛑 refused: stored index values no longer match. Declare a new index beside the old one (`building=True`) |
 | `Encrypted` removed from a column that is still in the table | 🛑 refused: it still holds envelopes |
 | a mapped attribute or class renamed, its column and table names kept | ✅ |
-| `projected_population`, `on_unindexable`, `skewed`, `building` | ✅ |
+| `projected_population`, `on_unindexable`, `skewed` | ✅ |
+| `building` | ⚠️ accepted, not checked: remove `building=True` only once a reindex run has filled the rows written before ([`PROCEDURE.md`](../../tools/backfill/PROCEDURE.md) §13.4). Until then a lookup misses them, with no error |
 | a column, a table or an index removed | ✅; run the command to drop its entry |
 
 To accept a refused change after you have re-encrypted or rebuilt the stored
@@ -124,6 +125,9 @@ What it does not catch:
 
 - **A column or table renamed in the database in the same edit as its UUID, type
   or `tenant_bound`:** it reads as one removed and another added.
+- **A new index over a column that already has rows,** or an index column renamed
+  in the same edit as its declaration: a lookup finds none of the old rows, with
+  no error. Declare the index `building=True` first, and fill it.
 - **A lock written before every table was imported:** the command lists the
   entries it drops, so read that list. It refuses only when no encrypted column
   is left.

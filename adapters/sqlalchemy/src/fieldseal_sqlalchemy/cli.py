@@ -47,7 +47,8 @@ def _say(message: str) -> None:
 
 def _load(target: str) -> MetaData:
     module, colon, attribute = target.partition(":")
-    if not (module and colon and attribute):
+    # a relative name has no package to be relative to
+    if not (module and colon and attribute) or module.startswith("."):
         raise _Unusable(
             f"{target!r} is not <module>:<attribute>, as in app.models:Base")
     # a console script does not look in the working directory by itself

@@ -303,8 +303,9 @@ NOT_INSTALLED = (
     "column's type, so such an engine still decrypts, but without the hook "
     "and the startup checks: writes would not be sealed and checked, and an "
     "engine logging at DEBUG would log decrypted rows (docs/31 §5). Call "
-    "install(engine, metadata=..., client=<the installed client>) on every "
-    "engine that touches these tables. Nothing was executed.")
+    "install(engine, metadata=..., lockfile=..., client=<the installed "
+    "client>) on every engine that touches these tables. Nothing was "
+    "executed.")
 
 OTHER_METADATA = (
     "this engine was installed for another MetaData, and the statement "
