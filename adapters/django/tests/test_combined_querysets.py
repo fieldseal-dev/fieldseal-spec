@@ -27,7 +27,7 @@ import operator
 import pytest
 from asgiref.sync import sync_to_async
 from django.db import connection, transaction
-from django.db.models import Count, QuerySet
+from django.db.models import Count, Exists, OuterRef, QuerySet
 from fieldseal.errors import CommitmentInvalid
 
 from fieldseal_django import FieldsealNotSupported, tenant_scope
@@ -217,8 +217,11 @@ def test_and_refuses_a_projection_on_the_left(rows, project, name):
 def test_and_refuses_a_projection_on_the_right(rows, project, name):
     """Django takes its columns and not its row type: `[]`, though 1 matches."""
     for right in (rows.plain(1, 2), rows.base(1, 2)):
-        with pytest.raises(FieldsealNotSupported, match=rf"`{name}\(\)`"):
+        with pytest.raises(FieldsealNotSupported) as e:
             ada() & project(right)
+        assert f"`{name}()` on the right of `&`" in str(e.value)
+        # Not a remedy here: Django cannot build those rows either.
+        assert ".candidates()" not in str(e.value)
 
 
 # -- `|` -----------------------------------------------------------------------
@@ -388,6 +391,21 @@ def test_candidates_combine_as_buckets(rows, build, expected):
         both ^ rows.plain(1)
 
 
+@pytest.mark.parametrize("build", [
+    lambda r: Patient.objects.all() & ada().candidates(),
+    lambda r: ada().candidates() & Patient.objects.all(),
+    lambda r: r.plain(1) | ada().candidates(),
+], ids=["plain & candidates", "candidates & plain", "|"])
+def test_a_plain_manager_still_subtracts_a_bucket(rows, build):
+    """The residue `docs/12` §3.2 states: nobody of ours reads the position,
+    whether the operand is `.candidates()` or a combination with it."""
+    assert rows.numbers(rows.base(*ALL).exclude(
+        pk__in=ada().candidates())) == {5, 6}
+    assert rows.numbers(rows.base(*ALL).exclude(pk__in=build(rows))) == {5, 6}
+    with pytest.raises(FieldsealNotSupported):
+        Patient.objects.exclude(pk__in=build(rows))
+
+
 def test_a_sliced_left_side_keeps_djangos_own_refusals(rows):
     """Re-rooted on our class before Django looked, a sliced `union()` went
     through, and with it a bucket no later `exclude()` saw."""
@@ -449,6 +467,35 @@ def test_an_encrypted_filter_of_a_plain_queryset_is_refused(
             list(op(unlayered(), ours))
 
 
+@pytest.mark.parametrize("op", [AND, OR, XOR], ids=["&", "|", "^"])
+@pytest.mark.parametrize("unlayered", [
+    lambda b: Patient._base_manager.filter(pk__in=b),
+    lambda b: Patient._base_manager.exclude(pk__in=b),
+    lambda b: Patient._base_manager.filter(~Exists(b.filter(pk=OuterRef("pk")))),
+], ids=["filter", "exclude", "Exists"])
+def test_a_bucket_embedded_in_a_plain_queryset_is_refused(rows, unlayered, op):
+    """The `exclude()` was served without rows 2 and 4, and the `filter()`
+    left no mark that the result is a bucket."""
+    for ours in (Patient.objects.all(), rows.plain(6), ada().candidates()):
+        with pytest.raises(FieldsealNotSupported):
+            op(ours, unlayered(ada().candidates()))
+
+
+@pytest.mark.parametrize("build", [
+    lambda r, b: Patient.objects.all() & Patient.objects.filter(pk__in=b),
+    lambda r, b: Patient.objects.filter(pk__in=b) & Patient.objects.all(),
+    lambda r, b: r.plain(2) | Patient.objects.filter(pk__in=b),
+], ids=["&", "& swapped", "|"])
+def test_a_combination_that_embeds_a_bucket_is_one(rows, build):
+    both = build(rows, ada().candidates())
+    assert rows.numbers(both) == {1, 2, 3, 4}
+    assert rows.numbers(Patient.objects.filter(pk__in=both)) == {1, 2, 3, 4}
+    with pytest.raises(FieldsealNotSupported, match="subtracts a queryset"):
+        list(Patient.objects.exclude(pk__in=both))
+    with pytest.raises(FieldsealNotSupported, match="subtracts a queryset"):
+        list(Patient.objects.difference(both))
+
+
 @pytest.mark.parametrize("op", [AND, OR], ids=["&", "|"])
 @pytest.mark.parametrize("act", [
     list, lambda qs: qs.count(), lambda qs: qs.update(age=77),
@@ -466,6 +513,16 @@ def test_other_operands_are_djangos_to_refuse(rows, op):
         op(rows.plain(1), 3)
     with pytest.raises(TypeError):
         op(rows.plain(1), Visit.objects.all())
+    for ours in (ada(), ada().candidates(), rows.plain(1)):
+        with pytest.raises(TypeError, match="different base models"):
+            op(ours, Visit.objects.all())
+        for union in (Patient.objects.union(rows.plain(1)),
+                      Patient._base_manager.filter(email=ADA).union(
+                          rows.base(1))):
+            with pytest.raises(TypeError, match="combined queryset"):
+                op(ours, union)
+            with pytest.raises(TypeError, match="combined queryset"):
+                op(union, ours)
     with pytest.raises(TypeError):
         op(None, rows.plain(1))
 

@@ -1902,14 +1902,16 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
     # usually started.
 
     def __and__(self, other: Any) -> Any:
-        if self._is_trivial_operand(other):
+        if self._is_djangos_to_answer(other):
             return super().__and__(other)
+        self._ask_django_first("&", other)
         self._refuse_unlayered_operand("&", other)
         return self._carry_operands(super().__and__(other), other)
 
     def __or__(self, other: Any) -> Any:
-        if self._is_trivial_operand(other):
+        if self._is_djangos_to_answer(other):
             return super().__or__(other)
+        self._ask_django_first("|", other)
         self._refuse_unlayered_operand("|", other)
         for qs in (self, other):
             if isinstance(qs, FieldsealQuerySet) and qs._verifying:
@@ -1930,10 +1932,6 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
                 )
         left: Any = self
         if not self.query.can_filter():
-            # Django's own two refusals, before the re-rooting below hides
-            # what they read: a `union()`, or a `values()`, on this side.
-            self._check_operator_queryset(other, "|")
-            self._merge_sanity_check(other)
             # Django re-roots a sliced left side on `_base_manager`, a plain
             # queryset: the result would have no layer to carry the marks.
             left = self.__class__(model=self.model, using=self._db,
@@ -1944,7 +1942,8 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
             super(FieldsealQuerySet, left).__or__(other), other)
 
     def __xor__(self, other: Any) -> Any:
-        if not self._is_trivial_operand(other):
+        if not self._is_djangos_to_answer(other):
+            self._ask_django_first("^", other)
             self._refuse_xor(other)
         return super().__xor__(other)
 
@@ -1960,13 +1959,23 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         """
         if not isinstance(other, models.QuerySet):
             return NotImplemented
-        if not self._is_trivial_operand(other):
+        if not self._is_djangos_to_answer(other):
+            self._ask_django_first("^", other)
             self._refuse_xor(other)
         return other.__xor__(self)
 
-    def _is_trivial_operand(self, other: Any) -> bool:
-        """Django answers these alone: `none()`, or not a queryset at all."""
+    def _ask_django_first(self, op: str, other: Any) -> None:
+        """Django's own two refusals (a `union()` or a `values()` operand),
+        before ours, which would name the wrong problem, and before `__or__`
+        re-roots a sliced left side and hides what they read."""
+        self._check_operator_queryset(other, op)
+        self._merge_sanity_check(other)
+
+    def _is_djangos_to_answer(self, other: Any) -> bool:
+        """`none()`, which it answers alone, and what it refuses: another
+        model's queryset, or no queryset at all."""
         return (not isinstance(other, models.QuerySet)
+                or self.query.model is not other.query.model
                 or isinstance(self, EmptyQuerySet)
                 or isinstance(other, EmptyQuerySet))
 
@@ -1976,14 +1985,16 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         On its own it is refused when it compiles (#118). Merged into this
         queryset its WHERE compiles under this queryset's marks and passes
         that check, with no obligation recorded and, for an `exclude()`,
-        with G24's refusal never asked.
+        with G24's refusal never asked. A `.candidates()` queryset embedded in
+        it counts: nobody read whether it is subtracted there.
         """
         if (isinstance(other, FieldsealQuerySet)
-                or not _reaches_index(other.query)):
+                or not _reaches_index(other.query, embedded=True)):
             return
         raise FieldsealNotSupported(
             f"`{op}` combines this queryset with one that filters on an "
-            "encrypted column and carries no fieldseal layer "
+            "encrypted column, or on a queryset that does, and carries no "
+            "fieldseal layer "
             "(`Model._base_manager`, or a QuerySet built directly). That "
             "filter was never walked, so nothing recorded what spec §7.5 "
             "has to re-verify, and the combination would serve the §7.4 "
@@ -2015,16 +2026,22 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
                             for ob in qs._fieldseal_obligations)
         if obligations:
             projected = self._projection_method(combined)
-            if projected is None and combined.query.select:
-                # `values()` on the right: Django takes its columns and not
-                # the row type, so the rows would be built from the wrong ones.
-                projected = self._projection_method(other)
             if projected is not None:
                 self._refuse_projection(projected, before_filter=True)
+            if combined.query.select:
+                raise FieldsealNotSupported(
+                    f"`{self._projection_method(other)}()` on the right of "
+                    "`&` is not available with a queryset filtered by an "
+                    "encrypted column. Django takes that side's columns and "
+                    "not its row type, so spec §7.5 re-verification would "
+                    "read rows built from the wrong columns, and drop the "
+                    "matches. Remove it from the right side, materialize the "
+                    "verified rows and pick the columns in Python."
+                )
             combined._fieldseal_verify = True
         combined._fieldseal_obligations = obligations
         combined._fieldseal_indexed = any(
-            qs._fieldseal_indexed or _reaches_index(qs.query) for qs in sides)
+            _reaches_index(qs.query, embedded=True) for qs in sides)
         combined._fieldseal_tenant_lookup = any(
             qs._fieldseal_tenant_lookup for qs in sides)
         combined._mark_query()

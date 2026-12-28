@@ -343,7 +343,7 @@ def test_queryset_operators_still_merge_only_the_right_sides_query():
         )
         assert "isinstance(other, EmptyQuerySet)" in source, (
             f"QuerySet.{name} no longer answers none() by itself; "
-            "FieldsealQuerySet._is_trivial_operand relies on it."
+            "FieldsealQuerySet._is_djangos_to_answer relies on it."
         )
     for name in ("__or__", "__xor__"):
         assert "_base_manager.filter(pk__in=" in inspect.getsource(
