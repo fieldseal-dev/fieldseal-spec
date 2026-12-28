@@ -4,15 +4,19 @@ hook (`docs/31` §4.1, §5).
 Every check runs before anything is bound or registered, and every finding is
 reported at once, in one `FieldsealConfigurationError` that names each by its
 FS-S id: a deployment fixes its configuration in one pass, not one restart per
-mistake. FS-S010 (the lockfile, §2.4) is not in this version; see the README.
+mistake. `check_declarations` is the part that needs no engine and no client:
+`fieldseal-sqlalchemy lock` (`cli.py`) runs it too, so what the command records
+is what `install()` accepts.
 """
 
 from __future__ import annotations
 
+import os
 import uuid as _uuid
 import weakref
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from fieldseal import (
@@ -20,6 +24,7 @@ from fieldseal import (
     CardinalityOverride,
     Fieldseal,
     IndexDeclaration,
+    ValidatedIndex,
     validate_index_declaration,
 )
 from sqlalchemy import Column, MetaData, Table, UniqueConstraint, event
@@ -33,6 +38,7 @@ from sqlalchemy.sql.selectable import FromClause
 from sqlalchemy.sql.util import find_tables
 
 from . import codec, unitofwork
+from . import lock as lockfile_
 from .binding import ColumnBinding, IndexBinding
 from .errors import FieldsealConfigurationError, FieldsealNotSupported
 from .hook import (
@@ -59,29 +65,38 @@ _by_engine: weakref.WeakKeyDictionary[Engine, MetaData] = (
 @dataclass
 class _Findings:
     items: list[tuple[str, str]] = field(default_factory=list)
+    #: What to do about the findings, said once after all of them.
+    notes: list[str] = field(default_factory=list)
 
     def add(self, code: str, message: str) -> None:
         if (code, message) not in self.items:
             self.items.append((code, message))
 
-    def raise_if_any(self) -> None:
+    def raise_if_any(self, by: str = "fieldseal_sqlalchemy.install()",
+                     what: str = "the configuration") -> None:
         if not self.items:
             return
-        lines = "\n".join(f"  {code}: {msg}" for code, msg in self.items)
+        lines = "\n".join(
+            [f"  {code}: {msg}" for code, msg in self.items]
+            + [f"\n{note}" for note in self.notes])
         raise FieldsealConfigurationError(
-            "fieldseal_sqlalchemy.install() refused the configuration "
+            f"{by} refused {what} "
             f"({len(self.items)} finding{'s' if len(self.items) > 1 else ''}"
             f"; docs/31 §5):\n{lines}",
             findings=tuple(self.items))
 
 
 def install(engine: Any, *, metadata: MetaData,
+            lockfile: str | os.PathLike[str],
             client: Mapping[str, Any] | Fieldseal) -> Fieldseal:
     """Check the declarations, build or check the client, bind every
     encrypted and index column of `metadata`, and register the engine hook.
 
     `engine` is an `Engine` or an `AsyncEngine` (the hook goes on its
-    `sync_engine`), created with `hide_parameters=True` (FS-S011). `client` is
+    `sync_engine`), created with `hide_parameters=True` (FS-S011). `lockfile`
+    is the absolute path of the committed lockfile `fieldseal-sqlalchemy lock`
+    wrote for `metadata`: the declarations are compared with it, and it is
+    never written here (FS-S010, `docs/31` §2.4). `client` is
     the keyword arguments for `Fieldseal(...)` without `indexes`, which the
     adapter supplies from the declarations, or a prebuilt `Fieldseal` whose
     registry equals the declared one exactly (FS-S004). Returns the client;
@@ -122,6 +137,8 @@ def install(engine: Any, *, metadata: MetaData,
                 "would each seal what the other cannot verify.")
         again = _Findings()
         _check_logging(sync, again)
+        orm, plan = check_declarations(metadata, again, bound=True)
+        _check_lock(lockfile, metadata, plan, orm, again)
         again.raise_if_any()
         _register(sync, metadata, inst)
         return prev_client
@@ -139,30 +156,14 @@ def install(engine: Any, *, metadata: MetaData,
             "construction-time gates run against what is declared "
             "(docs/31 §4.1). Pass a prebuilt Fieldseal to own the wiring.")
 
-    configure_mappers()
-    orm = _OrmView(metadata)
-    plan = _plan(metadata, orm, findings)
-
-    declared: dict[Any, Any] = {}
-    for tp in plan:
-        for ip in tp.indexes:
-            if ip.declaration is None:
-                continue
-            try:
-                v = validate_index_declaration(ip.declaration)
-            except Exception as e:  # noqa: BLE001 - any refusal is FS-S003
-                findings.add("FS-S003", f"{ip.label}: the core refused the "
-                             f"index declaration: {e}")
-                continue
-            if v.key in declared:
-                findings.add("FS-S003", f"{ip.label}: declares the same index "
-                             f"as {declared[v.key][0]} ({v.key})")
-                continue
-            declared[v.key] = (ip.label, v)
+    orm, plan = check_declarations(metadata, findings)
+    _check_lock(lockfile, metadata, plan, orm, findings)
 
     if isinstance(client, Fieldseal):
-        _check_client_registry(client, {k: v for k, (_, v) in
-                                        declared.items()}, findings)
+        _check_client_registry(
+            client, {ip.validated.key: ip.validated for tp in plan
+                     for ip in tp.indexes if ip.validated is not None},
+            findings)
     findings.raise_if_any()
 
     if isinstance(client, Fieldseal):
@@ -177,6 +178,82 @@ def install(engine: Any, *, metadata: MetaData,
     _by_metadata[metadata] = (built, inst)
     _register(sync, metadata, inst)
     return built
+
+
+def check_declarations(metadata: MetaData, findings: _Findings, *,
+                       bound: bool = False,
+                       ) -> tuple[_OrmView, list[_TablePlan]]:
+    """Every startup check that reads only the declarations: §5's but FS-S004,
+    FS-S010 and FS-S011. `bound=True` accepts columns an `install()` already
+    bound: another engine's, or one the application ran when the command
+    imported it."""
+    configure_mappers()
+    orm = _OrmView(metadata)
+    plan = _plan(metadata, orm, findings, bound=bound)
+    declared: dict[str, str] = {}
+    for tp in plan:
+        for ip in tp.indexes:
+            if ip.declaration is None:
+                continue
+            try:
+                v = validate_index_declaration(ip.declaration)
+            except Exception as e:  # noqa: BLE001 - any refusal is FS-S003
+                findings.add("FS-S003", f"{ip.label}: the core refused the "
+                             f"index declaration: {e}")
+                continue
+            if v.key in declared:
+                findings.add("FS-S003", f"{ip.label}: declares the same index "
+                             f"as {declared[v.key]} ({v.key})")
+                continue
+            declared[v.key] = ip.label
+            ip.validated = v
+    return orm, plan
+
+
+def _check_lock(lockfile: Any, metadata: MetaData, plan: list[_TablePlan],
+                orm: _OrmView, findings: _Findings) -> None:
+    """FS-S010 (`docs/31` §2.4): compare the declarations with the committed
+    lockfile, and write nothing."""
+    try:
+        path = Path(lockfile)
+    except TypeError:
+        findings.add("FS-S010", (
+            "lockfile= takes the path of the committed lockfile, got "
+            f"{type(lockfile).__name__}."))
+        return
+    if not path.is_absolute():
+        findings.add("FS-S010", (
+            f"lockfile={str(path)!r} is not an absolute path. It would be "
+            "looked up in whatever directory the process was started from; "
+            "build it from a file of your own, as in "
+            "Path(__file__).with_name('fieldseal.lock.json')."))
+        return
+    try:
+        held = lockfile_.read(path)
+    except FieldsealConfigurationError as e:
+        findings.add("FS-S010", lockfile_.detail(e))
+        return
+    if held is None:
+        findings.add("FS-S010", (
+            f"the lockfile {path} does not exist. It records what the stored "
+            "values are written under, and a declaration changed by mistake "
+            "is caught only against it. Write it with "
+            f"`{lockfile_.command(path)}`, commit it, and ship it with the "
+            "application."))
+        return
+    found = lockfile_.compare(held, lockfile_.declared(metadata, plan, orm))
+    for change in found.changes:
+        findings.add("FS-S010", change.text(path))
+    if found.changes:
+        findings.notes.append(lockfile_.routes(found.changes, path))
+    if found.unheld:
+        findings.add("FS-S010", (
+            f"the lockfile {path} does not hold {', '.join(found.unheld)}. A "
+            "column that is not in the committed lock is not guarded against "
+            "a change. If the lock is this MetaData's (it was written for "
+            f"{held.metadata}), run "
+            f"`{lockfile_.command(path, held.metadata)}` and commit the "
+            "result; otherwise give this MetaData a lockfile of its own."))
 
 
 _S011 = (
@@ -388,12 +465,16 @@ class _IndexPlan:
     label: str
     spec: BlindIndex
     declaration: IndexDeclaration | None
+    #: The core's reading of `declaration`, once it has accepted it.
+    validated: ValidatedIndex | None = None
 
 
 @dataclass
 class _TablePlan:
     table: Table
     table_uuid: bytes
+    #: Every encrypted and index column, the refused ones included.
+    guarded: list[Column[Any]]
     encrypted: list[tuple[Column[Any], str, bytes]]
     indexes: list[_IndexPlan]
 
@@ -405,8 +486,8 @@ def _uuid_bytes(value: Any) -> bytes | None:
         return None
 
 
-def _plan(metadata: MetaData, orm: _OrmView,
-          findings: _Findings) -> list[_TablePlan]:
+def _plan(metadata: MetaData, orm: _OrmView, findings: _Findings, *,
+          bound: bool = False) -> list[_TablePlan]:
     plans: list[_TablePlan] = []
     slots: dict[int, str] = {}
     fk_targets = _fk_targets(metadata)
@@ -437,7 +518,7 @@ def _plan(metadata: MetaData, orm: _OrmView,
                     f"{label} and {other} share one {type(col.type).__name__}"
                     "(...) instance; give each column its own, so each binds "
                     "to its own context."))
-            if typ._slot.binding is not None:
+            if typ._slot.binding is not None and not bound:
                 findings.add("FS-S001", (
                     f"{label}: its type is already bound by another "
                     "install() (a copied Table or a shared type instance)."))
@@ -463,7 +544,8 @@ def _plan(metadata: MetaData, orm: _OrmView,
             enc.append((col, label, cu))
 
         idx_plans = _plan_indexes(table, table_uuid, orm, findings)
-        plans.append(_TablePlan(table, table_uuid or b"", enc, idx_plans))
+        plans.append(_TablePlan(table, table_uuid or b"", cols, enc,
+                                idx_plans))
 
     for mapper in orm.mappers:
         _check_mapper(mapper, orm, findings)

@@ -18,7 +18,6 @@ from fieldseal_sqlalchemy import (
     FieldsealNotSupported,
     IndexColumn,
     fieldseal_table,
-    install,
     tenant_scope,
 )
 
@@ -28,6 +27,7 @@ from .conftest import (
     T_PATIENT,
     client_kwargs,
     email_index,
+    install,
     patient_table,
     url,
 )

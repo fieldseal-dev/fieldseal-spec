@@ -5,7 +5,9 @@ adapter's suite does."""
 from __future__ import annotations
 
 import gc
+import itertools
 import os
+import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -22,8 +24,10 @@ from fieldseal_sqlalchemy import (
     Encrypted,
     IndexColumn,
     fieldseal_table,
-    install,
+    lock,
 )
+from fieldseal_sqlalchemy import install as real_install
+from fieldseal_sqlalchemy.install import _Findings, check_declarations
 
 DB = os.environ.get("FIELDSEAL_TEST_DB", "sqlite")
 
@@ -46,6 +50,33 @@ def client_kwargs() -> dict[str, Any]:
         read_mode="strict",
         arm_provisional_suites=True,
     )
+
+
+_locks = tempfile.TemporaryDirectory(prefix="fieldseal-locks-")
+_serial = itertools.count()
+
+
+def lock_of(md: sa.MetaData, name: str = "app:md") -> lock.Lock:
+    """The lock `md`'s declarations imply, the refused ones left out."""
+    orm, plan = check_declarations(md, _Findings(), bound=True)
+    return lock.Lock(name, lock.declared(md, plan, orm).tables)
+
+
+def write_lock(md: sa.MetaData, path: Path | None = None) -> Path:
+    path = path or Path(_locks.name) / f"{next(_serial)}.lock.json"
+    path.write_text(lock.render(lock_of(md)), encoding="utf-8")
+    return path
+
+
+def install(engine: Any, *, metadata: Any, client: Any,
+            lockfile: Any = None) -> Fieldseal:
+    """`install()` against a lockfile that holds what `metadata` declares, for
+    the tests that are not about the lockfile (`test_lock.py` is)."""
+    if lockfile is None:
+        lockfile = write_lock(metadata) if isinstance(metadata, sa.MetaData) \
+            else Path(_locks.name) / "none"
+    return real_install(engine, metadata=metadata, lockfile=lockfile,
+                        client=client)
 
 
 def email_index(**kw: Any) -> BlindIndex:

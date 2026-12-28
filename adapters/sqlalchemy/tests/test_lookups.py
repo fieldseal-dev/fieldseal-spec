@@ -38,7 +38,6 @@ from fieldseal_sqlalchemy import (
     IndexColumn,
     Override,
     fieldseal_table,
-    install,
     tenant_scope,
 )
 
@@ -51,6 +50,7 @@ from .conftest import (
     client_kwargs,
     clinic_classes,
     email_index,
+    install,
 )
 from .test_reads import refused
 from .test_value_path import _expected_index
