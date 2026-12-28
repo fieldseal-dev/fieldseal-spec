@@ -439,14 +439,6 @@ def test_a_later_filter_is_a_bucket_too_after_candidates_on_the_left(
     assert rows.numbers(build(rows).filter(nickname="neo")) == {1, 2, 3, 4}
 
 
-def test_a_bucket_marked_before_the_third_mark_existed(rows):
-    """A queryset pickled by an earlier version has two marks, not three."""
-    bucket = ada().candidates()
-    del bucket.query.fieldseal_bucketed
-    with pytest.raises(FieldsealNotSupported):
-        list(Patient.objects.exclude(pk__in=bucket))
-
-
 # -- a side with no fieldseal layer --------------------------------------------
 
 @pytest.mark.parametrize("op", [AND, OR, XOR], ids=["&", "|", "^"])

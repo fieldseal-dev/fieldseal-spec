@@ -648,6 +648,7 @@ determinable for that column (`docs/12` §7).
 | | `update()` and `delete()` on a query filtered on the column |
 | | Lookup expressions passed positionally, such as `filter(Exact(F("field"), v))`; use `filter(field=v)` |
 | | Filtering, ordering or grouping through an `annotate()` or `alias()` name for the column |
+| | `distinct("other_field")` on a query filtered on the column |
 | `qs & other`: both sides' filters are re-checked | `qs \| other` and `qs ^ other` when either side filters on the column |
 
 Counts, `exists()` and `get()` answer for the verified rows, not the
@@ -662,6 +663,31 @@ the re-check cannot decide it. For several values of one column use
 primary keys, `other | Model.objects.filter(pk__in=[o.pk for o in qs])`.
 Starting from `Model.objects.none()` is fine. `.candidates()` on one side of
 `&` leaves the other side's re-check on.
+
+`qs.query = other.query`, the way Django documents restoring a pickled query,
+keeps the re-check when `qs` comes from the model's own manager. A plain Django
+`QuerySet`, such as `Model._base_manager.all()`, cannot re-check and raises
+instead. So does a condition on the column put straight on the `Query`
+(`qs.query.add_q(...)`). A query, unlike a queryset, that was pickled by
+version 0.4.0 or earlier with a filter on the column has to be built again.
+
+A query filtered on the column cannot go inside a common table expression
+(django-cte's `CTE(qs)`): the database would answer from the unchecked rows, so
+it raises. Filter the queryset around the CTE instead, or build the CTE from the
+verified primary keys, `CTE(Model.objects.filter(pk__in=[o.pk for o in qs]))`.
+
+Clear caches that hold pickled querysets or queries when you upgrade from 0.4.0
+or roll back to it. A queryset cached by 0.4.0 keeps the rows it was cached
+with, so one built with `&`, `|` or `^` still returns unchecked or missing rows.
+It raises if it runs again, unless one side was `.candidates()`: then it stays
+unchecked, also for `update()` and `delete()`. And 0.4.0 cannot load a query on
+the column that a later version pickled: it raises `AttributeError` naming
+`_VerifiedQuery`. Rows cached without `prefetch_related()` are not affected.
+
+On a model with an encrypted column, `exclude(pk__in=...)`, `difference()` and
+`Exists()` refuse a queryset that holds `.candidates()` rows at any depth, not
+only directly. On any other model nothing refuses them, and the answer can miss
+rows. Use the verified primary keys in both.
 
 Two more things do not go through the adapter:
 
