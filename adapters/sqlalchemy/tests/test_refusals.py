@@ -22,10 +22,9 @@ from fieldseal_sqlalchemy import (
     FieldsealNotSupported,
     FieldsealUnindexable,
     fieldseal_table,
-    install,
 )
 
-from .conftest import C_SSN, DB, client_kwargs
+from .conftest import C_SSN, DB, client_kwargs, install
 
 Patients = tuple[Engine, sa.Table, Fieldseal]
 SECRET = "SECRET-7f3a@x.com"

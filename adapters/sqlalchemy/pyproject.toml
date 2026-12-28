@@ -34,6 +34,9 @@ Repository = "https://github.com/fieldseal-dev/fieldseal-spec"
 Issues = "https://github.com/fieldseal-dev/fieldseal-spec/issues"
 Specification = "https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/02-spec-v0.1.md"
 
+[project.scripts]
+fieldseal-sqlalchemy = "fieldseal_sqlalchemy.cli:main"
+
 [project.optional-dependencies]
 dev = ["pytest>=8", "mypy>=1.8", "ruff>=0.5", "sqlalchemy[asyncio]>=2.1,<2.2", "aiosqlite>=0.20"]
 

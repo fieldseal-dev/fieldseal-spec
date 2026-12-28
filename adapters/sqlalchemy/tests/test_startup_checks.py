@@ -25,7 +25,6 @@ from fieldseal_sqlalchemy import (
     FieldsealConfigurationError,
     IndexColumn,
     fieldseal_table,
-    install,
 )
 
 from .conftest import (
@@ -34,6 +33,7 @@ from .conftest import (
     T_PATIENT,
     client_kwargs,
     email_index,
+    install,
     patient_table,
 )
 

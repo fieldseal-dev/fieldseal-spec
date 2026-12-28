@@ -25,10 +25,17 @@ from fieldseal_sqlalchemy import (
     FieldsealNotSupported,
     IndexColumn,
     fieldseal_table,
-    install,
 )
 
-from .conftest import C_EMAIL, DB, T_PATIENT, client_kwargs, email_index, patient_table
+from .conftest import (
+    C_EMAIL,
+    DB,
+    T_PATIENT,
+    client_kwargs,
+    email_index,
+    install,
+    patient_table,
+)
 from .test_value_path import _expected_index, _raw
 
 Patients = tuple[Engine, sa.Table, Fieldseal]

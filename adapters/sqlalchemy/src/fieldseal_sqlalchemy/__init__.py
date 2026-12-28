@@ -3,7 +3,8 @@
 EXPERIMENTAL, NOT INDEPENDENTLY REVIEWED, NOT FOR PRODUCTION DATA. This
 version seals encrypted columns on write, decrypts them on read, derives their
 blind indexes and serves equality lookups through them, re-verified (`docs/31`
-§3). The lockfile (§2.4) is not built.
+§3), and refuses at startup a declaration that differs from the committed
+lockfile (§2.4), which the `fieldseal-sqlalchemy lock` command writes.
 
 AD-1 (spec §11.3): this package contains no cryptography. Every value-path
 operation is a call into `fieldseal`, made in `binding.py`.

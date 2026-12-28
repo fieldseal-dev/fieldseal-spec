@@ -2,9 +2,9 @@
 
 > **EXPERIMENTAL, NOT INDEPENDENTLY REVIEWED, NOT FOR PRODUCTION DATA.** The
 > format may change before 1.0, and data may need re-encrypting. This version
-> builds [`docs/31`](../../docs/31-adapter-sqlalchemy.md)'s value path and its
-> equality lookups; **the lockfile that guards declarations against silent
-> change is not built**. It is not published.
+> builds [`docs/31`](../../docs/31-adapter-sqlalchemy.md)'s value path, its
+> equality lookups and the lockfile that guards declarations against a silent
+> change. It is not published.
 
 Field-level encryption for SQLAlchemy 2.1 (2.1 only), on the Python core
 `fieldseal`. This package contains no cryptography (spec §11.3, AD-1): every
@@ -12,11 +12,13 @@ encryption, decryption and blind-index derivation is a call into the core.
 
 ## Use
 
+Declare the columns in a module that does not call `install()`:
+
 ```python
-from sqlalchemy import create_engine
+# app/models.py
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from fieldseal_sqlalchemy import (
-    BlindIndex, Encrypted, IndexColumn, fieldseal_table, install, tenant_scope)
+    BlindIndex, Encrypted, IndexColumn, fieldseal_table)
 
 
 class Base(DeclarativeBase):
@@ -33,15 +35,33 @@ class Patient(Base):
     email_bidx: Mapped[bytes | None] = mapped_column(IndexColumn(BlindIndex(
         source="email", suite_id=0xFF01, truncate_bits=15,
         projected_population=100_000)))
-
-
-engine = create_engine(url, hide_parameters=True)  # required (FS-S011)
-client = install(engine, metadata=Base.metadata, client=dict(
-    key_provider=keys, allowed_suites={0xFF01}, write_suite=0xFF01,
-    read_mode="strict"))
 ```
 
-`install()` runs the startup checks (`docs/31` §5), builds the core client
+Record the declarations in a lockfile, and commit it:
+
+```
+fieldseal-sqlalchemy lock app.models:Base --lockfile app/fieldseal.lock.json
+```
+
+Install the adapter on the engine:
+
+```python
+# app/db.py
+from pathlib import Path
+from sqlalchemy import create_engine
+from fieldseal_sqlalchemy import install
+from app.models import Base
+
+engine = create_engine(url, hide_parameters=True)  # required (FS-S011)
+client = install(
+    engine, metadata=Base.metadata,
+    lockfile=Path(__file__).with_name("fieldseal.lock.json"),  # absolute
+    client=dict(key_provider=keys, allowed_suites={0xFF01},
+                write_suite=0xFF01, read_mode="strict"))
+```
+
+`install()` runs the startup checks (`docs/31` §5), compares the declarations
+with the lockfile (below), builds the core client
 with the declared indexes, binds every encrypted and index column, and
 registers the engine hook. A misconfiguration raises one
 `FieldsealConfigurationError` listing every finding by its FS-S id.
@@ -70,6 +90,54 @@ outside the scope, so a tenant-bound read there is refused. The ORM
 seals at flush, so a value assigned under one tenant and flushed under another
 is refused: flush before leaving the scope, or use one `Session` per tenant.
 `Session.merge()` is the exception (see Hazards).
+
+## The lockfile
+
+Changing a declaration produces no migration, and some changes break the rows
+already stored: under another column UUID they no longer decrypt, and under
+another index declaration a lookup finds nothing, with no error. So
+`fieldseal.lock.json` records what the stored values were written under. It
+holds no secret. Commit it, and ship it with the application.
+
+- **`fieldseal-sqlalchemy lock <module>:<attribute> --lockfile <path>`** writes
+  it. Run it when you add or remove an encrypted or index column. It refuses a
+  changed declaration, and says why and what to do instead.
+- **`--check`** writes nothing, and exits 1 if a declaration changed or the lock
+  is out of date. Run it in CI.
+- **`install(lockfile=...)`** makes the same comparison at startup and never
+  writes. It also refuses a column the lock does not hold.
+
+| Change | |
+|---|---|
+| a table's or column's UUID, the Python type, `tenant_bound` | 🛑 refused: stored values no longer decrypt, or are misread |
+| an index's `source` (its UUID or `tenant_bound`), `index_id`, `suite_id`, `idf`, `normalize`, `truncate_bits`, `index_key_version`, `time_cost`, `memory_kib` | 🛑 refused: stored index values no longer match. Declare a new index beside the old one (`building=True`) |
+| `Encrypted` removed from a column that is still in the table | 🛑 refused: it still holds envelopes |
+| a mapped attribute or class renamed, its column and table names kept | ✅ |
+| `projected_population`, `on_unindexable`, `skewed` | ✅ |
+| `building` | ⚠️ accepted, not checked: remove `building=True` only once a reindex run has filled the rows written before ([`PROCEDURE.md`](../../tools/backfill/PROCEDURE.md) §13.4). Until then a lookup misses them, with no error |
+| a column, a table or an index removed | ✅; run the command to drop its entry |
+
+To accept a refused change after you have re-encrypted or rebuilt the stored
+values yourself, delete the entry the message names and run the command again.
+The deletion shows in review.
+
+What it does not catch:
+
+- **A column or table renamed in the database in the same edit as its UUID, type
+  or `tenant_bound`:** it reads as one removed and another added.
+- **A new index over a column that already has rows,** or an index column renamed
+  in the same edit as its declaration: a lookup finds none of the old rows, with
+  no error. Declare the index `building=True` first, and fill it.
+- **A lock written before every table was imported:** the command lists the
+  entries it drops, so read that list. It refuses only when no encrypted column
+  is left.
+- **Two mappings of one physical table,** in two `MetaData` objects or as `users`
+  and `public.users`: each has entries of its own, and each misses the rows the
+  other wrote.
+
+The command imports the module you name, so what that module does on import
+happens. One that calls `install()` cannot be named, because `install()` needs
+the lock the command has not written yet.
 
 ## Look up a value
 
@@ -159,11 +227,11 @@ primary keys.
 | a statement on an engine `install()` never saw, or installed for another `MetaData`, that touches a table with encrypted or index columns bound elsewhere (`select(t.c.id)` and `count()` over it included) | 🛑 refused |
 | a class mapped to an installed table after `install()`, with an FS-S007, FS-S008 or FS-S009 finding | 🛑 refused at every `configure_mappers()`, so it never serves a query |
 | a statement on any engine that reaches an encrypted or index column no `install()` bound: a `Table` added to the installed `MetaData` after `install()`, a column added with `extend_existing=True`, or a table of a `MetaData` never installed, once anything is installed | 🛑 refused, every statement over such a table included; DDL is served |
+| a changed declaration, or an encrypted or index column the lockfile does not hold | 🛑 refused at `install()` and by the `lock` command |
 | `install()` on an `execution_options()` copy of an engine | 🛑 refused: install the engine itself, and every copy of it is served |
 
-Not built: the lockfile and its command (§2.4, FS-S010), `contexts()` and
-warm-up (§7), the backfill frontend, the cross producer, and the coverage
-report (§6).
+Not built: `contexts()` and warm-up (§7), the backfill frontend, the cross
+producer, and the coverage report (§6).
 
 ## Hazards
 
