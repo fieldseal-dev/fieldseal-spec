@@ -318,13 +318,16 @@ def test_bf63_a_recorded_legacy_column_contradicts_in_place(open_app: Open
     assert reader.verify(sources=TWO).strict_gate
 
 
+@pytest.mark.parametrize("in_place_last", [True, False])
 @pytest.mark.parametrize("tie", [True, False])
-def test_bf63_every_run_of_the_latest_second_counts(open_app: Open, tie: bool
-                                                    ) -> None:
+def test_bf63_every_run_of_the_latest_second_counts(
+        open_app: Open, tie: bool, in_place_last: bool) -> None:
     app = converted(open_app, emails(3))
     app.go()  # in place, with nothing to write
+    # runs of one second are read in the order of their ids
     app.sql("UPDATE fieldseal_backfill_runs SET started_at = "
-            "'2020-01-01T00:00:00Z'")
+            "'2020-01-01T00:00:00Z', run_id = CASE WHEN values_written = 0 "
+            f"THEN '{'c' if in_place_last else 'a'}' ELSE 'b' END")
     if not tie:  # the in-place run is the later
         app.sql("UPDATE fieldseal_backfill_runs SET started_at = "
                 "'2020-01-01T00:00:01Z' WHERE values_written = 0")

@@ -431,7 +431,7 @@ Step 3 is built too ([#620](https://github.com/fieldseal-dev/fieldseal-spec/issu
 
 Step 4 is built too ([#621](https://github.com/fieldseal-dev/fieldseal-spec/issues/621), 2026-12-29): `verify`, with `--gate strict`. It classifies with the function `encrypt` uses. What the build settled:
 
-- **Each sampled row is read in a statement and a transaction of its own.** So an application's write between two reads cannot show as a mismatch, and no read transaction stays open to block a commit on SQLite. The cost is one select per sampled row.
+- **Each sampled row is read in a statement and a transaction of its own.** So an application's write between two reads cannot show as a mismatch, except in a row with a value the driver cannot convert, which takes several statements, and no read transaction stays open to block a commit on SQLite. The cost is one select per sampled row.
 - **The census reads no legacy value,** only whether it is NULL, so a value the client cannot convert costs nothing there. In the sample it is a failure with its code.
 - **`verify` after `encrypt` finds no mismatch,** for every type of §2.2 the tests convert, on both databases.
 

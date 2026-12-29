@@ -12,6 +12,8 @@ Reads only, under a `readonly` client: no run row, no lock, no write.
   stored values, tenant and legacy values. So a write between two reads
   cannot show as a mismatch, unless the application itself writes the two
   columns in separate transactions.
+  A row with a value the driver cannot convert takes several statements, so
+  there a write in between can: run it again.
 
 Only counts, codes and header identifiers leave this module: never a value, an
 envelope or an index value (§9 item 5). A `key_id` is the header's key
