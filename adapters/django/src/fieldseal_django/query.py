@@ -43,6 +43,12 @@ dropped are not in what the caller was handed. Spec §10.2 carries the rule;
 this adapter lifted it until G24 closed, and the Prisma adapter did not,
 which is the divergence the issue was filed for.
 
+**Nor is a write (0.5.0).** `update()` and `delete()` over rows a blind index
+selected and nothing re-checked are refused on every queryset, `.candidates()`
+included, and wherever the bucket stands: in the queryset's own filter, in a
+subquery inside it, or in the value written. The hatch hands over rows to
+check, and a write leaves none. See `_UncheckedQuery`.
+
 **A third refusal family, G20 ([#80]), is orthogonal to verification:** SQL
 that *reads envelope bytes* -- `ORDER BY`, `GROUP BY`, `DISTINCT`, aggregate
 and function expressions over them -- is meaningless on every queryset,
@@ -57,11 +63,17 @@ above) makes it equal the plaintext count exactly, so it is served.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterator
-from typing import Any
+from typing import Any, NoReturn
 
 from django.db import models
 from django.db.models.query import EmptyQuerySet, ValuesIterable
-from django.db.models.sql import AND, Query
+from django.db.models.sql import (
+    AND,
+    DeleteQuery,
+    InsertQuery,
+    Query,
+    UpdateQuery,
+)
 from django.db.models.sql.where import WhereNode
 
 from .errors import FieldsealNotSupported
@@ -164,7 +176,8 @@ def _parts(node: Any) -> list[Any]:
 
 
 def index_lookups(query: Any, embedded: bool = False,
-                  returned: bool = False) -> list[Any]:
+                  returned: bool = False,
+                  statements: bool = False) -> list[Any]:
     """The blind-index comparisons in `query`'s WHERE.
 
     Read off the compiled-to-be lookups rather than off the queryset's marks,
@@ -178,18 +191,24 @@ def index_lookups(query: Any, embedded: bool = False,
     has no comparison in any WHERE but the bucket's. `returned` reads the
     columns of `query` itself too. Without it the caller only asks which rows
     `query` holds, which its columns do not change.
+
+    `statements` reads the common table expressions django-cte keeps beside the
+    query (`_with_ctes`) as well: a write joined to one picks its rows there.
     """
     from .fields import _IndexedLookup
 
     found: list[Any] = []
     stack = [*query.where.children,
              *(_row_expressions(query) if embedded else ()),
-             *(query.annotation_select.values() if returned else ())]
+             *(query.annotation_select.values() if returned else ()),
+             *(_statements(query) if statements else ())]
     while stack:
         node = stack.pop()
         if isinstance(node, models.QuerySet):
             node = node.query  # In a `Q` that is not resolved yet.
         if isinstance(node, Query):
+            if statements:
+                stack.extend(_statements(node))
             if embedded:
                 stack.extend(node.where.children)
                 stack.extend(_row_expressions(node))
@@ -235,6 +254,10 @@ def _row_expressions(query: Any) -> list[Any]:
     return found
 
 
+def _statements(query: Any) -> list[Any]:
+    return [cte.query for cte in getattr(query, "_with_ctes", ())]
+
+
 def conjoined_lookups(query: Any) -> list[Any]:
     """The blind-index comparisons every row of `query` has to satisfy.
 
@@ -261,7 +284,122 @@ def is_verifying(query: Any) -> bool:
                 and getattr(query, "fieldseal_obligations", ()))
 
 
-class _VerifiedQuery(Query):  # type: ignore[misc]
+def holds_unchecked_rows(query: Any) -> bool:
+    """Whether a blind index selected rows behind `query` that nothing
+    re-verifies: its own under `.candidates()`, or those of a query inside it.
+
+    A verifying query re-checks its own comparisons, except those a
+    `.candidates()` side of `&` brought in.
+    """
+    found = index_lookups(query, embedded=True, statements=True)
+    if not is_verifying(query):
+        return bool(found)
+    opted_out = getattr(query, "fieldseal_opted_out", ())
+    checked = {id(node) for node in index_lookups(query)
+               if node.lhs.output_field not in opted_out}
+    return any(id(node) not in checked for node in found)
+
+
+def refuse_unchecked_write(method: str) -> NoReturn:
+    raise FieldsealNotSupported(
+        f"{method} is not available over rows that a filter on an encrypted "
+        "column selected and nothing re-checked: a `.candidates()` queryset, "
+        "or one with such a queryset inside it. Spec §7.4 mandates that some "
+        "of those rows hold another value, on a tenant-bound column another "
+        "tenant's, and spec §7.5 re-verification cannot run on a write, so it "
+        "would change them. .candidates() is for reading. Fetch the checked "
+        "rows, with your own tenant filter on a tenant-bound column, and act "
+        "on their primary keys: `rows = Model.objects.filter(field=value, "
+        "tenant=tenant)`, then `Model.objects.filter(pk__in=[row.pk for row "
+        "in rows])` (docs/12 §3.2)."
+    )
+
+
+def writes(query: Any) -> bool:
+    """Whether a lookup compiling for `query` compiles into a write.
+
+    Django makes an `UPDATE` or a `DELETE` by changing the class of the query
+    that holds the filter. Where it then selects the rows in a statement of
+    their own -- an `UPDATE` of a parent table, a `DELETE` with a join -- it
+    changes the class again, to a bare `Query`. A query marked
+    `fieldseal_unchecked` was given `_UncheckedQuery` with the mark, so a
+    marked one of another class is one of those.
+    """
+    return (isinstance(query, (UpdateQuery, DeleteQuery, InsertQuery))
+            or (getattr(query, "fieldseal_unchecked", False)
+                and not isinstance(query, _UncheckedQuery)))
+
+
+def mark_unchecked(query: Any) -> None:
+    """Give `query` the class that no write runs over.
+
+    One that had it and lost it is a write selecting its rows (`writes`), and
+    stays recognizable: Django resolves a `FilteredRelation` for it again.
+    """
+    if (getattr(query, "fieldseal_unchecked", False)
+            and not isinstance(query, _UncheckedQuery)):
+        return
+    if type(query) is Query or (type(query) is _VerifiedQuery
+                                and not is_verifying(query)):
+        query.__class__ = _UncheckedQuery
+    # Never on a class from elsewhere: `writes` reads the mark without the
+    # class as a write.
+    if isinstance(query, _UncheckedQuery):
+        query.fieldseal_unchecked = True
+
+
+class _UncheckedQuery(Query):  # type: ignore[misc]
+    """A `Query` with rows behind it that a blind index selected and nothing
+    re-verified: it reads, and it does not write.
+
+    `FieldsealQuerySet` refuses `update()` and `delete()` over such rows
+    itself. This class is for the querysets that are not ours: one of a model
+    with no encrypted column, filtered by a `.candidates()` queryset, or a
+    plain `QuerySet` given that queryset's `query`. The mark goes on the outer
+    `Query` when Django resolves the inner one for it, at every level, so it is
+    there however deep the bucket stands.
+    """
+
+    fieldseal_unchecked = False
+
+    @property
+    def _refuses_writes(self) -> bool:
+        return self.fieldseal_unchecked and not is_verifying(self)
+
+    def resolve_expression(self, query: Any, *args: Any, **kwargs: Any) -> Any:
+        if self._refuses_writes:
+            mark_unchecked(query)
+        return super().resolve_expression(query, *args, **kwargs)
+
+    def chain(self, klass: Any = None) -> Any:
+        # `QuerySet.update()`, before it opens a transaction.
+        if klass is not None and issubclass(klass, UpdateQuery):
+            if self._refuses_writes:
+                refuse_unchecked_write("`update()`")
+        return super().chain(klass)
+
+    def clear_ordering(self, force: bool = False,
+                       clear_default: bool = True) -> None:
+        # `QuerySet.delete()`. Where the model has a cascade or a signal
+        # receiver, Django reads the rows, as any read does, and deletes them
+        # by primary key, so no statement shows that this is a delete. What
+        # does is how `delete()` prepares its query: it turns both of these
+        # off and then clears the ordering for good. Nothing else in Django
+        # does the three together; `tests/test_query_private_api.py` pins it.
+        if (force and clear_default and self._refuses_writes
+                and self.__dict__.get("select_for_update") is False
+                and self.__dict__.get("select_related") is False):
+            refuse_unchecked_write("`delete()`")
+        super().clear_ordering(force=force, clear_default=clear_default)
+
+    def as_sql(self, compiler: Any, connection: Any) -> Any:
+        # Only a subquery compiles through here, for the statement around it.
+        if self._refuses_writes and writes(compiler.query):
+            refuse_unchecked_write("An UPDATE, DELETE or INSERT")
+        return super().as_sql(compiler, connection)
+
+
+class _VerifiedQuery(_UncheckedQuery):
     """A `Query` that only the queryset re-verifying its rows may execute.
 
     `QuerySet(Model, query=lookup.query)`, and `.query = lookup.query` on a
@@ -494,6 +632,9 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         # then reaches `update()` through Django with `Case` expressions for
         # the column and its index together (#240).
         self._fieldseal_indexes_derived = False
+        # True only inside `update_or_create`, whose `get()` picks the row it
+        # then writes to.
+        self._fieldseal_picks_a_write = False
         # Marked at birth, not only on the first clone: the lookup layer
         # reads the mark's *absence* as "no queryset of ours owns this
         # query" and refuses ([#118] door 2), so a queryset that reaches SQL
@@ -574,6 +715,7 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
     def _clone(self) -> FieldsealQuerySet:
         clone: FieldsealQuerySet = super()._clone()
         clone._fieldseal_indexes_derived = self._fieldseal_indexes_derived
+        clone._fieldseal_picks_a_write = self._fieldseal_picks_a_write
         return clone
 
     def _mark_query(self) -> None:
@@ -612,8 +754,12 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         query.fieldseal_obligations = self._fieldseal_obligations
         query.fieldseal_tenant_lookup = self._fieldseal_tenant_lookup
         query.fieldseal_opted_out = self._fieldseal_opted_out
-        if is_verifying(query) and type(query) is Query:
-            query.__class__ = _VerifiedQuery
+        if is_verifying(query):
+            if type(query) in (Query, _UncheckedQuery):
+                query.__class__ = _VerifiedQuery
+        elif ((not self._fieldseal_verify or self._fieldseal_opted_out)
+                and index_lookups(query)):
+            mark_unchecked(query)
 
     def _reader(self) -> Any:
         """This queryset with its own copy of the query, one that executes.
@@ -643,11 +789,18 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         truncated index, so some rows will not hold the value asked for. The
         caller takes on §7.5.
 
-        Every *verification* refusal below is lifted, including the
-        filter-time `Q` under OR: the SQL semantics they refuse are exactly
-        what this method hands over. Three families are not lifted, because
-        there is nothing meaningful to accept:
+        Every *verification* refusal below is lifted for a read, including
+        the filter-time `Q` under OR: the SQL semantics they refuse are
+        exactly what this method hands over. Four families are not lifted,
+        because there is nothing meaningful to accept:
 
+        - a **write** over the candidates -- `update()`, `delete()`,
+          `bulk_update()`, `update_or_create()`, here or on a queryset this
+          one is embedded in. The caller takes on §7.5 for rows they hold,
+          and a write hands over a count, after it changed the rows that do
+          not match: on a tenant-bound column another tenant's. Up to 0.4.1
+          it ran. With no filter on an encrypted column there are no
+          candidates, and a write runs as on any queryset;
         - **negation over an encrypted column** -- `exclude()`, a negated
           `Q`, and XOR, which is negation once expanded (G24, [#100], and
           spec §10.2). Bucket semantics are a coherent thing to accept for a
@@ -737,6 +890,9 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         if walked:
             clone._fieldseal_tenant_lookup = self._fieldseal_tenant_lookup or any(
                 w.field._is_tenant_bound() for w in walked)
+        if walked or not clone._fieldseal_verify:
+            # Under `.candidates()` a filter through a relation back to this
+            # model compares the index too, and the walk reports nothing.
             clone._mark_query()
         return clone
 
@@ -1334,6 +1490,8 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         that the limit is still why this override exists.
         """
         clone = self.filter(*args, **kwargs) if args or kwargs else self._chain()
+        if self._fieldseal_picks_a_write and holds_unchecked_rows(clone.query):
+            refuse_unchecked_write("`update_or_create()`")
         if not clone._verifying:
             return super().get(*args, **kwargs)
         if clone.query.can_filter() and not clone.query.distinct_fields:
@@ -1452,8 +1610,12 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
             + ("count rows that do not match."
                if method == "aggregate" else
                f"{method} rows that do not match.")
-            + " Materialize the verified rows first and act on their primary "
-            "keys, or use .candidates() if bucket semantics are what you want."
+            + (" Materialize the verified rows first and aggregate them in "
+               "Python, or use .candidates() if bucket semantics are what you "
+               "want."
+               if method == "aggregate" else
+               " Materialize the verified rows first and act on their primary "
+               "keys. .candidates() does not lift this: it is for reading.")
         )
 
     def aggregate(self, *args: Any, **kwargs: Any) -> Any:
@@ -1464,8 +1626,7 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         return super().aggregate(*args, **kwargs)
 
     def update(self, **kwargs: Any) -> int:
-        if self._verifying:
-            self._refuse_sql_answered("update")
+        self._refuse_write("update")
         self._refuse_unsafe_expressions(kwargs)
         # `annotate()` and `aggregate()` judged their expressions and
         # `update()` did not, so `update(x=Case(When(email=v, ...)))` matched
@@ -1475,10 +1636,32 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         for value in kwargs.values():
             if hasattr(value, "resolve_expression"):
                 self._check_computed_expression(value, "update")
+                # `update(ref=Subquery(qs.candidates().values(...)))`: the
+                # value comes from a row nothing checked.
+                if _embedded_index_query(value) is not None:
+                    refuse_unchecked_write("`update()` with a value")
         if self._fieldseal_indexes_derived:
             self._mark_derived_indexes(kwargs)
         updated: int = super().update(**self._with_derived_indexes(kwargs))
         return updated
+
+    def _refuse_write(self, method: str) -> None:
+        if self._verifying:
+            self._refuse_sql_answered(method)
+        if holds_unchecked_rows(self.query):
+            refuse_unchecked_write(f"`{method}()`")
+
+    def update_or_create(self, *args: Any, **kwargs: Any) -> Any:
+        """Django's, whose `get()` must not pick a row nothing checked.
+
+        It saves the defaults into the row it finds, so
+        `Model.objects.candidates().update_or_create(col=v, defaults=...)`
+        wrote to a collision. A verifying queryset picks a verified one.
+        """
+        picking = self._chain()
+        picking._fieldseal_picks_a_write = True
+        return super(FieldsealQuerySet, picking).update_or_create(
+            *args, **kwargs)
 
     def _mark_derived_indexes(self, kwargs: dict[str, Any]) -> None:
         """Mark the index-column expressions `bulk_update` built.
@@ -1585,6 +1768,10 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         from .fields import Encrypted, index_siblings
 
         objs = tuple(objs)
+        if objs:
+            # Before Django's own `atomic()`, which `update()` would leave
+            # marked for rollback.
+            self._refuse_write("bulk_update")
         fields = list(fields)
         named = set(fields)
         # Django passes an attribute that is already an expression straight
@@ -1678,8 +1865,7 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
             unique_fields=unique_fields)
 
     def delete(self) -> Any:
-        if self._verifying:
-            self._refuse_sql_answered("delete")
+        self._refuse_write("delete")
         return super().delete()
 
     def earliest(self, *fields: Any) -> Any:
@@ -2132,7 +2318,10 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         if combinator == "difference":
             for qs in other_qs:
                 self._refuse_bucket_operand("difference()", qs)
-        return super()._combinator_query(combinator, *other_qs, all=all)
+        combined = super()._combinator_query(combinator, *other_qs, all=all)
+        if any(holds_unchecked_rows(qs.query) for qs in (self, *other_qs)):
+            mark_unchecked(combined.query)
+        return combined
 
     # -- `&`, `|` and `^` (#558) -------------------------------------------
     #

@@ -1328,7 +1328,7 @@ class _IndexedLookup(models.Lookup):
         `.candidates()`, and the fields a `.candidates()` side of `&` or `|`
         filtered on, are a caller having opted out.
 
-        An `UPDATE` or `DELETE` has no rows to re-verify.
+        An `UPDATE` or `DELETE` has no rows to re-verify, whoever opted out.
         `FieldsealQuerySet` refuses both before this; a plain queryset that
         was given the query (`QuerySet(Model, query=qs.query)`) does not.
         """
@@ -1337,9 +1337,13 @@ class _IndexedLookup(models.Lookup):
             conjoined_lookups,
             index_lookups,
             is_verifying,
+            refuse_unchecked_write,
+            writes,
         )
 
         query = compiler.query
+        if writes(query) and not is_verifying(query):
+            refuse_unchecked_write("An UPDATE, DELETE or INSERT")
         if not query.fieldseal_verify:
             return
         field = self.lhs.output_field
@@ -1360,9 +1364,7 @@ class _IndexedLookup(models.Lookup):
                 "was reached through a queryset with no fieldseal layer that "
                 "was given another queryset's `query`, or as part of another "
                 "statement. Materialize the "
-                "verified rows first and act on their primary keys, or build "
-                "the query from .candidates() if bucket semantics are what "
-                "you want."
+                "verified rows first and act on their primary keys."
             )
         if field in getattr(query, "fieldseal_opted_out", ()):
             return
