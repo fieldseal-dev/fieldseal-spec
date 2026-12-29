@@ -264,11 +264,15 @@ describe("max-age sweep cost (#478)", () => {
     // The lowest of several ratios, because one is noise: a pause that lands in
     // the larger cache's batches took it past 4 on a CI runner, and past 9 on a
     // busy machine, with nothing wrong. A pause raises one ratio; the old cost
-    // raises all of them, and none measured was under 3.
+    // raises all of them.
+    //
+    // The bound is between two measured ranges. This cache mostly gives 1 to
+    // 2.6, not 1, because the larger one no longer fits in the processor's
+    // cache. The Map gave 3.1 to 15, and never less.
     let lowest = Infinity;
-    for (let attempt = 0; attempt < 5 && lowest >= 2; attempt++) {
+    for (let attempt = 0; attempt < 5 && lowest >= 3; attempt++) {
       lowest = Math.min(lowest, churnCost(256 * 256) / churnCost(256));
     }
-    expect(lowest).toBeLessThan(2);
+    expect(lowest).toBeLessThan(3);
   });
 });
