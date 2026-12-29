@@ -271,6 +271,15 @@ Three decisions worth recording:
   same today; refusing here would be a silent divergence between two shipped
   adapters, which is the failure G23 was filed about. The consequence is
   measured in the test suite and stated in the README, not softened.
+  **On a `tenant_bound` field the bucket can hold another tenant's row
+  (written down 2026-12-28).** `deleteMany`, `updateMany`, `count` and a
+  `select` without the field decrypt nothing, so nothing raises as a read
+  would (§3), and without the application's tenant filter they act on that row
+  too. `updateManyAndReturn` raises `COMMITMENT_INVALID` on that row, but after
+  the statement has changed it, because the rows are decrypted as they come
+  back. The README says to put the filter in the `where`. Measured with two
+  tenants' values that really collide, on SQLite and Postgres:
+  `tests/tenant-lookup.test.ts`.
 - **It does not lift negation, in any position** — `not`, `notIn`, a term under
   `NOT`, or the relation filters `none` and `isNot`. **G24 ([#100](https://github.com/fieldseal-dev/fieldseal-spec/issues/100)) decided
   this on 2026-09-06**, in this adapter's direction, and spec §10.2 now carries

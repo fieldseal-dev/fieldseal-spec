@@ -227,6 +227,37 @@ def test_a_queryset_pickled_before_the_flag_existed_still_works(value):
     assert [d.secret for d in old.filter(secret=value)] == [value]
 
 
+# -- what `.candidates()` does without reading the row -----------------------
+
+
+UNREAD = {
+    "delete": lambda qs: qs.delete(),
+    "update": lambda qs: qs.update(tenant="changed"),
+}
+
+
+@pytest.mark.parametrize("act", UNREAD.values(), ids=UNREAD)
+@pytest.mark.parametrize("mine, reached", [({"tenant": "a"}, 0), ({}, 1)],
+                         ids=["with the filter", "without it"])
+def test_an_unchecked_write_stays_in_the_tenant_only_with_the_filter(
+        value, act, mine, reached):
+    """Nothing is decrypted, so nothing raises: the filter is all that keeps
+    B's colliding row out, as the README says."""
+    bucket = Doc.objects.filter(secret=value, **mine).candidates()
+    assert bucket.count() == 1 + reached
+    act(bucket)
+    assert Doc.objects.filter(tenant="a").count() == 1
+    assert Doc.objects.filter(tenant="b").count() == EACH - reached
+
+
+def test_deleting_by_verified_primary_keys_stays_in_the_tenant(value):
+    """The README's recommended form."""
+    found = Doc.objects.filter(secret=value, tenant="a")
+    Doc.objects.filter(pk__in=[d.pk for d in found]).delete()
+    assert Doc.objects.filter(tenant="a").count() == 1
+    assert Doc.objects.filter(tenant="b").count() == EACH
+
+
 # -- KEY_UNAVAILABLE ---------------------------------------------------------
 
 

@@ -167,6 +167,38 @@ describe("a lookup that another tenant's row collides with (#556)", () => {
     expectNamed(e);
   });
 
+  // Nothing is decrypted here, so nothing raises: the filter is all that keeps
+  // B's colliding row out, as the README says.
+  it.each([
+    { named: "with the filter", mine: { region: "a" }, reached: 0 },
+    { named: "without it", mine: {}, reached: 1 },
+  ])("reaches another tenant's row in candidateScope unless filtered: $named", async ({ mine, reached }) => {
+    const left = (region: string) => base.textKeyed.count({ where: { region } });
+    const scoped = (operation: string, args: object) =>
+      tenantScope("a", () => candidateScope(() => db["textKeyed"]![operation]!(args)));
+
+    const where = { body: await store(), ...mine };
+    expect(await scoped("count", { where })).toBe(1 + reached);
+    expect(await scoped("findMany", { where, select: { id: true } })).toHaveLength(1 + reached);
+    expect(await scoped("deleteMany", { where })).toEqual({ count: 1 + reached });
+    expect([await left("a"), await left("b")]).toEqual([1, B_ROWS - reached]);
+
+    await clear();
+    await store();
+    const updated = await scoped("updateMany", { where, data: { region: "changed" } });
+    expect(updated).toEqual({ count: 1 + reached });
+    expect([await left("a"), await left("b")]).toEqual([1, B_ROWS - reached]);
+  });
+
+  it("updateManyAndReturn raises on that row after changing it, as the README says", async () => {
+    const where = { body: await store() };
+    const update = (args: object) => tenantScope("a", () => candidateScope(() =>
+      db["textKeyed"]!["updateManyAndReturn"]!({ where, data: { region: "changed" }, ...args })));
+    await expect(update({})).rejects.toMatchObject({ code: "COMMITMENT_INVALID" });
+    expect(await base.textKeyed.count({ where: { region: "changed" } })).toBe(2);
+    expect(await update({ select: { id: true } })).toHaveLength(2);
+  });
+
   it("names it for a relation filtered under include, and for a fluent read", async () => {
     const { value: tag, other } = colliding(extension, "a", "FolderNote", "tag");
     const folder = await db["folder"]!["create"]!({ data: { label: "shared" } });

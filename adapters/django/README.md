@@ -522,6 +522,20 @@ The adapter cannot add the filter, because it does not know which column holds
 your tenant. It does not skip the row either, because a damaged row can fail
 the same way, and would then read as "not found".
 
+**`.candidates()` needs the filter even more.** It returns every row whose index
+value matches, and without the filter that includes other tenants' rows.
+Reading the encrypted column of such a row raises, but `update()`, `delete()`,
+`count()`, `exists()` and a query that does not read the column have nothing to
+decrypt, so on `.candidates()` they can change, delete or count another
+tenant's rows with no error. With it they still act on this tenant's rows that
+only share the index value, so prefer the verified rows:
+
+```python
+with tenant_scope(tenant):
+    found = Patient.objects.filter(email="ada@example.com", tenant_id=tenant)
+    Patient.objects.filter(pk__in=[p.pk for p in found]).delete()
+```
+
 For requests, subclass `TenantMiddleware` to return each request's tenant, and
 list it before any middleware that touches a tenant-bound column:
 
