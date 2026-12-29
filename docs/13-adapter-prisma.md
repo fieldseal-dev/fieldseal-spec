@@ -258,27 +258,45 @@ const approximate = await candidateScope(() =>
 );
 ```
 
-Inside it nothing is recorded, step 8 does not run, and every shape §2.0 refuses
+Inside it nothing is recorded, step 8 does not run, and every *read* §2.0 refuses
 is served over the §7.4 bucket. Django's rule on what an escape hatch lifts
 holds here: it hands over the *verification* family, **not** the G20 family,
 because bucket semantics are a meaningful thing for a caller to accept and
 ciphertext order has no semantics to accept.
 
-Three decisions worth recording:
+Four decisions worth recording:
 
-- **It lifts mutations too** — `deleteMany` inside the scope deletes the whole
-  bucket. That is parity with Django, whose `.candidates().delete()` does the
-  same today; refusing here would be a silent divergence between two shipped
-  adapters, which is the failure G23 was filed about. The consequence is
-  measured in the test suite and stated in the README, not softened.
-  **On a `tenant_bound` field the bucket can hold another tenant's row
-  (written down 2026-12-28).** `deleteMany`, `updateMany`, `count` and a
-  `select` without the field decrypt nothing, so nothing raises as a read
-  would (§3), and without the application's tenant filter they act on that row
-  too. `updateManyAndReturn` raises `COMMITMENT_INVALID` on that row, but after
-  the statement has changed it, because the rows are decrypted as they come
-  back. The README says to put the filter in the `where`. Measured with two
-  tenants' values that really collide, on SQLite and Postgres:
+- **It does not lift a write (changed 2026-12-28, for 0.5.0).** A statement whose
+  rows a lookup picks is refused in the scope as it is outside it. The scope
+  hands the caller §7.5, which is dischargeable from rows they hold; a write
+  hands over a count, after the rows that do not match have been changed.
+  **What is covered,** by position and not by operation name (`Site.acts` in
+  `src/visitor/reject.ts`): the `where` of `updateMany`, `updateManyAndReturn`,
+  `deleteMany`, `update`, `delete` and `upsert`, and of any operation this
+  adapter does not know to be a read; the filters and unique inputs of nested
+  writes (`update`, `updateMany`, `upsert`, `delete`, `deleteMany`, `connect`,
+  `connectOrCreate`, `disconnect`, `set`), under a `create` too; and a relation
+  filter inside any of them. `update({ where: { id, email } })` is covered
+  although `id` picks the row: the lookup is there as a guard, and a collision
+  passes it.
+  **What stays served:** a write whose filter names no encrypted column, an
+  exact `null` filter, and a lookup in the `include` or `select` of a write,
+  which only reads. Refusing every write in the scope was considered and not
+  taken: nothing unchecked reaches those statements, and the way out the refusal
+  names, a `findMany` and then a write by primary key, would itself be refused
+  whenever a scope is open around it. **What it cannot see:** a primary key the
+  caller read inside the scope and passes to a write. The README says not to.
+  **It replaces the opposite decision,** taken with the L2 build for parity with
+  Django: `deleteMany` in the scope deleted the whole bucket. On a
+  `tenant_bound` field the bucket can hold another tenant's row, nothing is
+  decrypted, so nothing raised, and without the application's tenant filter the
+  statement changed or deleted that row (route A of
+  [GHSA-8j3g-9cp4-m55p](https://github.com/fieldseal-dev/fieldseal-spec/security/advisories/GHSA-8j3g-9cp4-m55p)).
+  Documenting the filter left the caller one forgotten term away from it.
+  **Reads keep that hazard:** `count` and a `select` without the field decrypt
+  nothing (§3), so they include another tenant's row unless the application's
+  tenant filter is in the `where`. The README says to put it there. Measured
+  with two tenants' values that really collide, on SQLite and Postgres:
   `tests/tenant-lookup.test.ts`.
 - **It does not lift negation, in any position** — `not`, `notIn`, a term under
   `NOT`, or the relation filters `none` and `isNot`. **G24 ([#100](https://github.com/fieldseal-dev/fieldseal-spec/issues/100)) decided
@@ -348,13 +366,13 @@ Rationale per case is the verified failure mode in `docs/04` §3: un-rewritten f
 | `findUnique` naming an encrypted or index field | Neither can be unique (spec §7.10, G12); the shape to run is `findMany` + equality + re-verify, and take the first row. Structural, so `candidateScope` does not lift it |
 | `where.<encrypted>` with **no declared index** | Equality without an index cannot be served (randomized suite) — throw with "declare a blind index or filter after fetch". Not lifted by `candidateScope`: there is nothing to rewrite onto |
 
-**The L2 rows — refused because the answer is computed before §7.5 can run** (§2.0 has the measurements; `candidateScope` lifts these, which is what it is for — *except* the two rows marked below, where the position is a negation and G24 ([#100](https://github.com/fieldseal-dev/fieldseal-spec/issues/100)) forbids lifting it):
+**The L2 rows — refused because the answer is computed before §7.5 can run** (§2.0 has the measurements; `candidateScope` lifts these, which is what it is for — *except* the rows marked below: a write, whose rows are changed before anybody can check them (§2.2), and the two where the position is a negation and G24 ([#100](https://github.com/fieldseal-dev/fieldseal-spec/issues/100)) forbids lifting it):
 
 | Shape carrying a rewritten equality | Why |
 |---|---|
 | `findFirst` / `findFirstOrThrow` | The `LIMIT 1` is applied below the extension and cannot be widened (`take` must be 1 or -1) — the database returns one candidate |
 | `count`, `aggregate`, `groupBy` | Answered over the §7.4 bucket; an extension cannot turn them into a row fetch. Measured: 2 where the verified answer is 1 |
-| `updateMany`, `deleteMany`, `update`, `delete`, `upsert` | The statement acts on rows that never come back. Measured: `deleteMany` removed 2 of 2, one of them holding a different value |
+| `updateMany`, `updateManyAndReturn`, `deleteMany`, `update`, `delete`, `upsert`, and the filters of nested writes — **not lifted by `candidateScope`** | The statement acts on rows that never come back. Measured: `deleteMany` removed 2 of 2, one of them holding a different value |
 | `take` / `skip` / `cursor` / `distinct` **at the level carrying the obligation** | Applied to the candidate set before §7.5 shrinks it. A `take` on the *parent* of a nested obligation is served |
 | An encrypted term under `OR` | A returned row may be there because the other branch matched; §7.5 cannot attribute it |
 | An encrypted term under `NOT` — **not lifted by `candidateScope`** | The same, plus the negation asymmetry: a widened bucket *removes* rows from the answer. Tracked in its own slot rather than read off the combinator, because under `OR: [{ NOT: … }]` the `OR` claims that slot first and the negation would otherwise never be seen (G24) |
@@ -422,11 +440,11 @@ it was checking.
 | A relation `where` under `include`/`select` | ✅ rewritten + re-verified in the nested rows, at any depth |
 | Fluent relation reads (`findUnique(…).visits()`, chained, with a relation `where`) | ✅ decrypted against the relation's model, and a relation `where` re-verified in the returned rows ([#518](https://github.com/fieldseal-dev/fieldseal-spec/issues/518), 2026-12-21; until then the stored envelope came back as the value and a filtered one skipped §7.5). Depends on Prisma's undocumented `__internalParams.dataPath`; when it is missing every model operation is refused (§2). `tenantScope`'s wrapper still has no fluent methods |
 | `findFirst` / `count` with the same predicate | 🛑 refused — the database answers before §7.5 runs, and an extension cannot turn one operation into another. This row said `findMany/findFirst/count` until the L2 build measured it (§2.0); the correction is a narrowing of the claim, not of the requirement |
-| `candidateScope(fn)` | ⚠️ serves all of the above at §7.4 bucket semantics, §7.5 handed to the caller (§2.2) — **except a negated position** (`not`, `notIn`, `NOT`, `none`, `isNot`), which no scope lifts, because §7.5 is not dischargeable from an exclusion (G24, [#100](https://github.com/fieldseal-dev/fieldseal-spec/issues/100)) |
+| `candidateScope(fn)` | ⚠️ serves the reads above at §7.4 bucket semantics, §7.5 handed to the caller (§2.2) — **except a write whose rows a lookup picks**, and **a negated position** (`not`, `notIn`, `NOT`, `none`, `isNot`), which no scope lifts, because §7.5 is not dischargeable from an exclusion (G24, [#100](https://github.com/fieldseal-dev/fieldseal-spec/issues/100)) |
 | Backfill (`tools/backfill`, docs/15) | ✅ **per-row `update`** through the extension — traverses the §2 pipeline. **Confirmed 2026-08-27 for the pipeline:** `create` and `updateMany` issued on the extended client both traverse `$allOperations` in full; the `updateMany` half is no longer a usable write path, per the decision at the end of this row. The obligation to state is that the backfill must hold the **extended** client — the base client bypasses the pipeline silently, which is the failure this row exists to prevent. **The 2026-08-27 confirmation was of the ciphertext only.** The index was measured on 2026-10-03 (the first row of this table), including the shape a batch has: `update` and `updateMany` issued on the transaction client that the extended client's interactive `$transaction` hands its callback wrote the sibling too. **Also measured that day, and not an index matter:** an `updateMany` that matches several rows stores **one** envelope on all of them, byte for byte (three rows, `Patient.email`, SQLite), because the payload is encrypted once, before the engine sees the statement. **Decided 2026-11-03 ([#250](https://github.com/fieldseal-dev/fieldseal-spec/issues/250)):** that shape is refused unless `sharedEnvelopeScope()` is open, which a backfill has no reason to open — it writes each row's own value, so it issues one `update` per row and the batched `updateMany` this row used to permit is no longer a blessed write path |
 | **L4**: `KEY_UNAVAILABLE` → `await warm()` → retry the pass | ✅ on by default where the provider implements `warm`; `warmOnKeyMiss: false` keeps the stricter "no query ever blocks on the key service" property. The core's value path still performs no I/O, asserted by instrumenting the provider rather than by review |
 | All §4 shapes | 🛑 throw |
-| `delete`/`deleteMany` by encrypted field | 🛑 refused — the rows the statement removes never come back for §7.5 to check, and an over-deletion is not recoverable. Measured: the bucket held 2, one of them a different value. This row read "✅ via index rewrite where declared" before the L2 build; `candidateScope` is the way to take those semantics deliberately |
+| `delete`/`deleteMany` by encrypted field | 🛑 refused, in `candidateScope` too — the rows the statement removes never come back for §7.5 to check, and an over-deletion is not recoverable. Measured: the bucket held 2, one of them a different value. This row read "✅ via index rewrite where declared" before the L2 build, and until 0.5.0 `candidateScope` ran it over the bucket; now nothing does (§2.2) |
 | **Cross-language**: a row written here, decrypted by another implementation | ✅ `tests/cross/produce.ts` → `cross-prisma.json`, consumed by the Python and TypeScript cores in the N×N job. Covers the six `as:` types the fixture declares (not yet `decimal` or `date`, which the `codec/` vectors cover instead), both storage forms, the tenant-bound context and the empty string |
 | Raw SQL | ⚠️ passthrough + warning (default) / 🛑 throw (`strictRaw`) |
 | Result decryption incl. `include` nesting | ✅ |

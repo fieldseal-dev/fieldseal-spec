@@ -33,9 +33,11 @@
  *     the answer is computed over the §7.4 collision bucket and no later step
  *     can correct it.
  *
- * Family 2 is lifted by nothing. Families 1 and 3 differ: family 3 is exactly
- * what `candidateScope()` hands over, because bucket semantics are a meaningful
- * thing for a caller to accept.
+ * Family 2 is lifted by nothing. Families 1 and 3 differ: family 3 is what
+ * `candidateScope()` hands over, because bucket semantics are a meaningful
+ * thing for a caller to accept -- in a *read*. Where the lookup picks the rows a
+ * write acts on, the scope does not lift it either: the write is done before
+ * anybody can drop the rows that do not match (`Site.acts`).
  *
  * ---
  *
@@ -130,8 +132,6 @@ const NO_ROWS = new Set([
 interface Answered {
   readonly why: string;
   readonly fallback: string;
-  /** What candidateScope() alone does not lift for this shape, if anything. */
-  readonly scopeRider?: string;
 }
 
 /**
@@ -159,13 +159,38 @@ interface Site {
    * `candidateScope()` must still refuse (G24, [#100]).
    */
   readonly subtractive: string | null;
+  /**
+   * True where the rows this `where` selects are ones a statement *acts on*:
+   * the operation's own `where` of a write, the filters and unique inputs of a
+   * nested write, and any relation filter inside either. `candidateScope()`
+   * does not lift these. A read hands the candidates over and leaves the caller
+   * able to check them; a write has already changed or deleted the rows that do
+   * not match, another tenant's among them on a `tenant_bound` field.
+   */
+  readonly acts: boolean;
 }
+
+/**
+ * The operations that only read. Any other one *acts* on the rows its `where`
+ * selects. Listed this way round so that a write Prisma adds later is refused
+ * in `candidateScope()` until somebody has looked at it.
+ */
+const READS = new Set([
+  "findMany",
+  "findFirst",
+  "findFirstOrThrow",
+  "findUnique",
+  "findUniqueOrThrow",
+  "count",
+  "aggregate",
+  "groupBy",
+]);
 
 export interface AnalyzeOptions {
   /**
    * False inside `candidateScope()`: spec §7.5 becomes the caller's, so no
-   * obligation is recorded and family-3 refusals are lifted. Families 1 and 2
-   * are not.
+   * obligation is recorded and family-3 refusals are lifted, except where the
+   * rows are written to (`Site.acts`). Families 1 and 2 are not lifted.
    */
   readonly verify: boolean;
 }
@@ -204,6 +229,7 @@ export function analyzeOperation(
     args,
     combinator: null,
     subtractive: null,
+    acts: !READS.has(operation),
   };
   analyzeNode(model, args, ctx, site);
 
@@ -219,6 +245,7 @@ export function analyzeOperation(
     answered: NESTED_WRITE,
     combinator: null,
     subtractive: null,
+    acts: true,
   };
   for (const key of DATA_KEYS) {
     const node = args[key];
@@ -310,6 +337,7 @@ function walkWhere(
           answered: relationFilterAnswered(model, key),
           combinator: site.combinator,
           subtractive: site.subtractive,
+          acts: site.acts,
         };
         // A to-many filter wraps the target's where in some/every/none, and a
         // to-one filter in is/isNot -- but a to-one filter may also BE the
@@ -472,7 +500,7 @@ function record(
     refuseSubtractive(label, site.subtractive, path, "", absence);
   }
 
-  if (verify && site.answered !== null) {
+  if (site.answered !== null && (verify || site.acts)) {
     if (absence !== null) {
       // `site.answered.fallback` is kept rather than replaced: it names the
       // shape to run, and for the write family (`updateMany`, `deleteMany`,
@@ -496,9 +524,7 @@ function record(
         `decrypted and compared before they count as results. Spec §10.2 ` +
         `requires rejecting a filter path the interception surface does not ` +
         `reach rather than serving it approximately. ${site.answered.fallback} ` +
-        `If bucket semantics are what you want, say so explicitly with ` +
-        `candidateScope(() => …) and take on §7.5 yourself.` +
-        `${site.answered.scopeRider ?? ""} (At ${path}.)`,
+        `${site.acts ? noScopeForWrites(enc) : SCOPE_OFFER} (At ${path}.)`,
     );
   }
   // Only `OR` reaches this: `NOT` is refused above, on every scope. The
@@ -560,6 +586,29 @@ function record(
   if (resultPath !== null) checkRowHazards(site, label);
 
   ctx.intents.push({ node, model, enc, idx, ops, residual, resultPath });
+}
+
+/** What a refused *read* over a bucket can still be run as. */
+const SCOPE_OFFER =
+  `If bucket semantics are what you want, say so explicitly with ` +
+  `candidateScope(() => …) and take on §7.5 yourself.`;
+
+/**
+ * What a refused *write* says instead. It replaces the offer of the scope, so
+ * that no message sends a caller to a route that refuses them again, and it
+ * names the tenant filter on the field that needs one: the fetch the fallback
+ * prescribes reads the same bucket (`docs/13` §3, #556).
+ */
+function noScopeForWrites(enc: EncryptedFieldDecl): string {
+  return (
+    `candidateScope() does not lift this: it hands over rows for you to check, ` +
+    `and a write would already have changed the ones that do not match.` +
+    (enc.tenantBound
+      ? ` \`${enc.field}\` is tenant_bound, and another tenant's row can share ` +
+        `its index value, so filter that findMany on your own plaintext tenant ` +
+        `field too, as in \`{ ${enc.field}: value, tenantId: tenant }\`.`
+      : "")
+  );
 }
 
 /**
@@ -644,25 +693,25 @@ function topLevelAnswered(operation: string): Answered {
         fallback: `Fetch the verified rows with findMany and aggregate in application code.`,
       };
     case "updateMany":
+    case "updateManyAndReturn":
       // The generic remedy below, followed literally for an `updateMany`, is
       // `updateMany({ where: { id: { in: pks } } })` -- which #250 refuses in
-      // the write pass as soon as the payload writes an encrypted column, and
-      // so does this statement under candidateScope(). Both are named here, so
-      // the caller is not refused a second time for following the first.
+      // the write pass as soon as the payload writes an encrypted column. It is
+      // named here, so the caller is not refused a second time for following
+      // the first.
       return {
         why:
-          `\`updateMany\` acts on the rows the database selects, and none of ` +
-          `them come back for spec §7.5 to check.`,
+          operation === "updateMany"
+            ? `\`updateMany\` acts on the rows the database selects, and none of ` +
+              `them come back for spec §7.5 to check.`
+            : `\`updateManyAndReturn\` acts on the rows the database selects, and ` +
+              `they come back for spec §7.5 to check only once they are changed.`,
         fallback:
           `The statement would write to rows that do not hold the value. Fetch ` +
           `the verified rows with findMany first and act on their primary keys: ` +
           `one \`update\` per row when the payload writes an encrypted column, ` +
-          `because a single \`updateMany\` over \`{ in: [...] }\` would store ` +
+          `because a single \`${operation}\` over \`{ in: [...] }\` would store ` +
           `one envelope on every row and is refused for that (#250).`,
-        scopeRider:
-          ` If the payload writes an encrypted column, that is not enough on its ` +
-          `own: the statement also needs sharedEnvelopeScope(() => …), because ` +
-          `it would store one envelope on every matched row (#250).`,
       };
     case "deleteMany":
     case "update":
@@ -1054,6 +1103,7 @@ function walkProjection(
           answered: RELATION_COUNT,
           combinator: null,
           subtractive: null,
+          acts: false,
         };
         walkProjection(model, value["select"], ctx, counted);
       }
@@ -1069,6 +1119,9 @@ function walkProjection(
       answered: path === null ? (site.answered ?? UNREACHABLE_ROWS) : rel.isList ? null : TO_ONE_INCLUDE,
       combinator: null,
       subtractive: null,
+      // A projection only reads, under a write too: `update` returns the
+      // relation's rows and does nothing to them.
+      acts: false,
     };
     analyzeNode(target, value, ctx, child);
   }

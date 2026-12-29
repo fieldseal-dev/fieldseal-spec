@@ -617,28 +617,42 @@ const bucketSize = await candidateScope(() =>
 );
 ```
 
-Inside it, `count` returns the bucket size, a `take`-limited page can hold rows
-that do not match, and **`deleteMany` deletes the whole bucket**. It does not
-lift the refusals on negation, ordering, grouping or aggregates. Construct the
-operation inside the callback.
+Inside it, `count` returns the bucket size and a `take`-limited page can hold
+rows that do not match. It does not lift the refusals on negation, ordering,
+grouping or aggregates. Construct the operation inside the callback.
 
-On a `tenant_bound` field the bucket can hold **other tenants' rows**. Inside
-`candidateScope`, `updateMany`, `deleteMany`, `count` and a `select` without the
-field decrypt nothing, so without your own tenant filter they can change, delete
-or count another tenant's rows with no error. `updateManyAndReturn` reads the
-field back unless `select` leaves it out, so it can raise **after** the rows are
-changed. Put your tenant field in the `where`, inside your `tenantScope`:
+**It does not lift writes either**, since 0.5.0. `updateMany`,
+`updateManyAndReturn`, `deleteMany`, `update`, `delete`, `upsert` and nested
+writes throw `FieldsealNotSupported` when a filter on an encrypted field picks
+or guards the rows, in the scope as outside it. Up to 0.4.1 the scope ran them,
+and they changed or deleted rows that only share the index value. Read the rows
+that match with `findMany`, outside the scope, and write by `id`:
 
 ```ts
-await candidateScope(() =>
-  prisma.patient.deleteMany({
+const rows = await prisma.patient.findMany({
+  where: { email: "ada@example.com" as never, tenantId: tenant },
+});
+await prisma.patient.deleteMany({
+  where: { id: { in: rows.map((row) => row.id) } },
+});
+```
+
+A write whose filter names no encrypted field runs in the scope as it does
+outside it. So does one by `id`, whatever the `id` came from: rows you read
+inside `candidateScope` are not checked, so do not write by theirs.
+
+On a `tenant_bound` field the bucket can hold **other tenants' rows**. `count`
+and a `select` without the field decrypt nothing, so inside `candidateScope`
+they include another tenant's rows with no error unless you filter on your own
+tenant field. Put it in the `where`, inside your `tenantScope`:
+
+```ts
+const bucketSize = await candidateScope(() =>
+  prisma.patient.count({
     where: { email: "ada@example.com" as never, tenantId: tenant },
   }),
 );
 ```
-
-That still deletes this tenant's rows that only share the index value. To delete
-the ones that match, read them with `findMany` first and delete by `id`.
 
 ### Raw SQL
 
