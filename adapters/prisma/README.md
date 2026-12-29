@@ -602,6 +602,7 @@ Anywhere the database computes the answer itself, it is refused:
 | | `orderBy`, `distinct`, `groupBy`, `_min`/`_max`/`_sum`/`_avg` on the field |
 | | Relation filters (`some`, `every`, `none`, `is`) naming the field |
 | | Equality on an encrypted field with no index |
+| | A field reference to or from an encrypted field (`{ plainName: { equals: prisma.patient.fields.nickname } }`) |
 
 Each refusal throws `FieldsealNotSupported`, naming what to run instead. To
 paginate, fetch the verified rows with `findMany` and slice them in your code.

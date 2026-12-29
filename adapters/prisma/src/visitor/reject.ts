@@ -243,7 +243,7 @@ function analyzeNode(
   if (node["cursor"] !== undefined) refuseCursor(model, node["cursor"]);
   if (node["distinct"] !== undefined) refuseDistinct(model, node["distinct"]);
   if (node["by"] !== undefined) refuseGroupBy(model, node["by"]);
-  if (node["having"] !== undefined) refuseHaving(model, node["having"]);
+  if (node["having"] !== undefined) refuseHaving(model, node["having"], ctx.map);
   for (const agg of AGGREGATES) {
     if (node[agg] !== undefined) refuseAggregate(model, agg, node[agg]);
   }
@@ -299,6 +299,7 @@ function walkWhere(
     }
 
     const rel = model.relationByField.get(key);
+    if (rel === undefined) refuseFieldReference(`${model.model}.${key}`, value, ctx.map, `${path}.${key}`);
     if (rel !== undefined) {
       if (isRecord(value)) {
         const target = relationTarget(ctx.map, model, rel);
@@ -335,6 +336,66 @@ function walkWhere(
   }
 }
 
+/**
+ * Refuse a filter that compares a column with an encrypted one in the database
+ * (#577): `plainName: { equals: prisma.patient.fields.nickname }`.
+ *
+ * Prisma allows it wherever the two Prisma types match, and `storage: "base64"`
+ * makes an encrypted column a `String` like any other. The database then
+ * compares the value with an envelope, so `equals` matches nothing and a `NOT`
+ * around it matches, and deletes, every row. The reference can sit at any depth
+ * of the filter (`{ not: { equals: ref } }`), so the whole value is walked.
+ *
+ * An encrypted column on the *left* never gets here: `scalarFilter` refuses the
+ * reference there, whatever it names. `candidateScope()` does not lift this:
+ * there is no index bucket to hand over.
+ */
+function refuseFieldReference(label: string, value: unknown, map: ResolvedMap, path: string): void {
+  if (Array.isArray(value)) {
+    for (const v of value) refuseFieldReference(label, v, map, path);
+    return;
+  }
+  if (!isRecord(value)) return;
+  if (!isFieldReference(value)) {
+    for (const v of Object.values(value)) refuseFieldReference(label, v, map, path);
+    return;
+  }
+  const target = map.byModel.get(value.modelName);
+  if (target?.encryptedByField.has(value.name) === true) {
+    throw new FieldsealNotSupported(
+      `${label}: this filter compares it with ${value.modelName}.${value.name}, an ` +
+        `encrypted column, in the database. The column holds a randomized envelope ` +
+        `(spec §4.4), so an equality matches nothing, a negated one matches every ` +
+        `row, and an \`updateMany\` or \`deleteMany\` would act on them; spec §10.2 ` +
+        `requires the adapter to raise instead. ${COMPARE_IN_CODE} (At ${path}.)`,
+    );
+  }
+  if (target?.indexByField.has(value.name) === true) {
+    throw new FieldsealNotSupported(
+      `${label}: this filter compares it with ${value.modelName}.${value.name}, a ` +
+        `blind-index column, in the database. Spec §7.4 mandates that rows with ` +
+        `different values share an index value, and no step after this one re-checks ` +
+        `them (spec §7.5). ${COMPARE_IN_CODE} (At ${path}.)`,
+    );
+  }
+}
+
+const COMPARE_IN_CODE =
+  `Fetch the rows with findMany, compare the decrypted values in application code, ` +
+  `and act on their primary keys. candidateScope() does not lift this.`;
+
+/** Prisma's `prisma.<model>.fields.<name>`, by shape: the class is not exported. */
+function isFieldReference(
+  v: Record<string, unknown>,
+): v is Record<string, unknown> & { readonly modelName: string; readonly name: string } {
+  return (
+    Object.getPrototypeOf(v) !== Object.prototype &&
+    typeof v["modelName"] === "string" &&
+    typeof v["name"] === "string" &&
+    typeof v["typeName"] === "string"
+  );
+}
+
 const RELATION_WRAPPERS = new Set(["some", "every", "none", "is", "isNot"]);
 const NEGATING_WRAPPERS = new Set(["none", "isNot"]);
 
@@ -359,6 +420,16 @@ function scalarFilter(
 ): void {
   const label = `${model.model}.${field}`;
   if (value === null) return; // IS NULL: exact, see above.
+  const ref = isRecord(value) ? [value, ...Object.values(value).flatMap(asArray)] : [];
+  for (const operand of ref) {
+    if (!isRecord(operand) || !isFieldReference(operand)) continue;
+    throw new FieldsealNotSupported(
+      `${label}: this filter compares the encrypted column with the column ` +
+        `${operand.modelName}.${operand.name} in the database. The column holds a ` +
+        `randomized envelope (spec §4.4), and its blind index can be compared only ` +
+        `with a value this adapter was given. ${COMPARE_IN_CODE} (At ${path}.${field}.)`,
+    );
+  }
 
   if (!isRecord(value)) {
     record(model, node, field, enc, [{ op: "equals", values: [value] }], null, ctx, site, path);
@@ -992,11 +1063,11 @@ function refuseGroupBy(model: ResolvedModel, by: unknown): void {
   }
 }
 
-function refuseHaving(model: ResolvedModel, having: unknown): void {
+function refuseHaving(model: ResolvedModel, having: unknown, map: ResolvedMap): void {
   if (!isRecord(having)) return;
   for (const [key, value] of Object.entries(having)) {
     if (key === "AND" || key === "OR" || key === "NOT") {
-      for (const b of asArray(value)) refuseHaving(model, b);
+      for (const b of asArray(value)) refuseHaving(model, b, map);
       continue;
     }
     if (model.encryptedByField.has(key)) {
@@ -1009,6 +1080,7 @@ function refuseHaving(model: ResolvedModel, having: unknown): void {
     if (AGGREGATES.includes(key as (typeof AGGREGATES)[number])) {
       refuseAggregate(model, key, value);
     }
+    refuseFieldReference(`${model.model}.${key}`, value, map, `${model.model}.having.${key}`);
   }
 }
 
