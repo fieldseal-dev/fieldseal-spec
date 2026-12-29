@@ -697,6 +697,11 @@ while the statement is built, so inside an `atomic()` block the error can leave
 the block unusable, as a database error does. Build the CTE from the verified
 primary keys, and order by the verified rows.
 
+`update_or_create()` on such a model, as in
+`Referral.objects.filter(patient__in=qs.candidates()).update_or_create(...)`, and
+on a plain Django `QuerySet` given the `query`, also ran in 0.5.0 and is refused
+since. That one leaves the block usable.
+
 `qs | other` is refused because a row may be there only for the other side, so
 the re-check cannot decide it. For several values of one column use
 `filter(field__in=[a, b])`; otherwise fetch the verified rows and combine their

@@ -28,7 +28,7 @@ from django.db.models import (
     When,
 )
 from django.db.models.functions import Coalesce
-from django.db.models.signals import post_delete, post_init, pre_delete
+from django.db.models.signals import post_delete, post_init, pre_delete, pre_save
 from django.db.models.sql.compiler import SQLCompiler
 from django.utils import timezone
 
@@ -445,6 +445,12 @@ def test_a_wrapped_method_is_stepped_over(rows, monkeypatch, keeps_the_name):
         assert Referral.objects.filter(patient=rows.pk(6)).delete()[0] == 1
     finally:
         pre_delete.disconnect(receiver, sender=Referral)
+    for name in ("get", "get_or_create", "update_or_create"):
+        wrap(QuerySet, name)
+    refused(lambda: Referral.objects.filter(
+        patient__in=bucket()).update_or_create(
+            pk=Referral.objects.get(patient=rows.pk(2)).pk,
+            defaults={"patient_id": rows.pk(6)}))
 
 
 class With:
@@ -582,6 +588,118 @@ def test_update_or_create_writes_only_to_a_checked_row(rows):
     assert Patient.objects.get(pk=rows.pk(5)).age == 78
     found, created = bucket().get_or_create(pk=rows.pk(2))
     assert (found.pk, created) == (rows.pk(2), False)
+
+
+# On a model with no encrypted column, and on a plain `QuerySet` given our
+# query, Django's own `update_or_create()` runs. Row 2 is a collision.
+
+def the_second(rows):
+    return Referral.objects.get(patient_id=rows.pk(2)).pk
+
+
+PICKS = {
+    "the queryset": lambda r: Referral.objects.filter(
+        patient__in=bucket()).update_or_create(
+            pk=the_second(r), defaults={"patient_id": r.pk(6)}),
+    "its async form": lambda r: async_to_sync(Referral.objects.filter(
+        patient__in=bucket()).aupdate_or_create)(
+            pk=the_second(r), defaults={"patient_id": r.pk(6)}),
+    "the arguments": lambda r: Referral.objects.update_or_create(
+        patient__in=bucket(), pk=the_second(r), defaults={"patient_id": r.pk(6)}),
+    "create_defaults": lambda r: Referral.objects.filter(
+        patient__in=bucket()).update_or_create(
+            pk=the_second(r), defaults={"patient_id": r.pk(6)}, create_defaults={}),
+    "two deep": lambda r: Referral.objects.filter(pk__in=Referral.objects.filter(
+        patient__in=bucket())).update_or_create(
+            pk=the_second(r), defaults={"patient_id": r.pk(6)}),
+    "a slice": lambda r: Referral.objects.filter(
+        patient__in=bucket()).order_by("-pk")[:1].update_or_create(
+            defaults={"patient_id": r.pk(6)}),
+    "a slice ordered by it": lambda r: Referral.objects.order_by(
+        in_the_bucket().desc(), "-pk")[:1].update_or_create(
+            defaults={"patient_id": r.pk(6)}),
+    "a related manager": lambda r: Patient.objects.get(
+        pk=r.pk(2)).referral_set.update_or_create(
+            patient__in=bucket(), defaults={"patient_id": r.pk(6)}),
+    "a related manager's queryset": lambda r: Patient.objects.get(
+        pk=r.pk(2)).referral_set.filter(patient__in=bucket()).update_or_create(
+            defaults={"patient_id": r.pk(6)}),
+    "the base manager": lambda r: Patient._base_manager.filter(
+        pk__in=bucket()).update_or_create(pk=r.pk(2), defaults={"age": 77}),
+    "QuerySet(Model, query=)": lambda r: QuerySet(
+        Patient, query=bucket().query).update_or_create(
+            pk=r.pk(2), defaults={"age": 77}),
+    "assigned": lambda r: given(
+        Patient._base_manager.all(), bucket().query).update_or_create(
+            pk=r.pk(2), defaults={"age": 77}),
+    "an override of each step": lambda r: Stepped(Referral).filter(
+        patient__in=bucket()).update_or_create(
+            pk=the_second(r), defaults={"patient_id": r.pk(6)}),
+}
+
+
+class Stepped(QuerySet):
+    """What an application's own queryset class puts between the steps."""
+
+    def get(self, *args, **kwargs):
+        return super().get(*args, **kwargs)
+
+    def get_or_create(self, *args, **kwargs):
+        return super().get_or_create(*args, **kwargs)
+
+    def update_or_create(self, *args, **kwargs):
+        return super().update_or_create(*args, **kwargs)
+
+
+@pytest.mark.parametrize("write", PICKS.values(), ids=PICKS)
+def test_update_or_create_of_djangos_own_writes_to_no_unchecked_row(rows, write):
+    refused(lambda: write(rows), "update_or_create()")
+    # Inside the savepoint `update_or_create()` opens, so the caller's
+    # transaction is still usable.
+    with pytest.raises(FieldsealNotSupported):
+        write(rows)
+    assert Referral.objects.count() == 6
+
+
+def test_what_only_reads_beside_update_or_create_runs(rows):
+    """The same `get()` alone, `get_or_create()`, and a read that something
+    else makes while an `update_or_create()` over checked rows is running."""
+    unchecked = Referral.objects.filter(patient__in=bucket())
+    second = the_second(rows)
+    before = stored()
+    assert unchecked.select_for_update().get(pk=second).pk == second
+    assert unchecked.get_or_create(pk=second)[1] is False
+    assert Stepped(Referral).filter(patient__in=bucket()).get_or_create(
+        pk=second)[1] is False
+    assert QuerySet(Patient, query=bucket().query).select_for_update().get(
+        pk=rows.pk(2)).pk == rows.pk(2)
+    assert stored() == before
+
+    read = []
+
+    def look():
+        read.append(unchecked.select_for_update().get(pk=second).pk)
+        read.append(unchecked.select_for_update().get_or_create(pk=second)[0].pk)
+        read.append(len(unchecked.select_for_update()) and second)
+
+    def receiver(**kwargs):
+        look()
+
+    def value():
+        look()
+        return rows.pk(5)
+
+    checked = Referral.objects.get(patient_id=rows.pk(6)).pk
+    pre_save.connect(receiver, sender=Referral)
+    try:
+        Referral.objects.update_or_create(
+            pk=checked, defaults={"patient_id": value})
+        assert Referral.objects.update_or_create(
+            pk=checked + 1000, defaults={"patient_id": rows.pk(5)})[1]
+    finally:
+        pre_save.disconnect(receiver, sender=Referral)
+    assert set(read) == {second} and len(read) == 9
+    assert Referral.objects.get(pk=checked).patient_id == rows.pk(5)
 
 
 # -- what still runs -------------------------------------------------------------

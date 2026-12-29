@@ -394,6 +394,51 @@ def compiles_for_a_write() -> str | None:
     return None if frame is None else "`delete()`"
 
 
+def _hands_on(frame: FrameType, queryset: Any) -> bool:
+    """Whether `frame` holds `queryset`, as a method of it or a wrapper of one
+    does."""
+    return any(value is queryset
+               or (isinstance(value, tuple) and value and value[0] is queryset)
+               for value in frame.f_locals.values())
+
+
+def picks_a_row_to_write() -> bool:
+    """Whether the rows being read are those `QuerySet.update_or_create()`
+    picks the one it saves into from.
+
+    On a queryset of Django's own it is an ordinary locked `get()`, and then a
+    `save()` by primary key: neither the query nor the statement differs from
+    `qs.select_for_update().get()`, which is a read and stays served. So this
+    asks who is reading, on the call stack. It follows the queryset itself
+    from the read to `get()`, `get_or_create()` and `update_or_create()`, so a
+    read that something else makes meanwhile, a signal receiver or a callable
+    in `defaults`, is not taken for it. An override that calls `super()` and a
+    wrapper around any of them are stepped over, as in `compiles_for_a_write`.
+    `tests/test_query_private_api.py` pins the names.
+    """
+    frame: FrameType | None = sys._getframe(1)
+    while frame is not None and not _running(frame, models.QuerySet, "_fetch_all"):
+        frame = frame.f_back
+    if frame is None:
+        return False
+    read = frame.f_locals["self"]
+    while frame is not None and not (
+            _running(frame, models.QuerySet, "get")
+            and frame.f_locals.get("clone") is read):
+        frame = frame.f_back
+    if frame is None:
+        return False
+    picked = frame.f_locals["self"]
+    while frame is not None and not (
+            _running(frame, models.QuerySet, "get_or_create")
+            and frame.f_locals["self"] is picked):
+        frame = frame.f_back
+    while frame is not None and _hands_on(frame, picked):
+        frame = frame.f_back
+    return frame is not None and _running(
+        frame, models.QuerySet, "update_or_create")
+
+
 def mark_unchecked(query: Any) -> None:
     """Give `query` the class that no write runs over.
 
@@ -461,7 +506,9 @@ class _UncheckedQuery(Query):  # type: ignore[misc]
         # and the body of a CTE. The two checks above come first where the
         # mark was there in time, and leave the caller's transaction usable.
         if self._refuses_writes:
-            method = compiles_for_a_write()
+            method = (compiles_for_a_write()
+                      or ("`update_or_create()`" if picks_a_row_to_write()
+                          else None))
             if method is not None:
                 refuse_unchecked_write(method)
         return super().get_compiler(using, connection, elide_empty)

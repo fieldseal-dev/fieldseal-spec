@@ -513,3 +513,17 @@ def test_a_write_still_compiles_below_the_method_that_runs_it():
     assert "collector.collect(del_query)" in source
     assert "if not objs:" in inspect.getsource(Collector.add)
     assert "self._fetch_all()" in inspect.getsource(QuerySet.__bool__)
+
+
+def test_update_or_create_still_reads_through_these_frames():
+    """`picks_a_row_to_write` follows a read up to the call it is for, by these
+    methods and by the names of two locals. If one goes, `update_or_create()`
+    of a plain queryset writes over `.candidates()` rows again."""
+    get = QuerySet.get.__code__
+    assert "self" in get.co_varnames and "clone" in get.co_varnames
+    assert "num = len(clone)" in inspect.getsource(QuerySet.get)
+    assert "self._fetch_all()" in inspect.getsource(QuerySet.__len__)
+    assert "self._iterable_class(self)" in inspect.getsource(QuerySet._fetch_all)
+    for method in (QuerySet._fetch_all, QuerySet.get_or_create):
+        assert method.__code__.co_varnames[0] == "self"
+        assert method.__code__.co_name == method.__name__

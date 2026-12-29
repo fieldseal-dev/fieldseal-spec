@@ -251,6 +251,12 @@ The same honesty applies to the bucket-as-operand rule above: the position is re
 - *What it costs the caller.* `update()`, and a `delete()` in one statement, build their statement inside `mark_for_rollback_on_error`, so a refusal inside an `atomic()` block leaves the block unusable. The refusals above come before that and stay first.
 - *Not refused, because nothing changes with the bucket:* a write whose subquery is ordered by it and keeps every row, where Django drops the ordering.
 
+**`update_or_create()` on a queryset that is not ours is refused too (2026-12-29).** The entry above said so for 0.5.0, and it was true only of a queryset of the model with the encrypted column. `Referral.objects.filter(patient__in=bucket).update_or_create(…)` still saved into a row that only shares the index value, and so did the bucket in its arguments or in the ordering of a slice, a related manager, and a plain `QuerySet` given the `query` (measured on Django 6.1.4 and 5.2.20, SQLite and Postgres 16).
+
+- *How it knows.* Django's own method is a locked `get()` and then a `save()` by primary key, and neither the `Query` nor the SQL differs from `qs.select_for_update().get()`, a read that stays served. So `picks_a_row_to_write` asks the call stack, in the same place as `compiles_for_a_write`, whether these rows are the ones `update_or_create()` picks from. It follows the queryset object from the read up to the call, so a read that a signal receiver or a callable in `defaults` makes meanwhile is served. An override that calls `super()` and a wrapper around any of the methods are stepped over; an override that replaces `get()` or `get_or_create()` without calling Django's is not seen.
+- *What it costs the caller.* Nothing is written. The refusal is inside the savepoint Django opens, so the transaction stays usable.
+- *Why the stack.* As above: replacing `QuerySet.update_or_create` changes that method for every model of the process. `tests/test_query_private_api.py` pins the methods and the two local names it reads.
+
 
 ### 3.3 Refused lookups (spec §10.2 — throw, never degrade)
 
