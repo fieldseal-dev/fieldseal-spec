@@ -417,7 +417,7 @@ Decided on PR #399:
 
 **Status, 2026-12-28 ([#562](https://github.com/fieldseal-dev/fieldseal-spec/issues/562)): a design, written before code, as §1 to §10 were.** The six choices marked **[decision N]** were decided by the maintainer on 2026-12-28, on [#592](https://github.com/fieldseal-dev/fieldseal-spec/pull/592), as this section proposed them; each gives the alternative that was set aside. Also decided that day: 0.5.0, the adapter's first release, does not wait for the frontend.
 
-The frontend would be the fourth over `PROCEDURE.md`, after Django's (`docs/12` §7), Prisma's (`docs/13` §10) and Hibernate's (`docs/29` §11). The procedure is its specification, and nothing it requires changes for this adapter; decision 3 needs one sentence of it clarified ([#608](https://github.com/fieldseal-dev/fieldseal-spec/issues/608), §12.4). This section states only what SQLAlchemy makes particular. Where it is silent, `PROCEDURE.md` and Django's spelling of it apply.
+The frontend would be the fourth over `PROCEDURE.md`, after Django's (`docs/12` §7), Prisma's (`docs/13` §10) and Hibernate's (`docs/29` §11). The procedure is its specification, and nothing it requires changes for this adapter; decision 3 needed one sentence of it clarified ([#608](https://github.com/fieldseal-dev/fieldseal-spec/issues/608), §12.4). This section states only what SQLAlchemy makes particular. Where it is silent, `PROCEDURE.md` and Django's spelling of it apply.
 
 **Measured** in this section means run on 2026-12-28 against `dev` at `218439a`, with §12.4's writes and §9's loop run again at `198c1c2`: SQLAlchemy 2.1.10, Python 3.13.18, SQLite 3.45.1 (`sqlite3`) and Postgres 16.16 (psycopg 3.3.11), Alembic 1.20.1, on both databases unless one is named. The scripts are kept with the task notes, as §1's are. The rest is *design*, to be pinned by tests.
 
@@ -490,7 +490,7 @@ Measured with a prototype of item 3: envelopes with their index, an index alone,
 | `reindex` | `ColumnBinding.decrypt`, the codec's rendering, then `IndexBinding.derive` for the target | the target index |
 | `clear` | `None` | every declared index of the column that is not NULL |
 
-For `encrypt` this is `PROCEDURE.md` §6.3 step 2's second form (D-8): the values are the write path's, and only the statement is the frontend's. **It needs a clarification there first.** The step allows that form where the ORM cannot write the column alone "because it rewrites the row's other encrypted columns with it or, in place, writes nothing". Here the reason is a third one, `onupdate` (§12.1), and on a table with no `onupdate` there is none but having one path for every job. [#608](https://github.com/fieldseal-dev/fieldseal-spec/issues/608) asks for that sentence to name it, as [#398](https://github.com/fieldseal-dev/fieldseal-spec/issues/398) did for Hibernate, and is closed before step 2 of §12.11. Nothing stored, written or hashed would change. Sealing value by value first also keeps a failure to its own value: a refusal raised by the hook would stop every row of the list. A database trigger, or a column the server updates by itself, still fires, as for any update.
+For `encrypt` this is `PROCEDURE.md` §6.3 step 2's second form (D-8): the values are the write path's, and only the statement is the frontend's. The step allows that form where the ORM's own update cannot be relied on to write the column alone, and names `onupdate`'s case since 2026-12-29 ([#608](https://github.com/fieldseal-dev/fieldseal-spec/issues/608); [#398](https://github.com/fieldseal-dev/fieldseal-spec/issues/398) had opened it for Hibernate). It also lets the frontend write a table with no `onupdate` the same way, so there is one path for every job. Sealing value by value first also keeps a failure to its own value: a refusal raised by the hook would stop every row of the list. A database trigger, or a column the server updates by itself, still fires, as for any update.
 
 *Set aside:* `encrypt` through the public path, which needs no clarification and touches `onupdate` columns; and `exec_driver_sql`, which no hook sees. It works, and measured, it stored a plaintext it was handed with nothing raised.
 
@@ -591,8 +591,8 @@ BF-67's names half runs on each database with its own way of differing (§12.6).
 
 One PR into `dev` for each, in Hibernate's order (`docs/29` §11.9). Issues are filed from this list.
 
-1. **Groundwork:** the approved statement in the hook, the AD-1 exclusion, and `rotate` and `read_header` in the preamble's list of core calls. [#580](https://github.com/fieldseal-dev/fieldseal-spec/issues/580) was to land before it or with it, and is fixed (§2.2). No change to what the adapter does for an application.
-2. **The machinery and `encrypt`,** after [#608](https://github.com/fieldseal-dev/fieldseal-spec/issues/608): `backfill`, `--setup`, `init`, `resume`, `abandon`, the state tables, `config`, the cursor, sizing, the report, both shapes.
+1. **Groundwork:** the approved statement in the hook, the AD-1 exclusion, and `rotate` and `read_header` in the preamble's list of core calls. [#580](https://github.com/fieldseal-dev/fieldseal-spec/issues/580) lands before it or with it. No change to what the adapter does for an application.
+2. **The machinery and `encrypt`:** `backfill`, `--setup`, `init`, `resume`, `abandon`, the state tables, `config`, the cursor, sizing, the report, both shapes.
 3. **`reindex`** and its check. The lockfile's refusals of a changed index and of one declared again (§2.4), which send the operator to another adapter's frontend for this job, name this one from here on.
 4. **`verify`.**
 5. **`rotate` and `clear`** with its check. `docs/26` §5 item 4's part of WS-M's definition of done is met here.
