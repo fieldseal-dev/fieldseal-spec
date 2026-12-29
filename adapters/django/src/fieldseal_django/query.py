@@ -104,7 +104,8 @@ class _Bucketed:
 
 
 def _embedded_index_query(value: Any, bucket_only: bool = False,
-                          expressions_only: bool = False) -> Any:
+                          expressions_only: bool = False,
+                          subtracted: bool = False) -> Any:
     """The first embedded `Query` a blind index selected the rows of, or None.
 
     `filter(x__in=qs)` hands Django the queryset, so `resolve_expression`
@@ -130,7 +131,8 @@ def _embedded_index_query(value: Any, bucket_only: bool = False,
     The query is read all the way down (#558's follow-up): in
     `exclude(pk__in=Model.objects.filter(pk__in=qs.candidates()))` the operand
     is exact by its own marks, and the bucket one level below it is what gets
-    subtracted.
+    subtracted. `subtracted` says that the values the operand itself returns
+    are (`index_lookups`).
     """
     stack = [value]
     while stack:
@@ -145,7 +147,7 @@ def _embedded_index_query(value: Any, bucket_only: bool = False,
         query = getattr(node, "query", node)
         if (isinstance(query, Query)
                 and not (bucket_only and is_verifying(query))
-                and index_lookups(query, embedded=True)):
+                and index_lookups(query, embedded=True, subtracted=subtracted)):
             return query
         getter = getattr(node, "get_source_expressions", None)
         if getter is not None:
@@ -153,7 +155,8 @@ def _embedded_index_query(value: Any, bucket_only: bool = False,
     return None
 
 
-def index_lookups(query: Any, embedded: bool = False) -> list[Any]:
+def index_lookups(query: Any, embedded: bool = False,
+                  subtracted: bool = False) -> list[Any]:
     """The blind-index comparisons in `query`'s WHERE.
 
     Read off the compiled-to-be lookups rather than off the queryset's marks,
@@ -161,19 +164,25 @@ def index_lookups(query: Any, embedded: bool = False) -> list[Any]:
     queryset's (`Model._base_manager`), or one changed after the queryset
     walked its filters. `embedded` also descends into subqueries and set
     operations, which is what a subtractive position has to ask
-    (`_refuse_bucket_operand`).
+    (`_refuse_bucket_operand`), and reads what decides the values each of those
+    returns (`_value_expressions`): `exclude(pk__in=visits.annotate(p=Subquery(
+    bucket)).values("p"))` has no comparison in any WHERE but the bucket's.
+    `subtracted` reads that of `query` itself too. Without it the caller only
+    asks which rows `query` holds, which its columns do not change.
     """
     from .fields import _IndexedLookup
 
     found: list[Any] = []
     stack = [*query.where.children,
-             *(query.combined_queries if embedded else ())]
+             *(query.combined_queries if embedded else ()),
+             *(_value_expressions(query) if subtracted else ())]
     while stack:
         node = stack.pop()
         if isinstance(node, Query):
             if embedded:
                 stack.extend(node.where.children)
                 stack.extend(node.combined_queries)
+                stack.extend(_value_expressions(node))
             continue
         if isinstance(node, _IndexedLookup):
             found.append(node)
@@ -182,6 +191,18 @@ def index_lookups(query: Any, embedded: bool = False) -> list[Any]:
         if getter is not None:
             stack.extend(getter())
     return found
+
+
+def _value_expressions(query: Any) -> list[Any]:
+    """What decides the values `query` returns, beside its WHERE: the
+    annotations it selects, and, where it keeps only some rows (a slice,
+    `DISTINCT ON`), its ordering. The ordering can name any annotation, so
+    all of them are read then."""
+    if query.is_sliced or query.distinct_fields:
+        return [*query.annotations.values(),
+                *(item for item in query.order_by
+                  if hasattr(item, "resolve_expression"))]
+    return [*query.annotation_select.values()]
 
 
 def conjoined_lookups(query: Any) -> list[Any]:
@@ -1036,7 +1057,8 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         `filter(...__in=qs.candidates())` -- the shape three refusal
         messages recommend.
         """
-        if _embedded_index_query(value, bucket_only=True) is None:
+        if _embedded_index_query(value, bucket_only=True,
+                                 subtracted=True) is None:
             return
         self._refuse_subtractive(
             f"`{at}` subtracts a queryset whose rows a blind index selected "

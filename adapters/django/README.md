@@ -527,8 +527,10 @@ value matches, and without the filter that includes other tenants' rows.
 Reading the encrypted column of such a row raises, but `update()`, `delete()`,
 `count()`, `exists()` and a query that does not read the column have nothing to
 decrypt, so on `.candidates()` they can change, delete or count another
-tenant's rows with no error. With it they still act on this tenant's rows that
-only share the index value, so prefer the verified rows:
+tenant's rows with no error. (A `delete()` that has to load the rows first, for a
+cascading relation or a delete signal, does read the column unless `only()` left
+it out, so it raises and deletes nothing.) With the filter they still act on this
+tenant's rows that only share the index value, so prefer the verified rows:
 
 ```python
 with tenant_scope(tenant):

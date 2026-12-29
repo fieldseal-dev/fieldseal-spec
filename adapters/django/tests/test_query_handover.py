@@ -25,6 +25,7 @@ from django.db.models import (
     F,
     Func,
     Manager,
+    Max,
     OuterRef,
     Q,
     QuerySet,
@@ -605,6 +606,66 @@ def test_a_bucket_is_found_below_the_operand(rows, operand):
             else objects.values("pk").difference(operand())):
         with pytest.raises(FieldsealNotSupported, match="subtracts a queryset"):
             build()
+
+
+def _picked(path="patient"):
+    """The bucket's row for this one, or NULL, as a column."""
+    return Subquery(_bucket().filter(pk=OuterRef(path)).values("pk")[:1])
+
+
+def _visits(rows):
+    # No encrypted layer, and no NULL in the column: visits 1 to 4.
+    return Visit._base_manager.filter(patient__in=rows.pks[:4])
+
+
+SELECTED = {
+    "annotate().values()": lambda r: _visits(r).annotate(
+        p=_picked()).values("p"),
+    "values(p=...)": lambda r: _visits(r).values(p=_picked()),
+    "values_list()": lambda r: _visits(r).annotate(
+        p=_picked()).values_list("p"),
+    "in a Case": lambda r: _visits(r).annotate(p=Case(
+        When(patient__in=_bucket(), then=F("patient")), default=0)
+        ).values("p"),
+    "through an aggregate": lambda r: _visits(r).annotate(
+        q=_picked()).values("patient").annotate(p=Max("q")).values("p"),
+    "one level down": lambda r: Patient._base_manager.filter(
+        pk__in=_visits(r).annotate(p=_picked()).values("p")).values("pk"),
+    "in a union": lambda r: Patient._base_manager.filter(pk=-1).values(
+        "pk").union(_visits(r).annotate(p=_picked()).values("p")),
+}
+#: The ordering picks the rows. SQLite has no slice under a set operation.
+SLICED = {
+    "expression": lambda r: Patient._base_manager.order_by(
+        Exists(_bucket().filter(pk=OuterRef("pk"))).desc()
+        ).values("pk")[:4],
+    "alias": lambda r: Patient._base_manager.alias(z=Exists(
+        _bucket().filter(pk=OuterRef("pk")))).order_by("-z").values("pk")[:4],
+}
+
+
+@pytest.mark.parametrize("operand", [*SELECTED.values(), *SLICED.values()],
+                         ids=[*SELECTED, *SLICED])
+def test_a_bucket_is_found_in_what_the_operand_returns(rows, operand):
+    """Rows 2 and 4 belong in each answer (review of #569): no WHERE of the
+    operand holds the bucket, a column or the ordering of a slice does."""
+    objects = Patient.objects
+    assert rows.numbers(objects.filter(pk__in=operand(rows))) == {1, 2, 3, 4}
+    for build in (lambda: objects.exclude(pk__in=operand(rows)),
+                  lambda: objects.filter(~Q(pk__in=operand(rows))),
+                  lambda: objects.values("pk").difference(operand(rows))):
+        with pytest.raises(FieldsealNotSupported, match="subtracts a queryset"):
+            build()
+
+
+def test_a_column_that_is_not_returned_is_not_read(rows):
+    noted = _visits(rows).filter(patient=rows.pk(1)).annotate(p=_picked())
+    assert rows.numbers(Patient.objects.exclude(
+        pk__in=noted.values("patient"))) == {2, 3, 4, 5, 6}
+    noted = Patient._base_manager.annotate(p=_picked("pk"))
+    assert rows.numbers(rows.plain(1, 2) & noted) == {1, 2}
+    assert rows.numbers(rows.plain(1, 2) ^ noted.filter(
+        pk=rows.pk(1))) == {2}
 
 
 @pytest.mark.parametrize("operand", [
