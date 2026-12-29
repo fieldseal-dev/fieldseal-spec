@@ -528,15 +528,19 @@ The adapter cannot add the filter, because it does not know which column holds
 your tenant. It does not skip the row either, because a damaged row can fail
 the same way, and would then read as "not found".
 
-**`.candidates()` needs the filter even more.** It returns every row whose index
-value matches, and without the filter that includes other tenants' rows.
-Reading the encrypted column of such a row raises, but `update()`, `delete()`,
-`count()`, `exists()` and a query that does not read the column have nothing to
-decrypt, so on `.candidates()` they can change, delete or count another
-tenant's rows with no error. (A `delete()` that has to load the rows first, for a
-cascading relation or a delete signal, does read the column unless `only()` left
-it out, so it raises and deletes nothing.) With the filter they still act on this
-tenant's rows that only share the index value, so prefer the verified rows:
+**A read of `.candidates()` needs the filter even more.** It returns every row
+whose index value matches, and without the filter that includes other tenants'
+rows. Reading the encrypted column of such a row raises, but `count()`,
+`exists()` and a query that does not read the column have nothing to decrypt, so
+they include another tenant's rows with no error.
+
+**`.candidates()` does not write**, since 0.5.0. `update()`, `delete()`,
+`bulk_update()` and `update_or_create()` raise `FieldsealNotSupported` when a
+filter on an encrypted column under `.candidates()` picks the rows, also when
+that queryset is inside another one, as in
+`Visit.objects.filter(patient__in=qs.candidates()).delete()`. Up to 0.4.1 they
+ran, and changed or deleted rows that only share the index value, another
+tenant's among them. Read the checked rows and write by primary key:
 
 ```python
 with tenant_scope(tenant):
@@ -653,7 +657,7 @@ determinable for that column (`docs/12` §7).
 | `filter(field=None)`, `__isnull` | `exclude()`, `~Q` and `XOR` over the column |
 | Reading the column after filtering on another one | Slicing and pagination of a query filtered on the column |
 | `.candidates()`: the raw candidate rows, unchecked | `aggregate()`, `Min`, `Sum`, `distinct` and grouping on the column |
-| | `update()` and `delete()` on a query filtered on the column |
+| | `update()` and `delete()` on a query filtered on the column, with `.candidates()` too |
 | | Lookup expressions passed positionally, such as `filter(Exact(F("field"), v))`; use `filter(field=v)` |
 | | Filtering, ordering or grouping through an `annotate()` or `alias()` name for the column |
 | | `distinct("other_field")` on a query filtered on the column |
@@ -675,7 +679,15 @@ Counts, `exists()` and `get()` answer for the verified rows, not the
 candidates. Slicing is refused because the database would apply `LIMIT` before
 the re-check; to paginate, fetch the verified rows and page through them in
 Python. If you need the unchecked candidates, `.candidates()` returns them and
-says so; it does not lift the refusals on negation or ordering.
+says so; it does not lift the refusals on negation, ordering, `update()` or
+`delete()`. With no filter on an encrypted column it changes nothing, so a write
+runs as usual. Primary keys you read from `.candidates()` are not checked
+either, so do not write by them.
+
+One write is not caught: with django-cte, a `CTE()` over `.candidates()` joined
+to a model that has no encrypted column, as in
+`with_cte(cte, select=cte.join(Note, patient_id=cte.col.pk)).delete()`. Build
+that CTE from the verified primary keys.
 
 `qs | other` is refused because a row may be there only for the other side, so
 the re-check cannot decide it. For several values of one column use
@@ -700,10 +712,15 @@ Clear caches that hold pickled querysets or queries when you upgrade from 0.4.0
 or roll back to it. A queryset cached by 0.4.0 keeps the rows it was cached
 with, so one built with `&`, `|` or `^` still returns unchecked or missing rows.
 It raises if it runs again, unless one side was `.candidates()`: then it stays
-unchecked, also for `update()` and `delete()`. And 0.4.0 cannot load a query
-that a later version pickled: from 0.4.1 one that filters on the column, from
-the next version any query of the model. It raises `AttributeError` naming
-`_VerifiedQuery`. Rows cached without `prefetch_related()` are not affected.
+unchecked, and only `update()` and `delete()` raise. And 0.4.0 cannot load a
+query on the column that a later version pickled: it raises `AttributeError`
+naming `_VerifiedQuery`. Rows cached without `prefetch_related()` are not affected.
+
+Clear them again when you upgrade from 0.4.1 to 0.5.0, or roll back to it. A
+plain Django `QuerySet` given a `.candidates()` query that 0.4.1 or earlier
+pickled still updates and deletes the unchecked rows. And 0.4.1 cannot load a
+`.candidates()` query that 0.5.0 pickled, nor 0.4.0 any query of the model: it
+raises `AttributeError` naming `_UncheckedQuery` or `_VerifiedQuery`.
 
 On a model with an encrypted column, `exclude(pk__in=...)`, `difference()` and
 `Exists()` refuse a queryset that holds `.candidates()` rows at any depth, not

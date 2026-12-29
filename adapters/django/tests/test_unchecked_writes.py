@@ -1,0 +1,444 @@
+"""No `update()` or `delete()` runs over rows a blind index selected and nothing
+re-checked (0.5.0, `docs/12` §3.2).
+
+`.candidates()` hands spec §7.5 to the caller. A read leaves the caller rows to
+check; a write has changed the ones that do not match, another tenant's among
+them, before there is anything to check. Up to 0.4.1 every route below ran
+(GHSA-8j3g-9cp4-m55p, route A). The rows are `test_combined_querysets.Rows`: 1
+and 3 hold ada's address, 2 and 4 share its index value.
+"""
+
+from __future__ import annotations
+
+import pickle
+
+import pytest
+from asgiref.sync import async_to_sync
+from django.db import connection, transaction
+from django.db.models import (
+    Case,
+    Count,
+    Exists,
+    FilteredRelation,
+    OuterRef,
+    Q,
+    QuerySet,
+    Subquery,
+    When,
+)
+from django.db.models.signals import post_delete, pre_delete
+from django.utils import timezone
+
+from fieldseal_django import FieldsealNotSupported, tenant_scope
+
+from . import test_tenant_lookup as tenants
+from .models import (
+    Account,
+    LoyaltyAccount,
+    Patient,
+    Referral,
+    TenantTextInPlace,
+    Visit,
+)
+from .test_combined_querysets import ADA, ALL, BOB, GRACE, Rows, ada, joined_bucket, neo
+from .test_query_handover import given
+
+pytestmark = pytest.mark.django_db
+
+Doc = TenantTextInPlace
+
+
+@pytest.fixture
+def rows():
+    made = Rows()
+    for pk in made.pks:
+        Referral.objects.create(patient_id=pk)
+    return made
+
+
+def bucket():
+    return ada().candidates()
+
+
+def stored():
+    """Every column of the tables involved, as the database holds it."""
+    out = []
+    with connection.cursor() as cursor:
+        for model in (Patient, Visit, Referral, Account, LoyaltyAccount):
+            table = connection.ops.quote_name(model._meta.db_table)
+            cursor.execute(f"SELECT * FROM {table} ORDER BY 1")
+            out.append([tuple(bytes(v) if isinstance(v, memoryview) else v
+                              for v in row) for row in cursor.fetchall()])
+    return out
+
+
+def refused(act, *said):
+    before = stored()
+    with pytest.raises(FieldsealNotSupported) as caught, transaction.atomic():
+        act()
+    assert stored() == before
+    message = str(caught.value)
+    for words in ("primary keys", *said):
+        assert words in message
+    return message
+
+
+# -- a queryset of ours ----------------------------------------------------------
+
+ACTS = {
+    "delete": lambda qs: qs.delete(),
+    "update": lambda qs: qs.update(age=77),
+    "update of the filtered column": lambda qs: qs.update(email=BOB),
+    "adelete": lambda qs: async_to_sync(qs.adelete)(),
+    "aupdate": lambda qs: async_to_sync(qs.aupdate)(age=77),
+    "_raw_delete": lambda qs: qs._raw_delete("default"),
+    "_update": lambda qs: qs._update(
+        [(Patient._meta.get_field("created"), None, timezone.now())]),
+    "bulk_update": lambda qs: qs.bulk_update(
+        [Patient(pk=pk, age=77) for pk in
+         Patient.objects.values_list("pk", flat=True)], ["age"]),
+    "update_or_create": lambda qs: qs.update_or_create(
+        pk=Patient.objects.order_by("pk")[1].pk, defaults={"age": 77}),
+    "aupdate_or_create": lambda qs: async_to_sync(qs.aupdate_or_create)(
+        pk=Patient.objects.order_by("pk")[1].pk, defaults={"age": 77}),
+}
+
+OURS = {
+    "filter().candidates()": lambda r: bucket(),
+    "candidates().filter()": lambda r: Patient.objects.candidates().filter(
+        email=ADA),
+    "in": lambda r: Patient.objects.filter(email__in=[ADA, BOB]).candidates(),
+    "with a plain term": lambda r: bucket().filter(pk__in=r.pks),
+    "Q under OR": lambda r: Patient.objects.candidates().filter(
+        Q(email=ADA) | Q(pk=r.pk(5))),
+    "complex_filter": lambda r: Patient.objects.candidates().complex_filter(
+        Q(email=ADA)),
+    "a join back to itself": lambda r: joined_bucket(),
+    "a joined term": lambda r: bucket().filter(visit__pk__gt=0),
+    "plain | bucket": lambda r: r.plain(6) | bucket(),
+    "plain & bucket": lambda r: Patient.objects.all() & bucket(),
+    "bucket & plain Django": lambda r: bucket() & r.base(1, 2, 3, 4, 5),
+    "select_for_update": lambda r: bucket().select_for_update(),
+    "only pk": lambda r: bucket().only("pk"),
+    "ordered": lambda r: bucket().order_by("pk"),
+    "pickled": lambda r: pickle.loads(pickle.dumps(bucket())),
+    "its query, assigned": lambda r: given(Patient.objects.all(), bucket().query),
+    "its query, pickled": lambda r: given(
+        Patient.objects.all(), pickle.loads(pickle.dumps(bucket().query))),
+    "pk__in": lambda r: Patient.objects.filter(pk__in=bucket()),
+    "pk__in, on .candidates()": lambda r: Patient.objects.candidates().filter(
+        pk__in=bucket()),
+    "pk__in of values()": lambda r: Patient.objects.filter(
+        pk__in=bucket().values("pk")),
+    "pk__in, two deep": lambda r: Patient.objects.filter(
+        pk__in=Patient.objects.filter(pk__in=bucket())),
+    "pk__in of a union": lambda r: Patient.objects.filter(
+        pk__in=r.plain(6).values("pk").union(bucket().values("pk"))),
+    "pk__in, in a Q": lambda r: Patient.objects.filter(
+        Q(pk__in=bucket()) | Q(pk=r.pk(5))),
+    "through a relation": lambda r: Patient.objects.filter(
+        visit__in=Visit.objects.filter(patient__in=bucket())),
+    "through a condition": lambda r: Patient.objects.annotate(
+        found=Case(When(pk__in=bucket(), then=1), default=0)).filter(found=1),
+    "through a FilteredRelation": lambda r: Patient.objects.annotate(
+        seen=FilteredRelation("visit", condition=Q(Exists(
+            bucket().filter(pk=OuterRef("pk")))))).filter(seen__isnull=False),
+}
+
+
+@pytest.mark.parametrize("build", OURS.values(), ids=OURS)
+@pytest.mark.parametrize("act", ACTS.values(), ids=ACTS)
+def test_no_write_over_candidates(rows, act, build):
+    refused(lambda: act(build(rows)))
+
+
+# -- a queryset that is not ours -------------------------------------------------
+#
+# `Referral` has no encrypted column, so its manager is Django's. A delete of it
+# is one statement, or, with a receiver connected, a read and then a delete by
+# primary key.
+
+@pytest.fixture(params=["in one statement", "after reading the rows"])
+def receivers(request):
+    if request.param == "in one statement":
+        yield
+        return
+
+    def receiver(**kwargs):
+        pass
+
+    for signal in (pre_delete, post_delete):
+        signal.connect(receiver, sender=Referral)
+    yield
+    for signal in (pre_delete, post_delete):
+        signal.disconnect(receiver, sender=Referral)
+
+
+PLAIN = {
+    "patient__in": lambda r: Referral.objects.filter(patient__in=bucket()),
+    "with a plain term": lambda r: Referral.objects.filter(
+        pk__gt=0).filter(patient__in=bucket()),
+    "with a join": lambda r: Referral.objects.filter(
+        patient__in=bucket(), patient__created__isnull=False),
+    "in a Q": lambda r: Referral.objects.filter(Q(pk=0) | Q(patient__in=bucket())),
+    "values()": lambda r: Referral.objects.filter(patient__in=bucket().values("pk")),
+    "two deep, ours between": lambda r: Referral.objects.filter(
+        patient__in=Patient.objects.filter(pk__in=bucket())),
+    "two deep, plain between": lambda r: Referral.objects.filter(
+        pk__in=Referral.objects.filter(patient__in=bucket())),
+    "a union, ours first": lambda r: Referral.objects.filter(
+        patient__in=r.plain(6).values("pk").union(bucket().values("pk"))),
+    "Subquery": lambda r: Referral.objects.filter(
+        patient=Subquery(bucket().order_by("-pk").values("pk")[:1])),
+    "Exists": lambda r: Referral.objects.filter(
+        Exists(bucket().filter(pk=OuterRef("patient")))),
+    "an annotation": lambda r: Referral.objects.annotate(
+        found=Exists(bucket().filter(pk=OuterRef("patient")))).filter(found=True),
+    "a FilteredRelation": lambda r: Referral.objects.annotate(
+        seen=FilteredRelation("patient", condition=Q(Exists(
+            bucket().filter(pk=OuterRef("patient")))))).filter(seen__isnull=False),
+    "a condition": lambda r: Referral.objects.annotate(
+        found=Case(When(patient__in=bucket(), then=1), default=0)).filter(found=1),
+    "candidates on one side of |": lambda r: Referral.objects.filter(
+        patient__in=r.plain(6) | bucket()),
+    "ordered": lambda r: Referral.objects.filter(patient__in=bucket()).order_by("pk"),
+    "pickled": lambda r: pickle.loads(pickle.dumps(
+        Referral.objects.filter(patient__in=bucket()))),
+}
+
+PLAIN_ACTS = {
+    "delete": lambda qs, r: qs.delete(),
+    "update": lambda qs, r: qs.update(patient=r.pk(5)),
+    "_raw_delete": lambda qs, r: qs._raw_delete("default"),
+}
+
+
+@pytest.mark.parametrize("build", PLAIN.values(), ids=PLAIN)
+@pytest.mark.parametrize("act", PLAIN_ACTS.values(), ids=PLAIN_ACTS)
+def test_no_write_on_a_model_with_no_encrypted_column(rows, receivers, act, build):
+    refused(lambda: act(build(rows), rows))
+
+
+def test_the_transaction_stays_usable(rows):
+    """Refused before Django opens one of its own or marks the caller's."""
+    writes = [
+        lambda: bucket().delete(),
+        lambda: bucket().update(age=77),
+        lambda: bucket().bulk_update([Patient(pk=rows.pk(1), age=77)], ["age"]),
+        lambda: ada().bulk_update([Patient(pk=rows.pk(1), age=77)], ["age"]),
+        lambda: Visit.objects.update(patient=one()),
+        lambda: Referral.objects.filter(patient__in=bucket()).delete(),
+        lambda: Referral.objects.filter(patient__in=bucket()).update(
+            patient=rows.pk(5)),
+    ]
+    with transaction.atomic():
+        for write in writes:
+            with pytest.raises(FieldsealNotSupported):
+                write()
+            assert Referral.objects.count() == 6
+
+
+HANDED = {
+    "QuerySet(Model, query=)": lambda q: QuerySet(Patient, query=q),
+    "assigned": lambda q: given(Patient._base_manager.all(), q),
+    "pickled": lambda q: QuerySet(Patient, query=pickle.loads(pickle.dumps(q))),
+    "filtered again": lambda q: QuerySet(Patient, query=q).filter(pk__gt=0),
+}
+
+
+@pytest.mark.parametrize("hand", HANDED.values(), ids=HANDED)
+@pytest.mark.parametrize("build", [
+    lambda r: bucket(), lambda r: bucket().filter(visit__pk__gt=0),
+    lambda r: joined_bucket(), lambda r: r.plain(6) | bucket(),
+    lambda r: Patient.objects.filter(pk__in=bucket()),
+], ids=["bucket", "joined", "back to itself", "one side of |", "embedded"])
+@pytest.mark.parametrize("act", [ACTS[name] for name in (
+    "delete", "update", "_raw_delete", "_update")],
+    ids=["delete", "update", "_raw_delete", "_update"])
+def test_no_write_by_a_plain_queryset_given_the_query(rows, act, build, hand):
+    refused(lambda: act(hand(build(rows).query)))
+
+
+class Statement:
+    """What django-cte keeps beside a query for each `CTE()`. A stand-in, so
+    that the suite needs no third package; 5.0.1 was run by hand."""
+
+    def __init__(self, queryset):
+        self.query = queryset.query
+
+
+@pytest.mark.parametrize("act", [ACTS[name] for name in (
+    "delete", "update", "bulk_update", "update_or_create")],
+    ids=["delete", "update", "bulk_update", "update_or_create"])
+def test_no_write_over_a_cte(rows, act):
+    def joined(body):
+        qs = Patient.objects.all()
+        qs.query._with_ctes = (Statement(body),)
+        return qs
+
+    for build in (lambda: joined(bucket()),
+                  lambda: joined(Patient.objects.filter(pk__in=bucket())),
+                  lambda: joined(joined(bucket())),
+                  lambda: Patient.objects.filter(pk__in=joined(bucket()))):
+        refused(lambda b=build: act(b()))
+    assert joined(rows.plain(1)).update(age=77) == 6
+
+
+# -- the value written -----------------------------------------------------------
+
+def one():
+    return Subquery(bucket().order_by("-pk").values("pk")[:1])
+
+
+VALUES = {
+    "update()": lambda r: Referral.objects.update(patient=one()),
+    "update() of ours": lambda r: Visit.objects.update(patient=one()),
+    "update() with a condition": lambda r: Referral.objects.update(
+        patient=Case(When(patient__in=bucket(), then=r.pk(5)), default=r.pk(6))),
+    "update() of ours, with a condition": lambda r: Visit.objects.update(
+        patient=Case(When(patient__in=bucket(), then=r.pk(5)), default=r.pk(6))),
+    "bulk_update()": lambda r: Referral.objects.bulk_update(
+        [Referral(pk=pk, patient_id=one()) for pk in
+         Referral.objects.values_list("pk", flat=True)], ["patient_id"]),
+    "save()": lambda r: Referral(
+        pk=Referral.objects.first().pk, patient_id=one()).save(),
+    "create()": lambda r: Referral.objects.create(patient_id=one()),
+}
+
+
+@pytest.mark.parametrize("write", VALUES.values(), ids=VALUES)
+def test_no_value_comes_from_an_unchecked_row(rows, write):
+    refused(lambda: write(rows))
+
+
+# -- a statement of Django's own that selects the rows first ---------------------
+
+@pytest.mark.parametrize("write", [
+    lambda qs: qs.update(points=5), lambda qs: qs.delete(),
+    lambda qs: QuerySet(LoyaltyAccount, query=qs.query).update(points=5),
+    lambda qs: QuerySet(LoyaltyAccount, query=qs.query).delete(),
+    lambda qs: QuerySet(LoyaltyAccount, query=qs.query)._update(
+        [(Account._meta.get_field("points"), Account, 5)]),
+    lambda qs: Account.objects.filter(pk__in=qs.values("pk")).delete(),
+    lambda qs: Account.objects.filter(pk__in=qs.values("pk")).update(points=5),
+], ids=["update", "delete", "plain update", "plain delete", "plain _update",
+        "the parent's delete", "the parent's update"])
+def test_no_write_through_a_parent_table(write):
+    for email in (ADA, GRACE):
+        LoyaltyAccount.objects.create(email=email)
+    index = LoyaltyAccount.objects.filter(points=0).first().email_bidx
+    LoyaltyAccount._base_manager.update(email_bidx=index)
+    found = LoyaltyAccount.objects.filter(email=ADA).candidates()
+    assert found.count() == 2
+    refused(lambda: write(found))
+
+
+def test_no_joined_delete_where_mysql_nests_it(rows, monkeypatch):
+    features = type(connection.features)
+    monkeypatch.setattr(features, "update_can_self_select", False)
+    monkeypatch.setattr(features, "delete_can_self_reference_subquery", False)
+    for query in (bucket().filter(visit__pk__gt=0).query,
+                  Patient.objects.filter(pk__in=bucket()).query):
+        refused(lambda q=query: QuerySet(Patient, query=q)._raw_delete("default"))
+
+
+# -- the row `update_or_create` finds --------------------------------------------
+
+def test_update_or_create_writes_only_to_a_checked_row(rows):
+    refused(lambda: Patient.objects.candidates().filter(pk=rows.pk(2)).update_or_create(
+        email=ADA, defaults={"age": 77}), "update_or_create()")
+    Patient.objects.filter(pk__lt=rows.pk(3)).update_or_create(
+        email=ADA, defaults={"age": 77})
+    assert rows.numbers(p for p in Patient.objects.all() if p.age == 77) == {1}
+    # The other side of `&` opted out, so half of the filter is unchecked.
+    refused(lambda: (neo().candidates() & ada()).update_or_create(
+        pk=rows.pk(3), defaults={"age": 79}))
+    # No candidates, so nothing to refuse, and a create is not a write to one.
+    Patient.objects.candidates().update_or_create(
+        pk=rows.pk(5), defaults={"age": 78})
+    assert Patient.objects.get(pk=rows.pk(5)).age == 78
+    found, created = bucket().get_or_create(pk=rows.pk(2))
+    assert (found.pk, created) == (rows.pk(2), False)
+
+
+# -- what still runs -------------------------------------------------------------
+
+def test_a_write_with_no_encrypted_filter_runs(rows):
+    """`.candidates()` with nothing to be a candidate of."""
+    opted = Patient.objects.candidates()
+    assert opted.filter(pk=rows.pk(1)).update(age=77) == 1
+    assert opted.filter(nickname=None).update(age=77) == 1
+    assert opted.filter(nickname__isnull=True).delete()[0]
+    assert (rows.plain(1, 2) | opted.filter(pk=rows.pk(3))).update(age=77) == 3
+    assert Referral.objects.filter(
+        patient__in=opted.filter(pk=rows.pk(1))).delete()[0] == 1
+    assert rows.left() == ALL - {6}
+
+
+def test_every_read_runs_as_before(rows):
+    found = {1, 2, 3, 4}
+    for qs in (bucket(), Patient.objects.filter(pk__in=bucket()),
+               QuerySet(Patient, query=bucket().query),
+               bucket().select_for_update()):
+        assert rows.numbers(qs) == found
+        assert qs.count() == 4
+        assert qs.exists()
+        assert qs.order_by("pk").first().pk == rows.pk(1)
+        assert rows.numbers(qs.values_list("pk", flat=True)) == found
+        assert rows.numbers(qs.order_by("pk")[1:3]) == {2, 3}
+        assert qs.aggregate(n=Count("pk")) == {"n": 4}
+        assert len(qs.in_bulk()) == 4
+    assert rows.numbers(rows.plain(6).union(bucket())) == found | {6}
+    outer = Referral.objects.filter(patient__in=bucket())
+    assert outer.count() == 4 and outer.exists() and len(outer) == 4
+    assert outer.aggregate(n=Count("pk")) == {"n": 4}
+    assert outer.annotate(n=Count("patient__visit")).filter(n=1).count() == 4
+    assert outer.order_by("pk").distinct().count() == 4
+
+
+def test_a_check_restored_on_a_query_that_had_a_bucket(rows):
+    """A lookup beside the bucket is still re-verified, and still refused to a
+    plain queryset."""
+    for both in (Patient.objects.filter(pk__in=bucket()).filter(nickname="neo"),
+                 neo().filter(pk__in=bucket())):
+        assert rows.numbers(both) == {1, 2}
+        refused(both.delete)
+        with pytest.raises(FieldsealNotSupported, match="does not re-verify"):
+            list(QuerySet(Patient, query=both.query))
+
+
+def test_the_way_out_the_message_names(rows):
+    checked = ada()
+    Patient.objects.filter(pk__in=[row.pk for row in checked]).delete()
+    assert rows.left() == {2, 4, 5, 6}
+
+
+def test_a_verified_lookup_no_longer_points_at_candidates(rows):
+    for write in (lambda: ada().update(age=77), lambda: ada().delete(),
+                  lambda: ada().bulk_update([Patient(pk=1)], ["age"])):
+        assert "does not lift this" in refused(write)
+    with pytest.raises(FieldsealNotSupported, match="or use .candidates"):
+        ada().aggregate(n=Count("pk"))
+
+
+# -- another tenant's row --------------------------------------------------------
+
+@pytest.mark.parametrize("mine", [{}, {"tenant": "a"}],
+                         ids=["without the filter", "with the filter"])
+@pytest.mark.parametrize("to", [
+    lambda qs: qs,
+    lambda qs: Doc.objects.filter(pk__in=qs),
+    lambda qs: QuerySet(Doc, query=qs.query),
+], ids=["itself", "embedded", "plain"])
+@pytest.mark.parametrize("act", [
+    lambda qs: qs.delete(), lambda qs: qs.update(tenant="changed"),
+], ids=["delete", "update"])
+def test_no_write_reaches_another_tenant(act, to, mine):
+    value = tenants._store()
+    with tenant_scope("a"):
+        found = Doc.objects.filter(secret=value, **mine).candidates()
+        assert found.count() == 2 - len(mine)
+        with pytest.raises(FieldsealNotSupported), transaction.atomic():
+            act(to(found))
+    assert Doc.objects.filter(tenant="a").count() == 2
+    assert Doc.objects.filter(tenant="b").count() == tenants.EACH
