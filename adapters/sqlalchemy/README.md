@@ -400,7 +400,9 @@ def setup(job):
 ```
 
 The engine is a synchronous one, also where your application uses an
-`AsyncEngine`.
+`AsyncEngine`, and has no `schema_translate_map`. With one schema for each
+tenant, run the job once for each, on an engine whose `search_path` starts with
+that schema.
 
 **3. Create its three state tables, once, and run it:**
 
@@ -508,8 +510,10 @@ else. For a second index on `patient.email`:
 - **It fills what is missing and never corrects what is there.** An index that was
   removed and is declared again needs its column emptied first (see
   [*The lockfile*](#the-lockfile)).
-- `--check` exits 1 on a mismatch, a failure, or when there was nothing to
-  compare. `--sample N` sets how many rows it takes (1,000).
+- **`--check` looks only at rows that have the new value.** It exits 1 on a
+  mismatch, a failure, or when rows are encrypted and none has it yet. A pass
+  says nothing about rows not filled, which is what step 3's second run is for.
+  `--sample N` sets how many rows it takes (1,000).
 - `--tenant`, the limits, `resume` and `abandon` are `encrypt`'s.
 
 ### Rotate keys

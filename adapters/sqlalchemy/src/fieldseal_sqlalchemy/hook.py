@@ -111,6 +111,14 @@ class TableState:
         return b.label if b is not None else f"{self.fullname}.{key}"
 
 
+PRIVATE_TRANSLATED = (
+    "a backfill write on a connection with a schema_translate_map: "
+    "SQLAlchemy maps the schema of a Table and not of the stand-in this "
+    "statement writes through, so it would write a table other than the one "
+    "the application uses. Run the backfill on an engine without the map "
+    "(docs/31 §12.4). Nothing was written.")
+
+
 def _fullname(table: Any) -> str | None:
     name = getattr(table, "fullname", None)
     return name if isinstance(name, str) else None
@@ -303,6 +311,10 @@ class Installation:
         if self._private and self._private.get(
                 id(clauseelement)) is clauseelement:
             del self._private[id(clauseelement)]
+            if execution_options.get("schema_translate_map"):
+                # SQLAlchemy applies the map to a Table and not to the
+                # stand-in, so this would write the untranslated table
+                raise FieldsealNotSupported(PRIVATE_TRANSLATED)
             DERIVED.set({})  # it holds no lookup, and none is left over
             return clauseelement, multiparams, params
         held = executed(clauseelement)

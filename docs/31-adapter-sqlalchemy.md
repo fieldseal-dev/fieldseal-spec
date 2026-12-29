@@ -423,7 +423,7 @@ Step 3 is built too ([#620](https://github.com/fieldseal-dev/fieldseal-spec/issu
 
 Step 4 is built too ([#621](https://github.com/fieldseal-dev/fieldseal-spec/issues/621), 2026-12-29): `verify`, with `--gate strict`. It classifies with the function `encrypt` uses. What the build settled:
 
-- **Each sampled row is read in a statement and a transaction of its own.** So an application's write between two reads cannot show as a mismatch, and no read transaction stays open to block a commit on SQLite. The cost is one select per sampled row.
+- **Each sampled row is read in a statement and a transaction of its own.** So an application's write between two reads cannot show as a mismatch, except in a row with a value the driver cannot convert, which takes several statements, and no read transaction stays open to block a commit on SQLite. The cost is one select per sampled row.
 - **The census reads no legacy value,** only whether it is NULL, so a value the client cannot convert costs nothing there. In the sample it is a failure with its code.
 - **`verify` after `encrypt` finds no mismatch,** for every type of §2.2 the tests convert, on both databases.
 
@@ -484,7 +484,7 @@ def setup(job: str):
 - **It is a function of the job** because the read mode has to be (`PROCEDURE.md` §2 item 4) and a process gets one client (§12.1). `job` is the subcommand's name. `resume` is its own value, since the run's job is in the database and the engine is needed to read it; `permissive` suits every job that can be resumed.
 - **`install()` runs in full**, the lockfile comparison included, so a backfill never writes under a declaration the lock does not hold. It also refuses while the lock still lists an index the metadata no longer declares (§2.4, #579), so the `lock` command runs before a backfill that follows a removal.
 - **The frontend sets nothing on the client.** It reads the mode, the write suite and the validated index registry from it, and refuses a mode that does not fit the job.
-- **It refuses** an engine that was never installed, a dialect other than SQLite and PostgreSQL (`PROCEDURE.md` §3), and an async one (`engine.dialect.is_async`), saying to build a synchronous engine on the same database for this process.
+- **It refuses** an engine that was never installed, a dialect other than SQLite and PostgreSQL (`PROCEDURE.md` §3), and an async one (`engine.dialect.is_async`), saying to build a synchronous engine on the same database for this process. It also refuses one with a `schema_translate_map`: the frontend's statements go through stand-ins, which SQLAlchemy does not map, so the job would convert the table under its declared schema and report `complete`, while the application uses another. Following the map is not enough to support it: the state tables tell tables apart by `table_uuid`, which the copies in every schema share, so one schema's run would count as another's.
 
 *Set aside:* `lock`'s `<module>:<attribute>`, which names a `MetaData` and has no engine, client or job; and two attributes, an engine and a `MetaData`, which cannot depend on the job.
 
@@ -494,7 +494,7 @@ def setup(job: str):
 
 1. The frontend builds `sa.table(name, …, schema=…)` with the key columns, the target columns and their index columns. Each encrypted or index column is given **the type object of the installed column**, so it binds through the same guard.
 2. It wraps what it writes as the hook does: `Sealed(envelope, binding)`, `IndexValue(value, binding)` or `None`.
-3. It registers the `Update` object with the installation, and the hook skips its checks for that object once. This is the shape `lookups.approve` already has: by identity, for one execution. A statement another listener replaces is a different object, and is refused.
+3. It registers the `Update` object with the installation, and the hook skips its checks for that object once. This is the shape `lookups.approve` already has: by identity, for one execution. A statement another listener replaces is a different object, and is refused. So is one executed under a `schema_translate_map`: SQLAlchemy applies the map to a `Table` and not to a stand-in, so the write would reach the untranslated table.
 
 Measured with a prototype of item 3: envelopes with their index, an index alone, an index to NULL and the output of `rotate` were each written, alone or as a list of rows; **no `onupdate` fired**; `rowcount` counted the rows of a list, so a missing row shows. The guards still refused a plaintext, bare envelope bytes, and an index value made for another index. A second execution of a spent statement was refused.
 

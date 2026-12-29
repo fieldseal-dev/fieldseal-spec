@@ -225,6 +225,10 @@ def test_what_the_setup_returns_is_checked(tool: Tool, tmp_path: Path) -> None:
     returned: list[Any] = [None]
     tool.module.setup = lambda job: returned[0]  # type: ignore[attr-defined]
     assert "returned a NoneType" in tool("init")[2]
+    returned[0] = sa.create_engine(database_url(tmp_path), execution_options={
+        "schema_translate_map": {None: "elsewhere"}})
+    code, _, err = tool("init")
+    assert code == 1 and "schema_translate_map" in err
     returned[0] = sa.create_engine(database_url(tmp_path))
     code, _, err = tool("init")
     assert code == 1 and "install() was never called" in err
@@ -392,6 +396,14 @@ def test_bf62_verifys_exit_status(
     assert status(*named, "--gate", "strict")[0] == 1
     app.sql("UPDATE bf_person SET email_old = :v WHERE id = 1",
             {"v": values[1]})
+    # an envelope that does not decrypt, with nothing else wrong
+    whole = app.raw("email")[2]
+    app.sql("UPDATE bf_person SET email = :v WHERE id = 2",
+            {"v": whole[:-1] + bytes([whole[-1] ^ 1])})
+    assert status(*named)[0] == 1
+    assert status(*named, "--gate", "strict")[0] == 1
+    app.sql("UPDATE bf_person SET email = :v WHERE id = 2", {"v": whole})
+    assert status(*named, "--gate", "strict")[0] == 0
     # a planted plaintext
     app.sql("UPDATE bf_person SET email = :v WHERE id = 2",
             {"v": b"plain@x.com"})
