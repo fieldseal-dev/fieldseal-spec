@@ -115,6 +115,14 @@ Refused at declaration: every other type, including `uuid.UUID`, `datetime.time`
 
 The table is the Django adapter's mapping (`docs/12` §2), written for Python types rather than Django fields, and the codec must produce the same bytes. **It is a copy** of `fieldseal_django`'s framework-free rendering and parsing, in this package (§11 decision 2): no change to the Python core's surface and no shared package. **The guard against the two copies drifting is the vectors:** each adapter's test suite runs the whole `codec/` family (`MANIFEST.adapter_files`) through its own codec, hash- and status-checked, with the skip count asserted (§8), so a rendering that changes in one copy goes red there. Extraction is revisited when a third Python adapter arrives.
 
+**A stored value that is not bytes** (*added 2026-12-29, [#580](https://github.com/fieldseal-dev/fieldseal-spec/issues/580)*). SQLite keeps each value's storage class, so a column changed from a plain type to `Encrypted` can return the text, integers and floats it held. The adapter writes only bytes, so such a value is never an envelope. Until this change the read passed it to `bytes()`: an integer 3 came back as three zero bytes with nothing raised, and text or a float raised a `TypeError` that named no column. Now:
+
+- in `strict` it is refused unread, with the core's `NOT_CIPHERTEXT`;
+- in `permissive` and `readonly`, text is read as its UTF-8 and then held to the canonical rendering above, a value already of the column's Python type is rendered as a write renders it, and SQLite's 0 and 1 are a `bool`. The core passes that through and counts it (spec §10.3);
+- anything else is refused with a message naming the column, and is counted too. That is an integer or a float under another type, text in a `bytes` column, text that is not the rendering (`042` in an `int` column, and every `DateTime` SQLAlchemy stores on SQLite, which holds no offset), and **every number in a `decimal` column**: `Numeric` rounds what SQLite holds to its scale when it reads, and the stored number does not carry the scale.
+
+This is stricter than the Django adapter (`docs/12` §2, #251), which reads the value through the inner field. `Encrypted(...)` names a Python type and keeps nothing of the column type it replaced, so there is no reader to ask. An index column that holds something other than bytes is refused by name in every mode.
+
 **Binary storage only in v0.** The Django adapter's `storage="base64"` text option is not offered: every database SQLAlchemy targets has a binary type, and a text column brings collation hazards to the index sibling (spec §7.11).
 
 ### 2.3 Rebuilding an index: serving and building (spec §7.8, [#331](https://github.com/fieldseal-dev/fieldseal-spec/issues/331))
@@ -543,9 +551,9 @@ So the select returns a `Boolean`, `Numeric` or `Float` legacy column twice, thr
 | Postgres, `USING email::bytea` | escapes decoded with no error (`a\101b` became `aAb`, `\x4142` became `AB`); an invalid escape fails the migration |
 | Postgres, Alembic's `alter_column` with no `postgresql_using` | refused by Postgres |
 | SQLite, Alembic's `batch_alter_table` on a text column | every value kept: Alembic casts to `BLOB` |
-| SQLite, a table copied by hand without `CAST(… AS BLOB)`, or a column left as `VARCHAR` | the values stay TEXT, and the adapter's read raises `TypeError` |
+| SQLite, a table copied by hand without `CAST(… AS BLOB)`, or a column left as `VARCHAR` | the values stay TEXT; the adapter reads them in a `str` column and refuses them in a `bytes` one (§2.2; a `TypeError` until #580) |
 
-So every in-place column on Postgres needs `--acknowledge-in-place-conversion` (`PROCEDURE.md` §6.1, §9 item 6), and none on SQLite, where a text column's value is kept or the failure is loud. (A number cast to `BLOB` can lose digits. It is a number's column, so it is migrated in two columns.) A stored value that is not a BLOB is `RENDERING_REFUSED`, decided from its storage class before the adapter reads it: today the adapter reads a stored integer as that many zero bytes ([#580](https://github.com/fieldseal-dev/fieldseal-spec/issues/580)).
+So every in-place column on Postgres needs `--acknowledge-in-place-conversion` (`PROCEDURE.md` §6.1, §9 item 6), and none on SQLite, where a text column's value is kept or the failure is loud. (A number cast to `BLOB` can lose digits. It is a number's column, so it is migrated in two columns.) A stored value that is not a BLOB is `RENDERING_REFUSED`, decided from its storage class before the adapter reads it.
 
 **`rotate`, `reindex`, `clear`** are §12.4's table and the procedure's sections. The write-key probe is `client.encrypt(b"", context)`, once per batch for each column and tenant. `reindex` refuses a target not declared `building=True`. It is also the step that fills an index removed and declared again (§2.4, #579), once the operator has emptied its column: `reindex` fills only values that are missing, and `clear` covers declared indexes only (`PROCEDURE.md` §13.2, §14.1). `clear` with a tenant adds an equality on the tenant column to its select, bound through the column's type, and then compares each row byte for byte.
 
@@ -583,7 +591,7 @@ BF-67's names half runs on each database with its own way of differing (§12.6).
 
 One PR into `dev` for each, in Hibernate's order (`docs/29` §11.9). Issues are filed from this list.
 
-1. **Groundwork:** the approved statement in the hook, the AD-1 exclusion, and `rotate` and `read_header` in the preamble's list of core calls. [#580](https://github.com/fieldseal-dev/fieldseal-spec/issues/580) lands before it or with it. No change to what the adapter does for an application.
+1. **Groundwork:** the approved statement in the hook, the AD-1 exclusion, and `rotate` and `read_header` in the preamble's list of core calls. [#580](https://github.com/fieldseal-dev/fieldseal-spec/issues/580) was to land before it or with it, and is fixed (§2.2). No change to what the adapter does for an application.
 2. **The machinery and `encrypt`,** after [#608](https://github.com/fieldseal-dev/fieldseal-spec/issues/608): `backfill`, `--setup`, `init`, `resume`, `abandon`, the state tables, `config`, the cursor, sizing, the report, both shapes.
 3. **`reindex`** and its check. The lockfile's refusals of a changed index and of one declared again (§2.4), which send the operator to another adapter's frontend for this job, name this one from here on.
 4. **`verify`.**

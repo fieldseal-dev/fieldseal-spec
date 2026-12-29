@@ -479,7 +479,7 @@ class Encrypted(TypeDecorator[Any]):
                 "an Encrypted column was read before "
                 "fieldseal_sqlalchemy.install() bound it, so there is no "
                 "client to decrypt it with (docs/31 §4.1)")
-        return binding.decrypt(bytes(value))
+        return binding.decrypt(value)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -567,4 +567,14 @@ class IndexColumn(TypeDecorator[Any]):
             "print it into the SQL text (docs/31 §2.1)")
 
     def process_result_value(self, value: Any, dialect: Dialect) -> Any:
-        return None if value is None else bytes(value)
+        if value is None or isinstance(value, bytes | bytearray | memoryview):
+            return None if value is None else bytes(value)
+        # `bytes(3)` is three zero bytes (#580)
+        binding = self._slot.binding
+        label = binding.label if binding is not None else "an IndexColumn"
+        raise FieldsealNotSupported(
+            f"{label}: the stored value is not an index value: the database "
+            f"returned {type(value).__name__}, not bytes. An index column "
+            "holds only what the adapter derives, so this one held something "
+            "else before it was declared; empty it and fill it again (docs/31 "
+            "§2.4)")
