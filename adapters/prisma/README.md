@@ -130,7 +130,10 @@ editing a `///` annotation produces no migration and would otherwise make stored
 values undecryptable or an index silently empty. **Commit the lock.** The error
 explains the escape hatch (delete the column's entry from the lock, then
 generate again, once its values have been rebuilt or re-encrypted by other
-means). A hand-supplied `fieldMap` bypasses this guard. See `docs/13` §1.
+means). An index you remove is remembered under `retired`: writes stop filling it,
+so declaring it again as it was would miss every row written in between, and is
+refused with the steps to rebuild it. A hand-supplied `fieldMap` bypasses this
+guard. See `docs/13` §1.
 
 **3. Extend the client.** Register the extension **last**, so every other
 extension sees plaintext:
