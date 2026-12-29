@@ -1,6 +1,6 @@
 # SQLAlchemy Adapter Technical Specification
 
-**Date:** 2026-12-05 · **Status:** Draft 1, written before the code (`docs/26` §2.1, WS-M). The first increment is built (2026-12-12): §2's types, §2.1's engine hook and refusals, §2.2's codec, §4's tenant context and §5's startup checks. §3's query path is built (2026-12-28, [#553](https://github.com/fieldseal-dev/fieldseal-spec/issues/553)): §3.3's statement check for reads, and equality lookups with §7.5 re-verification. §2.4's lockfile, its command and FS-S010 are built (2026-12-28; §2.4 says where they differ from the design). §7's warm-up, the backfill frontend, the cross producer and the coverage report are not built yet. Every behaviour of SQLAlchemy this design leans on is marked *measured* (on the spike described in §1) or *design* (to be pinned by a test when the adapter is built) · **Purpose:** the engineering design for `adapters/sqlalchemy` (package `fieldseal-sqlalchemy`, module `fieldseal_sqlalchemy`), targeting **SQLAlchemy 2.1 only** (2.1.10, the latest release on 2026-12-05; 2.0, at 2.0.59, is out of v0 by §11 decision 1) on the Python core of `docs/10`. It follows Hibernate (`docs/29`) in `docs/26`'s order, and it starts before Hibernate's backfill frontend exists, on the owner's decision of 2026-12-05. `docs/04` §2 is checked against SQLAlchemy's own source and behaviour in §1 before any level is claimed here, as `docs/26` §6 requires.
+**Date:** 2026-12-05 · **Status:** Draft 1, written before the code (`docs/26` §2.1, WS-M). The first increment is built (2026-12-12): §2's types, §2.1's engine hook and refusals, §2.2's codec, §4's tenant context and §5's startup checks. §3's query path is built (2026-12-28, [#553](https://github.com/fieldseal-dev/fieldseal-spec/issues/553)): §3.3's statement check for reads, and equality lookups with §7.5 re-verification. §2.4's lockfile, its command and FS-S010 are built (2026-12-28; §2.4 says where they differ from the design). §7's list of the keys to warm ([#559](https://github.com/fieldseal-dev/fieldseal-spec/issues/559)), §8's cross-language producer ([#560](https://github.com/fieldseal-dev/fieldseal-spec/issues/560)) and §6's coverage report ([#561](https://github.com/fieldseal-dev/fieldseal-spec/issues/561)) are built (2026-12-28). The backfill frontend (§9) is not built yet. Every behaviour of SQLAlchemy this design leans on is marked *measured* (on the spike described in §1) or *design* (to be pinned by a test when the adapter is built) · **Purpose:** the engineering design for `adapters/sqlalchemy` (package `fieldseal-sqlalchemy`, module `fieldseal_sqlalchemy`), targeting **SQLAlchemy 2.1 only** (2.1.10, the latest release on 2026-12-05; 2.0, at 2.0.59, is out of v0 by §11 decision 1) on the Python core of `docs/10`. It follows Hibernate (`docs/29`) in `docs/26`'s order, and it starts before Hibernate's backfill frontend exists, on the owner's decision of 2026-12-05. `docs/04` §2 is checked against SQLAlchemy's own source and behaviour in §1 before any level is claimed here, as `docs/26` §6 requires.
 
 **Conformance target (spec §10.1):** L0 (the core's) · L1 ✅ · L2 (a) ✅ and (b) ✅, both with mandatory re-verification · L3 ⚠️ tenant through a contextvar, spec §10's documented side channel · L3-row ❌ not in v0 (§4) · L4 ❌ (§7).
 
@@ -330,51 +330,19 @@ Run by `install()`, after `configure_mappers()` where an ORM registry is present
 
 ## 6. Coverage matrix (AD-2)
 
-Published in the package README, each row citing the tests that prove it; `scripts/coverage_report.py` fails if a cited test is missing or not green (`docs/14` §4). The rows as designed:
+The matrix is [the table in the package's `REFERENCE.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/dev/adapters/sqlalchemy/REFERENCE.md#coverage-matrix). Each row cites the tests that prove it, and `scripts/coverage_report.py` scores the table against a test run and fails on a cited test that is missing, failed or was skipped for anything but a platform capability, and on a row that claims behaviour and cites none (`docs/14` §4). CI runs it on the SQLite and the Postgres leg and uploads each report.
 
-| Path | Behaviour |
-|---|---|
-| flush insert and update, `merge`, cascades | ✅ encrypts; indexes derived |
-| ORM bulk insert and bulk update by primary key (`session.execute(insert/update(P), [dicts])`) | ✅ encrypts; indexes derived |
-| Core `connection.execute(insert/update(t), rows)` | ✅ encrypts; indexes derived |
-| upsert with `set_` copying `excluded` for the source and every index | ✅ |
-| inline `.values()` or another upsert `set_` naming an encrypted or index column, by key or physical name | 🛑 refused |
-| any write above through an alias (`t.alias()`, `aliased(P)`) | ✅ as without |
-| an upsert `set_` key that names no column of the table exactly (case or quoting variant, `literal_column()`, another table's column) | 🛑 refused |
-| a write to a target named like an installed table that is not it or an alias of it (`sa.table()`, another `MetaData` or schema, a case or quoting variant, a join), on any engine | 🛑 refused |
-| an `INSERT` or `UPDATE` on an installed table nested in another statement (data-modifying CTE, `add_cte()`), even one setting only plain columns | 🛑 refused |
-| an `INSERT` or `UPDATE` on an installed table built with `lambda_stmt()`, even one setting only plain columns | 🛑 refused |
-| a write to any table named by `quoted_name(..., quote=False)`, unless it is an installed `Table` declared so | 🛑 refused |
-| a `.values()` key that is an expression over an encrypted or index column (`type_coerce()`, a label) | 🛑 refused |
-| a non-string `.values()` key naming no column exactly (bare `bindparam()`, a quoted, case-variant or raw name, `literal_column()`) | 🛑 refused |
-| a `.values()` key that is another table's column: bare, naming a guarded column of the target by key or name | 🛑 refused as an inline value |
-| a `.values()` key wrapping another table's column (`type_coerce(other.c.x, …)`) | 🛑 refused |
-| a multi-table `UPDATE` setting an installed table's column | 🛑 refused |
-| a pending change assigned under one tenant and flushed under another | 🛑 refused at flush (§4); ⚠️ through `merge()`, documented |
-| a statement on an engine `install()` never saw, or installed for another `MetaData`, that touches a table bound elsewhere | 🛑 refused (§5) |
-| a statement on any engine that reaches an encrypted or index column no `install()` bound (a `Table` or an `extend_existing=True` column added after `install()`, a `MetaData` never installed), once anything is installed | 🛑 refused (§4.1, #457); DDL served |
-| `install()` on an `execution_options()` copy of an engine | 🛑 refused (§4.1, #457) |
-| `INSERT … SELECT` naming an encrypted or index column | 🛑 refused |
-| entity loads, relationship loads, projections, Core result rows | ✅ decrypts |
-| `AsyncSession`, `AsyncConnection` | ✅ as their sync counterparts; the tenant contextvar crosses the greenlet (§1) |
-| `where(E == v)`, `where(E.in_(vs))` (L2 b), `where(I == v)` (L2 a), in a `Session` or an `AsyncSession` | ✅ verified |
-| `execution_options(fieldseal_candidates=True)` | ⚠️ unverified bucket, by request |
-| Core `connection.execute(select(...))` with an index term | 🛑 refused without `fieldseal_candidates` |
-| §3.2's shapes (pagination, projection without the source, aggregates, `OR`, negation, subqueries, set operations, outer joins, bulk `update`/`delete` by criteria) | 🛑 refused as tabled; those marked *not lifted* on a Core connection with `fieldseal_candidates` too |
-| any other operator on `E`, or a column, expression, subquery or function operand (`P.email == Q.email`, `in_(select(...))`, `func.*`) | 🛑 refused |
-| legacy `Query.first()` with an index term | 🛑 refused (it adds `LIMIT`); `session.scalars(...).first()` ✅ |
-| `E` in any position but those §3.3 serves: ordering and grouping (by string too), `distinct`, functions, aggregates, a reversed or wrapped comparison, a compared subquery, a set operation | 🛑 refused; plain `func.count(E)` served |
-| `E == None`, `E.is_(None)`, `E.is_not(None)` | ✅ served exactly |
-| a building index | ✅ derived when its source is written; 🛑 refused in any predicate |
-| an index's declared suite | ✅ derived under it; 🛑 unregistered or mismatched, refused at startup |
-| a changed declaration, or one the committed lock does not hold | 🛑 refused at startup and by the lock command (§2.4) |
-| two mappings of one physical table | ⚠️ not caught by the lock (§2.4), documented |
-| `literal_binds` compile with an encrypted, index or lookup value | 🛑 refused |
-| a refusal's error message | ✅ no parameters: raised in the hook, and FS-S011 requires `hide_parameters=True` for the guards |
-| `exec_driver_sql` (fires no `before_execute`), untyped `text()`, `literal_column` | 🛑 **cannot intercept**: documented hazard |
-| identity map, `expire_on_commit=False`, any result cache the application adds (dogpile recipes) | ⚠️ hold plaintext (spec §10.2), documented; a result cache tells lookups apart (§3.1) |
-| SQL echo and logging | ✅ parameters hidden (`hide_parameters=True`, FS-S011, §1). The cost: echo, and the message of every database error, lose their parameters for all columns, not only encrypted ones. Row logging at DEBUG: 🛑 refused at startup and at every statement. Logging the application does with values it reads: not the adapter's to see, documented |
-| L3-row | ❌ not in v0 (§4) |
+**It is the only copy** ([#561](https://github.com/fieldseal-dev/fieldseal-spec/issues/561), 2026-12-28). This section used to hold the rows as designed, without tests, and the two had drifted: a building index, the declared suite, two mappings of one table, raw SQL, the identity map, statement logging and L3-row stood only here, and an index column given a value, a value the index cannot take and a class mapped after `install()` only in the package README. `REFERENCE.md` now has every row of both. What its short wording leaves out, and why the row is as it is:
+
+- **`AsyncSession` and `AsyncConnection`** behave as their sync counterparts because the tenant's context variable crosses SQLAlchemy's greenlet (§1).
+- **A pending change flushed under another tenant** is refused at flush (§4). `merge()` is documented instead, since nothing in it names the source object's tenant.
+- **A statement on another engine, or over a column no `install()` bound,** is §4.1's, as is the refusal of an `execution_options()` copy (#457).
+- **Legacy `Query.first()`** is refused on a lookup because it adds `LIMIT`; `session.scalars(...).first()` adds none and is served.
+- **`exec_driver_sql()`** fires no `before_execute` at all, so nothing of the adapter's runs (§1).
+- **Statement logging:** `hide_parameters=True` (FS-S011) costs the parameters of every column, not only the encrypted ones, in echo and in the message of every database error. What an application logs of the values it reads is not the adapter's to see.
+- **The identity map** holds plaintext longer under `expire_on_commit=False`, and so does any result cache the application adds.
+- **Two mappings of one physical table** are not caught by the lock (§2.4).
+- **L3-row and L4** are the two ❌ rows, for §4's and §7's reasons. The report has no value between true and false, so spec §10.1's ⚠️ for L3 is recorded as false with a note, as the Prisma adapter's is.
 
 ## 7. Warm-up, async and L4
 
@@ -389,7 +357,7 @@ The types and the hook call the core synchronously, inside the statement's execu
 
 ## 8. Test plan
 
-- **Path matrix:** one test per §6 row, on **SQLite and Postgres** (`FIELDSEAL_TEST_DB=sqlite|postgres`), and an **async leg** (aiosqlite and asyncpg) for the rows that have an async spelling. CI runs all three.
+- **Path matrix:** at least one test per row of §6's matrix, on **SQLite and Postgres** (`FIELDSEAL_TEST_DB=sqlite|postgres`), and an **async leg** (aiosqlite and asyncpg) for the rows that have an async spelling. CI runs all three.
 - **Refusals:** every 🛑 row asserts `FieldsealNotSupported` (or the startup error) by type, raised as itself from the hook. A guard refusal, tested directly (§3.3), asserts `StatementError` with `.orig` a `FieldsealNotSupported`. Each refusal test also asserts that the message holds no plaintext, and a bite check builds the engine without `hide_parameters=True`, so FS-S011 must fire.
 - **SQLAlchemy behaviour pins** (`SQLAlchemyBehaviourTest`): §1's measurements and §2.1's, including those this design refuses because of (the hook missing inline values and `INSERT … SELECT`, `_values`, `_multi_values` and `_select_names` still present, a bind processor's exception wrapped with the row's parameters, and `Engine.hide_parameters`, which FS-S011 reads and SQLAlchemy does not document, still readable on an `Engine` and on `AsyncEngine.sync_engine`), so an upgrade that changes any of them goes red.
 - **Statement cache across tenants:** one statement executed under two tenants, with SQLAlchemy's compiled cache on, stores and reads each under its own tenant. A bite check puts the tenant on the type.
@@ -400,7 +368,7 @@ The types and the hook call the core synchronously, inside the statement's execu
 - **Codec:** the whole `codec/` family through the adapter's codec, hash- and status-checked, with the skip count asserted.
 - **Cross-language:** a producer that writes rows through the real session path and emits a `fieldseal-vectors/cross/v3` document; CI adds `sqlalchemy` to `CROSS_PRODUCERS`. *Built 2026-12-28 ([#560](https://github.com/fieldseal-dev/fieldseal-spec/issues/560)):* `tests/cross_produce.py`, read by the Python, TypeScript and Java consumers unchanged. It has a case for each logical type, a tenant-bound column and its index, each normalizer, an index declared under `0xFF02`, the §7.2 marker, and one `argon2id` index. Contexts are read from the bindings and declarations from the client's validated registry. CI produces from SQLite; `tests/test_cross_produce.py` runs the producer on both databases, and alters one value at a time to show that the Python consumer fails.
 - **Lockfile (#317's cases):** every compared attribute changed alone, refused at `install()` and by the command, each naming its path; the let-through cases accepted; an unrecorded column refused at `install()` and added by the command; the escape hatch; a relative `lockfile=` path; a lock naming another `metadata`, refused by the command, and at `install()` as unheld columns; an unchanged metadata rewriting the lock byte-identical. The Prisma adapter's lockfile tests are the list to port. Also, on both databases, a row stored under the old declaration and read and looked up under the new one, for each attribute whose change is refused (the value does not decrypt, or the lookup returns nothing) and each that is let through (both still work).
-- **Coverage report and bite checks**, as `docs/29` §8.
+- **Coverage report**, as `docs/29` §8. *Built 2026-12-28 ([#561](https://github.com/fieldseal-dev/fieldseal-spec/issues/561)):* §6. `tests/test_coverage_report.py` runs the script over a table and results broken one way at a time, and each must exit 1. **Bite checks** as a script, which `docs/29` §8 has, are not built.
 
 ## 9. Deliberate non-goals (v0)
 

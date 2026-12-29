@@ -271,51 +271,14 @@ primary keys.
 
 ## What is built
 
-| Path | Behaviour |
-|---|---|
-| flush insert and update, `merge`, cascades | ✅ encrypts; indexes derived |
-| ORM bulk insert, bulk update by primary key | ✅ encrypts; indexes derived |
-| Core `connection.execute(insert/update(t), rows)` | ✅ encrypts; indexes derived |
-| the same through an alias (`t.alias()`, `aliased(P)`) | ✅ encrypts; indexes derived |
-| upsert `set_` copying `excluded` for the source and every index | ✅ |
-| inline `.values()`, or another upsert `set_`, naming an encrypted or index column by key or physical name, or by an expression over it (`type_coerce()`, a label) | 🛑 refused |
-| a non-string `.values()` key that names no column of the table exactly (a bare `bindparam()`, a quoted, case-variant or raw name, a `literal_column()`) | 🛑 refused |
-| a `.values()` key that is another table's column, bare and naming a guarded column by key or name, or wrapped in an expression | 🛑 refused |
-| an upsert `set_` key that names no column of the table exactly (a case or quoting variant, a `literal_column()`, another table's column) | 🛑 refused |
-| a write to a table named like an installed one that is not that `Table` or an alias of it (`sa.table()`, another `MetaData` or schema, a name differing only in case or quoting, a join), on any engine, the installed table's own or another | 🛑 refused: a table that shares its name with an installed one cannot be written through Core or the ORM on any other engine in the process, even in another database (owner's decision, 2026-12-16); reads are served, and same-named tables in different schemas of one Postgres database, each installed, are unaffected |
-| a write to any table named by `quoted_name(..., quote=False)`, other than an installed `Table` declared so, on any engine | 🛑 refused |
-| an `INSERT` or `UPDATE` on an installed table inside another statement (a data-modifying CTE, `add_cte()`) or built with `lambda_stmt()`, even one that sets only plain columns | 🛑 refused |
-| an encrypted column compared, ordered or computed on in a subquery or CTE that an `UPDATE` or `DELETE` reads its rows from, or in the `SELECT` of `into()`, `CreateTableAs` or `CreateView` | 🛑 refused, as in any `SELECT`; a selected one is served, and reads back through the new table |
-| `table.table_valued()`, a whole row as one value, of a table with an encrypted column | 🛑 refused |
-| a multi-table `UPDATE` setting a column of an installed table | 🛑 refused |
-| a pending change assigned under one tenant and flushed under another, including on a class mapped after `install()` | 🛑 refused, except through `merge()` |
-| `INSERT … SELECT` naming an encrypted or index column | 🛑 refused |
-| an index column given a value, or set without its source | 🛑 refused |
-| entity loads, projections, Core result rows | ✅ decrypts |
-| `AsyncSession`, `AsyncConnection` | ✅ |
-| `E == None`, `E.is_(None)`, `E.is_not(None)` | ✅ served exactly |
-| `where(E == v)`, `where(E.in_(vs))`, `where(I == v)` through a `Session` or an `AsyncSession`, also in an inner join's condition | ✅ verified: the rows that only collide are dropped |
-| the same with `execution_options(fieldseal_candidates=True)` | ⚠️ the unverified bucket, by request |
-| a lookup on a Core `connection.execute()` | 🛑 refused without `fieldseal_candidates` |
-| a lookup under `OR`, in `EXISTS`, an `IN` subquery, a subquery or a CTE, a `UNION` or an `INTERSECT`; with `LIMIT`, `OFFSET`, `DISTINCT`, `GROUP BY`, an aggregate or a window; streamed; or in a select that does not return the encrypted column | 🛑 refused without `fieldseal_candidates` |
-| a lookup negated, in `EXCEPT`, an outer join's condition, anything a `FULL` join follows, `HAVING`, `CASE`, a scalar or a cut-off subquery, a loader option, a table or view made from a `SELECT`, or an `UPDATE` or `DELETE` | 🛑 refused whatever the options say |
-| a building index in any lookup, or a source with no serving index | 🛑 refused |
-| a lookup for a value the index cannot take | 🛑 refused under `on_unindexable="refuse"`; ✅ verified by raw bytes under `"bucket"` |
-| any other operator on `E` or `I` (`E > value`, `E.like(...)`, `E.desc()`, …), or a lookup whose operand is a SQL expression | 🛑 refused when built |
-| `E == other_column` in SQL | 🛑 refused |
-| `E` read by the database: `order_by(E)`, `order_by("email")` or `order_by(column("email"))`, `group_by`, a function, a window, `literal(v) == E`, `plain == E`, `cast(E, …) == v`, `tuple_(…)`, `plain.in_(select(E))`, `union(select(E), …)`, and any other position than a column that reaches the result, `IS [NOT] NULL` or a plain `count(E)` | 🛑 refused |
-| `select(E).distinct()`, or `select(distinct(x), E)`, which is the same SQL | 🛑 refused, unless the table's primary key is selected with it (`select(P).distinct()` ✅) |
-| `literal_binds` with an encrypted, index or lookup value | 🛑 refused |
-| a refusal's message | ✅ no row values: raised in the hook, and `hide_parameters=True` is required |
-| an engine whose logger is at DEBUG (`echo="debug"`), which logs result rows | 🛑 refused at `install()` and at every statement |
-| a statement on an engine `install()` never saw, or installed for another `MetaData`, that touches a table with encrypted or index columns bound elsewhere (`select(t.c.id)` and `count()` over it included) | 🛑 refused |
-| a class mapped to an installed table after `install()`, with an FS-S007, FS-S008 or FS-S009 finding | 🛑 refused at every `configure_mappers()`, so it never serves a query |
-| a statement on any engine that reaches an encrypted or index column no `install()` bound: a `Table` added to the installed `MetaData` after `install()`, a column added with `extend_existing=True`, or a table of a `MetaData` never installed, once anything is installed | 🛑 refused, every statement over such a table included; DDL is served |
-| a changed declaration, or an encrypted or index column the lockfile does not hold | 🛑 refused at `install()` and by the `lock` command |
-| `install()` on an `execution_options()` copy of an engine | 🛑 refused: install the engine itself, and every copy of it is served |
+Encrypted writes and reads through the ORM and Core, equality lookups on a
+blind index, the lockfile and the startup checks. A path the adapter cannot
+serve is refused with an error; the few it cannot see are under Hazards.
+The full list of paths, each with the tests that prove its behaviour, is in
+[`REFERENCE.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/adapters/sqlalchemy/REFERENCE.md).
 
-Not built: `contexts()` and warm-up (§7), the backfill frontend, the cross
-producer, and the coverage report (§6).
+Not built: the backfill frontend
+([`docs/31`](../../docs/31-adapter-sqlalchemy.md) §9).
 
 ## Hazards
 
@@ -380,4 +343,12 @@ pip install -e "../../core/python[argon2]"
 pip install -e ".[dev]" "psycopg[binary]" asyncpg
 FIELDSEAL_TEST_DB=sqlite python -m pytest tests -q
 FIELDSEAL_TEST_DB=postgres PGHOST=localhost PGUSER=postgres python -m pytest tests -q
+```
+
+The `docs/14` §4 report, which scores the coverage matrix in `REFERENCE.md`
+against a run, under the same `FIELDSEAL_TEST_DB`:
+
+```
+python -m pytest tests -q --junitxml=junit.xml
+python scripts/coverage_report.py junit.xml > conformance-sqlalchemy-adapter.json
 ```
