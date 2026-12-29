@@ -439,9 +439,9 @@ Decided on PR #399:
 
 ## 12. Backfill frontend (`tools/backfill/PROCEDURE.md` version 5): designed, not built
 
-**Status, 2026-12-28 ([#562](https://github.com/fieldseal-dev/fieldseal-spec/issues/562)): a design, written before code, as §1 to §10 were.** The choices marked **[decision N, proposed]** are the maintainer's to make; each gives the alternative and why it is not the pick.
+**Status, 2026-12-28 ([#562](https://github.com/fieldseal-dev/fieldseal-spec/issues/562)): a design, written before code, as §1 to §10 were.** The six choices marked **[decision N]** were decided by the maintainer on 2026-12-28, on [#592](https://github.com/fieldseal-dev/fieldseal-spec/pull/592), as this section proposed them; each gives the alternative that was set aside. Also decided that day: 0.5.0, the adapter's first release, does not wait for the frontend.
 
-The frontend would be the fourth over `PROCEDURE.md`, after Django's (`docs/12` §7), Prisma's (`docs/13` §10) and Hibernate's (`docs/29` §11). The procedure is its specification, and nothing it requires changes for this adapter; decision 3 needs one sentence of it clarified (§12.4). This section states only what SQLAlchemy makes particular. Where it is silent, `PROCEDURE.md` and Django's spelling of it apply.
+The frontend would be the fourth over `PROCEDURE.md`, after Django's (`docs/12` §7), Prisma's (`docs/13` §10) and Hibernate's (`docs/29` §11). The procedure is its specification, and nothing it requires changes for this adapter; decision 3 needs one sentence of it clarified ([#608](https://github.com/fieldseal-dev/fieldseal-spec/issues/608), §12.4). This section states only what SQLAlchemy makes particular. Where it is silent, `PROCEDURE.md` and Django's spelling of it apply.
 
 **Measured** in this section means run on 2026-12-28 against `dev` at `218439a`, with §12.4's writes and §9's loop run again at `198c1c2`: SQLAlchemy 2.1.10, Python 3.13.18, SQLite 3.45.1 (`sqlite3`) and Postgres 16.16 (psycopg 3.3.11), Alembic 1.20.1, on both databases unless one is named. The scripts are kept with the task notes, as §1's are. The rest is *design*, to be pinned by tests.
 
@@ -454,7 +454,7 @@ The frontend would be the fourth over `PROCEDURE.md`, after Django's (`docs/12` 
 - **The adapter knows what the engine was installed for.** Measured: from an installed `Engine` it reaches the `MetaData` and the client, so the user need not pass either.
 - **Nothing here needs a mapped class.** Encrypted columns, indexes, keys, tenant and legacy columns are all on the `Table`, so a Core-only table is backfilled as a mapped one is. The one thing only a mapper knows is `version_id_col` (§12.4).
 
-### 12.2 Where it lives [decision 1, proposed]
+### 12.2 Where it lives [decision 1]
 
 **Inside `fieldseal-sqlalchemy`**, as `src/fieldseal_sqlalchemy/backfill/` and a `backfill` subcommand of the command the package already installs:
 
@@ -469,7 +469,7 @@ The subcommands are Django's: `init`, `encrypt`, `rotate`, `reindex`, `clear`, `
 
 **AD-1.** The configuration hash is a SHA-256 (`PROCEDURE.md` §4). The hash and the run id are both made in one file, `backfill/confighash.py`, as Prisma's and Hibernate's are. The adapter's CI step passes `--exclude confighash.py` to `ad1_grep.py` and checks that file's contents, so a digest made anywhere else still fails.
 
-### 12.3 What the user gives it [decision 2, proposed]
+### 12.3 What the user gives it [decision 2]
 
 **`--setup <module>:<function>`: a function of the job that returns an installed engine.**
 
@@ -497,7 +497,7 @@ def setup(job: str):
 
 *Set aside:* `lock`'s `<module>:<attribute>`, which names a `MetaData` and has no engine, client or job; and two attributes, an engine and a `MetaData`, which cannot depend on the job.
 
-### 12.4 How it writes [decision 3, proposed]
+### 12.4 How it writes [decision 3]
 
 **One private path for all four jobs. The frontend writes with a stand-in of its own, whose columns carry the installed column types, and the hook lets that one statement through because the frontend approved that object.**
 
@@ -514,11 +514,11 @@ Measured with a prototype of item 3: envelopes with their index, an index alone,
 | `reindex` | `ColumnBinding.decrypt`, the codec's rendering, then `IndexBinding.derive` for the target | the target index |
 | `clear` | `None` | every declared index of the column that is not NULL |
 
-For `encrypt` this is `PROCEDURE.md` §6.3 step 2's second form (D-8): the values are the write path's, and only the statement is the frontend's. **It needs a clarification there first.** The step allows that form where the ORM cannot write the column alone "because it rewrites the row's other encrypted columns with it or, in place, writes nothing". Here the reason is a third one, `onupdate` (§12.1), and on a table with no `onupdate` there is none but having one path for every job. So if this decision is taken, an issue asks for that sentence to name it, as [#398](https://github.com/fieldseal-dev/fieldseal-spec/issues/398) did for Hibernate, before step 2 of §12.11. Nothing stored, written or hashed would change. Sealing value by value first also keeps a failure to its own value: a refusal raised by the hook would stop every row of the list. A database trigger, or a column the server updates by itself, still fires, as for any update.
+For `encrypt` this is `PROCEDURE.md` §6.3 step 2's second form (D-8): the values are the write path's, and only the statement is the frontend's. **It needs a clarification there first.** The step allows that form where the ORM cannot write the column alone "because it rewrites the row's other encrypted columns with it or, in place, writes nothing". Here the reason is a third one, `onupdate` (§12.1), and on a table with no `onupdate` there is none but having one path for every job. [#608](https://github.com/fieldseal-dev/fieldseal-spec/issues/608) asks for that sentence to name it, as [#398](https://github.com/fieldseal-dev/fieldseal-spec/issues/398) did for Hibernate, and is closed before step 2 of §12.11. Nothing stored, written or hashed would change. Sealing value by value first also keeps a failure to its own value: a refusal raised by the hook would stop every row of the list. A database trigger, or a column the server updates by itself, still fires, as for any update.
 
 *Set aside:* `encrypt` through the public path, which needs no clarification and touches `onupdate` columns; and `exec_driver_sql`, which no hook sees. It works, and measured, it stored a plaintext it was handed with nothing raised.
 
-**The version column [decision 4, proposed]: `encrypt` advances it, the other jobs do not.** Where a mapper of the table has a `version_id_col`, a Core `update()` leaves it as it is (measured). Two kinds of stale object then differ:
+**The version column [decision 4]: `encrypt` advances it, the other jobs do not.** Where a mapper of the table has a `version_id_col`, a Core `update()` leaves it as it is (measured). Two kinds of stale object then differ:
 
 - **A flush is harmless.** It writes the changed columns only, so a session that loaded the row before the batch and then changed another column kept the envelope and its index.
 - **`Session.merge()` of a detached object is not.** It copies every attribute, so an object loaded while the target was NULL set the new envelope back to NULL, with nothing raised. With the version advanced it raised `StaleDataError`, and so did the harmless flush.
@@ -536,7 +536,7 @@ One batch is one transaction on one `Connection` the frontend opens. No `Session
 
 ### 12.6 Keys, names, tenant, configuration
 
-**Composite keys are supported [decision 5, proposed].** Django and Prisma refuse them and Hibernate supports them. Here the frontend works on the `Table`, so it costs a tuple comparison: `tuple_(*key) > tuple_(*last)`. Measured, a two-column key was walked once and in order, through the primary-key index on both databases. The key's order is the catalog's (`PROCEDURE.md` §5.1), from `inspect(engine).get_pk_constraint()`; a `Table` that declared the columns in another order gave another order in `Table.primary_key` (measured). A key holding other columns than the catalog's is refused.
+**Composite keys are supported [decision 5].** Django and Prisma refuse them and Hibernate supports them. Here the frontend works on the `Table`, so it costs a tuple comparison: `tuple_(*key) > tuple_(*last)`. Measured, a two-column key was walked once and in order, through the primary-key index on both databases. The key's order is the catalog's (`PROCEDURE.md` §5.1), from `inspect(engine).get_pk_constraint()`; a `Table` that declared the columns in another order gave another order in `Table.primary_key` (measured). A key holding other columns than the catalog's is refused.
 
 **Key types:** `Integer` is `int`, `Uuid` is `uuid`, `String` and `Text` are `text`; `Enum`, a `TypeDecorator` and every other type are refused. **The cost:** a table keyed by an application's own UUID type (SQLAlchemy's older GUID recipe) cannot be backfilled until it is mapped as `Uuid`. Key values go back into SQL through the column's own type, because `Uuid` is stored as 32 hex digits on SQLite and as a native UUID on Postgres (measured), while `cursor_value` holds §5.1's hyphenated form.
 
@@ -611,12 +611,12 @@ BF-67's names half runs on each database with its own way of differing (§12.6).
 - **A tenant outside the row** (`PROCEDURE.md` §5.5), and replication-lag throttling, which is optional; the start text says it is not active.
 - **Reading a legacy value through a mapped attribute** (`column_property`, a hybrid, a validator): the frontend reads the column.
 
-### 12.11 Order of work [decision 6, proposed]
+### 12.11 Order of work [decision 6]
 
-One PR into `dev` for each, in Hibernate's order (`docs/29` §11.9). Issues are filed from this list once the design is accepted.
+One PR into `dev` for each, in Hibernate's order (`docs/29` §11.9). Issues are filed from this list.
 
 1. **Groundwork:** the approved statement in the hook, the AD-1 exclusion, and `rotate` and `read_header` in the preamble's list of core calls. [#580](https://github.com/fieldseal-dev/fieldseal-spec/issues/580) lands before it or with it. No change to what the adapter does for an application.
-2. **The machinery and `encrypt`:** `backfill`, `--setup`, `init`, `resume`, `abandon`, the state tables, `config`, the cursor, sizing, the report, both shapes.
+2. **The machinery and `encrypt`,** after [#608](https://github.com/fieldseal-dev/fieldseal-spec/issues/608): `backfill`, `--setup`, `init`, `resume`, `abandon`, the state tables, `config`, the cursor, sizing, the report, both shapes.
 3. **`reindex`** and its check. The lockfile's refusals of a changed index and of one declared again (§2.4), which send the operator to another adapter's frontend for this job, name this one from here on.
 4. **`verify`.**
 5. **`rotate` and `clear`** with its check. `docs/26` §5 item 4's part of WS-M's definition of done is met here.

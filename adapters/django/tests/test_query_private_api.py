@@ -422,3 +422,69 @@ def test_update_and_delete_still_swap_the_class_of_the_query():
     for those two classes."""
     assert "sql.UpdateQuery" in inspect.getsource(QuerySet.update)
     assert "sql.DeleteQuery" in inspect.getsource(QuerySet._raw_delete)
+
+
+def test_only_delete_still_prepares_its_query_as_a_delete(monkeypatch):
+    """`_UncheckedQuery.clear_ordering` knows `QuerySet.delete()` by it: both
+    flags turned off on the query, then the ordering cleared, the default one
+    too. A delete that reads its rows first shows itself nowhere else, so if
+    `delete()` changes, deletes over `.candidates()` run again; if something
+    else starts to do this, a read is refused."""
+    from django.db.models import Count
+    from django.db.models.sql import Query
+
+    seen = []
+    clear = Query.clear_ordering
+
+    def watched(self, force=False, clear_default=True):
+        seen.append(force and clear_default
+                    and vars(self).get("select_for_update") is False
+                    and vars(self).get("select_related") is False)
+        return clear(self, force=force, clear_default=clear_default)
+
+    monkeypatch.setattr(Query, "clear_ordering", watched)
+    qs = QuerySet(Patient).order_by("pk")
+    qs.filter(pk=0).delete()
+    assert seen.count(True) == 1
+
+    Patient.objects.create(email="ada@example.com")
+    seen.clear()
+    for read in (list, len, bool, QuerySet.count, QuerySet.exists,
+                 QuerySet.first, QuerySet.last, QuerySet.in_bulk,
+                 lambda q: q.latest("pk"), lambda q: q.reverse(),
+                 lambda q: q.aggregate(Count("pk")),
+                 lambda q: q.distinct().aggregate(Count("pk")),
+                 lambda q: q[:3].aggregate(Count("pk")),
+                 lambda q: list(q.order_by().union(q.order_by())),
+                 lambda q: list(q.filter(pk__in=q)), lambda q: q[1:3].count(),
+                 lambda q: list(q.dates("created", "year")),
+                 lambda q: list(q.annotate(n=Count("visit")).filter(n=1)),
+                 lambda q: q.contains(Patient(pk=1)),
+                 lambda q: q.update(age=1)):
+        for source in (qs, qs.select_related(None)):
+            read(source.all())
+    assert seen and not any(seen)
+
+
+def test_update_still_chains_into_an_update_query_first():
+    """`_UncheckedQuery.chain` refuses there, before `mark_for_rollback_on_error`
+    would leave the caller's transaction unusable."""
+    source = inspect.getsource(QuerySet.update)
+    assert (source.index("self.query.chain(sql.UpdateQuery)")
+            < source.index("mark_for_rollback_on_error"))
+
+
+def test_a_subquery_is_still_resolved_for_and_compiled_into_the_outer_query():
+    """`_UncheckedQuery` marks the outer query in the first and refuses a write
+    in the second, so both have to be handed the outer one."""
+    from django.db.models.sql import Query
+
+    assert list(inspect.signature(Query.resolve_expression).parameters)[1] == "query"
+    assert list(inspect.signature(Query.as_sql).parameters)[1] == "compiler"
+
+
+def test_update_or_create_still_picks_its_row_with_get():
+    """The flag `update_or_create` sets is read in `get()`."""
+    assert ("self.select_for_update().get_or_create("
+            in inspect.getsource(QuerySet.update_or_create))
+    assert "self.get(**kwargs)" in inspect.getsource(QuerySet.get_or_create)
