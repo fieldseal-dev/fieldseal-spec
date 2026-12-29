@@ -448,7 +448,7 @@ Each step is one PR into `dev`, in Prisma's order (`docs/13` §10.6) (maintainer
 
 ## 12. A guard against a changed declaration: the lockfile
 
-**Status: built 2026-12-29 ([#606](https://github.com/fieldseal-dev/fieldseal-spec/issues/606)), not yet released.** Decided 2026-12-28 (owner): the guard is the lockfile of §12.2, after 0.5.0. It covers [#578](https://github.com/fieldseal-dev/fieldseal-spec/issues/578) and [#579](https://github.com/fieldseal-dev/fieldseal-spec/issues/579) on this adapter, and the hazards §9 lists. **One decision is open: what an application without a lockfile gets** (§12.3).
+**Status: built 2026-12-29 ([#606](https://github.com/fieldseal-dev/fieldseal-spec/issues/606)), not yet released.** Decided 2026-12-28 (owner): the guard is the lockfile of §12.2, after 0.5.0. It covers [#578](https://github.com/fieldseal-dev/fieldseal-spec/issues/578) and [#579](https://github.com/fieldseal-dev/fieldseal-spec/issues/579) on this adapter, and the hazards §9 lists. An application without a lockfile gets a warning for now (owner, 2026-12-29; §12.3).
 
 ### 12.1 The options
 
@@ -476,7 +476,7 @@ It is the design the Prisma and SQLAlchemy adapters have, so a project that uses
 - **The file** is `docs/13` §1's, field for field, with `setup` where that has `schema`: the name of the setup class, so that two setups cannot share a lock and erase each other's baseline. The command checks it. The session factory has no setup, so it does not. `valueType` is §2.2's logical type, and `storage` is always `binary`. `docs/31`'s `indexKeyVersion` is left out, because `@BlindIndex` cannot name one: every index here derives under version 1.
 - **Compared, refused, let through** as in `docs/13` §1, a rename followed by the UUIDs and a removed index kept under `retired` included. A Java type that keeps its logical type (`Integer` to `Long`) is no change.
 - **Keyed by the mapping's physical names:** the table's, with the schema and catalog the mapping gives it, and the column's, after the naming strategies. `hibernate.default_schema` is not part of the key, so one lock serves deployments that differ in it.
-- **Not required yet [decision open, #606].** Without the setting the session factory starts, compares nothing and logs one warning. Requiring it, as SQLAlchemy does, stops every existing application at its next start until the command has run once. As built it is the proposal of 2026-12-28: a warning in the first release that has the guard, and required in the one after.
+- **Not required yet: decided 2026-12-29 (owner).** Without the setting the session factory starts, compares nothing and logs one warning. *Set aside:* requiring it from the first release, as SQLAlchemy does. SQLAlchemy had no released users then; here it would stop every existing application at its next start until the command had run once. A later release is to require it, and the warning says so.
 
 ### 12.4 As built, where the design was silent
 
