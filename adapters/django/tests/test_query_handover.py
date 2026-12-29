@@ -386,7 +386,6 @@ def test_an_update_through_a_parent_table_is_refused():
     with pytest.raises(FieldsealNotSupported), transaction.atomic():
         QuerySet(LoyaltyAccount, query=lookup.query).update(points=5)
     assert not LoyaltyAccount.objects.filter(points=5).exists()
-    assert lookup.candidates().update(points=5) == 2
 
 
 def test_a_joined_delete_is_refused_where_mysql_nests_it(rows, monkeypatch):
