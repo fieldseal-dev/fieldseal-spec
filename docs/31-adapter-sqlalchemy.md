@@ -431,7 +431,7 @@ Step 5 is built too ([#622](https://github.com/fieldseal-dev/fieldseal-spec/issu
 
 - **A write-key probe that fails is not tried again in its batch.** Every value under that context fails with the probe's code, after one warm-up.
 - **`clear`'s select binds the tenant as text, bytes, a 64-bit integer or a UUID,** and not through the column's type, which could refuse or shorten it.
-- **`clear`'s select matches a UUID in the two lowercase forms** an SQLite column can hold, 32 hex digits and hyphenated. One stored in uppercase is still the tenant's (§5.5's rendering), the select misses it, and the check finds it.
+- **`clear`'s select matches a UUID kept as text in every form §5.5 takes:** 32 hex digits or hyphenated, in either case. The procedure lets a select miss rows and leaves them to the check, whose advice is to run `clear`, and that has to work.
 - **An integer tenant outside 64 bits is refused,** since neither database can hold it.
 - **`PROCEDURE.md` §14.1's refusal of an index with no column, or with two, has nothing to refuse:** an `IndexColumn` is the declaration, and `install()` refuses a second one under the same `index_id`.
 - **The key of an all-rows `clear` is the column's,** so such a run takes no tenant and names none on resume.

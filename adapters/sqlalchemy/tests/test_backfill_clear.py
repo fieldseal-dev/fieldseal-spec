@@ -302,7 +302,8 @@ def test_a_tenant_of_every_type_is_narrowed_and_matched(open_app: Open
             (sa.LargeBinary(), "BLOB" if SQLITE else "BYTEA", [b"\x01\xff"],
              b"\x01", {"scope_hex": "01FF"}),
             (sa.Uuid(), "CHAR(36)" if SQLITE else "UUID",
-             [one.hex, str(one)] if SQLITE else [one],
+             [one.hex, str(one), one.hex.upper(), str(one).upper()]
+             if SQLITE else [one],
              two.hex if SQLITE else two, {"scope": str(one)})):
         app = open_app(tenant_type=kind)
         app.sql("DELETE FROM bf_person")
@@ -320,7 +321,32 @@ def test_a_tenant_of_every_type_is_narrowed_and_matched(open_app: Open
         assert app.clear_check(**kw).at_gate
 
 
+@pytest.mark.skipif(SQLITE, reason="SQLite has no UUID type of its own")
+def test_a_uuid_kept_as_text_is_cleared_in_every_form(open_app: Open) -> None:
+    one = uuid.uuid4()
+    app = open_app(tenant_type=sa.Uuid(native_uuid=False))
+    forms = [one.hex, str(one), one.hex.upper(), str(one).upper()]
+    app.sql("INSERT INTO bf_person (id, note_bidx, tenant) "
+            "VALUES (:i, :v, :t)", *(
+                {"i": i, "v": b"\x01\x02", "t": t} for i, t in enumerate(
+                    [*forms, uuid.uuid4().hex])))
+    assert app.clear(scope=str(one)).run.values_written == 4
+    assert app.clear_check(scope=str(one)).at_gate
+    assert app.raw("note_bidx")[4] is not None
+
+
 # -- the check (PROCEDURE §14.5) -------------------------------------------
+
+def test_the_check_counts_an_index_value_beside_a_null(app: App) -> None:
+    app.clear(scope="acme")
+    app.sql("UPDATE bf_person SET note_bidx = :v WHERE id = 12",
+            {"v": b"\x01\x02"})
+    result = app.clear_check(scope="acme")
+    assert result.columns[0].index_values == {"exact": 1, "v2": 0}
+    assert not result.at_gate
+    assert app.clear(scope="acme").run.values_written == 1
+    assert app.clear_check(scope="acme").at_gate
+
 
 def test_bf52_the_check_and_its_gate(app: App) -> None:
     before = app.clear_check(scope="acme")
@@ -398,6 +424,17 @@ def test_bf55_another_tenant_column_than_the_runs(app: App) -> None:
     del doc["columns"][0]["tenant"]
     app.sql("UPDATE fieldseal_backfill_runs SET values_written = 1, "
             "procedure_version = 1, config = :c", {"c": json.dumps(doc)})
+    app.clear(tenant="region", scope="acme")
+
+
+def test_bf55_a_run_binds_only_the_columns_it_wrote(app: App) -> None:
+    app.sql("UPDATE bf_person SET region = 'acme'")
+    app.sql("UPDATE bf_person SET email_old = 'a@x.com' WHERE id = 0")
+    run = app.go(columns=["email", "note"], tenant="tenant", sources={
+        "email": "email_old", "note": "note_old"}).run
+    assert app.column_counts(run.run_id)[U_NOTE]["values_written"] == 0
+    assert run.values_written == 1
+    app.clear_check(tenant="region", scope="acme")
     app.clear(tenant="region", scope="acme")
 
 

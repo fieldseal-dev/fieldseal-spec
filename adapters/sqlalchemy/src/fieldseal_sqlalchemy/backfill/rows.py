@@ -130,7 +130,8 @@ class Reader:
                 c.name for c in named)), schema=table.schema)
 
         self._only = None if only is None or tenant is None else (
-            self._raw(tenant).in_(_spellings(tenant, only, sqlite)))
+            self._tenant_text(tenant, only).in_(
+                _spellings(tenant, only, sqlite)))
 
     # -- the select ---------------------------------------------------------
 
@@ -179,6 +180,14 @@ class Reader:
 
     def _raw(self, column: sa.Column[Any]) -> Any:
         return self._twin.c[column.name]
+
+    def _tenant_text(self, tenant: sa.Column[Any], value: Any) -> Any:
+        """The tenant column, in lower case where it holds a UUID as text:
+        one in upper case is the same tenant (PROCEDURE §5.5)."""
+        raw = self._raw(tenant)
+        if not _uuid_as_text(tenant, value, self._sqlite):
+            return raw
+        return sa.func.lower(raw if self._sqlite else sa.cast(raw, sa.Text()))
 
     def _typed(self, column: sa.Column[Any]) -> Any:
         # the type's own SQL around a selected column (`column_expression`)
@@ -297,14 +306,17 @@ class Reader:
         return out
 
 
+def _uuid_as_text(column: sa.Column[Any], value: Any, sqlite: bool) -> bool:
+    return isinstance(value, uuid.UUID) and (
+        sqlite or not getattr(column.type, "native_uuid", True))
+
+
 def _spellings(column: sa.Column[Any], value: Any, sqlite: bool) -> list[Any]:
     """How a tenant can be stored: a UUID as text has two forms."""
+    if _uuid_as_text(column, value, sqlite):
+        return [sa.literal(v, sa.Text()) for v in (value.hex, str(value))]
     if isinstance(value, uuid.UUID):
-        if sqlite:
-            return [sa.literal(v, sa.String()) for v in (value.hex, str(value))]
-        native = sa.Uuid(as_uuid=True, native_uuid=getattr(
-            column.type, "native_uuid", True))
-        return [sa.literal(value, native)]
+        return [sa.literal(value, sa.Uuid(as_uuid=True))]
     if isinstance(value, int):
         return [sa.literal(value, sa.BigInteger())]
     return [sa.literal(value, sa.LargeBinary() if isinstance(value, bytes)

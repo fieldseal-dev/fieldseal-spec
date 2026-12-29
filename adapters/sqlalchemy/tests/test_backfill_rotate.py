@@ -248,6 +248,21 @@ def test_a_key_id_the_probe_did_not_find_stops_the_process(
 
 # -- tenants, and the application ------------------------------------------
 
+def test_a_rotated_value_that_is_no_envelope_fails_its_value(
+        app: App, keys: TwoVersions, monkeypatch: Any) -> None:
+    app.seed("email_old", emails(2))
+    app.go(sources={"email": "email_old"})
+    before = app.stored()
+    keys.active = NEW_KEY
+    monkeypatch.setattr(type(app.client), "rotate",
+                        lambda self, stored, ctx: b"no envelope")
+    run = app.rotate().run
+    assert (run.status, run.values_written, run.values_failed) == (
+        "complete", 0, 2)
+    assert {code for _, _, code in app.failures()} == {"INTERNAL"}
+    assert app.stored() == before
+
+
 def test_each_value_is_rotated_under_its_own_rows_tenant(
         app: App, keys: TwoVersions) -> None:
     app.seed("note_old", ["same"] * 6,

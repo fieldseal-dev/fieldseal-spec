@@ -297,7 +297,7 @@ def _filled(conn: Connection, reindexes: list[state.Run], uuid_hex: str,
         except (ValueError, TypeError, KeyError):
             continue
         targeted = any(
-            c["column_uuid"] == uuid_hex
+            c.get("column_uuid") == uuid_hex
             and [i.get("index_id") for i in c.get("indexes", [])] == [index_id]
             for c in columns)
         if not targeted:
