@@ -367,9 +367,89 @@ def test_a_select_lists_its_froms_outside_its_statement() -> None:
     assert isinstance(held, _MemoizedSelectEntities)
 
 
+def test_the_orm_writes_out_what_an_entity_loads() -> None:
+    """`reads.written()` asks for the select the ORM will emit, where an
+    entity's expressions and its joined relationships' are columns (#613), and
+    the batch check knows a `selectinload()` by the name of its keys."""
+    from sqlalchemy import event
+    from sqlalchemy.engine.default import StrCompileDialect
+    from sqlalchemy.orm import (
+        DeclarativeBase,
+        column_property,
+        joinedload,
+        mapped_column,
+        relationship,
+        selectinload,
+        undefer,
+    )
+    from sqlalchemy.sql import visitors
+    from sqlalchemy.sql.elements import Over
+
+    class Base(DeclarativeBase):
+        pass
+
+    class B(Base):
+        __tablename__ = "b"
+        id = mapped_column(sa.Integer, primary_key=True)
+        a_id = mapped_column(sa.ForeignKey("a.id"))
+        n = column_property(sa.func.count().over(), deferred=True)
+
+    class A(Base):
+        __tablename__ = "a"
+        id = mapped_column(sa.Integer, primary_key=True)
+        n = column_property(sa.func.count().over(), deferred=True)
+        bs = relationship(B, order_by=B.id)
+
+    def written(q: Any) -> Any:
+        assert q._propagate_attrs["compile_state_plugin"] == "orm"
+        blank = StrCompileDialect().statement_compiler(
+            StrCompileDialect(), None)
+        return q._compile_state_factory(q, blank).statement
+
+    def windows(q: Any) -> int:
+        return sum(isinstance(el, Over) for c in written(q)._raw_columns
+                   for el in visitors.iterate(c))
+
+    q = sa.select(A)
+    assert windows(q) == 0
+    assert windows(q.options(undefer(A.n))) == 1
+    assert windows(q.options(joinedload(A.bs).undefer(B.n))) == 1
+    assert len(written(q.options(joinedload(A.bs)))._order_by_clauses) == 1
+    # a select of the ORM's that has no ORM left in it is itself
+    assert "compile_state_plugin" not in sa.select(
+        A.__table__)._propagate_attrs
+
+    engine = sa.create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    keys: list[Any] = []
+    with Session(engine) as s:
+        s.add_all([A(id=1), A(id=2)])
+        s.commit()
+
+        def note(state: Any) -> None:
+            keys.append(dict(state.parameters or {}))
+
+        event.listen(s, "do_orm_execute", note)
+        s.scalars(q.options(selectinload(A.bs))).all()
+    assert keys == [{}, {"primary_keys": [1, 2]}]
+    Base.registry.dispose()
+
+
 def test_a_select_holds_what_the_read_check_walks() -> None:
     from sqlalchemy.dialects.postgresql import distinct_on
-    from sqlalchemy.orm import joinedload, with_loader_criteria
+    from sqlalchemy.orm import (
+        aliased,
+        contains_eager,
+        defaultload,
+        immediateload,
+        joinedload,
+        lazyload,
+        query_expression,
+        selectinload,
+        subqueryload,
+        with_expression,
+        with_loader_criteria,
+    )
 
     q = sa.select(t.c.id).where(t.c.x == "a").distinct()
     assert q._raw_columns == [t.c.id] and len(q._where_criteria) == 1
@@ -395,6 +475,7 @@ def test_a_select_holds_what_the_read_check_walks() -> None:
         __tablename__ = "a"
         id: Mapped[int] = mapped_column(primary_key=True)
         bs: Mapped[list["B"]] = relationship()
+        expr: Mapped[int | None] = query_expression()
 
     class B(Base):
         __tablename__ = "b"
@@ -405,6 +486,30 @@ def test_a_select_holds_what_the_read_check_walks() -> None:
     assert with_loader_criteria(A, crit).where_criteria is not None
     load, = joinedload(A.bs.and_(B.id == 1)).context
     assert len(load._extra_criteria) == 1
+
+    # what names an alias that no element of the statement holds
+    # (`reads.joined_from()`, `loaded_from()`)
+    sub = sa.select(B).subquery()
+    X = aliased(B, sub)
+    assert sa.inspect(X).selectable is sub
+    (target, *_), = sa.select(A.id).join(A.bs.of_type(X))._setup_joins
+    assert target.parent is sa.inspect(A)
+    assert target._of_type is sa.inspect(X)
+    lazies = {joinedload: "joined", selectinload: "selectin",
+              subqueryload: "subquery", lazyload: "select",
+              immediateload: "immediate"}
+    for option, lazy in lazies.items():
+        part, = option(A.bs.of_type(X)).context
+        assert dict(part.strategy)["lazy"] == lazy
+        assert part._of_type is sa.inspect(X)
+        assert "eager_from_alias" not in part.local_opts
+    part, = defaultload(A.bs.of_type(X)).context
+    assert part.strategy is None and part._of_type is sa.inspect(X)
+    part, = contains_eager(A.bs, alias=sub).context
+    assert dict(part.strategy)["lazy"] == "joined"
+    assert part.local_opts["eager_from_alias"].compare(sub)
+    part, = with_expression(A.expr, X.id).context
+    assert len(part._extra_criteria) == 1
     Base.registry.dispose()
 
 

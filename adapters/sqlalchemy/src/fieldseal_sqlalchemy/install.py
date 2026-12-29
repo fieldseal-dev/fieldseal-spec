@@ -726,11 +726,19 @@ def _check_mapper(mapper: Any, orm: _OrmView, findings: _Findings) -> None:
                 bare = bare.element
             if isinstance(bare, Column):
                 continue
-            for c in _reads(expr):
+            named = [*_reads(expr)]
+            for c in named:
                 findings.add("FS-S009", (
                     f"{name}.{prop.key} is an expression that reads "
                     f"{orm.label(c)}; the database sees only ciphertext, so "
                     "any SQL over it is wrong without an error (docs/31 §3)."))
+            if not named and _join_reads_bytes(expr):
+                # only a join along an alias's relationship names what it reads
+                findings.add("FS-S009", (
+                    f"{name}.{prop.key} joins along a relationship to a "
+                    "subquery that reads an encrypted column; the database "
+                    "sees only ciphertext, so any SQL over it is wrong "
+                    "without an error (docs/31 §3)."))
     for rel in mapper.relationships:
         for join in (rel.primaryjoin, rel.secondaryjoin):
             if join is not None and _join_reads_bytes(join):
@@ -741,13 +749,25 @@ def _check_mapper(mapper: Any, orm: _OrmView, findings: _Findings) -> None:
                     "fresh, so the join matches nothing with no error, and "
                     "the ORM adds it to a statement after the adapter has "
                     "checked it (docs/31 §3.3). Join on a plaintext key."))
-        read = _rows_read_bytes(rel.entity.selectable)
-        if read is not None:
+        # `secondary` can be a subquery or a CTE too, and is joined the same way
+        for frm in (rel.entity.selectable, rel.secondary):
+            read = None if frm is None else _rows_read_bytes(frm)
+            if read is None:
+                continue
             findings.add("FS-S012", (
                 f"{name}.{rel.key} loads its rows from a subquery that "
                 f"cannot be served: {read}. joinedload() adds that subquery "
                 "to a statement after the adapter has checked it (docs/31 "
                 "§3.3)."))
+        if any(_writes_guarded(part) for part in (
+                rel.entity.selectable, rel.secondary, rel.primaryjoin,
+                rel.secondaryjoin)):
+            findings.add("FS-S012", (
+                f"{name}.{rel.key} holds an INSERT or UPDATE on a table with "
+                "encrypted columns, in a CTE it joins on or loads its rows "
+                "from. The ORM adds it to a statement after the adapter has "
+                "checked it, so its values would be stored unsealed "
+                "(docs/31 §2.1, §3.3). Execute the write on its own."))
         for expr in rel.order_by or ():
             for c in _reads(expr):
                 findings.add("FS-S007", (
@@ -772,6 +792,16 @@ def _rows_read_bytes(selectable: Any) -> str | None:
         return str(e.args[0]).split(". ")[0]
     return "it holds a lookup, whose rows nothing would check" if terms \
         else None
+
+
+def _writes_guarded(part: Any) -> bool:
+    """Whether what a relationship adds to a statement writes to a table with
+    encrypted or index columns, which `hook._check_nested` never sees."""
+    return part is not None and any(
+        _guarded(c) for el in elements(part)
+        if isinstance(el, (Insert, Update))
+        for t in find_tables(el.table, include_aliases=True)
+        for c in getattr(t, "element", t).c)
 
 
 def _check_client_registry(client: Fieldseal, declared: Mapping[Any, Any],

@@ -41,6 +41,7 @@ public class Patient {
 - **Every `@BlindIndex` names its suite**: `suiteId` is required (spec §7.2, #213), has no default, and is the suite the index is derived under. It is never taken from the client's `writeSuite` or allow-list, so changing the write suite no longer affects a blind index. It is fixed for the life of the index (spec §7.8): changing it re-keys every stored value, so it is a re-index. The core refuses a suite it does not register when the session factory starts (FS-H003, naming `Entity.attribute`).
 - **`building = true`** marks an index that is being rebuilt: every write fills it, and no lookup reads it. See *Rebuilding an index*.
 - **Upgrading:** add `suiteId` to every `@BlindIndex` (the code does not compile without it). Stored index bytes do not change when the declared suite equals the write suite that was in use, so `suiteId = 0xFF01` with a `0xFF01` write suite needs no re-index.
+- **Upgrading past 0.5.0:** the session factory warns until it is given a lockfile (*The lockfile*). It refuses two entities over one table whose encrypted or index columns differ (FS-H013), and an index whose `insertable` or `updatable` is not its source's (FS-H003). Both used to start, and lookups missed rows.
 - **Upgrading past #331:** an entity with two `@BlindIndex` attributes over one source now fails when the session factory starts (FS-H003), where it used to start. Leave the one lookups should use as it is and mark the others `building = true` (see *Rebuilding an index*), or delete them. Each keeps its `id`, so no stored value changes.
 
 ## Configuring the session factory
@@ -58,6 +59,44 @@ FieldsealSettings.apply(settings, (FieldsealConfigurer) b -> b
 `FieldsealSettings.apply` sets two things: the client configuration (`dev.fieldseal.hibernate.client`), and this adapter's query translator (`hibernate.query.sqm.translator`), which the adapter's query refusals need. The adapter builds the client itself, with every index your entities declare, so that the core checks each declaration's truncation and cardinality when the session factory starts. A prebuilt `Fieldseal` is accepted instead, if its indexes match the declared ones exactly, including each index's declared suite.
 
 **Warm the key cache before the first request** under an envelope key provider: nothing in a flush may call the KMS (spec §11.2). `FieldsealHibernate.warm(sessionFactory, tenants)` warms every declared column and index, and lists the tenant-bound ones it skipped because you named no tenants.
+
+## The lockfile: noticing a changed declaration
+
+A change to `@Encrypted` or `@BlindIndex` produces no migration. After an edit to an index, lookups miss every row written before it, with nothing raised; after an edit to the column's or the table's UUID, or to `tenantBound`, stored values no longer decrypt. The lockfile records what the stored values were written under, and the session factory compares the entities with it when it starts.
+
+**1. Write it.** The command takes a `BackfillSetup`, the class the backfill uses too (*Migrating a plaintext column*). For this it has to list every entity with an encrypted attribute, and return the application's own naming strategies.
+
+```
+java -cp "<the application's class path>" dev.fieldseal.hibernate.FieldsealLock \
+    --setup com.acme.AcmeBackfill --lockfile src/main/resources/fieldseal.lock.json
+```
+
+It reads the mapping only. It needs no key, and no database where the settings name `hibernate.dialect` or an H2 or Postgres JDBC URL. `FieldsealLock.run(args, setup)` is the same as a library call.
+
+**2. Commit it,** and ship it with the application. Your first lock records the declarations as they are that day, so check first that lookups find old rows.
+
+**3. Name it in the settings:**
+
+```java
+settings.put(FieldsealSettings.LOCKFILE, "classpath:fieldseal.lock.json");
+```
+
+The setting is `fieldseal.lockfile` (`spring.jpa.properties.fieldseal.lockfile` in Spring Boot), and also takes an absolute path. **Without it nothing is compared,** and the session factory logs a warning when it starts.
+
+**4. Run it again with `--check` in CI.** It writes nothing, and exits 1 when a declaration is refused or the lock is out of date.
+
+From then on the session factory refuses to start (FS-H012), naming the column, the old and new value, and what to do, when:
+
+- **a declaration changed:** an index's `id`, `suiteId`, `idf`, `normalize`, `truncateBits` or Argon2id cost, or a column's UUID, logical type or `tenantBound`, or the table's UUID, also when the same edit renames the table or the column;
+- **`@Encrypted` is gone** from a column that is still mapped;
+- **an index was removed and is declared again** (see *Rebuilding an index*);
+- **the lock is behind:** a column or index was added, renamed or removed. Run the command again and commit the result.
+
+`projectedPopulation`, `onUnindexable` and `building` are not recorded, so changing them passes, and so does the switch. If the stored values really were re-encrypted or rebuilt by other means, delete the entry the message names and run the command again.
+
+**What it does not notice:** which rows an index was filled for, so a first index declared without `building` over existing rows, or a switch made before the fill, starts normally. Nor a column renamed in the same edit as its UUID, or an index column renamed in the same edit as its `id`, which read as one removed and another added.
+
+A table removed in the same edit that adds another with the same column UUID, as two entities under one `@MappedSuperclass` have, reads as a rename whose table UUID changed, and is refused although no stored value changed. Delete the removed table's entry and run the command again, or make the two edits one at a time.
 
 ## Finding rows by an encrypted value
 
@@ -120,9 +159,9 @@ Rows written before the building index existed hold `NULL` in it until a reindex
 
 Then remove `building = true` from the new index and either delete the old one or mark it `building = true`. The switch changes no stored value. Nothing in this adapter checks the four conditions or refuses an early switch: one made before the fill misses the unfilled rows with nothing raised. If the two indexes normalize differently, the switch changes what counts as a match.
 
-**Bringing an index back takes the same route.** While a `@BlindIndex` is not declared, no write fills its column: a row written then has no index value, and a row changed then keeps the one of its old value. Declare the index again as it was, and lookups miss those rows with nothing raised. A reindex run does not repair them, because it fills only an empty value and never the serving index. So drop the index column together with the declaration, or set it to `NULL` in every row, and bring the index back with `building = true`. A first index over a column that already holds rows is the same case.
+**Bringing an index back takes the same route.** While a `@BlindIndex` is not declared, no write fills its column: a row written then has no index value, and a row changed then keeps the one of its old value. Declare the index again as it was, and lookups miss those rows with nothing raised. A reindex run does not repair them, because it fills only an empty value and never the serving index. So drop the index column together with the declaration, or set it to `NULL` in every row, and bring the index back with `building = true`. With a lockfile, the session factory refuses an index that was removed and declared again, `building` or not, until you delete its `retired` entry from the lock, which is your statement that the column is empty. A first index over a column that already holds rows takes the same route, and the lockfile does not notice that one.
 
-**Nothing in this adapter notices a changed declaration.** Hibernate has no migration step that sees an annotation change, so an edit to an index's `id`, `suiteId`, `idf`, `normalize` or `truncateBits`, or to the column's or the table's UUID or `tenantBound`, starts normally. After an index edit, lookups miss every row written before it; after an identity edit, stored values no longer decrypt. The same goes when a table or column is renamed in the same change. Review a change to these annotations as you would a data migration.
+**Two entities over one table have to declare its encrypted and index columns alike** (only `building` may differ). Each entity's writes fill the indexes that entity declares, so a row written through the other would be missed. The session factory refuses two that differ (FS-H013). Map the columns `@Column(insertable = false, updatable = false)` in an entity that only reads them. For the same reason an index and its source have the same `insertable` and `updatable` (FS-H003).
 
 ## Migrating a plaintext column
 
@@ -179,6 +218,12 @@ Every row cites the tests that prove it. `scripts/coverage_report.py` reads this
 | lookups during a rebuild | ✅ through the serving index only; 🛑 a lookup through a building index is refused, `.candidates()` included, in the finder and in its own statement; with only building indexes, equality is refused | `BuildingIndexTest.lookupsUseTheServingIndex`, `BuildingIndexTest.aLookupThroughABuildingIndexIsRefused`, `BuildingIndexTest.aSourceWithOnlyBuildingIndexesRefusesEquality`, `BuildingIndexTest.candidatesDoNotLiftTheRefusal`, `BuildingIndexTest.hqlOverABuildingIndexIsRefusedAsAnyIndexOutsideTheFinder`, `BuildingIndexTest.theWalkerRefusesABuildingIndexInTheFindersOwnStatement` |
 | the switch | ✅ a declaration change that changes no stored value; ⚠️ not checked: made before the fill, it misses the unfilled rows with nothing raised | `BuildingIndexTest.anEarlySwitchMissesAnUnfilledRowAndTheFilledSwitchFindsIt`, `BuildingIndexTest.theSwitchChangesNoStoredByte` |
 | two serving indexes over one column, or one `id` twice | 🛑 refused at startup (FS-H003); any number of building indexes accepted | `BuildingIndexTest.twoServingIndexesOverOneSourceAreRefused`, `BuildingIndexTest.oneIdTwiceOverOneSourceIsRefusedEvenWhenOneIsBuilding`, `BuildingIndexTest.buildingIndexesAreAcceptedAndRegisteredWithTheCore` |
+| a changed declaration, with a lockfile (#578) | 🛑 refused at startup (FS-H012) and by the command, naming the old and new value and the route, also when the table or the column is renamed in the same edit; ✅ a rename alone, once the command has recorded it | `LockTest.aChangedAttributeIsRefused`, `LockTest.aChangedArgon2CostIsRefused`, `LockTest.aChangedTableUuidIsRefusedOnceForTheTable`, `LockTest.anEditedEntityIsRefusedWithTheRoute`, `LockTest.aDeclarationRemovedFromAColumnThatIsStillMappedIsRefused`, `LockTest.aColumnThatChangesKindIsRefused`, `LockTest.aRenamedTableDoesNotHideAChangedIndex`, `LockTest.aTableReplacedByOneThatSharesItsColumnUuidIsRefusedWithTheWayOut`, `LockTest.renamedColumnsDoNotHideAChangedIndex`, `LockTest.aRenameAloneIsRecordedByTheCommand`, `LockTest.anEditedIndexWouldMissTheStoredRow`, `LockTest.anIndexEditedWithItsTableRenamedWouldMissTheStoredRow` |
+| an index removed and declared again, with a lockfile (#579) | 🛑 refused, `building` or not, until its `retired` entry is deleted; the removal itself is refused at startup until the command has recorded it | `LockTest.aRemovalTheLockDoesNotRecordIsRefusedAtStartup`, `LockTest.aRemovedIndexDeclaredAgainIsRefused`, `LockTest.aNewIndexInANewColumnLeavesTheRecord`, `LockTest.theRecordFollowsARenamedTableAndGoesWithItsSource`, `LockTest.aRestoredIndexWouldMissTheRowWrittenWithoutIt` |
+| a lockfile that is missing, malformed, or does not hold a column | 🛑 refused at startup; it writes nothing | `LockTest.aMissingLockIsRefusedAndNoneIsWritten`, `LockTest.aMalformedLockIsRefused`, `LockTest.aColumnTheLockDoesNotHoldIsRefusedAtStartupAndAddedByTheCommand` |
+| no `fieldseal.lockfile` setting | ⚠️ starts, compares nothing, and logs one warning | `LockTest.withoutTheSettingTheFactoryStartsAndWarnsOnce` |
+| two entities over one table | ✅ when they declare its encrypted and index columns alike, each finds the other's rows; 🛑 refused at startup when they differ (FS-H013) | `SharedTableTest.entitiesThatAgreeFindEachOthersRows`, `SharedTableTest.entitiesThatDisagreeAreRefusedInEitherOrder`, `SharedTableTest.anEntityThatWritesNeitherIsServed`, `SharedTableTest.aReadingEntityLeavesTheValueAndItsIndexAlone`, `SharedTableTest.theRolesMayDiffer` |
+| an index that is not `insertable` or `updatable` like its source (#627) | 🛑 refused at startup (FS-H003) | `StartupChecksTest.fsH003WrittenByTheSameStatements` |
 | a value the index cannot fingerprint | 🛑 refused on write and on lookup (`REFUSE`); ✅ stored and found (`BUCKET`) | `FinderTest.refuseRaisesOnWriteNamingTheCharacter`, `FinderTest.refuseRaisesOnLookupRatherThanReturningNothing`, `FinderTest.bucketStoresTheMarkerAndVerificationNarrows` |
 | HQL/Criteria comparison of an encrypted attribute, parameter or literal | 🛑 refused | `QueryRefusalTest.aParameterOnAnEncryptedColumnIsRefused`, `QueryRefusalTest.encryptedAttributeShapesAreRefused`, `QueryRefusalTest.aCriteriaPredicateOnAnEncryptedAttributeIsRefused`, `BindingGuardTest.aPlainValueIsRefusedAndNothingIsBound` |
 | ordering, grouping, `distinct`, functions and aggregates over an encrypted attribute | 🛑 refused | `QueryRefusalTest.encryptedAttributeShapesAreRefused`, `QueryRefusalTest.aCriteriaOrderingOnAnEncryptedAttributeIsRefused`, `QueryRefusalTest.hibernatesOwnTypingRefusesStringFunctionsOverTheColumn` |
@@ -246,7 +291,7 @@ The specification requires every implementation to state these (spec §2, §3.3,
 
 ## Limits of this version
 
-No row-id binding; no transparent query rewriting (you name the index); no `OR`, negation or pagination in the finder; no second-level caching of entities with encrypted attributes, and no query cache on a session factory that has them; no encrypted attributes in embeddables, element collections or inheritance hierarchies; no `@DynamicUpdate` on an entity with a blind index; no Hibernate Reactive or Envers; no check that a declaration still matches the stored values, that an index brought back was rebuilt, or that a switch waited for the fill (*Rebuilding an index*). The backfill frontend has `init`, `encrypt`, `rotate`, `reindex` with its sample check, `clear` with its check, `verify` with its census, sample and strict gate, `resume` and `abandon` (*Migrating a plaintext column*). The strict switch's third input, the plaintext-read count, is the core's metrics hook (`FieldsealMetrics`), which `verify` cannot see (`tools/backfill/PROCEDURE.md` §8). An HQL bulk `update` is refused. FS-H003's one-serving-index check runs per entity, so map each table through one entity: two entities over one table can each serve a different index over the same column, and each one's lookups miss the other's rows.
+No row-id binding; no transparent query rewriting (you name the index); no `OR`, negation or pagination in the finder; no second-level caching of entities with encrypted attributes, and no query cache on a session factory that has them; no encrypted attributes in embeddables, element collections or inheritance hierarchies; no `@DynamicUpdate` on an entity with a blind index; no Hibernate Reactive or Envers; no check that a first index was filled, or that a switch waited for the fill (*Rebuilding an index*); no notice of a changed declaration without a lockfile (*The lockfile*). The backfill frontend has `init`, `encrypt`, `rotate`, `reindex` with its sample check, `clear` with its check, `verify` with its census, sample and strict gate, `resume` and `abandon` (*Migrating a plaintext column*). The strict switch's third input, the plaintext-read count, is the core's metrics hook (`FieldsealMetrics`), which `verify` cannot see (`tools/backfill/PROCEDURE.md` §8). An HQL bulk `update` is refused. Two entities that name one table differently, one with `@Table(schema = …)` and one without, are two tables to Hibernate, so FS-H013 does not compare them and each one's lookups can miss the other's rows, or one can store plaintext in the other's encrypted column. On H2 the same holds for a table or a column that one entity names in quotes and the other does not (`"ACCOUNT"` and `account`); on Postgres every such pair tried is refused, by FS-H013 or by Hibernate. Name the table and its columns the same way in both.
 
 And the limits no adapter removes: the application process holds the keys, so a compromise of it is out of scope; storage grows by about a hundred bytes per value; and the key service is in the read path's availability (spec §2, §3.3, §5).
 

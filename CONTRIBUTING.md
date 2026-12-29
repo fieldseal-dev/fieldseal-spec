@@ -15,7 +15,7 @@ Open an issue before a PR. Every normative change needs:
 
 - **A justification with a citation** — a NIST publication, an IETF RFC, peer-reviewed literature, or shipping-product documentation. "This seems better" is not enough.
 - **A statement of what it breaks.** Envelope format and suite registry changes are compatibility-breaking by definition until v1.0 is tagged.
-- **Test vectors.** A normative change without vectors cannot be verified across implementations.
+- **Test vectors.** A normative change without vectors cannot be verified across implementations. The exception is a rule about which query shapes an adapter refuses (spec §10.2): no vector can express one, so each adapter's own tests hold it, and the PR says so.
 
 Changes that add a cipher suite are held to a higher bar than changes that clarify prose. The spec deliberately commits to "one option, maybe two"; proposals to add a third need to argue why the existing suites are inadequate, not merely why the new one is nice.
 

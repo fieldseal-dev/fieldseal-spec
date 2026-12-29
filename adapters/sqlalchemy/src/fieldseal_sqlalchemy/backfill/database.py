@@ -95,6 +95,6 @@ def check_engine(engine: Any) -> None:
             "the table under the schema it declares, which is not the one "
             "your application uses through that map. In the setup function, "
             "build an engine without it. For a table that declares no "
-            "schema, on PostgreSQL, put the one schema to convert first in "
-            "that engine's search_path, and run the job once for each "
-            "(docs/31 §12.3).")
+            "schema, on PostgreSQL, make the one schema to convert that "
+            "engine's whole search_path, and run init and the job once for "
+            "each, so that each has its own state tables (docs/31 §12.3).")

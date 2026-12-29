@@ -60,6 +60,7 @@ adapters/
                           zero cryptographic code, asserted by a CI grep
   hibernate/              the first Phase 2 adapter (WS-N, docs/29): L1+L2(a)+L3 over
                           the Java core, on H2 and Postgres in CI; a cross producer;
+                          the declaration lockfile and its command (after 0.5.0);
                           zero cryptographic code, asserted by a CI grep
   sqlalchemy/             docs/31: the value path (sealed in an engine hook), the startup
                           checks and equality lookups (L2, re-verified), on SQLite and

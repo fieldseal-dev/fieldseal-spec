@@ -222,20 +222,86 @@ def written_froms(stmt: Any) -> list[Any]:
     return list(out.values())
 
 
+def _subquery_of(entity: Any) -> Any:
+    """The subquery or CTE an alias stands for, or None for a mapped class
+    or an alias of its table."""
+    frm = getattr(entity, "selectable", None)
+    return None if frm is None or _is_table(frm) else frm
+
+
+def joined_from(select: Any) -> list[tuple[Any, bool]]:
+    """The subqueries a select reads because it joins along a relationship,
+    each with whether it is on the optional side. `join(A.visits)` and
+    `join(V.patient.of_type(A))` read `A`, which is a subquery where `A` is an
+    alias of one, and only the attribute names it (`docs/31` §3.3).
+    `subqueryload()` under a `joinedload()` is written that way."""
+    if not isinstance(select, Select):
+        return []
+    out = []
+    for part in (select, *select._memoized_select_entities):
+        for target, onclause, _, flags in part._setup_joins:
+            for named in (target, onclause):
+                out += [(_subquery_of(getattr(named, "parent", None)), False),
+                        (_subquery_of(getattr(named, "_of_type", None)),
+                         flags["isouter"])]
+    return [(frm, optional) for frm, optional in out if frm is not None]
+
+
+def loaded_from(stmt: Any) -> list[tuple[Any, bool]]:
+    """The subqueries a loader option joins into the statement, or into one
+    it leads to, each with whether the ORM adds the join itself: it does for
+    `joinedload(V.patient.of_type(A))` and for a `defaultload()` of a
+    relationship mapped `lazy="joined"`, and `contains_eager()` reads a join
+    the statement already has. Any other loader selects from the subquery in
+    a statement of its own, which is checked when it runs."""
+    out = []
+    for option in getattr(stmt, "_with_options", ()):
+        for part in getattr(option, "context", ()):
+            # an option of the application's own can hold anything here
+            strategy = getattr(part, "strategy", None) or ()
+            if dict(strategy).get("lazy", "joined") != "joined":
+                continue
+            given = getattr(part, "local_opts", {}).get("eager_from_alias")
+            frm = _subquery_of(getattr(part, "_of_type", None))
+            if _element(given) and not _is_table(given):
+                out.append((given, False))
+            elif frm is not None:
+                out.append((frm, True))
+    return out
+
+
+def option_criteria(stmt: Any) -> Iterator[Any]:
+    """What a loader option adds to the statement, or to one it leads to,
+    when the ORM compiles it: `with_loader_criteria()`, a relationship's
+    `and_()` under `joinedload()` or its kin, and `with_expression()`. Each
+    is followed by the FROMs its columns bring with them."""
+    for option in getattr(stmt, "_with_options", ()):
+        for c in (getattr(option, "where_criteria", None), *(
+                c for part in getattr(option, "context", ())
+                for c in getattr(part, "_extra_criteria", None) or ())):
+            if _element(c):
+                yield c
+                yield from getattr(c, "_from_objects", ())
+
+
 def elements(stmt: Any) -> Iterator[Any]:
-    """Every element of a statement, as `visitors.iterate()`, and those in the
-    FROMs of an UPDATE or a DELETE, wherever it stands in the statement."""
+    """Every element of a statement, as `visitors.iterate()`, and what
+    SQLAlchemy adds only when it compiles: the FROMs of an UPDATE or a DELETE,
+    a subquery that only a join or a loader option names, and a loader
+    option's criteria, wherever they stand in the statement."""
     if isinstance(stmt, _TableViaSelect):
         stmt = stmt.selectable
-    todo, froms = deque([stmt]), set()
+    todo, seen = deque([stmt]), set()
     while todo:
         el = todo.popleft()
         yield el
         todo.extend(el.get_children())
-        for frm in written_froms(el):
-            if id(frm) not in froms:
-                froms.add(id(frm))
-                todo.append(frm)
+        for added in (*written_froms(el), *option_criteria(el),
+                      *(frm for frm, _ in joined_from(el)),
+                      *(frm for frm, _ in loaded_from(el))):
+            if id(added) not in seen:
+                seen.add(id(added))
+                todo.append(added)
 
 
 #: Functions of one row. Any other name may be an aggregate, whose answer the
@@ -284,7 +350,7 @@ def _outer_aggregate(inner: Any, outer: Any) -> str | None:
     """An aggregate in the subquery `inner`, or in one nested in it wherever
     it stands, over columns of `outer` alone, or None."""
     rows = _read_by(_froms(outer))
-    return _aggregate_over(rows, rows, _Sight(rows, rows), inner, set())
+    return _aggregate_over(rows, rows, _Sight(rows, rows), inner, {})
 
 
 class _Sight(NamedTuple):
@@ -298,7 +364,8 @@ class _Sight(NamedTuple):
 
 
 def _aggregate_over(rows: set[int], around: set[int], sight: _Sight, el: Any,
-                    seen: set[tuple[int, frozenset[int]]]) -> str | None:
+                    seen: dict[tuple[int, frozenset[int]], Any]
+                    ) -> str | None:
     """An aggregate in the subquery `el` over columns of `rows` alone: the
     tables of the outer select that no select between it and `el` reads for
     itself, where `el` can see that one's. `around` holds the tables of every
@@ -308,7 +375,7 @@ def _aggregate_over(rows: set[int], around: set[int], sight: _Sight, el: Any,
     mark = (id(el), frozenset(rows))
     if not rows or mark in seen:  # a recursive CTE stands inside itself
         return None
-    seen.add(mark)
+    seen[mark] = el  # kept, so that no other element takes its id
     todo: list[Any] = []
     own: set[int] = set()
     if isinstance(el, CompoundSelect):
@@ -319,6 +386,7 @@ def _aggregate_over(rows: set[int], around: set[int], sight: _Sight, el: Any,
                 return hit
         todo = [*el._order_by_clauses, *el._group_by_clauses]
     elif isinstance(el, Select):
+        el = written(el)
         own = _own(el, sight)
         todo = [*el.get_children(), *_froms(el)]
     around = around | own
@@ -358,12 +426,12 @@ def _own(select: Any, sight: _Sight) -> set[int]:
     """The tables a select reads for itself, and not from the selects around
     it. A table inside a join is never taken from them."""
     froms = _froms(select)
-    whole = {id(bare(f)) for f in froms if not isinstance(f, Join)}
+    whole = {_which(f) for f in froms if not isinstance(f, Join)}
     read = _read_by(froms)
     if select._correlate_except is not None:
-        taken = sight.named - {id(bare(f)) for f in select._correlate_except}
+        taken = sight.named - {_which(f) for f in select._correlate_except}
     elif not select._auto_correlate:
-        taken = sight.named & {id(bare(f)) for f in select._correlate or ()}
+        taken = sight.named & {_which(f) for f in select._correlate or ()}
     elif read - sight.unasked:
         taken = sight.unasked
     else:
@@ -375,7 +443,7 @@ def _named_in(el: Any, sight: _Sight) -> set[int]:
     """The tables whose columns an expression names, without those that a
     subquery inside it reads for itself."""
     if isinstance(el, ColumnClause):
-        return {id(bare(el.table))} if el.table is not None else set()
+        return {_which(el.table)} if el.table is not None else set()
     if not isinstance(el, Select):
         return {t for part in el.get_children() for t in _named_in(part, sight)}
     own = _own(el, sight)
@@ -394,25 +462,79 @@ def _named_in(el: Any, sight: _Sight) -> set[int]:
     return out
 
 
-#: Compiles nothing: a statement's compile state asks for a compiler.
-_COMPILER = StrCompileDialect().statement_compiler(StrCompileDialect(), None)
+_DIALECT = StrCompileDialect()
+
+
+def _compile_state(select: Any) -> Any:
+    """What SQLAlchemy works out of a select before it writes any SQL. It asks
+    for a compiler, which compiles nothing here, and each call gets its own:
+    the ORM leaves every `with_loader_criteria()` it meets on the compiler."""
+    return select._compile_state_factory(
+        select, _DIALECT.statement_compiler(_DIALECT, None))
 
 
 def _froms(select: Any) -> list[Any]:
     """The FROMs of a select standing alone, a correlated one included.
     `Select.get_final_froms()` compiles the whole statement first, which fails
     where a subquery that correlates is taken out of the select around it."""
-    return list(select._compile_state_factory(
-        select, _COMPILER)._get_display_froms())
+    return list(_compile_state(select)._get_display_froms())
+
+
+def written(select: Any) -> Any:
+    """A select as the ORM writes it, or the select itself without the ORM.
+
+    What an entity loads beside its columns is in no element of the statement
+    the caller built: a `column_property()`, a `query_expression()` with its
+    default or a `with_expression()` option, and the same on the entity of a
+    `joinedload()`, with that relationship's `order_by` (#613). So the ORM's
+    own compile state is asked, rather than a list of those spellings."""
+    if select._propagate_attrs.get("compile_state_plugin") != "orm":
+        return select
+    return _compile_state(select).statement
+
+
+def _which(table: Any) -> int:
+    """The table a FROM stands for, by identity. An adapter of the ORM's
+    copies an alias where it rewrites an expression, and SQLAlchemy takes a
+    copy for its original when it correlates."""
+    table = bare(table)
+    while table._is_clone_of is not None:
+        table = bare(table._is_clone_of)
+    return id(table)
 
 
 def _read_by(froms: Iterable[Any]) -> set[int]:
-    return {id(bare(t)) for f in froms for t in _tables(f)}
+    return {_which(t) for f in froms for t in _tables(f)}
 
 
 def cuts(select: Any, nested: bool = False) -> str | None:
     """What makes a select's rows depend on how many rows matched, so that a
     wider bucket can push a right row out of it, or None."""
+    return cuts_as_built(select, nested) or adds(select)
+
+
+def adds(select: Any) -> str | None:
+    """What `cuts()` looks for, in what the ORM adds to the select."""
+    if not isinstance(select, Select):
+        return None
+    full = written(select)
+    hit = None if full is select else _computed(full)
+    return hit and (
+        f"{hit} that a mapped attribute or a loader option adds to it (a "
+        "column_property(), a query_expression(), with_expression() or a "
+        "relationship's order_by; defer() leaves an attribute out)")
+
+
+def _computed(select: Any) -> str | None:
+    for el in (*select._raw_columns, *select._order_by_clauses):
+        hit = computes(el, select)
+        if hit is not None:
+            return hit
+    return None
+
+
+def cuts_as_built(select: Any, nested: bool = False) -> str | None:
+    """`cuts()` without what the ORM adds, which costs a compile to tell."""
     if select._limit_clause is not None or select._offset_clause is not None \
             or select._fetch_clause is not None:
         return "LIMIT or OFFSET"
@@ -423,10 +545,7 @@ def cuts(select: Any, nested: bool = False) -> str | None:
             return "DISTINCT"
         if select._group_by_clauses:
             return "GROUP BY"
-        for el in (*select._raw_columns, *select._order_by_clauses):
-            hit = computes(el, select)
-            if hit is not None:
-                return hit
+        return _computed(select)
     return None
 
 
@@ -801,6 +920,9 @@ class _Walk:
                 handled.append(frm)
                 with self._at(froms, _OUTER):
                     self._from(frm)
+        for frm, optional in joined_from(el):
+            with self._at(Bucket.NEVER if optional else froms, _OUTER):
+                self._from(frm)
         self._rest(el, handled, "HAVING" if el._having_criteria
                    else "a clause of the statement")
 
@@ -872,21 +994,17 @@ class _Walk:
             self._rest(el, (), "a FROM clause")
 
     def _options(self, stmt: Any) -> None:
-        """What a loader option adds to the statement, or to one it leads to,
-        when the ORM compiles it: `with_loader_criteria()`, and a
-        relationship's `and_()` under `joinedload()` or its kin. A lookup
-        there would run where nothing re-verifies it."""
-        for option in getattr(stmt, "_with_options", ()):
-            criteria = [getattr(option, "where_criteria", None)] + [
-                c for part in getattr(option, "context", ())
-                for c in getattr(part, "_extra_criteria", None) or ()]
-            self._around.append(stmt)
-            with self._at(Bucket.NEVER, "in the criteria of a loader option, "
-                                        "which no check follows"):
-                for c in criteria:
-                    if _element(c):
-                        self.visit(c, Read.VALUE, "a loader option's criteria")
-            self._around.pop()
+        """A lookup in a loader option's criteria, or in a subquery the ORM
+        joins in, would run where nothing re-verifies it."""
+        self._around.append(stmt)
+        with self._at(Bucket.NEVER, "in the criteria of a loader option, "
+                                    "which no check follows"):
+            for c in option_criteria(stmt):
+                self.visit(c, Read.VALUE, "a loader option's criteria")
+        for frm, added in loaded_from(stmt):
+            with self._at(Bucket.NEVER if added else self._bucket, _LOADED):
+                self._from(frm)
+        self._around.pop()
 
     # -- string labels ----------------------------------------------------
 
@@ -925,6 +1043,8 @@ class _Walk:
 
 _SORTED = ("ORDER BY", "DISTINCT ON")  # where a name means a label first
 _COMPARED = "a subquery whose rows the database compares"
+_LOADED = ("in a subquery that joinedload() joins in, where a wrong match is "
+           "loaded as a related object")
 _OUTER = ("in the condition of an outer join, where a wrong match hides the "
           "row's absence")
 
