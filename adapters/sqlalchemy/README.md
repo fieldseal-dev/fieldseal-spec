@@ -475,8 +475,11 @@ Know its limits before you use it on a table that matters:
 
 Prefer a new column to changing the type of the old one.
 [*Migrations with Alembic*](#migrations-with-alembic) says what a changed type
-does on PostgreSQL. On SQLite the old values are then not bytes, which this
-version misreads ([#580](https://github.com/fieldseal-dev/fieldseal-spec/issues/580)).
+does on PostgreSQL. On SQLite the old values may then not be bytes. In
+`permissive` and `readonly` the adapter reads one that is already of the
+column's type, so text in a `str` column and an integer in an `int` one, and
+refuses the rest by name. What a `Numeric` or a `DateTime` stored on SQLite is
+always refused: give those a new column.
 
 ## What is built
 
