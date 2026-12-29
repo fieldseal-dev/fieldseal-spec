@@ -45,7 +45,7 @@ from django.test.utils import CaptureQueriesContext, isolate_apps
 from fieldseal_django.columnref import EncryptedCol
 from fieldseal_django.errors import FieldsealNotSupported
 
-from .models import Patient, Referral, Visit
+from .models import LegacyTwoColumn, Patient, Referral, Visit
 
 pytestmark = pytest.mark.django_db
 
@@ -186,6 +186,18 @@ def test_copying_the_stored_bytes_into_another_column_is_refused(rows):
     for value in (F("email"), Subquery(Patient.objects.values("email")[:1])):
         with pytest.raises(FieldsealNotSupported), transaction.atomic():
             Patient._base_manager.update(created=value)
+
+
+@pytest.mark.parametrize("text", ["email", "-email", "age", "hello"])
+def test_a_value_that_reads_like_a_field_name_is_written(text):
+    """Review of #611: a plain string written by `update()` was looked up as a
+    field name, so the text "email" was refused as a read of that column."""
+    row = LegacyTwoColumn.objects.create(email_legacy="x")
+    with transaction.atomic():
+        assert LegacyTwoColumn.objects.filter(
+            email__isnull=True).update(email_legacy=text) == 1
+    row.refresh_from_db()
+    assert row.email_legacy == text
 
 
 @isolate_apps("tests")

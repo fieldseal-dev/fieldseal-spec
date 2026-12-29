@@ -275,29 +275,51 @@ def computes(el: Any, outer: Any = None) -> str | None:
 
 
 def _outer_aggregate(inner: Any, outer: Any) -> str | None:
-    """An aggregate in the subquery `inner` over columns of `outer` alone, or
-    None. A table `outer` reads too is the outer one's inside `inner` when it
-    is correlated: named by `.correlate()`, or, by SQLAlchemy's own rule, when
-    `inner` reads another table beside it."""
-    around = {id(bare(t)) for f in outer.get_final_froms()
-              for t in _tables(f)}
+    """An aggregate in the subquery `inner`, or in one nested in it, over
+    columns of `outer` alone, or None."""
+    return _aggregate_over({id(bare(t)) for f in outer.get_final_froms()
+                            for t in _tables(f)}, inner, nested=False)
+
+
+def _aggregate_over(around: set[int], inner: Any, nested: bool) -> str | None:
+    """`around` holds the tables that `outer` reads and no select between it
+    and `inner` reads for itself. One of them that `inner` reads too is the
+    outer one's when it is correlated: named by `.correlate()`, left out of
+    `.correlate_except()`, or, by SQLAlchemy's own rule, when `inner` stands
+    directly in `outer` and reads another table beside it. Any other is a
+    table of `inner`'s own, for the selects inside it as well."""
     within = {id(bare(t)) for f in inner.get_final_froms()
               for t in _tables(f)}
-    named = {id(bare(f)) for f in inner._correlate or ()}
-    if not inner._auto_correlate:
-        around &= named
-    elif not within - around:
+    if inner._correlate_except is not None:
+        outers = around - {id(bare(f)) for f in inner._correlate_except}
+    elif not inner._auto_correlate:
+        outers = around & {id(bare(f)) for f in inner._correlate or ()}
+    elif nested or not within - around:
+        outers = set()
+    else:
+        outers = set(around)
+    around = around - (within - outers)
+    if not around:
         return None
-    for el in (*inner._raw_columns, *inner._order_by_clauses,
-               *inner._having_criteria):
-        for call in visitors.iterate(el):
-            if not isinstance(call, FunctionElement):
-                continue
-            tables = {id(bare(c.table)) for c in visitors.iterate(call)
+    # An aggregate of the outer rows is one wherever it stands, the WHERE
+    # included: the database computes it for the select the rows belong to.
+    todo = [*inner._raw_columns, *inner._order_by_clauses,
+            *inner._having_criteria, *inner._where_criteria]
+    while todo:
+        el = todo.pop()
+        if isinstance(el, Select):
+            hit = _aggregate_over(around, el, nested=True)
+            if hit is not None:
+                return hit
+            continue
+        if isinstance(el, FunctionElement):
+            tables = {id(bare(c.table)) for c in visitors.iterate(el)
                       if isinstance(c, ColumnClause) and c.table is not None}
-            hit = computes(call)
+            hit = computes(el)
             if tables and hit is not None and tables <= around:
                 return f"{hit} over the outer rows"
+        if not _is_from(el):
+            todo.extend(el.get_children())
     return None
 
 

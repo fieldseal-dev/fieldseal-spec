@@ -350,6 +350,31 @@ def test_the_escape_hatch(case):
     assert "0003_a" in c.applied()
 
 
+def test_a_plan_that_ends_with_the_source_gone_runs(case):
+    """Review of #611: a field and its index column removed one migration
+    each. Stopping between the two, forwards or back, was a `KeyError`."""
+    c = case(None, None, graph=graph(ops(field("RemoveField", "v")),
+                                     ops(DROP)))
+    c.migrate("0001")
+    insert(c, v_bidx=STALE)
+    c.migrate("0002")
+    c.migrate("0003")
+    c.migrate("0002")
+    assert c.applied() == {"0001_a", "0002_a"}
+
+
+def test_a_column_that_states_an_index_its_source_dropped(case):
+    """Review of #611: the column says `index_id="exact"` and the source no
+    longer declares it. Nothing serves, so nothing is refused; it was a
+    `KeyError`, on an empty table too."""
+    c = case(None, None, graph=graph(
+        ops(UNINDEX), extra=f'("v_bidx", {bidx("exact")}),'))
+    c.migrate("0001")
+    insert(c, v_bidx=STALE)
+    c.migrate("0002")
+    assert "0002_a" in c.applied()
+
+
 def test_a_change_303_refuses_is_reported_once(case):
     changed = field("AlterField", "v", enc(index(index_id="exact2")))
     c = case(None, None, graph=graph(ops(changed)))
