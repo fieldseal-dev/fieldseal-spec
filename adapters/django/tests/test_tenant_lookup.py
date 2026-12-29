@@ -17,6 +17,7 @@ import pytest
 from asgiref.sync import sync_to_async
 from django.db import connection
 from django.db.models import Q
+from django.db.models.signals import post_delete
 from django.test import override_settings
 from fieldseal.cache import CachePolicy
 from fieldseal.errors import CommitmentInvalid, KeyUnavailable
@@ -248,6 +249,21 @@ def test_an_unchecked_write_stays_in_the_tenant_only_with_the_filter(
     act(bucket)
     assert Doc.objects.filter(tenant="a").count() == 1
     assert Doc.objects.filter(tenant="b").count() == EACH - reached
+
+
+def test_a_delete_that_loads_the_rows_raises(value):
+    """With a signal connected Django reads them first, so B's row fails to
+    decrypt and nothing is deleted (review of #568)."""
+    def receiver(**kwargs):
+        pass
+
+    post_delete.connect(receiver, sender=Doc)
+    try:
+        with pytest.raises(CommitmentInvalid):
+            Doc.objects.filter(secret=value).candidates().delete()
+    finally:
+        post_delete.disconnect(receiver, sender=Doc)
+    assert Doc.objects.count() == 2 + EACH
 
 
 def test_deleting_by_verified_primary_keys_stays_in_the_tenant(value):

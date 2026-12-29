@@ -6,6 +6,7 @@ from django.db import models
 from django.db.models import Q
 
 from fieldseal_django import BlindIndex, Encrypted, FieldsealMeta, Override
+from fieldseal_django.query import FieldsealManager
 
 TABLE_PATIENT = "018f3c2e-0000-7000-8000-000000000001"
 COL_EMAIL = "018f3c2e-0000-7000-8000-000000000002"
@@ -725,3 +726,35 @@ class LegacyTyped(models.Model):
                                        null=True)
 
     fieldseal = FieldsealMeta(table_uuid=TABLE_LEGACY_TYPED)
+
+
+TABLE_LOYALTY = "018f3c2e-0000-7000-8000-0000000001f0"
+COL_LOYALTY_EMAIL = "018f3c2e-0000-7000-8000-0000000001f1"
+
+
+class Account(models.Model):
+    """A plain multi-table parent."""
+
+    points = models.IntegerField(default=0)
+
+
+class LoyaltyAccount(Account):
+    """The encrypted column on the child: an `update()` of `points` selects
+    the rows in a statement of its own first."""
+
+    email = Encrypted(
+        models.EmailField(),
+        column_uuid=COL_LOYALTY_EMAIL,
+        index=BlindIndex(
+            suite_id=0xFF01,
+            index_id="exact",
+            idf="hmac-sha512",
+            normalize="nfc-casefold-v1",
+            truncate_bits=15,
+            projected_population=100_000,
+        ),
+    )
+    email_bidx = Encrypted.index_column("email")
+
+    objects = FieldsealManager()
+    fieldseal = FieldsealMeta(table_uuid=TABLE_LOYALTY)
