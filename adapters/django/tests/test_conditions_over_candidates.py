@@ -174,11 +174,6 @@ def test_a_positive_condition_keeps_the_bucket(rows):
     assert rows.numbers(objects.filter(member())) == found
     assert rows.numbers(objects.filter(Q(pk=Subquery(bucket().filter(
         pk=OuterRef("pk")).values("pk")[:1])))) == found
-    assert rows.numbers(objects.filter(Case(
-        When(pk__in=bucket(), then=True), default=False,
-        output_field=BooleanField()))) == found
-    assert rows.numbers(objects.annotate(
-        has=flag(Q(pk__in=bucket()))).filter(has=1)) == found
     assert objects.aggregate(n=Count("pk", filter=Q(pk__in=bucket()))) == {"n": 4}
     assert objects.aggregate(n=Count("pk", filter=picked())) == {"n": 4}
 
@@ -202,21 +197,48 @@ def test_a_negation_with_no_bucket_is_served(rows):
         n=Count("pk", filter=~Q(pk__in=checked))) == {"n": 4}
 
 
+# -- an expression that does not say how it is used ----------------------------
+
+def plain():
+    return Q(pk__in=bucket())
+
+
+UNPLACED = {
+    "Case": lambda: objects.annotate(has=flag(plain())),
+    "Case, the other way round": lambda: objects.annotate(
+        has=Case(When(plain(), then=0), default=1)),
+    "Case, alias()": lambda: objects.alias(has=flag(plain())),
+    "Case, values()": lambda: objects.values("pk", has=flag(plain())),
+    "a Q": lambda: objects.annotate(has=plain()),
+    "a lookup": lambda: objects.annotate(has=member()),
+    "an aggregate": lambda: objects.annotate(n=Count("visit", filter=plain())),
+    "filter(Case)": lambda: objects.filter(Case(
+        When(plain(), then=False), default=True, output_field=BooleanField())),
+    "filter(col=Case)": lambda: objects.filter(
+        pk=Case(When(plain(), then=0), default=F("pk"))),
+    "filter(Q(col=Case))": lambda: objects.filter(
+        Q(pk=Case(When(plain(), then=0), default=F("pk")))),
+    "aggregate(Sum(Case))": lambda: objects.aggregate(n=Sum(flag(plain()))),
+}
+
+
+@pytest.mark.parametrize("build", UNPLACED.values(), ids=UNPLACED)
+def test_a_condition_that_only_its_use_would_place_is_refused(rows, build):
+    """`filter(has=1)` was right and `filter(has=0)` gave 5 and 6."""
+    with pytest.raises(FieldsealNotSupported, match="does not say how it is"):
+        build()
+
+
+def test_the_ways_out_the_message_names(rows):
+    checked = [row.pk for row in ada()]
+    has = objects.annotate(has=flag(Q(pk__in=checked)))
+    assert rows.numbers(has.filter(has=1)) == {1, 3}
+    assert rows.numbers(has.filter(has=0)) == {2, 4, 5, 6}
+    assert rows.numbers(objects.filter(pk__in=bucket()).annotate(
+        has=flag(Q(pk__gt=0)))) == {1, 2, 3, 4}
+
+
 # -- what is still not read ----------------------------------------------------
-
-@pytest.mark.parametrize("build", [
-    lambda: objects.annotate(has=flag(Q(pk__in=bucket()))).filter(has=0),
-    lambda: objects.annotate(has=Q(pk__in=bucket())).filter(has=False),
-    lambda: objects.annotate(
-        n=Count("visit", filter=Q(pk__in=bucket()))).filter(n=0),
-    lambda: objects.filter(Case(When(pk__in=bucket(), then=False), default=True,
-                                output_field=BooleanField())),
-], ids=["Case", "annotate(Q)", "an aggregate", "filter(Case)"])
-def test_a_condition_that_only_its_use_negates_is_a_residue(rows, build):
-    """Right with `has=1` and short with `has=0`: the position is in what the
-    caller does with the name. `docs/12` §3.2 and the README say so."""
-    assert rows.numbers(build()) == {5, 6}
-
 
 def test_a_model_with_no_encrypted_column_is_a_residue(rows):
     """Django's own queryset builds it, and nobody reads the position."""

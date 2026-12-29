@@ -166,6 +166,20 @@ def _embedded_index_query(value: Any, bucket_only: bool = False,
     return None
 
 
+def _conditions_of_cases(value: Any) -> list[Any]:
+    """Every `Case` in `value`: what a condition in one selects depends on the
+    results beside it, `then=1` or `then=0`, which are not read."""
+    found: list[Any] = []
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, models.Case):
+            found.append(node)
+        elif not isinstance(node, models.QuerySet):
+            stack.extend(_parts(node))
+    return found
+
+
 def _subtracts(node: Any) -> bool:
     """Whether what is below `node` is negated: `~Q(...)`, `~Exists(...)`, and
     XOR, which is negation once expanded."""
@@ -1350,6 +1364,8 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
                 self._refuse_bucket_operand(f"Q({key}=...)", value)
             else:
                 self._refuse_subtracted_index((value,), f"Q({key}=...)")
+                self._refuse_unplaced_index(
+                    _conditions_of_cases(value), "filter")
             field, lookup, traversed = self._resolve(key)
             if not isinstance(field, Encrypted):
                 continue
@@ -1669,7 +1685,11 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
             self._refuse_sql_answered("aggregate")
         for expr in (*args, *kwargs.values()):
             self._check_computed_expression(expr, "aggregate")
-        self._refuse_subtracted_index((*args, *kwargs.values()), "aggregate()")
+        exprs = (*args, *kwargs.values())
+        self._refuse_subtracted_index(exprs, "aggregate()")
+        self._refuse_unplaced_index(
+            [case for expr in exprs for case in _conditions_of_cases(expr)],
+            "aggregate")
         return super().aggregate(*args, **kwargs)
 
     def update(self, **kwargs: Any) -> int:
@@ -2049,6 +2069,36 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
                 "[#100]). Materialize the verified rows first and annotate "
                 "from their primary keys "
                 "(Exists(Model.objects.filter(pk__in=[o.pk for o in qs])))."
+            )
+        # A bucket that an annotation holds is refused wherever it stands. One
+        # that `filter()` is given has a position, unless a `Case` decides it.
+        exprs = (*args, *kwargs.values())
+        self._refuse_unplaced_index(
+            exprs if method in ("annotate", "alias")
+            else [case for expr in exprs for case in _conditions_of_cases(expr)],
+            method)
+
+    def _refuse_unplaced_index(self, exprs: Any, method: str) -> None:
+        """Refuse a bucket in an expression that does not say how it is used.
+
+        `annotate(has=Case(When(pk__in=bucket, then=1), default=0))` is right
+        with `filter(has=1)` and drops rows with `filter(has=0)`, and the name
+        cannot tell which is coming (#585). `annotate(has=Exists(bucket))` is
+        refused for that reason, and this is the same question in a `Q`.
+        """
+        for expr in exprs:
+            if _embedded_index_query(expr, bucket_only=True) is None:
+                continue
+            raise FieldsealNotSupported(
+                f"`{method}()` holds a queryset whose rows a blind index "
+                "selected (`.candidates()`) in a condition of an expression. "
+                "The expression does not say how it is used: "
+                "`filter(name=1)` keeps the rows spec §7.4 adds to the match, "
+                "and `filter(name=0)` drops them from the answer, where "
+                "nothing can put them back (spec §10.2, G24 [#100]). "
+                "Materialize the verified rows first and use their primary "
+                "keys (`When(pk__in=[row.pk for row in rows], ...)`), or put "
+                "the candidates in a `filter()` of their own."
             )
 
     def _refuse_subtracted_index(self, exprs: Any, at: str) -> None:

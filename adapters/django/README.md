@@ -735,10 +735,10 @@ only directly. `^` does too. That includes a queryset that only sorts a slice,
 groups or joins (`FilteredRelation`) by them, and one that an expression
 negates, as in `annotate(rest=Case(When(~Q(pk__in=...), ...)))` or
 `aggregate(n=Count("pk", filter=~Q(pk__in=...)))`. On any other model nothing
-refuses them, and the answer can miss rows. A condition that is not negated,
-such as `annotate(has=Case(When(pk__in=qs.candidates(), then=1), default=0))`,
-is served on every model: `filter(has=1)` returns the candidates, and
-`filter(has=0)` misses rows. Use the verified primary keys in all of these.
+refuses them, and the answer can miss rows. A condition in an annotation is
+refused without a negation too, as in
+`annotate(has=Case(When(pk__in=qs.candidates(), then=1), default=0))`:
+`filter(has=0)` would miss rows. Use the verified primary keys in all of these.
 
 Two more things do not go through the adapter:
 
