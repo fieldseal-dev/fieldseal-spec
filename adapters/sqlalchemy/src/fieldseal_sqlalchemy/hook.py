@@ -61,7 +61,7 @@ from .reads import (
     elements,
     executed,
 )
-from .types import IndexValue, Sealed
+from .types import DERIVED, IndexValue, Sealed
 
 _MISSING: Any = object()
 
@@ -303,7 +303,7 @@ class Installation:
         if self._private and self._private.get(
                 id(clauseelement)) is clauseelement:
             del self._private[id(clauseelement)]
-            approve([], execution_options)  # no lookup, and none left over
+            DERIVED.set({})  # it holds no lookup, and none is left over
             return clauseelement, multiparams, params
         held = executed(clauseelement)
         if held is not clauseelement:  # a Sequence or a column default
