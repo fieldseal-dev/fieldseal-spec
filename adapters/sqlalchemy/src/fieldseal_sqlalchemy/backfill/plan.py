@@ -19,8 +19,16 @@ from ..install import _by_engine, _by_metadata, _OrmView, _root_engine
 from ..types import Encrypted, IndexColumn
 from . import config, state
 from .base import PROCEDURE_VERSION, BackfillError
-from .catalog import Catalog, KeyColumn, tenant_kind
+from .catalog import (
+    Catalog,
+    KeyColumn,
+    scope_value,
+    tenant_bytes,
+    tenant_kind,
+)
+from .confighash import sha256_hex
 from .database import Database, check_engine
+from .rows import Row
 
 #: PROCEDURE §5.3: the least `sqlite_yield`. SQLite's default busy handler,
 #: which a waiting writer sleeps in, sleeps at most 100 ms between retries,
@@ -28,7 +36,7 @@ from .database import Database, check_engine
 MIN_SQLITE_YIELD = 0.1
 
 #: The jobs this version runs.
-JOBS = ("encrypt", "reindex")
+JOBS = ("encrypt", "rotate", "reindex", "clear")
 
 #: §3.6 types whose legacy column already holds the rendering, so that a
 #: value converted to bytes by a migration can be encrypted in place.
@@ -158,12 +166,38 @@ class Plan:
     config_hash: str
     #: what the operator should know before the run starts
     notes: tuple[str, ...] = ()
+    #: `clear`'s tenant, as a value of the tenant column's type, and as the
+    #: `tenant_id` a row's renders to (PROCEDURE §14.2). None: every row
+    scope_value: Any = None
+    scope: bytes | None = None
+
+    def indexes(self, target: Target) -> tuple[tuple[str, IndexBinding], ...]:
+        """`target`'s indexes whose values a batch reads."""
+        if self.job == "clear":
+            return target.indexes
+        return () if target.fill is None else (target.fill,)
 
     @property
     def index_columns(self) -> list[sa.Column[Any]]:
-        """The index columns a batch selects: `reindex`'s targets."""
-        return [self.table.c[t.fill[0]] for t in self.targets
-                if t.fill is not None]
+        return [self.table.c[key] for t in self.targets
+                for key, _ in self.indexes(t)]
+
+    @property
+    def prefilter(self) -> str | None:
+        """What a `clear` run says of its select (PROCEDURE §14.2)."""
+        if self.job != "clear":
+            return None
+        if self.scope is None or self.tenant is None:
+            return "prefilter: none (every row is in the scope)"
+        return (f"prefilter: an equality on {self.tenant.key} in the select; "
+                "each selected row is then compared with the scope byte for "
+                "byte, and a row outside it is skipped (PROCEDURE §14.2)")
+
+    def in_scope(self, row: Row) -> bool:
+        """Whether `clear` covers the row: its tenant is the scope's, byte
+        for byte (PROCEDURE §14.2)."""
+        return self.scope is None or tenant_bytes(
+            self.tenant_kind or "", row.tenant) == self.scope
 
     @property
     def in_place_conversions(self) -> list[str]:
@@ -213,6 +247,35 @@ def reindex_plan(at: Site, table: str, targets: Sequence[tuple[str, str]],
                  fill=fill, check=check)
 
 
+def rotate_plan(at: Site, table: str, columns: Sequence[str] | None = None,
+                tenant: str | None = None) -> Plan:
+    """Resolve and check a `rotate` run over `table` (PROCEDURE §7)."""
+    return _plan("rotate", at, at.table(table), columns, tenant)
+
+
+@dataclass(frozen=True)
+class Scope:
+    """What the operator said a `clear` covers: one tenant, as text or in
+    hex, or every row."""
+
+    text: str | None = None
+    hex: str | None = None
+    all_rows: bool = False
+
+    @property
+    def tenant_given(self) -> bool:
+        return self.text is not None or self.hex is not None
+
+
+def clear_plan(at: Site, table: str, columns: Sequence[str] | None = None,
+               tenant: str | None = None, scope: Scope = Scope(),  # noqa: B008
+               *, check: bool = False) -> Plan:
+    """Resolve and check a `clear` run over `table` (PROCEDURE §14), or with
+    `check` §14.5's check of its scope, which runs under any read mode."""
+    return _plan("clear", at, at.table(table), columns, tenant, scope=scope,
+                 check=check)
+
+
 def verify_plan(at: Site, table: str, columns: Sequence[str] | None = None,
                 sources: Mapping[str, str] | None = None,
                 tenant: str | None = None) -> Plan:
@@ -232,6 +295,7 @@ def _plan(job: str, at: Site, installed: TableState,
           columns: Sequence[str] | None, tenant: str | None, *,
           sources: Mapping[str, str] | None = None,
           fill: Mapping[str, str] | None = None, check: bool = False,
+          scope: Scope | None = None,
           members: dict[str, dict[str, str] | None] | None = None) -> Plan:
     """Every job's plan. With `check`, it is for a check, which writes
     nothing. A resume passes `members`, each column's `tenant` member as
@@ -273,6 +337,9 @@ def _plan(job: str, at: Site, installed: TableState,
         targets = tuple(replace(t, fill=_fill(name, t, fill[t.column.key],
                                               check)) for t in targets)
 
+    if scope is not None and members is None:
+        _check_scope(name, targets, scope)
+
     dialect = at.db.engine.dialect
     tenant_column, kind = None, None
     if tenant is not None:
@@ -295,6 +362,11 @@ def _plan(job: str, at: Site, installed: TableState,
             "a column that is not tenant-bound has no tenant column "
             "(PROCEDURE §5.5).")
 
+    value = tenant_id = None
+    if scope is not None and scope.tenant_given and kind is not None:
+        value = scope_value(kind, scope.text, scope.hex)
+        tenant_id = tenant_bytes(kind, value)
+
     with at.db.reading() as conn:
         catalog = Catalog(conn, table)
         key = catalog.key()
@@ -310,16 +382,19 @@ def _plan(job: str, at: Site, installed: TableState,
             job=job,
             table_uuid=targets[0].binding.table_uuid,
             # a job that writes no envelope records none (PROCEDURE §4)
-            write_suite=at.client.write_suite if job == "encrypt" else None,
+            write_suite=(at.client.write_suite
+                         if job in ("encrypt", "rotate") else None),
             cursor=[(k.name, k.kind) for k in key],
             targets=[config.Target(
                 t.uuid, t.binding.kind,
                 None if t.source is None else catalog.name(t.source),
                 tuple(i.index_id for _, i in (
-                    t.indexes if t.fill is None else [t.fill])),
+                    [t.fill] if t.fill is not None else
+                    t.indexes if job in ("encrypt", "clear") else [])),
                 members[t.uuid])
                 for t in targets],
             indexes=at.client.indexes,
+            scope=None if tenant_id is None else sha256_hex(tenant_id),
         )
     if not any(members.values()):
         tenant_column = kind = None
@@ -329,7 +404,45 @@ def _plan(job: str, at: Site, installed: TableState,
         site=at, job=job, table=table, key=key, targets=targets,
         tenant=tenant_column, tenant_kind=kind, versions=versions,
         config=document, config_text=text, config_hash=config.digest(text),
-        notes=(*notes, *_naive_datetimes(at, targets)))
+        notes=(*notes, *_naive_datetimes(at, targets)),
+        scope_value=value, scope=tenant_id)
+
+
+def _check_scope(name: str, targets: Sequence[Target], scope: Scope) -> None:
+    """PROCEDURE §14.2: one run, one kind of scope."""
+    bound = [t.column.key for t in targets if t.binding.tenant_bound]
+    unbound = [t.column.key for t in targets if not t.binding.tenant_bound]
+    if bound and unbound:
+        raise BackfillError(
+            f"refused: {', '.join(bound)} of {name} is tenant-bound and "
+            f"{', '.join(unbound)} is not. A clear run clears one kind of "
+            "scope, one tenant's rows or every row: name the columns with "
+            "--columns and run one clear for each kind (PROCEDURE §14.2). "
+            "Nothing was written.")
+    if not bound:
+        if scope.tenant_given:
+            raise BackfillError(
+                "refused: no column of this run is tenant-bound, so its "
+                "scope is every row (spec §5.2: the whole column is one key "
+                "scope), and a tenant names nothing. Drop --scope and give "
+                "--all-rows (PROCEDURE §14.2). Nothing was written.")
+        if not scope.all_rows:
+            raise BackfillError(
+                "refused: no column of this run is tenant-bound, so a clear "
+                "run clears every row of the table. Say so with --all-rows "
+                "(PROCEDURE §14.2). Nothing was written.")
+        return
+    how = ("with --scope (or --scope-hex for a binary tenant column) "
+           "(PROCEDURE §14.2). Nothing was written.")
+    if scope.all_rows:
+        raise BackfillError(
+            f"refused: {', '.join(bound)} of {name} is tenant-bound, and "
+            "--all-rows would clear every tenant's index values. Name the "
+            f"tenant {how}")
+    if not scope.tenant_given:
+        raise BackfillError(
+            f"refused: {', '.join(bound)} of {name} is tenant-bound, and "
+            f"this run names no tenant to clear. Name it {how}")
 
 
 def _source(table: sa.Table, target: str,
@@ -434,13 +547,15 @@ def _naive_datetimes(at: Site, targets: Sequence[Target]) -> list[str]:
     return out
 
 
-def plan_for(at: Site, run: state.Run) -> Plan:
+def plan_for(at: Site, run: state.Run, scope: Scope = Scope(),  # noqa: B008
+             ) -> Plan:
     """The plan a stored run resumes under, rebuilt from the live code.
 
     The column set, each column's legacy column and the tenant column are the
     run's own, read from its stored `config`; everything else is rebuilt from
     the live client and declarations and compared (PROCEDURE §4, *On
-    resume*).
+    resume*). A `clear` run records a digest of its tenant, so the operator
+    names it again in `scope`, and the comparison covers it (§14.2).
     """
     if run.procedure_version != PROCEDURE_VERSION:
         raise BackfillError(
@@ -452,6 +567,22 @@ def plan_for(at: Site, run: state.Run) -> Plan:
             f"run {run.run_id} is a `{run.job}` job, which this frontend "
             "does not implement.")
     stored = json.loads(run.config)
+    if run.job != "clear" and scope.tenant_given:
+        raise BackfillError(
+            f"run {run.run_id} is a `{run.job}` job, which has no scope; "
+            "--scope is for a `clear` run (PROCEDURE §14.2).")
+    if run.job == "clear" and stored.get("scope") is None:
+        if scope.tenant_given:
+            raise BackfillError(
+                f"run {run.run_id} clears every row of its table, so --scope "
+                "names nothing. Resume it without one (PROCEDURE §14.2). "
+                "Nothing was written.")
+    elif run.job == "clear" and not scope.tenant_given:
+        raise BackfillError(
+            f"run {run.run_id} clears one tenant's rows, and records only a "
+            "digest of that tenant. Name the tenant again with --scope (or "
+            "--scope-hex for a binary tenant column); one other than the "
+            "run's is refused (PROCEDURE §14.2). Nothing was written.")
     installed = next(
         (s for s in at.installation.tables.values()
          if any(b.table_uuid.hex() == run.table_uuid
@@ -541,7 +672,8 @@ def plan_for(at: Site, run: state.Run) -> Plan:
         if b.tenant_bound and shared is None:
             unplaced.append(f"columns[{u}].tenant")
     live = _plan(run.job, at, installed, columns, tenant, sources=sources,
-                 fill=fill, members=members)
+                 fill=fill, members=members,
+                 scope=scope if run.job == "clear" else None)
     differing = sorted({*config.differences(stored, live.config), *unplaced})
     if differing or live.config_hash != run.config_hash:
         raise BackfillError(_refusal(run.run_id, differing or ["config"]))

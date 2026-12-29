@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 import sqlalchemy as sa
+from fieldseal.keyprovider import StaticKeyProvider
 
 from fieldseal_sqlalchemy import (
     Encrypted,
@@ -24,6 +25,7 @@ from fieldseal_sqlalchemy import (
     tenant_scope,
 )
 from fieldseal_sqlalchemy.backfill import (
+    clear,
     earlier,
     plan,
     runner,
@@ -33,7 +35,15 @@ from fieldseal_sqlalchemy.backfill import (
 )
 from fieldseal_sqlalchemy.backfill.plan import Limits
 
-from .conftest import client_kwargs, email_index, install, url
+from .conftest import (
+    DEK,
+    INDEX_KEY,
+    KEY_ID,
+    client_kwargs,
+    email_index,
+    install,
+    url,
+)
 
 T_PERSON = "018f6c2e-6a40-7a1e-9a3b-6c1d2e3f4b50"
 U_EMAIL = "018f6c2e6a407a1e9a3b6c1d2e3f4b51"
@@ -45,6 +55,33 @@ FAST = Limits(batch_size=10, rows_per_second=1_000_000)
 #: The columns `App.raw` reads and `App.seed` writes.
 NAMES = ("id", "email", "email_bidx", "email_new", "email_old", "note",
          "note_bidx", "note_old", "tenant", "region", "touched")
+
+
+NEW_KEY, NEWER_KEY = bytes(range(16, 32)), bytes(range(32, 48))
+
+
+class TwoVersions:
+    """A key provider that holds several data keys, one of them active, and
+    the tests' one index key."""
+
+    def __init__(self, active: bytes = KEY_ID) -> None:
+        self.deks = {KEY_ID: DEK, NEW_KEY: bytes(range(64, 96)),
+                     NEWER_KEY: bytes(range(96, 128))}
+        self.active = active
+        self._static = StaticKeyProvider(
+            key_id=KEY_ID, tenant_dek=DEK, tenant_index_key=INDEX_KEY)
+
+    def encryption_key(self, ctx: Any) -> Any:
+        if ctx.purpose != "encrypt":
+            return self._static.encryption_key(ctx)
+        return self.deks[self.active], self.active
+
+    def decryption_keys(self, header: Any) -> Any:
+        dek = self.deks.get(bytes(header.key_id))
+        return [] if dek is None else [dek]
+
+    def index_key(self, ctx: Any, version: int) -> Any:
+        return self._static.index_key(ctx, version)
 
 
 class Kill(BaseException):
@@ -178,6 +215,38 @@ class App:
                               targets or [("email", "v2")], tenant)
         return p, earlier.new_run(p, warn=self.said.append)
 
+    def rotate(self, columns: Iterable[str] | None = ("email",),
+               tenant: str | None = None, *, limits: Limits = FAST,
+               hooks: runner.Hooks | None = None) -> runner.Outcome:
+        p, run = self.begin_rotate(columns, tenant)
+        return drive(p, run, limits=limits, hooks=hooks)
+
+    def begin_rotate(self, columns: Iterable[str] | None = ("email",),
+                     tenant: str | None = None
+                     ) -> tuple[plan.Plan, state.Run]:
+        p = plan.rotate_plan(self.site, self.t.fullname,
+                             None if columns is None else list(columns),
+                             tenant)
+        return p, earlier.new_run(p, warn=self.said.append)
+
+    def clear_plan(self, columns: Iterable[str] | None = ("note",),
+                   tenant: str | None = "tenant", *,
+                   scope: str | None = None, scope_hex: str | None = None,
+                   all_rows: bool = False, check: bool = False) -> plan.Plan:
+        return plan.clear_plan(
+            self.site, self.t.fullname,
+            None if columns is None else list(columns), tenant,
+            plan.Scope(scope, scope_hex, all_rows), check=check)
+
+    def clear(self, *args: Any, hooks: runner.Hooks | None = None,
+              **kw: Any) -> runner.Outcome:
+        p = self.clear_plan(*args, **kw)
+        return drive(p, earlier.new_run(p, warn=self.said.append),
+                     hooks=hooks)
+
+    def clear_check(self, *args: Any, **kw: Any) -> clear.CheckResult:
+        return clear.check(self.clear_plan(*args, check=True, **kw), FAST)
+
     def check(self, *targets: tuple[str, str], tenant: str | None = None,
               n: int = sample.DEFAULT_N, **kw: Any) -> sample.SampleResult:
         p = plan.reindex_plan(self.site, self.t.fullname,
@@ -195,10 +264,11 @@ class App:
             list(in_place)), n, FAST, **kw)
 
     def resume(self, run_id: str, *, limits: Limits = FAST,
-               hooks: runner.Hooks | None = None) -> runner.Outcome:
+               hooks: runner.Hooks | None = None, scope: str | None = None
+               ) -> runner.Outcome:
         run = self.run(run_id)
-        return drive(plan.plan_for(self.site, run), run, limits=limits,
-                     hooks=hooks, resumed=True)
+        return drive(plan.plan_for(self.site, run, plan.Scope(scope)), run,
+                     limits=limits, hooks=hooks, resumed=True)
 
     def run(self, run_id: str) -> state.Run:
         with self.engine.connect() as c:

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import decimal
 import enum
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -108,7 +109,11 @@ class Reader:
                  *, tenant: sa.Column[Any] | None = None,
                  versions: Sequence[sa.Column[Any]] = (),
                  indexes: Sequence[sa.Column[Any]] = (),
-                 sqlite: bool) -> None:
+                 only: Any = None, sqlite: bool) -> None:
+        """`only` is `clear`'s tenant, a value of the tenant column's type:
+        a condition that spares the select other tenants' rows. It is the
+        database's comparison, so it can let some of them through and miss a
+        row of the tenant's (PROCEDURE §14.2)."""
         self._key = tuple(key)
         self._targets = tuple(targets)
         self._tenant = tenant
@@ -124,6 +129,9 @@ class Reader:
             table.name, *(sa.column(n) for n in dict.fromkeys(
                 c.name for c in named)), schema=table.schema)
 
+        self._only = None if only is None or tenant is None else (
+            self._raw(tenant).in_(_spellings(tenant, only, sqlite)))
+
     # -- the select ---------------------------------------------------------
 
     def select(self, conn: Connection, *, after: tuple[Any, ...] | None,
@@ -136,6 +144,8 @@ class Reader:
         what tells a value's class: no legacy value, tenant or version.
         """
         where = None if after is None else self._where(after, ">")
+        if self._only is not None:
+            where = self._only if where is None else sa.and_(where, self._only)
         if classes:
             return self._select(conn, where, limit, lock, _Read.CLASSES)
         return self._whole(conn, where, limit, lock)
@@ -285,6 +295,20 @@ class Reader:
         if _same_type_misreads(source, conn):
             out.append(self._raw(source))
         return out
+
+
+def _spellings(column: sa.Column[Any], value: Any, sqlite: bool) -> list[Any]:
+    """How a tenant can be stored: a UUID as text has two forms."""
+    if isinstance(value, uuid.UUID):
+        if sqlite:
+            return [sa.literal(v, sa.String()) for v in (value.hex, str(value))]
+        native = sa.Uuid(as_uuid=True, native_uuid=getattr(
+            column.type, "native_uuid", True))
+        return [sa.literal(value, native)]
+    if isinstance(value, int):
+        return [sa.literal(value, sa.BigInteger())]
+    return [sa.literal(value, sa.LargeBinary() if isinstance(value, bytes)
+                       else sa.Text())]
 
 
 def _bytes(value: Any) -> bytes | Unreadable | None:

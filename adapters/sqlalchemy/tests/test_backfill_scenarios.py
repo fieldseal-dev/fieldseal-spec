@@ -9,24 +9,9 @@ from pathlib import Path
 HERE = Path(__file__).parent
 PROCEDURE = HERE.parents[2] / "tools/backfill/PROCEDURE.md"
 
-
-def _ids(*spans: str) -> set[str]:
-    out = set()
-    for span in spans:
-        first, _, last = span.partition("-")
-        out |= {f"BF-{n:02d}" for n in range(int(first),
-                                             int(last or first) + 1)}
-    return out
-
-
 #: The sample check compares the pair its own pass read, so it reads no row
 #: again.
 NOT_APPLICABLE = {"BF-66"}
-
-#: The jobs not built yet (#562): `rotate`, `clear` and its check.
-ROTATE = _ids("11-13")
-CLEAR = _ids("46-56")
-NOT_BUILT = ROTATE | CLEAR
 
 
 def test_every_scenario_is_a_test_or_is_named_here() -> None:
@@ -37,4 +22,4 @@ def test_every_scenario_is_a_test_or_is_named_here() -> None:
              for m in re.findall(r"^def test_bf(\d+k?)_",
                                  path.read_text(encoding="utf-8"), re.M)}
     assert cited <= listed
-    assert listed - cited == NOT_APPLICABLE | NOT_BUILT
+    assert listed - cited == NOT_APPLICABLE

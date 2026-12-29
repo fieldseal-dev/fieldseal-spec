@@ -8,9 +8,10 @@ codes, identifiers and the `config` document only.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Any
 
-from . import state
+from . import clear, state
 from .plan import Limits
 from .runner import Outcome
 from .sample import METHOD, SampleResult
@@ -45,6 +46,61 @@ index before this run started, and a new reindex run of it writes no value and
 records no failure. A sample check should find no mismatch first. Until the
 switch the old index serves every lookup; remove it only after the switch."""
 
+#: PROCEDURE §9 text 2, verbatim.
+ROTATE_END = """\
+This run is not proof that the old key is unused. Run verify: an old key version
+may be destroyed only when the census shows no envelope under it in any table
+and column it covers. Backups that hold envelopes under a destroyed key become
+undecryptable."""
+
+#: PROCEDURE §9 text 8, verbatim.
+CLEAR_START = """\
+This run clears the blind-index values of one scope's rows. Every equality
+lookup in the scope stops finding its rows, with nothing raised. No tool here
+fills a serving index again: undoing a mistaken clear needs the application to
+write the rows again, while the scope's keys still exist. Start it only when
+the application no longer reads or writes this scope. It clears the index
+columns this adapter declares and nothing else: an index column whose
+declaration was removed, and every backup, snapshot, replica and export, keep
+the values they hold now. Re-run with --acknowledge-lookups-end to proceed."""
+
+#: PROCEDURE §9 text 9, verbatim.
+CLEAR_END = """\
+This run is one line of a shred's inventory, not proof that the scope is
+shredded. The shred is complete only when the scope's data key and index key
+are destroyed, in every version, and a clear check started after that and
+after this run's last batch finds no index value and no value that is not an
+envelope, in every column the scope covers. Index columns no longer declared,
+caches, queues, replicas, exports and backups are outside that check. The
+envelopes stay: once the keys are destroyed, delete the scope's rows or set
+their values to NULL before reindex, rotate or verify is run on this table
+again."""
+
+#: §9 item 4 for `rotate`: a failed value is still under its old key, and
+#: an anomalous one is not an envelope at all.
+NOT_ROTATED = ("The table is NOT fully converted: this run left values that "
+               "are not envelopes under the write key.")
+
+NOT_CLEARED = ("The scope is NOT cleared: this run recorded failures, and a "
+               "row it failed still holds its index values.")
+
+#: §14.5: zero rows is the gate once the scope's rows are deleted, and also
+#: what a mistyped tenant gives, so it is said apart from the gate.
+NO_ROW_IN_SCOPE = (
+    "No row of the table is in this scope. That is the gate if the scope's "
+    "rows were deleted. If they were not, the scope names no tenant in this "
+    "table: compare {digest} with the SHA-256 of the tenant you "
+    "meant, as the tenant column renders it (for text, UTF-8 in the "
+    "normalization the rows hold; PROCEDURE §5.5, §14.5).")
+
+NO_STATE_TABLE = (
+    "No backfill state table was found in the engine's database, so the tenant "
+    "column was compared with no earlier run (PROCEDURE §14.6). That is "
+    "right where no backfill ever ran in this database. If one did, its "
+    "state tables are not visible here (another database, or a schema off "
+    "the search path): make them visible and check again before the shred "
+    "relies on this report.")
+
 NOT_INDEXED = ("The index is NOT complete: this run recorded failures. A row "
                "it failed has no value in the target index, or, under "
                "STALE_INDEX, has one where its column is NULL.")
@@ -53,12 +109,37 @@ NOT_CONVERTED = ("The table is NOT fully converted: this run left values it "
                  "did not encrypt.")
 
 
+@dataclass(frozen=True)
+class _Job:
+    """What the final report says of a job (§9 item 4)."""
+
+    #: said first where the run left something undone
+    unfinished: str
+    #: whether an anomalous value is something the job left undone
+    anomalies_count: bool
+    not_proof: str
+    #: §9's text for the end of every run
+    end: str | None = None
+
+
+_JOBS = {
+    "encrypt": _Job(NOT_CONVERTED, True, "every value was converted"),
+    "rotate": _Job(NOT_ROTATED, True, "every value is under the write key",
+                   ROTATE_END),
+    "reindex": _Job(NOT_INDEXED, False, "every row has the index",
+                    REINDEX_END),
+    "clear": _Job(NOT_CLEARED, True, "the scope holds no index value",
+                  CLEAR_END),
+}
+
+
 def start_lines(run: state.Run, resumed: bool, limits: Limits, *,
-                sqlite: bool) -> list[str]:
-    """§9 item 3. `sqlite_yield` is named only on SQLite, the one database
-    that takes it (§5.2 step 9)."""
+                sqlite: bool, prefilter: str | None = None) -> list[str]:
+    """§9 item 3; for `clear`, also how its select is narrowed (§14.2).
+    `sqlite_yield` is named only on SQLite, the one database that takes it
+    (§5.2 step 9)."""
     yielding = f" sqlite_yield={limits.sqlite_yield:g}" if sqlite else ""
-    return [
+    lines = [
         f"run {run.run_id}: job {run.job}, "
         f"{'resumed' if resumed else 'new'}, table {run.table_name}",
         f"config: {run.config}",
@@ -69,6 +150,7 @@ def start_lines(run: state.Run, resumed: bool, limits: Limits, *,
         "replication-lag throttling: not active (this frontend does not "
         "implement it; throttle with --rows-per-second)",
     ]
+    return lines if prefilter is None else [*lines, prefilter]
 
 
 def final(outcome: Outcome) -> dict[str, Any]:
@@ -112,6 +194,8 @@ def final(outcome: Outcome) -> dict[str, Any]:
     if run.job == "reindex":
         # An anomaly is a value `encrypt` has not converted: a count only.
         doc["index_complete"] = complete
+    elif run.job == "clear":
+        doc["scope_cleared"] = complete  # it records no anomaly
     else:
         doc["fully_converted"] = complete and run.values_anomalous == 0
     return doc
@@ -125,12 +209,10 @@ def final_lines(outcome: Outcome) -> list[str]:
     """§9 item 4, human-readable, then the same report as one JSON line."""
     doc = final(outcome)
     lines = []
-    reindex = doc["job"] == "reindex"
-    if reindex:
-        if doc["values_failed"]:
-            lines.append(NOT_INDEXED)
-    elif doc["values_failed"] or doc["values_anomalous"]:
-        lines.append(NOT_CONVERTED)
+    job = _JOBS[doc["job"]]
+    if doc["values_failed"] or (doc["values_anomalous"]
+                                and job.anomalies_count):
+        lines.append(job.unfinished)
     if outcome.stopped_by_max_failures:
         lines.append(
             "Stopped: --max-failures was reached. The run is still `running` "
@@ -165,10 +247,14 @@ def final_lines(outcome: Outcome) -> list[str]:
     if doc["status"] == "complete":
         lines.append(
             "`complete` means the cursor reached the end of the table, not "
-            + ("that every row has the index." if reindex
-               else "that every value was converted."))
-    if reindex:
-        lines.append(REINDEX_END)  # §9 item 7
+            f"that {job.not_proof}.")
+        if doc["job"] == "clear" and not (
+                doc["values_written"] + doc["values_current"]
+                + doc["values_null"] + doc["values_failed"]):
+            lines.append(NO_ROW_IN_SCOPE.format(
+                digest="the `scope` in the configuration above"))
+    if job.end is not None:
+        lines.append(job.end)
     lines.append(json.dumps(doc, sort_keys=True))
     return lines
 
@@ -344,4 +430,48 @@ def verify_lines(result: VerifyResult) -> list[str]:
                 "mismatched": c.mismatched, "failed_by_code": c.failed},
         } for c in result.columns],
     }, sort_keys=True))
+    return lines
+
+
+def check_lines(result: clear.CheckResult) -> list[str]:
+    """§14.5's report: per column, counts only, and the scope by its digest.
+    Never the tenant, which is a value (§9 item 5)."""
+    lines = ["clear check over "
+             + ("every row" if result.scope is None else "one tenant's rows")]
+    if result.scope is not None:
+        lines.append("scope: the tenant whose rendering has SHA-256 "
+                     f"{result.scope}")
+    lines.append(f"rows scanned {result.rows_scanned}; rows in the scope "
+                 f"{result.rows_in_scope}")
+    for c in result.columns:
+        lines.append(
+            f"  column {c.column}: {c.values} value(s) in the scope; null "
+            f"{c.null}, envelopes {c.envelopes}, not envelopes "
+            f"{c.not_envelopes}")
+        lines += [f"    index {index_id}: {n} value(s)"
+                  for index_id, n in c.index_values.items()
+                  ] or ["    no declared index"]
+    if not result.earlier_runs_compared:
+        lines.append(NO_STATE_TABLE)
+    if not result.rows_in_scope:
+        lines.append(NO_ROW_IN_SCOPE.format(digest="the digest above"))
+    lines.append(
+        "At the gate: the scope's rows hold no index value and no value that "
+        "is not an envelope in these columns. This counts the declared index "
+        "columns only; the rest of the shred is in PROCEDURE §8 and §14.4."
+        if result.at_gate else
+        "NOT at the gate: the scope's rows still hold index values, or "
+        "values that are not envelopes, in the columns above. Run clear for "
+        "the index values; a value that is not an envelope is plaintext or "
+        "damage, and destroying a key does not erase it (PROCEDURE §14.5).")
+    lines.append(json.dumps({
+        "all_rows": result.scope is None, "scope": result.scope,
+        "rows_scanned": result.rows_scanned,
+        "rows_in_scope": result.rows_in_scope, "at_gate": result.at_gate,
+        "earlier_runs_compared": result.earlier_runs_compared,
+        "columns": [{
+            "column": c.column, "values": c.values, "null": c.null,
+            "envelopes": c.envelopes, "not_envelopes": c.not_envelopes,
+            "index_values": c.index_values, "at_gate": c.at_gate}
+            for c in result.columns]}, sort_keys=True))
     return lines

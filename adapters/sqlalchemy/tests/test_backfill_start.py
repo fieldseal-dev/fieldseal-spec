@@ -202,7 +202,7 @@ def test_a_run_of_two_tenant_columns_or_another_job_is_not_resumed(
 
     edit(app, run_id, split)
     cannot_resume(app, run_id, "more than one tenant column")
-    app.sql("UPDATE fieldseal_backfill_runs SET job = 'rotate'")
+    app.sql("UPDATE fieldseal_backfill_runs SET job = 'shred'")
     with pytest.raises(BackfillError, match="does not implement"):
         app.resume(run_id)
 

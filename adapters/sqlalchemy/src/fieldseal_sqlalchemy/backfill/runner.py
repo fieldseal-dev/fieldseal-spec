@@ -14,13 +14,15 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import sqlalchemy as sa
+from fieldseal import HeaderFields, read_header
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError, StatementError
 
+from ..binding import ColumnBinding
 from ..types import IndexValue, Sealed
 from . import state
 from .base import BackfillError
-from .catalog import decode_key
+from .catalog import decode_key, tenant_bytes
 from .plan import Limits, Plan, Target
 from .ratelimit import TokenBucket
 from .rows import Reader, Row, Unreadable
@@ -121,9 +123,11 @@ class Runner:
         self._reader = Reader(
             p.table, p.key, [(t.column, t.source) for t in p.targets],
             tenant=p.tenant, versions=[v.column for v in p.versions],
-            indexes=p.index_columns, sqlite=self._db.sqlite)
-        self._job = {"encrypt": self._encrypt,
-                     "reindex": self._reindex}[p.job]
+            indexes=p.index_columns, only=p.scope_value, sqlite=self._db.sqlite)
+        self._job = {"encrypt": self._encrypt, "rotate": self._rotate,
+                     "reindex": self._reindex, "clear": self._clear}[p.job]
+        #: `rotate`'s write key ids, of the batch in progress
+        self._probes: dict[tuple[str, bytes | None], bytes | Refused] = {}
         self._failures = 0
         self._rows = 0
         # §5.3: the rows each committed batch processed, which a resume
@@ -235,6 +239,8 @@ class Runner:
             if self.hooks.after_select is not None:
                 self.hooks.after_select(rows)
             tally = _Tally.of(self.plan.targets)
+            # A key version activated during the run is picked up here (§7.2).
+            self._probes.clear()
             for row in self._each(rows, begun):
                 self._job(conn, row, tally)
             processed = self._processed
@@ -365,6 +371,109 @@ class Runner:
         value = work_on(self._client, b, row, self.plan.tenant_kind, [index],
                         lambda: derive(b, index, stored))
         return self._set(conn, row, {key: IndexValue(value, index)})
+
+
+    # -- the `rotate` job (PROCEDURE §7) ------------------------------------
+
+    def _rotate(self, conn: Connection, row: Row, tally: _Tally) -> None:
+        for i, target in enumerate(self.plan.targets):
+            stored = row.stored[i]
+            if stored is None:
+                tally.add(target, "null")
+            elif not isinstance(stored, bytes) or (
+                    header := read_header(stored)) is None:
+                # A reserved version too (spec §3.4): it is no envelope here.
+                tally.add(target, "anomalous")
+            else:
+                try:
+                    kind, code = self._rotate_value(conn, row, target, stored,
+                                                    header), None
+                except Refused as e:
+                    kind, code = "failed", e.code
+                if code is None:
+                    tally.add(target, kind)
+                else:
+                    tally.fail(target, row, code)
+
+    def _rotate_value(self, conn: Connection, row: Row, target: Target,
+                      stored: bytes, header: HeaderFields) -> str:
+        """§7.1's last two rows and §7.3 for one envelope: `current` or
+        `written`."""
+        client, b, kind = self._client, target.binding, self.plan.tenant_kind
+        probe = self._write_key_id(row, b)
+        if (header.suite_id, header.key_id) == (client.write_suite, probe):
+            return "current"
+        # The core's own rotate, so the plaintext passes through no codec.
+        out = work_on(client, b, row, kind, (),
+                      lambda: client.rotate(stored, b.context()))
+        written = read_header(out)
+        if written is None:
+            raise Refused("INTERNAL")
+        if written.key_id != probe:
+            raise KeyIdMismatch(self._run_id)
+        code = self._set(conn, row, {target.column.key: Sealed(out, b)})
+        if code is not None:
+            raise Refused(code)
+        return "written"
+
+    def _write_key_id(self, row: Row, b: ColumnBinding) -> bytes:
+        """§7.2: the key id a write under the row's context carries, from an
+        encryption of the empty plaintext that is then discarded. Once per
+        batch for each context: the column and the row's tenant."""
+        client, kind = self._client, self.plan.tenant_kind
+        key = b.column_uuid.hex(), tenant_bytes(
+            kind or "", row.tenant) if b.tenant_bound else None
+        if key not in self._probes:
+            try:
+                header = read_header(work_on(
+                    client, b, row, kind, (),
+                    lambda: client.encrypt(b"", b.context())))
+                self._probes[key] = (Refused("INTERNAL") if header is None
+                                     else header.key_id)
+            except Refused as e:
+                self._probes[key] = e
+        probe = self._probes[key]
+        if isinstance(probe, Refused):
+            raise Refused(probe.code)
+        return probe
+
+    # -- the `clear` job (PROCEDURE §14) ------------------------------------
+
+    def _clear(self, conn: Connection, row: Row, tally: _Tally) -> None:
+        """One row of the scope: the index columns that hold anything, set to
+        NULL. It reads no envelope and uses no key."""
+        if not self.plan.in_scope(row):
+            return  # the select's condition is a speed-up, not the test
+        values = iter(row.index_stored)
+        for i, target in enumerate(self.plan.targets):
+            held = [key for key, _ in target.indexes
+                    if next(values) is not None]
+            if not held:
+                tally.add(target, "null" if row.stored[i] is None
+                          else "current")
+            elif self._set(conn, row, dict.fromkeys(held)) is None:
+                tally.add(target, "written")
+            else:
+                tally.fail(target, row, "INTERNAL")
+
+
+class KeyIdMismatch(BackfillError):
+    """PROCEDURE §7.3 step 2: a rotated envelope's key id is not the write
+    key id the batch found for its context."""
+
+    def __init__(self, run_id: str) -> None:
+        super().__init__(
+            f"run {run_id} stopped: an envelope it rotated carries a key id "
+            "other than the one this batch's encryption under the same "
+            "context carried (PROCEDURE §7.2, §7.3 step 2). The batch was "
+            "rolled back and nothing was recorded for it; the run is still "
+            "`running`. There are two causes. If a key version was activated "
+            "while this batch ran, nothing is wrong: `resume` reads the write "
+            "key id again and carries on. If the stop comes back on `resume` "
+            "with no new version activated, the key provider's key id "
+            "depends on something the context does not carry, and no run "
+            "could ever find a value current: abandon the run, or resume it "
+            "once the key id depends on the context alone.")
 
 
 def reindex_class(row: Row, i: int,

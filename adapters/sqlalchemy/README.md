@@ -22,10 +22,9 @@ into the [`fieldseal`](https://pypi.org/project/fieldseal/) core. In this page,
 "spec" is the [specification](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/02-spec-v0.1.md)
 and `docs/31` is this adapter's [design](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md).
 
-**The backfill command encrypts the rows a table already holds,** and is not in
-0.5.0. It does not rotate keys or fill a new index yet, as the Django, Prisma
-and Hibernate adapters' tools do: for those, use a loop of your own. Both are
-in [*Rows you already have*](#rows-you-already-have).
+**The backfill command is not in 0.5.0.** It encrypts the rows a table already
+holds, verifies them, rotates keys and fills a new index:
+[*Rows you already have*](#rows-you-already-have).
 
 ## Requirements
 
@@ -449,6 +448,11 @@ can start.
   and flushed after it raises `StaleDataError` instead of undoing the write.
   `onupdate` columns do not change.
 
+Prefer a new column to changing the type of the old one.
+[*Migrations with Alembic*](#migrations-with-alembic) says what a changed type
+does on PostgreSQL. On SQLite the old values are then not bytes, which this
+version misreads ([#580](https://github.com/fieldseal-dev/fieldseal-spec/issues/580)).
+
 ### Check what is left
 
 `backfill verify` reads every row and changes nothing. It counts the values that
@@ -510,80 +514,42 @@ else. For a second index on `patient.email`:
 
 ### Rotate keys
 
-The command has no `rotate` job yet. Until it does, write each value again
-through the adapter, which this loop does. The test suite runs it on PostgreSQL
-and SQLite.
+`backfill rotate` moves every value to the key and suite your provider writes with
+now. It replaces the envelope and nothing else: indexes keep their values, and
+the plaintext is not converted on the way.
 
-```python
-import time
-from sqlalchemy import bindparam, select, update
-
-
-def write_back(engine, table, columns, *, where=None, batch=100, after=None):
-    """Read each row's values and write them back through the adapter.
-
-    `columns` maps each encrypted column to the column its value comes from:
-    itself, or a plaintext column. Returns the number of rows written.
-    """
-    key = table.c.id                       # a single-column primary key
-    write = update(table).where(key == bindparam("pk"))
-    done = 0
-    while True:
-        read = (select(key.label("pk"), *[table.c[source].label(target)
-                                          for target, source in columns.items()])
-                .order_by(key).limit(batch).with_for_update())
-        if after is not None:
-            read = read.where(key > after)
-        if where is not None:
-            read = read.where(where)
-        with engine.connect() as conn:
-            if engine.dialect.name == "sqlite":
-                conn.exec_driver_sql("BEGIN IMMEDIATE")  # FOR UPDATE does nothing here
-            rows = [dict(row) for row in conn.execute(read).mappings()]
-            if not rows:
-                return done
-            conn.execute(write, rows)
-            conn.commit()
-        after, done = rows[-1]["pk"], done + len(rows)
-        print(f"{done} rows written, last key {after}")
-        if engine.dialect.name == "sqlite":
-            time.sleep(0.25)  # lets a waiting writer in
+```sh
+fieldseal-sqlalchemy backfill rotate patient --setup app.backfill:setup
 ```
 
-**Move every row to the current data key:**
+Activate the new key in every process that writes before you start. It takes
+`encrypt`'s `--columns`, `--tenant` and limits, and `resume` and `abandon` work as
+they do there. Then count what is still under the old key, in every table it
+covers, before you destroy it ([*Check what is left*](#check-what-is-left)).
 
-```python
-write_back(engine, patient, {"email": "email"})
+### Erase a tenant
+
+Destroying a tenant's keys makes its values unreadable, but its index values stay
+in your tables and still show which rows hold the same value. `backfill clear`
+sets them to `NULL`:
+
+```sh
+fieldseal-sqlalchemy backfill clear visit --setup app.backfill:setup \
+    --tenant tenant_id --scope acme --acknowledge-lookups-end
 ```
 
-Know its limits before you use it on a table that matters:
-
-- **Every writer must already use the new key** before it starts. A row an old
-  process writes behind it is missed.
-- **It keeps no record of progress.** To go on where it stopped, pass the last
-  key it printed as `after=`.
-- **It proves nothing about old keys.** Before you destroy one, count what is still
-  under it ([*Check what is left*](#check-what-is-left)).
-- **Keep the lock.** Without it, a write that lands between the read and the
-  write is overwritten with the old value, with no error. The rows of a batch
-  (on SQLite, the whole database) stay locked until it commits, and an Argon2id
-  index costs 10 to 100 ms for each value, so use a smaller `batch` there.
-  `BEGIN IMMEDIATE` needs SQLAlchemy's default SQLite transaction settings.
-- **One bad value stops it.** A value that does not decrypt, or that the index
-  refuses, raises, and its batch is rolled back; the batches before it stay.
-- **A `tenant_bound` column is done one tenant at a time,** with the scope and
-  the filter together: `with tenant_scope(tenant):` around the call, and
-  `patient.c.tenant_id == tenant` in `where=`.
-- **With an envelope key provider, warm first** (see [*Warm the keys*](#warm-the-keys)). A key can
-  leave the cache during a long run, which then stops with `KeyUnavailable`:
-  warm again, and run it again.
-- **It is a Core update.** Columns with `onupdate` change on every row, no ORM
-  event runs, and a mapper's `version_id_col` does not advance.
-
-Prefer a new column to changing the type of the old one.
-[*Migrations with Alembic*](#migrations-with-alembic) says what a changed type
-does on PostgreSQL. On SQLite the old values are then not bytes, which this
-version misreads ([#580](https://github.com/fieldseal-dev/fieldseal-spec/issues/580)).
+- **Every lookup for that tenant finds nothing from then on,** with no error. No
+  command fills a serving index again, so run it only once the application has
+  stopped reading and writing that tenant.
+- **`--check`** in place of `--acknowledge-lookups-end` changes nothing, counts
+  what the tenant's rows still hold, and exits 1 if an index value or a plaintext
+  is left. Run it after the keys are destroyed.
+- **It clears the indexes you declare now.** The column of an index you removed,
+  and every backup, replica and export, keep theirs.
+- **The envelopes stay.** Once the keys are gone, delete those rows or set their
+  values to `NULL`: `reindex`, `rotate` and `verify` fail on them.
+- `--columns` takes only `tenant_bound` columns together, or only others. For the
+  others, one key covers the whole column: give `--all-rows` and no tenant.
 
 ## What is built
 
@@ -593,8 +559,8 @@ serve is refused with an error; the few it cannot see are under Hazards.
 The full list of paths, each with the tests that prove its behaviour, is in
 [`REFERENCE.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/adapters/sqlalchemy/REFERENCE.md).
 
-The backfill command encrypts old rows, fills new indexes and verifies the result.
-Not built: its `rotate` and `clear` jobs ([`docs/31`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md) §12).
+The backfill command encrypts old rows, fills new indexes, rotates keys, erases a
+tenant's index values and verifies the result ([`docs/31`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md) §12).
 
 ## Hazards
 
@@ -682,7 +648,6 @@ above has the ones that come from SQLAlchemy.
   access can swap encrypted values between rows of the same column.
 - **No async key lookup inside a query** (level L4): keys are loaded by warming
   the client, never while a statement runs.
-- **The backfill command does not rotate keys yet** ([*Rows you already have*](#rows-you-already-have)).
 
 ## Learn more
 

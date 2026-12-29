@@ -1,8 +1,8 @@
 """`fieldseal-sqlalchemy backfill` (`docs/31` §12.2, §12.3).
 
-The procedure is `tools/backfill/PROCEDURE.md`, version 5. Built so far:
-`init`, `encrypt`, `reindex` with its sample check, `verify`, `resume` and
-`abandon`.
+The procedure is `tools/backfill/PROCEDURE.md`, version 5: `init`, `encrypt`,
+`rotate`, `reindex` and `clear`, each with what checks it, `verify`, `resume`
+and `abandon`.
 
 `--setup <module>:<function>` names a function of the application's that takes
 the job's name and returns an engine `install()` was called on. It is a
@@ -33,10 +33,21 @@ from typing import Any
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
 
-from . import report, sample, state, verify
+from . import clear, report, sample, state, verify
 from .base import BackfillError
 from .earlier import new_run
-from .plan import Limits, Plan, Site, encrypt_plan, plan_for, reindex_plan, site
+from .plan import (
+    Limits,
+    Plan,
+    Scope,
+    Site,
+    clear_plan,
+    encrypt_plan,
+    plan_for,
+    reindex_plan,
+    rotate_plan,
+    site,
+)
 from .runner import Runner, error_name, table_has_rows
 
 
@@ -59,18 +70,13 @@ def add_parser(commands: Any) -> None:
     encrypt.add_argument("table", metavar="TABLE",
                          help="the table, as Table.fullname gives it")
     _add_setup(encrypt)
-    encrypt.add_argument(
-        "--columns", metavar="COLUMN[,COLUMN...]",
-        help="the encrypted columns to cover, by key (default: all)")
+    _add_columns(encrypt)
     encrypt.add_argument(
         "--source", action="append", default=[],
         metavar="COLUMN=LEGACY_COLUMN",
         help="read COLUMN's plaintext from LEGACY_COLUMN (the two-column "
         "shape); repeatable; without it, COLUMN is encrypted in place")
-    encrypt.add_argument(
-        "--tenant", metavar="COLUMN",
-        help="the column that holds each row's tenant; required when a "
-        "column of the run is tenant_bound, refused otherwise")
+    _add_tenant(encrypt)
     encrypt.add_argument(
         "--acknowledge-preexisting-backups", action="store_true",
         help="required to start a run on a table that holds rows")
@@ -91,10 +97,7 @@ def add_parser(commands: Any) -> None:
         metavar="COLUMN=INDEX_ID",
         help="the encrypted column, by key, and the index of it to fill, "
         "declared building=True; repeatable, one index per column")
-    reindex.add_argument(
-        "--tenant", metavar="COLUMN",
-        help="the column that holds each row's tenant; required when a "
-        "column of the run is tenant_bound, refused otherwise")
+    _add_tenant(reindex)
     reindex.add_argument(
         "--check", action="store_true",
         help="run the sample check instead: derive the index again for a "
@@ -105,15 +108,47 @@ def add_parser(commands: Any) -> None:
         f"{sample.DEFAULT_N})")
     _add_limits(reindex)
 
+    rotate = jobs.add_parser(
+        "rotate", help="start a new rotate run: move every value to the "
+        "current key and suite")
+    rotate.add_argument("table", metavar="TABLE",
+                        help="the table, as Table.fullname gives it")
+    _add_setup(rotate)
+    _add_columns(rotate)
+    _add_tenant(rotate)
+    _add_limits(rotate)
+
+    clearing = jobs.add_parser(
+        "clear", help="start a new clear run: set one tenant's blind-index "
+        "values to NULL, for a crypto-shred. Its lookups end")
+    clearing.add_argument("table", metavar="TABLE",
+                          help="the table, as Table.fullname gives it")
+    _add_setup(clearing)
+    _add_columns(clearing)
+    _add_tenant(clearing)
+    _add_scope(clearing, "the tenant whose rows are cleared, as the tenant "
+               "column holds it: text as written, an integer in decimal, a "
+               "UUID in either form")
+    clearing.add_argument(
+        "--all-rows", action="store_true",
+        help="clear every row: for columns that are not tenant_bound, whose "
+        "one key scope is the whole column")
+    clearing.add_argument(
+        "--acknowledge-lookups-end", action="store_true",
+        help="required to start a run")
+    clearing.add_argument(
+        "--check", action="store_true",
+        help="count what the scope's rows still hold, and write nothing; "
+        "exits 1 unless no index value and no plaintext is left")
+    _add_limits(clearing)
+
     check = jobs.add_parser(
         "verify", help="count every value by kind and by key, and decrypt a "
         "sample; writes nothing")
     check.add_argument("table", metavar="TABLE",
                        help="the table, as Table.fullname gives it")
     _add_setup(check)
-    check.add_argument(
-        "--columns", metavar="COLUMN[,COLUMN...]",
-        help="the encrypted columns to cover, by key (default: all)")
+    _add_columns(check)
     check.add_argument(
         "--source", action="append", default=[],
         metavar="COLUMN=LEGACY_COLUMN",
@@ -125,10 +160,7 @@ def add_parser(commands: Any) -> None:
         help="COLUMN was encrypted in place, or never held plaintext; "
         "repeatable. A column with neither this nor --source is read as in "
         "place, and the strict gate does not hold for it")
-    check.add_argument(
-        "--tenant", metavar="COLUMN",
-        help="the column that holds each row's tenant; required when a "
-        "covered column is tenant_bound, refused otherwise")
+    _add_tenant(check)
     check.add_argument(
         "--sample", type=int, metavar="N", default=sample.DEFAULT_N,
         help=f"how many rows to decrypt (default {sample.DEFAULT_N})")
@@ -142,12 +174,37 @@ def add_parser(commands: Any) -> None:
         "resume", help="continue a run from where it stopped")
     resume.add_argument("run_id", metavar="RUN_ID")
     _add_setup(resume)
+    _add_scope(resume, "again, the tenant of the clear run being resumed")
     _add_limits(resume)
 
     abandon = jobs.add_parser(
         "abandon", help="give up a run and free its table for a new one")
     abandon.add_argument("run_id", metavar="RUN_ID")
     _add_setup(abandon)
+
+
+def _add_columns(parser: Any) -> None:
+    parser.add_argument(
+        "--columns", metavar="COLUMN[,COLUMN...]",
+        help="the encrypted columns to cover, by key (default: all)")
+
+
+def _add_tenant(parser: Any) -> None:
+    parser.add_argument(
+        "--tenant", metavar="COLUMN",
+        help="the column that holds each row's tenant; required when a "
+        "covered column is tenant_bound, refused otherwise")
+
+
+def _add_scope(parser: Any, what: str) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--scope", metavar="VALUE", help=what)
+    group.add_argument("--scope-hex", metavar="HEX",
+                       help="the same, in hex, for a binary tenant column")
+
+
+def _scope(args: argparse.Namespace) -> Scope:
+    return Scope(args.scope, args.scope_hex, getattr(args, "all_rows", False))
 
 
 def _add_setup(parser: Any) -> None:
@@ -278,8 +335,40 @@ def _encrypt(at: Site, args: argparse.Namespace) -> int:
         _acknowledged(p, args)
     for line in p.notes:
         _out(line)
+    return _start(p, limits)
+
+
+def _start(p: Plan, limits: Limits) -> int:
+    with p.site.db.reading() as conn:
+        state.require_tables(conn)
     started = new_run(p, warn=_out)
     return _run(Runner(p, started, limits), started)
+
+
+def _rotate(at: Site, args: argparse.Namespace) -> int:
+    limits = _limits(args)
+    return _start(rotate_plan(at, args.table, _columns(args), args.tenant),
+                  limits)
+
+
+def _clear(at: Site, args: argparse.Namespace) -> int:
+    limits = _limits(args)
+    p = clear_plan(at, args.table, _columns(args), args.tenant, _scope(args),
+                   check=args.check)
+    if args.check:
+        result = clear.check(p, limits)
+        for line in report.check_lines(result):
+            _out(line)
+        if not result.at_gate:  # a script that gates the shred on it stops
+            raise BackfillError(
+                "the clear check found the scope not at the gate.")
+        return 0
+    if not args.acknowledge_lookups_end:
+        _out(report.CLEAR_START)
+        raise BackfillError(
+            "refused: --acknowledge-lookups-end was not given. Nothing was "
+            "written.")
+    return _start(p, limits)
 
 
 def _columns(args: argparse.Namespace) -> list[str] | None:
@@ -321,10 +410,7 @@ def _reindex(at: Site, args: argparse.Namespace) -> int:
         check=args.check)
     if args.check:
         return _sample(p, args, limits)
-    with at.db.reading() as conn:
-        state.require_tables(conn)
-    started = new_run(p, warn=_out)
-    return _run(Runner(p, started, limits), started)
+    return _start(p, limits)
 
 
 def _sample(p: Plan, args: argparse.Namespace, limits: Limits) -> int:
@@ -406,8 +492,8 @@ def _resume(at: Site, args: argparse.Namespace) -> int:
         raise BackfillError(
             f"run {found.run_id} is `{found.status}`, not `running`. Start a "
             "new run instead.")
-    return _run(Runner(plan_for(at, found), found, limits, resumed=True),
-                found)
+    return _run(Runner(plan_for(at, found, _scope(args)), found, limits,
+                       resumed=True), found)
 
 
 def _abandon(at: Site, args: argparse.Namespace) -> int:
@@ -418,17 +504,18 @@ def _abandon(at: Site, args: argparse.Namespace) -> int:
     if not done:
         raise BackfillError(
             f"no running run {args.run_id} in the engine's database.")
-    _out(f"run {args.run_id} is abandoned. The rows it converted stay "
-         "converted, and the index values it wrote stay written; a new run "
-         "skips them and does not derive them again, so a new run is refused "
-         "if its index declarations or tenant column differ from this run's "
-         "(PROCEDURE §4).")
+    _out(f"run {args.run_id} is abandoned. What it wrote stays written, and "
+         "a new run skips it. A new encrypt or reindex run does not derive "
+         "again the index values that one of those jobs wrote, so it is "
+         "refused if its index declarations or tenant column differ from "
+         "that run's (PROCEDURE §4).")
     return 0
 
 
 def _run(runner: Runner, started: state.Run) -> int:
     for line in report.start_lines(started, runner.resumed, runner.limits,
-                                   sqlite=bool(runner.sqlite_yield)):
+                                   sqlite=bool(runner.sqlite_yield),
+                                   prefilter=runner.plan.prefilter):
         _out(line)
     outcome = runner.run()
     for line in report.final_lines(outcome):
@@ -441,5 +528,6 @@ def _run(runner: Runner, started: state.Run) -> int:
 
 
 _JOBS: dict[str, Callable[[Site, argparse.Namespace], int]] = {
-    "init": _init, "encrypt": _encrypt, "reindex": _reindex, "verify": _verify,
+    "init": _init, "encrypt": _encrypt, "rotate": _rotate,
+    "reindex": _reindex, "clear": _clear, "verify": _verify,
     "resume": _resume, "abandon": _abandon}

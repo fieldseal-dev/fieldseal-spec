@@ -166,6 +166,55 @@ def tenant_bytes(kind: str, value: Any) -> bytes | None:
     return None
 
 
+def scope_value(kind: str, text: str | None, hex_text: str | None) -> Any:
+    """A `clear` run's tenant as the operator gave it, as a value of the
+    tenant column's type (PROCEDURE §14.2).
+
+    `binary` takes hex and every other type text, an `int` in §5.1's
+    rendering and a `uuid` in one of the two forms §5.5 takes, so that what
+    was typed is the tenant the rows render to, and not a near one.
+    """
+    if kind == "binary":
+        if hex_text is None:
+            raise BackfillError(
+                "the tenant column is binary: give the tenant as hex with "
+                "--scope-hex, not --scope (PROCEDURE §5.5, §14.2).")
+        try:
+            value: Any = bytes.fromhex(hex_text)
+        except ValueError:
+            raise BackfillError("--scope-hex is not hexadecimal.") from None
+    elif text is None:
+        raise BackfillError(
+            f"the tenant column is {kind}: give the tenant with --scope, not "
+            "--scope-hex (PROCEDURE §5.5, §14.2).")
+    elif kind == "int":
+        try:
+            value = int(text)
+        except ValueError:
+            value = None
+        if value is None or str(value) != text or not -2**63 <= value < 2**63:
+            raise BackfillError(
+                "--scope: the tenant column is int, and the tenant must be "
+                "written in decimal, with a leading - for a negative value "
+                "and no leading zeros or spaces, and fit in 64 bits "
+                "(PROCEDURE §5.1, §5.5).")
+    elif kind == "uuid":
+        if not _UUID_TEXT.fullmatch(text):
+            raise BackfillError(
+                "--scope: the tenant column is uuid, and the tenant must be "
+                "32 hex digits or the hyphenated form (PROCEDURE §5.5).")
+        value = uuid.UUID(text)
+    else:
+        value = text
+        if any("\ud800" <= c <= "\udfff" for c in value):
+            raise BackfillError("--scope is not UTF-8 text.")
+    if tenant_bytes(kind, value) is None:
+        raise BackfillError(
+            "the scope is empty: a row whose tenant is empty has no tenant, "
+            "so no scope is that tenant (PROCEDURE §5.5, §14.2).")
+    return value
+
+
 class Catalog:
     """What the database's catalog says of one table."""
 
