@@ -23,9 +23,8 @@ into the [`fieldseal`](https://pypi.org/project/fieldseal/) core. In this page,
 and `docs/31` is this adapter's [design](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md).
 
 **The backfill command encrypts the rows a table already holds,** and is not in
-0.5.0. It does not rotate keys or fill a new index yet, as the Django, Prisma
-and Hibernate adapters' tools do: for those, use a loop of your own. Both are
-in [*Rows you already have*](#rows-you-already-have).
+0.5.0. It fills a new index too, and does not rotate keys yet: for that, use a loop
+of your own. Both are in [*Rows you already have*](#rows-you-already-have).
 
 ## Requirements
 
