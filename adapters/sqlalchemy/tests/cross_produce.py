@@ -67,6 +67,7 @@ UUIDS = {
     "contact": T + "100", "contact.email": T + "101", "contact.phone": T + "102",
     "contact.national_id": T + "103", "contact.member_no": T + "104",
     "contact.archive_ref": T + "105", "contact.legal_name": T + "106",
+    "contact.passport_no": T + "107",
     "types": T + "200", "types.text": T + "201", "types.count": T + "202",
     "types.amount": T + "203", "types.ratio": T + "204", "types.flag": T + "205",
     "types.born": T + "206", "types.seen": T + "207", "types.blob": T + "208",
@@ -103,12 +104,20 @@ def declare() -> SimpleNamespace:
         phone: Mapped[str | None] = mapped_column(enc(str, "contact.phone"))
         phone_bidx: Mapped[bytes | None] = mapped_column(
             index("phone", normalize="digits-only-v1"))
-        # The default cost: the Python and TypeScript consumers build an
-        # argon2id declaration without reading `idf_params` (docs/08 §4.7).
+        # The default cost, which is what an application gets unless it says
+        # otherwise, and below it a raised one.
         national_id: Mapped[str | None] = mapped_column(
             enc(str, "contact.national_id"))
         national_id_bidx: Mapped[bytes | None] = mapped_column(
             index("national_id", idf="argon2id"))
+        # Both parameters of spec §7.3 above their minimum, so a consumer that
+        # reads neither `idf_params` member, or only one, derives other bytes
+        # (docs/08 §4.7, #582).
+        passport_no: Mapped[str | None] = mapped_column(
+            enc(str, "contact.passport_no"))
+        passport_no_bidx: Mapped[bytes | None] = mapped_column(
+            index("passport_no", idf="argon2id", time_cost=4,
+                  memory_kib=65536))
         # Not a string, so the operand is the codec's rendering of it.
         member_no: Mapped[int | None] = mapped_column(
             enc(int, "contact.member_no"))
@@ -271,8 +280,8 @@ def _write(p: Producer, m: SimpleNamespace) -> None:
 
     ada = p.save(m.Contact(
         email="ada@example.com", phone="+1 (555) 010-4477",
-        national_id="AB-123456-C", member_no=4501, archive_ref="Case-0001",
-        legal_name="Ada Lovelace"))
+        national_id="AB-123456-C", passport_no="X1234567", member_no=4501,
+        archive_ref="Case-0001", legal_name="Ada Lovelace"))
     p.envelope("indexed-column", ada, "email", b"ada@example.com")
     p.index("email-exact", ada, "email", "ada@example.com")
     # MUST land on the same index value as `email-exact` (spec §7.5).
@@ -282,6 +291,7 @@ def _write(p: Producer, m: SimpleNamespace) -> None:
             "email", "renée@example.com")
     p.index("digits-only", ada, "phone", "+1 (555) 010-4477")
     p.index("argon2id", ada, "national_id", "AB-123456-C")
+    p.index("argon2id-raised-cost", ada, "passport_no", "X1234567")
     p.index("identity-int", ada, "member_no", b"4501")
     p.index("suite-ff02", ada, "archive_ref", "Case-0001")
     p.index("legal-name", ada, "legal_name", "Ada Lovelace")
