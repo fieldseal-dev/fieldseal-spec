@@ -26,6 +26,7 @@ from django.db.models import (
     Subquery,
     When,
 )
+from django.db.models.functions import Coalesce
 from django.db.models.signals import post_delete, pre_delete
 from django.utils import timezone
 
@@ -284,23 +285,57 @@ def test_no_write_over_a_cte(rows, act):
     assert joined(rows.plain(1)).update(age=77) == 6
 
 
-def ordered_by_the_bucket(model):
-    """One row of `model`, picked by an ordering that reads the bucket."""
-    key = Subquery(bucket().filter(pk=OuterRef("patient")).values("pk")[:1])
-    return model.objects.filter(pk__in=model.objects.order_by(
-        key.desc(nulls_last=True)).values("pk")[:1])
+def in_the_bucket():
+    return Exists(bucket().filter(pk=OuterRef("patient")))
 
 
-def test_a_write_ordered_by_the_bucket(rows):
+# Row 4 holds another address and sorts first in each of these: it shares the
+# index value, and no row that does has a higher key.
+ORDERINGS = {
+    "Subquery": lambda: Subquery(bucket().filter(
+        pk=OuterRef("patient")).values("pk")[:1]).desc(nulls_last=True),
+    "Exists": lambda: in_the_bucket().desc(),
+    "a condition": lambda: Case(
+        When(patient__in=bucket(), then=1), default=0).desc(),
+    "a condition over Exists": lambda: Case(
+        When(in_the_bucket(), then=1), default=0).desc(),
+    "a function": lambda: Coalesce(Subquery(bucket().filter(
+        pk=OuterRef("patient")).values("pk")[:1]), 0).desc(),
+}
+
+ORDERED_WRITES = {
+    "delete": lambda qs, pk: qs.delete(),
+    "update": lambda qs, pk: qs.update(patient=pk),
+    "bulk_update": lambda qs, pk: qs.bulk_update(
+        [qs.model(pk=row, patient_id=pk) for row in
+         qs.model.objects.values_list("pk", flat=True)], ["patient"]),
+}
+
+
+@pytest.mark.parametrize("write", ORDERED_WRITES.values(), ids=ORDERED_WRITES)
+@pytest.mark.parametrize("ordering", ORDERINGS.values(), ids=ORDERINGS)
+def test_a_write_ordered_by_the_bucket(rows, ordering, write):
     """Review of #611. A queryset of ours walks the ordering of what it holds.
     A model with no encrypted column has Django's own, and Django resolves an
     ordering only when it compiles, so nothing marks the outer query: that
-    write is not seen, and the README and REFERENCE say so. This pins both."""
-    for pk in rows.pks:
-        Visit.objects.create(patient_id=pk, reason="r")
-    refused(lambda: ordered_by_the_bucket(Visit).delete())
-    refused(lambda: ordered_by_the_bucket(Visit).update(patient=rows.pks[0]))
-    assert ordered_by_the_bucket(Referral).delete()[0] == 1
+    write is not seen, whatever expression reads the bucket, and the README
+    and REFERENCE say so. This pins both, and that an ordering given a name
+    first is seen, because Django resolves an annotation at once."""
+    def first(model):
+        return model.objects.filter(pk__in=model.objects.order_by(
+            ordering(), "-patient").values("pk")[:1])
+
+    def named(model):
+        return model.objects.filter(pk__in=model.objects.annotate(
+            key=in_the_bucket()).order_by("-key", "-patient").values("pk")[:1])
+
+    refused(lambda: write(first(Visit), rows.pk(6)))
+    refused(lambda: write(named(Referral), rows.pk(6)))
+    before = dict(Referral.objects.values_list("pk", "patient"))
+    write(first(Referral), rows.pk(6))
+    after = dict(Referral.objects.values_list("pk", "patient"))
+    assert [rows.numbers([was]) for pk, was in before.items()
+            if after.get(pk) != was] == [{4}]
 
 
 # -- the value written -----------------------------------------------------------

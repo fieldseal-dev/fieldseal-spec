@@ -688,8 +688,10 @@ Two writes are not caught, both on a model that has no encrypted column. With
 django-cte, a `CTE()` over `.candidates()` joined to such a model, as in
 `with_cte(cte, select=cte.join(Note, patient_id=cte.col.pk)).delete()`: build
 that CTE from the verified primary keys. And a subquery of such a model that is
-sliced or grouped and ordered by a `Subquery` over `.candidates()`, as in
-`Note.objects.filter(pk__in=Note.objects.order_by(Subquery(...))
+sliced or grouped and has an expression over `.candidates()` in its
+`order_by()`, be it a `Subquery`, an `Exists`, a condition such as
+`Case(When(patient__in=...))` or a function of one, as in
+`Note.objects.filter(pk__in=Note.objects.order_by(Exists(...))
 .values("pk")[:1]).delete()`: order by the verified rows instead.
 
 `qs | other` is refused because a row may be there only for the other side, so
