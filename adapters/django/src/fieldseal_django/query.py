@@ -181,8 +181,8 @@ def _parts(node: Any) -> list[Any]:
     are read: a condition in them (`Case(When(pk__in=bucket, ...))`) is still
     a `Q`, which has no source expressions and holds the queryset itself. A
     `FilteredRelation` holds its condition the same way, and a lookup built by
-    hand (`In(F("pk"), bucket)`) takes a queryset on its right for a plain
-    value.
+    hand takes a queryset (`In(F("pk"), bucket)`) or a `Q`
+    (`Exact(Value(True), ~Q(pk__in=bucket))`) on its right for a plain value.
     """
     if isinstance(node, (list, tuple, set, frozenset)):
         # `pk__in=[Subquery(bucket)]`; plain values are not walked.
@@ -194,7 +194,8 @@ def _parts(node: Any) -> list[Any]:
         return [node.condition]
     getter = getattr(node, "get_source_expressions", None)
     parts = [] if getter is None else list(getter())
-    if isinstance(node, models.Lookup) and isinstance(node.rhs, models.QuerySet):
+    if (isinstance(node, models.Lookup)
+            and isinstance(node.rhs, (models.QuerySet, models.Q))):
         parts.append(node.rhs)
     return parts
 
