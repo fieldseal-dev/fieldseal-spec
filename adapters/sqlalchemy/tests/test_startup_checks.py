@@ -285,7 +285,8 @@ def test_s004_a_matching_prebuilt_client_installs(engine: Engine,
     assert install(engine, metadata=md, client=client) is client
 
 
-@pytest.mark.parametrize("case", ["missing", "extra", "differing"])
+@pytest.mark.parametrize("case", ["missing", "extra", "differing",
+                                  "another suite"])
 def test_s004_a_prebuilt_client_must_match_exactly(
         engine: Engine, md: sa.MetaData, case: str) -> None:
     patient_table(md)
@@ -294,6 +295,8 @@ def test_s004_a_prebuilt_client_must_match_exactly(
         decl = []
     elif case == "extra":
         decl.append(dataclasses.replace(decl[0], index_id="extra"))
+    elif case == "another suite":
+        decl = [dataclasses.replace(decl[0], suite_id=0xFF02)]
     else:
         decl = [dataclasses.replace(decl[0], truncate_bits=14)]
     client = Fieldseal(**client_kwargs(), indexes=decl)
