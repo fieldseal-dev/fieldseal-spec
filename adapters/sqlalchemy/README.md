@@ -123,11 +123,13 @@ The deletion shows in review.
 
 What it does not catch:
 
-- **A column or table renamed in the database in the same edit as its UUID, type
-  or `tenant_bound`:** it reads as one removed and another added.
-- **A new index over a column that already has rows,** or an index column renamed
-  in the same edit as its declaration: a lookup finds none of the old rows, with
-  no error. Declare the index `building=True` first, and fill it.
+- **A column renamed in the database in the same edit as its UUID,** an index
+  column renamed in the same edit as its `index_id`, or a table renamed with
+  every UUID in it changed: each reads as one removed and another added. Any
+  other change made together with a rename is refused.
+- **A new index over a column that already has rows:** a lookup finds none of
+  the old rows, with no error. Declare the index `building=True` first, and fill
+  it.
 - **A lock written before every table was imported:** the command lists the
   entries it drops, so read that list. It refuses only when no encrypted column
   is left.
