@@ -438,6 +438,79 @@ def test_s012_relationship_to_a_subquery_that_reads_the_bytes(
         in findings[0][1]
 
 
+def test_s012_a_write_a_relationship_brings_in(
+        engine: Engine, registries: list[Any]) -> None:
+    """`joinedload()` of a relationship to a data-modifying CTE added the
+    write after the hook had looked for one (#643)."""
+    Base = _base(registries)
+
+    class Owner(Base):
+        __tablename__ = "owner"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        seen: Mapped[int | None] = mapped_column()
+
+    class Pet(Base):
+        __tablename__ = "pet"
+        __table_args__ = {"info": fieldseal_table(T_PATIENT)}
+        id: Mapped[int] = mapped_column(primary_key=True)
+        owner_id: Mapped[int] = mapped_column()
+        name: Mapped[str] = mapped_column(Encrypted(str, column=C_EMAIL))
+
+    p, o = Pet.__table__, Owner.__table__
+    wrote = aliased(Pet, sa.update(p).values(name="x").returning(p).cte())
+    ids = sa.update(p.alias()).values(owner_id=1).returning(p.c.id).cte()
+    plain = aliased(Owner, sa.update(o).values(seen=1).returning(o).cte())
+    for key, target, on in (
+            ("target", wrote, Owner.id == foreign(wrote.owner_id)),
+            ("join", Pet, sa.and_(Owner.id == foreign(Pet.owner_id),
+                                  Pet.id.in_(sa.select(ids.c.id)))),
+            ("other", plain, Owner.id == foreign(plain.id))):
+        setattr(Owner, key, relationship(
+            target, primaryjoin=on, viewonly=True, uselist=False))
+
+    findings = _findings(engine, Base.metadata)
+    assert _ids(findings) == ["FS-S012", "FS-S012"]
+    assert all("holds an INSERT or UPDATE" in text for _, text in findings)
+    assert not any("Owner.other" in text for _, text in findings)
+
+
+def test_s012_a_secondary_is_joined_in_too(
+        engine: Engine, registries: list[Any]) -> None:
+    """A `secondary` can be a subquery or a CTE, and the ORM joins it as it
+    joins what the relationship is mapped to (review of #644)."""
+    Base = _base(registries)
+
+    class Owner(Base):
+        __tablename__ = "owner"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        pet_id: Mapped[int] = mapped_column()
+
+    class Pet(Base):
+        __tablename__ = "pet"
+        __table_args__ = {"info": fieldseal_table(T_PATIENT)}
+        id: Mapped[int] = mapped_column(primary_key=True)
+        name: Mapped[str] = mapped_column(Encrypted(str, column=C_EMAIL))
+
+    p = Pet.__table__
+    between = sa.Table("between", Base.metadata,
+                       sa.Column("id", sa.Integer, primary_key=True))
+    for key, by in (
+            ("reads", sa.select(p.c.id).where(
+                sa.func.length(p.c.name) < 10).subquery()),
+            ("writes", sa.update(p).values(name="x").returning(p.c.id).cte()),
+            ("benign", sa.select(p.c.id).where(p.c.id > 0).subquery()),
+            ("table", between)):
+        setattr(Owner, key, relationship(
+            Pet, secondary=by, viewonly=True,
+            primaryjoin=Owner.pet_id == foreign(by.c.id),
+            secondaryjoin=foreign(by.c.id) == Pet.id))
+
+    findings = _findings(engine, Base.metadata)
+    assert _ids(findings) == ["FS-S012", "FS-S012"]
+    assert "Owner.reads loads its rows from a subquery" in findings[0][1]
+    assert "Owner.writes holds an INSERT or UPDATE" in findings[1][1]
+
+
 def test_s008_inheritance(engine: Engine, registries: list[Any]) -> None:
     Base = _base(registries)
 
@@ -484,6 +557,34 @@ def test_s009_column_property_over_an_encrypted_column(
     P.email_len = column_property(sa.func.length(P.__table__.c.email))
     findings = _findings(engine, Base.metadata)
     assert _ids(findings) == ["FS-S009"] and "P.email_len" in findings[0][1]
+
+
+def test_s009_a_subquery_only_a_relationship_names(
+        engine: Engine, registries: list[Any]) -> None:
+    """`join(A.visits)` in a column_property reads the subquery that `A` is an
+    alias of, and nothing else in the expression names it (review of #644)."""
+    Base = _base(registries)
+
+    class P(Base):
+        __tablename__ = "p"
+        __table_args__ = {"info": fieldseal_table(T_PATIENT)}
+        id: Mapped[int] = mapped_column(primary_key=True)
+        email: Mapped[str] = mapped_column(Encrypted(str, column=C_EMAIL))
+        visits: Mapped[list["V"]] = relationship()
+
+    class V(Base):
+        __tablename__ = "v"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        p_id: Mapped[int] = mapped_column(sa.ForeignKey("p.id"))
+
+    for key, where in (("short", sa.func.length(P.email) < 10),
+                       ("early", P.id < 10)):
+        A = aliased(P, sa.select(P).where(where).subquery())
+        setattr(V, key, column_property(
+            sa.select(sa.func.count(V.id)).join(A.visits).scalar_subquery()))
+
+    findings = _findings(engine, Base.metadata)
+    assert _ids(findings) == ["FS-S009"] and "V.short" in findings[0][1]
 
 
 def test_orm_labels_name_the_class_and_attribute(

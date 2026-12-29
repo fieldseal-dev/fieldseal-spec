@@ -23,7 +23,7 @@ from fieldseal.errors import CommitmentInvalid, InvalidArgument, KeyUnavailable
 
 from . import codec
 from .context import require_tenant
-from .errors import FieldsealUnindexable
+from .errors import FieldsealNotSupported, FieldsealUnindexable
 from .tenantlookup import note_tenant_bound_read
 
 
@@ -70,14 +70,28 @@ class ColumnBinding:
     def _operand(self, value: Any, rendered: bytes) -> str | bytes:
         return value if self.kind == "string" else rendered
 
-    def decrypt(self, raw: bytes) -> Any:
+    def decrypt(self, stored: Any) -> Any:
         """Decrypt and parse a stored value (`docs/31` §2.1 item 4).
 
         Under a non-strict read mode the core passes a value that is not an
         envelope through unchanged (spec §10.3); the codec is told so, so its
         refusal says "legacy plaintext" rather than "decrypted".
+
+        A value that is not bytes is never an envelope (`codec.stored`). In
+        `strict` the core refuses it unread, as `NOT_CIPHERTEXT` for an empty
+        operand. In the other modes one the codec cannot render is handed to
+        the core the same way before it is refused, so that the core's count
+        of plaintext reads (spec §10.3) includes it.
         """
         ctx = self.context()
+        raw = codec.stored(self.kind, stored)
+        if not isinstance(stored, bytes | bytearray | memoryview) \
+                and self.client.read_mode == "strict":
+            raw = b""
+        if raw is None:
+            self.client.decrypt(b"", ctx)
+            raise FieldsealNotSupported(
+                codec.not_stored_message(self.kind, stored, self.label))
         decrypted = self.client.is_ciphertext(raw)
         try:
             plaintext = self.client.decrypt(raw, ctx)
