@@ -25,10 +25,11 @@ from django.db.models import (
     Q,
     Subquery,
     Sum,
+    Value,
     When,
 )
 from django.db.models.functions import Coalesce
-from django.db.models.lookups import In
+from django.db.models.lookups import Exact, In
 
 from fieldseal_django import FieldsealNotSupported
 
@@ -92,6 +93,10 @@ NEGATED = {
     "~Q over Exists": lambda: ~Q(picked()),
     "a negated lookup": lambda: ~member(),
     "~Q over a lookup": lambda: ~Q(member()),
+    "~Q on the right of a lookup": lambda: Exact(
+        Value(True), ~Q(pk__in=bucket())),
+    "XOR on the right of a lookup": lambda: Exact(
+        Value(True), Q(pk__gt=0) ^ Q(pk__in=bucket())),
 }
 
 #: Where a condition can stand. Each keeps the rows the condition is true for.
@@ -114,6 +119,7 @@ PLACES = {
         pk=Case(When(c, then=F("pk")), default=0)),
     "filter(Q(col=Case))": lambda c: objects.filter(
         Q(pk=Case(When(c, then=F("pk")), default=0))),
+    "a lookup": lambda c: objects.filter(Exact(Value(True), c)),
     "filter(Q(Case))": lambda c: objects.filter(Q(Case(
         When(c, then=True), default=False, output_field=BooleanField()))),
     "on .candidates()": lambda c: objects.candidates().annotate(
