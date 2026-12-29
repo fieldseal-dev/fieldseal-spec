@@ -1,7 +1,7 @@
 name: Release
 
 # An experimental pre-1.0 release under PRD §8 (docs/01-prd.md §8), and
-# nothing else. Pushing a `v0.*` tag builds the seven artifacts, checks them
+# nothing else. Pushing a `v0.*` tag builds the eight packages, checks them
 # against the five conditions, installs and uses them, and then waits for a
 # person: the `publish` job runs in the `release` environment, which requires
 # the maintainer's approval and accepts only `v0.*` tags. After the upload, the
@@ -65,6 +65,7 @@ jobs:
           found = {
               "fieldseal": tomllib.load(open("core/python/pyproject.toml", "rb"))["project"]["version"],
               "fieldseal-django": tomllib.load(open("adapters/django/pyproject.toml", "rb"))["project"]["version"],
+              "fieldseal-sqlalchemy": tomllib.load(open("adapters/sqlalchemy/pyproject.toml", "rb"))["project"]["version"],
               "@fieldseal/core": json.load(open("core/typescript/package.json"))["version"],
               "@fieldseal/prisma": json.load(open("adapters/prisma/package.json"))["version"],
               # fieldseal-core, -core-testing and -hibernate all take this one.
@@ -112,7 +113,7 @@ jobs:
           (cd core/typescript && npm ci --no-audit --no-fund)
           (cd adapters/prisma && npm ci --no-audit --no-fund)
 
-      - name: Build the seven release artifacts
+      - name: Build the eight release packages
         run: python tools/release/build_dists.py --out dist-release
 
       - name: Check the PRD §8 conditions against the artifacts
@@ -356,6 +357,7 @@ jobs:
           |---|---|
           | PyPI | [\`fieldseal\`](https://pypi.org/project/fieldseal/${TAG#v}/) |
           | PyPI | [\`fieldseal-django\`](https://pypi.org/project/fieldseal-django/${TAG#v}/) |
+          | PyPI | [\`fieldseal-sqlalchemy\`](https://pypi.org/project/fieldseal-sqlalchemy/${TAG#v}/) |
           | npm | [\`@fieldseal/core\`](https://www.npmjs.com/package/@fieldseal/core/v/${TAG#v}) |
           | npm | [\`@fieldseal/prisma\`](https://www.npmjs.com/package/@fieldseal/prisma/v/${TAG#v}) |
           | Maven Central | [\`dev.fieldseal:fieldseal-core\`](https://central.sonatype.com/artifact/dev.fieldseal/fieldseal-core/${TAG#v}) |

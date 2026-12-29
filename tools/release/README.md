@@ -1,19 +1,19 @@
 # tools/release
 
-Builds, checks and smoke-tests the seven packages the project may publish as
+Builds, checks and smoke-tests the eight packages the project may publish as
 **experimental pre-1.0 releases** under PRD §8
-([`docs/01-prd.md`](../../docs/01-prd.md) §8): `fieldseal` and
-`fieldseal-django` on PyPI, `@fieldseal/core` and `@fieldseal/prisma` on npm,
-and `dev.fieldseal:fieldseal-core`, `fieldseal-core-testing` and
-`fieldseal-hibernate` on Maven Central.
+([`docs/01-prd.md`](../../docs/01-prd.md) §8): `fieldseal`,
+`fieldseal-django` and `fieldseal-sqlalchemy` on PyPI, `@fieldseal/core` and
+`@fieldseal/prisma` on npm, and `dev.fieldseal:fieldseal-core`,
+`fieldseal-core-testing` and `fieldseal-hibernate` on Maven Central.
 
 Nothing here publishes anything. Publishing is `.github/workflows/release.yml`, described below.
 
 | Script | What it does |
 |---|---|
-| `build_dists.py` | Builds all seven artifacts into `dist-release/`: sdist and wheel for each Python package, one tarball for each npm package, and one Maven Central bundle (`fieldseal-java-<version>-bundle.zip`) holding the three Java modules' jars, sources and javadoc jars, POMs and checksums, unsigned. Gradle writes the bundle (`core/java/gradle/publishing.gradle.kts`), so a JDK 21 is needed. The Prisma tarball is packed from a staging copy whose `package.json` names the core by version (`^<core version>`) rather than `file:../../core/typescript`, which only works inside this repository. The source tree is never modified. |
-| `check_release_conditions.py` | Checks the built artifacts against PRD §8's five conditions: version below 1.0; Alpha-or-lower classifier; the warning at the start of every registry description and README; the limitations the spec requires each README to state; no overclaiming phrases. Also checks the LICENSE files, public access for scoped npm packages, and that no `file:` dependency survives. The docstring says which parts are keyword checks and which condition is left to `smoke.py`. |
-| `smoke.py` | Installs the artifacts into a fresh virtualenv and a fresh npm project and uses them. Every registered suite must be provisional, and an unarmed client must refuse to write. Each core decrypts the other's envelope. The Django adapter renders a spec §3.6 value, and the Prisma adapter loads with its peer. |
+| `build_dists.py` | Builds all eight packages into `dist-release/`: sdist and wheel for each Python package, one tarball for each npm package, and one Maven Central bundle (`fieldseal-java-<version>-bundle.zip`) holding the three Java modules' jars, sources and javadoc jars, POMs and checksums, unsigned. Gradle writes the bundle (`core/java/gradle/publishing.gradle.kts`), so a JDK 21 is needed. The Prisma tarball is packed from a staging copy whose `package.json` names the core by version (`^<core version>`) rather than `file:../../core/typescript`, which only works inside this repository. The source tree is never modified. |
+| `check_release_conditions.py` | Checks that every package is there, once, and at one version, then checks the built artifacts against PRD §8's five conditions: version below 1.0; Alpha-or-lower classifier; the warning at the start of every registry description and README; the limitations the spec requires each README to state; no overclaiming phrases. Also checks the LICENSE files, public access for scoped npm packages, and that no `file:` dependency survives. The docstring says which parts are keyword checks and which condition is left to `smoke.py`. |
+| `smoke.py` | Installs the artifacts into fresh virtualenvs, a fresh Gradle project and a fresh npm project and uses them. Every registered suite must be provisional, and an unarmed client must refuse to write. Each core decrypts the other's envelope. The Django adapter renders a spec §3.6 value, the Prisma adapter loads with its peer, and the SQLAlchemy adapter runs its README's quickstart: `fieldseal-sqlalchemy lock`, then a write, a read and a lookup on SQLite. |
 
 CI runs all three as the `release-readiness` job in `.github/workflows/conformance.yml`, which uploads what it built as `readiness-artifacts` (not `release-artifacts`, the name `release.yml`'s `build` uploads, since `release.yml` calls `conformance.yml` and the two share a run).
 
@@ -22,7 +22,7 @@ Locally:
 ```sh
 python tools/release/build_dists.py --out dist-release   # needs `build`, npm, and npm ci in both npm packages
 python tools/release/check_release_conditions.py dist-release
-python tools/release/smoke.py dist-release                # needs network for cryptography, django, @prisma/client
+python tools/release/smoke.py dist-release                # needs network for cryptography, django, sqlalchemy, @prisma/client
 ```
 
 **What these scripts do not cover.** Condition 5 also applies to release notes and announcements, which only a person can read.
@@ -30,10 +30,11 @@ python tools/release/smoke.py dist-release                # needs network for cr
 ## Publishing
 
 Push a `v0.MINOR.PATCH` tag that matches every package version. A bump
-changes the two Python packages' `pyproject.toml` and `__version__`, the two
-npm packages' `package.json` and their lockfiles, and
-`core/java/gradle.properties`, the one version the three Java modules share
-(the Hibernate adapter depends on the core of exactly that version).
+changes the three Python packages' `pyproject.toml` and `__version__` (and,
+when the minor changes, the two adapters' range on `fieldseal`), the two npm
+packages' `package.json` and their lockfiles, and `core/java/gradle.properties`,
+the one version the three Java modules share (the Hibernate adapter depends on
+the core of exactly that version).
 `.github/workflows/release.yml` then runs four jobs:
 
 1. **`build`** refuses a tag that disagrees with any package version. It then
@@ -63,8 +64,9 @@ npm packages' `package.json` and their lockfiles, and
 **Stored credentials only for Maven Central.** PyPI and npm use trusted publishing (OIDC):
 
 - PyPI trusts this repository, `release.yml` and the `release` environment for
-  `fieldseal`. It has a *pending* publisher for `fieldseal-django`, whose first
-  upload creates the project.
+  `fieldseal`, `fieldseal-django` and `fieldseal-sqlalchemy`. The last was added
+  as a *pending* publisher on 2026-12-28, and PyPI created its project, with no
+  files, during that day's 0.4.1 run. Its first upload is the next release.
 - npm trusts the same three for `@fieldseal/core` and `@fieldseal/prisma`.
   npm configures trust per package, so each package needed an existing version
   first; that is what the two `0.0.0` placeholders are.
