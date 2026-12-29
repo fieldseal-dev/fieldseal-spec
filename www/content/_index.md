@@ -2,41 +2,51 @@
 title: "Fieldseal"
 ---
 
-## Latest release: v0.4.1 (experimental)
+## Latest release: v0.5.0 (experimental)
 
 > **Not independently reviewed, not for production data.** The format may change
 > before 1.0, and data written now may have to be re-encrypted if review changes
 > a construction. Writing refuses until provisional use is explicitly armed.
 
-The three reference cores and three ORM adapters can now be installed, for
+The three reference cores and four ORM adapters can now be installed, for
 evaluation and feedback:
 
-- Python: `pip install "fieldseal[argon2]"` · Django: `pip install fieldseal-django`
+- Python: `pip install "fieldseal[argon2]"` · Django: `pip install fieldseal-django` · SQLAlchemy: `pip install fieldseal-sqlalchemy`
 - TypeScript/Node: `npm install @fieldseal/core` · Prisma: `npm install @fieldseal/prisma`
 - Java: `dev.fieldseal:fieldseal-core` · Hibernate: `dev.fieldseal:fieldseal-hibernate` (Maven Central)
 
-**If you use the Django adapter, upgrade, and read *Upgrading from 0.4.0* in the
-[release notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.4.1)
-first.** 0.4.1 fixes several cases where a filter on an encrypted column lost the
-check that drops rows sharing an index value by chance. They returned wrong rows
-or missed rows with no error, and some deletes and updates could reach another
-tenant's row. Some queries now raise instead, and caches that hold pickled
-querysets need clearing. Prisma and Hibernate get a clearer error for a lookup
-that meets another tenant's row, and the cores change only their version. The
-envelope format and the cipher suites are the same as in 0.4.0.
+**New in 0.5.0: the SQLAlchemy adapter.** It gives you encrypted columns with
+equality lookups, in the ORM and in Core, sync and async. It needs Python 3.12 or
+later and SQLAlchemy 2.1. It has no backfill tool yet: for rows you already have,
+its [README](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/adapters/sqlalchemy/README.md)
+gives a loop to run yourself.
 
-**If you delete or update through `.candidates()` in Django or `candidateScope`
-in Prisma, upgrading is not enough.** They behave as before, and
-without your own tenant filter they can reach another tenant's row. The
+**If you use the Django or Prisma adapter, read *Upgrading from 0.4.1* in the
+[release notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.5.0)
+first.** Some queries, writes and migrations that ran now raise. The main change:
+rows from `.candidates()` in Django or `candidateScope` in Prisma can be read, but
+no longer updated or deleted. Those rows are unchecked, so such a write could
+change rows that only share an index value, and without your own tenant filter,
+another tenant's. Some such writes in Django are not caught yet: see *Known
+limits* in the notes, and write by the primary keys of checked rows. Upgrading
+does not repair rows already changed that way. The
 [security advisory](https://github.com/fieldseal-dev/fieldseal-spec/security/advisories/GHSA-8j3g-9cp4-m55p)
-says who is affected and what to write instead.
+has the background.
 
-Upgrade each adapter together with its core. If you are coming from 0.3.1, read
-the [0.4.0 release notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.4.0)
-too: 0.4.0 fixes two silent wrong results in the Prisma adapter, and upgrading
-does not repair data already written that way. From 0.2.1, read the
-[0.3.0 release notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.3.0)
-as well: they list breaking changes in the Python and TypeScript packages.
+In Hibernate, one kind of HQL insert is now refused. The cores change only their
+version, and the envelope format and the cipher suites are the same as in 0.4.1.
+
+Upgrade each adapter together with its core. If you are coming from an older
+version, read the notes of each release in between too:
+
+- **From 0.4.0:** the [0.4.1 notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.4.1).
+  Some filters on an encrypted column in Django gave wrong rows with no error, and
+  some deletes and updates could reach another tenant's row.
+- **From 0.3.1:** also the [0.4.0 notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.4.0).
+  Two silent wrong results in Prisma are fixed, and upgrading does not repair
+  data already written that way.
+- **From 0.2.1:** also the [0.3.0 notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.3.0).
+  They list breaking changes in the Python and TypeScript packages.
 
 The Java packages need JDK 21, and the Hibernate adapter is for Hibernate ORM
 7.4. The `argon2` extra on the Python core is what Argon2id blind indexes need;
@@ -48,7 +58,7 @@ again on the published packages. That shows the implementations agree with each
 other and with the specification. It does not show that the design is sound.
 That needs independent cryptographic review, which is the gate on 1.0.
 
-[Release notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.4.1) ·
+[Release notes](https://github.com/fieldseal-dev/fieldseal-spec/releases/tag/v0.5.0) ·
 [How to review the design](/docs/reviewer-brief/)
 
 ## The problem
@@ -88,8 +98,9 @@ becomes a one-way door into a single language ecosystem.
 3. **An operational playbook** -- threat model, data-classification gate,
    zero-downtime migration, key-rotation runbook, KMS-outage degradation modes,
    and published benchmarks. Part of it exists today: the migration and
-   key-rotation tooling in the three released adapters. The standalone threat
-   model, the KMS-outage runbook and the benchmark results are still to come.
+   key-rotation tooling in the Django, Prisma and Hibernate adapters. The same
+   tooling for SQLAlchemy, the standalone threat model, the KMS-outage runbook
+   and the benchmark results are still to come.
 
 ![Two implementations in different languages, each an application and ORM adapter over a Fieldseal core, share one database row. Core A seals the encrypted column and writes the blind index; core B opens the same envelope and queries the same index. Both cores unwrap tenant keys from the KMS in warm(), and both must pass the same pinned test vectors.](/figures/spec-overview.svg)
 

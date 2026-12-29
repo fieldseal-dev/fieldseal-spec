@@ -66,7 +66,7 @@ the core of exactly that version).
 - PyPI trusts this repository, `release.yml` and the `release` environment for
   `fieldseal`, `fieldseal-django` and `fieldseal-sqlalchemy`. The last was added
   as a *pending* publisher on 2026-12-28, and PyPI created its project, with no
-  files, during that day's 0.4.1 run. Its first upload is the next release.
+  files, during that day's 0.4.1 run. Its first upload was 0.5.0, on 2026-12-29.
 - npm trusts the same three for `@fieldseal/core` and `@fieldseal/prisma`.
   npm configures trust per package, so each package needed an existing version
   first; that is what the two `0.0.0` placeholders are.
