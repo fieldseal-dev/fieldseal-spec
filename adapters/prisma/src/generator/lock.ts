@@ -75,6 +75,13 @@ export type ColumnLockEntry = EncryptedLockEntry | IndexLockEntry;
 export interface TableLock {
   readonly tableUuid: string | null;
   readonly columns: Readonly<Record<string, ColumnLockEntry>>;
+  /**
+   * Indexes removed while their source stayed encrypted, as last declared, by
+   * the physical column they were in (#579). No write derives such an index any
+   * more, so its values go stale, and declaring it again is refused. Absent when
+   * there are none, so a lock that never lost an index reads as before.
+   */
+  readonly retired?: Readonly<Record<string, IndexLockEntry>>;
 }
 
 export interface Lock {
@@ -242,7 +249,9 @@ export function parseLock(text: string, where: string): Lock {
     const at = `tables[${JSON.stringify(t)}]`;
     if (!isObject(tv)) return bad(`${at} is not an object`);
     for (const k of Object.keys(tv)) {
-      if (k !== "tableUuid" && k !== "columns") return bad(`${at} has unknown key "${k}"`);
+      if (k !== "tableUuid" && k !== "columns" && k !== "retired") {
+        return bad(`${at} has unknown key "${k}"`);
+      }
     }
     const tableUuid = tv["tableUuid"];
     if (tableUuid !== null && typeof tableUuid !== "string") {
@@ -256,7 +265,20 @@ export function parseLock(text: string, where: string): Lock {
       if (!isObject(cv)) return bad(`${ca} is not an object`);
       columns[c] = parseEntry(cv, ca, bad);
     }
-    tables[t] = { tableUuid, columns };
+    if (tv["retired"] === undefined) {
+      tables[t] = { tableUuid, columns };
+      continue;
+    }
+    if (!isObject(tv["retired"])) return bad(`${at}.retired is not an object`);
+    const retired = Object.create(null) as Record<string, IndexLockEntry>;
+    for (const [c, cv] of Object.entries(tv["retired"])) {
+      const ca = `${at}.retired[${JSON.stringify(c)}]`;
+      if (!isObject(cv)) return bad(`${ca} is not an object`);
+      const entry = parseEntry(cv, ca, bad);
+      if (entry.kind !== "index") return bad(`${ca}.kind is not "index"`);
+      retired[c] = entry;
+    }
+    tables[t] = { tableUuid, columns, retired };
   }
   return { version: LOCK_VERSION, schema, tables };
 }
@@ -364,6 +386,8 @@ export interface Refusal {
    * and nothing in the lock tells it from a new column (#342).
    */
   readonly movedSource?: true;
+  /** An index declared again after it was removed (#579). */
+  readonly restored?: true;
 }
 
 const WHY = {
@@ -390,6 +414,10 @@ const WHY = {
     "the column still exists and still holds envelopes, and without its declaration " +
     "reads return the envelope bytes as the value and writes store plaintext beside " +
     "them",
+  restored:
+    "no write derived the index while it was gone, so a row written then has no index " +
+    "value or the one of its old value, and equality lookups would silently miss it, which " +
+    "spec §10.2 forbids an adapter to do",
 } as const;
 
 const LOOKUPS =
@@ -575,8 +603,52 @@ export function compareLocks(old: Lock, next: Lock, origins: Origins): Refusal[]
         }
       }
     }
+    for (const [column, was] of Object.entries(ot.retired ?? {})) {
+      const again = Object.entries(nt?.columns ?? {}).find(
+        ([c, nc]) =>
+          nc.kind === "index" &&
+          own(ot.columns, c) === undefined &&
+          (c === column ||
+            (nc.sourceColumnUuid === was.sourceColumnUuid && nc.indexId === was.indexId)),
+      );
+      if (again === undefined) continue;
+      out.push({
+        table, column, model, field: own(origin?.columns, again[0]) ?? again[0],
+        attribute: "index", before: `"${was.indexId}", removed earlier`, after: "declared again",
+        why: WHY.restored, index: true, restored: true,
+        ...(tableIs === table && again[0] === column ? {} : { renamedTo: `${tableIs}.${again[0]}` }),
+      });
+    }
   }
   return out;
+}
+
+/**
+ * `next` with the indexes each table has lost and not yet got back: those the
+ * old lock had retired, and those this edit removes. Kept only while the source
+ * column is still encrypted under the same `column_uuid`; with it gone there is
+ * nothing left for the index to be wrong about.
+ */
+function withRetired(old: Lock, next: Lock, origins: Origins): Lock {
+  const tables: Record<string, TableLock> = { ...next.tables };
+  for (const [table, ot] of Object.entries(old.tables)) {
+    const tableIs = tableNow(table, ot, old, next, origins);
+    const nt = own(next.tables, tableIs);
+    if (nt === undefined) continue;
+    const uuids = encryptedUuids(nt);
+    const columns = own(origins, tableIs)?.columns;
+    const retired: Record<string, IndexLockEntry> = { ...ot.retired };
+    for (const [column, oc] of Object.entries(ot.columns)) {
+      if (oc.kind !== "index") continue;
+      const columnIs = columnNow(column, oc, ot, nt, own(columns, column) !== undefined);
+      if (own(nt.columns, columnIs) === undefined) retired[column] = oc;
+    }
+    for (const [column, was] of Object.entries(retired)) {
+      if (!uuids.has(was.sourceColumnUuid)) delete retired[column];
+    }
+    if (Object.keys(retired).length > 0) tables[tableIs] = { ...nt, retired: sortKeys(retired) };
+  }
+  return { ...next, tables: sortKeys(tables) };
 }
 
 const q = (s: string): string => JSON.stringify(s);
@@ -585,7 +657,7 @@ const q = (s: string): string => JSON.stringify(s);
 function lockPath(r: Refusal): string {
   return r.column === undefined
     ? `tables[${q(r.table)}]`
-    : `tables[${q(r.table)}].columns[${q(r.column)}]`;
+    : `tables[${q(r.table)}].${r.restored === true ? "retired" : "columns"}[${q(r.column)}]`;
 }
 
 export function renderRefusals(refusals: readonly Refusal[], lockfile: string): string {
@@ -607,7 +679,9 @@ export function renderRefusals(refusals: readonly Refusal[], lockfile: string): 
   const stale = new Set(
     refusals.filter((r) => r.index && r.sourceIdentity === true).map(lockPath),
   );
-  const routed = new Set(refusals.filter((r) => r.index && !stale.has(lockPath(r))).map(lockPath));
+  const routed = new Set(
+    refusals.filter((r) => r.index && r.restored !== true && !stale.has(lockPath(r))).map(lockPath),
+  );
   // A repointed index takes the route over its new source, and the old index
   // is the old source's own, not a sibling to retire (#342, as Django's #340).
   const repointed = new Set(
@@ -691,6 +765,18 @@ export function renderRefusals(refusals: readonly Refusal[], lockfile: string): 
         "index's recorded entry as it was, so there is no entry to delete.",
     );
   }
+  if (refusals.some((r) => r.restored === true)) {
+    routes.push(
+      "An index that was removed comes back as a new one, over an empty column. Drop " +
+        "its column with the declaration, or set it to NULL in every row, because a " +
+        "reindex run fills an index value that is missing and never rewrites one that is " +
+        "present (tools/backfill/PROCEDURE.md §13.2). Then delete the `retired` entry, " +
+        "declare the index `building`, fill it with a reindex run " +
+        "(`fieldseal-prisma-backfill reindex MODEL --target FIELD=INDEX_ID`), and drop " +
+        "`building` once the four conditions of §13.4 hold. An index under a new index_id " +
+        "in a new column takes the same steps and leaves the old column alone.",
+    );
+  }
   return (
     `fieldseal: ${String(refusals.length)} declaration change(s) refused. \`prisma generate\` ` +
     `compares the schema with ${lockfile}, which records what the stored values were ` +
@@ -719,8 +805,7 @@ export function reconcileLock(
   origins: Origins,
   where: string,
 ): { text: string | null; outcome: LockOutcome; summary?: string } {
-  const text = renderLock(next);
-  if (existing === null) return { text, outcome: "created" };
+  if (existing === null) return { text: renderLock(next), outcome: "created" };
   const old = parseLock(existing, where);
   if (old.schema !== next.schema) {
     throw new FieldsealConfigurationError(
@@ -735,8 +820,10 @@ export function reconcileLock(
   if (refusals.length > 0) {
     throw new FieldsealConfigurationError(renderRefusals(refusals, where));
   }
+  const now = withRetired(old, next, origins);
+  const text = renderLock(now);
   if (renderLock(old) === text) return { text: null, outcome: "unchanged" };
-  return { text, outcome: "updated", summary: summarize(old, next) };
+  return { text, outcome: "updated", summary: summarize(old, now) };
 }
 
 /** What an update changed, in entries, for the generator's note. */
@@ -760,5 +847,14 @@ function summarize(old: Lock, next: Lock): string {
     else if (was !== v) changed += 1;
   }
   for (const k of a.keys()) if (!b.has(k)) removed += 1;
-  return `${String(added)} added, ${String(removed)} removed, ${String(changed)} rewritten`;
+  const retired = (l: Lock): number =>
+    Object.values(l.tables).reduce((n, t) => n + Object.keys(t.retired ?? {}).length, 0);
+  const gone = retired(next) - retired(old);
+  return (
+    `${String(added)} added, ${String(removed)} removed, ${String(changed)} rewritten` +
+    (gone > 0
+      ? `; ${String(gone)} removed index(es) recorded under "retired": from now on their ` +
+        `values go stale, so drop their columns, and do not declare them again as they were`
+      : "")
+  );
 }

@@ -57,7 +57,9 @@ column's identity or a blind index's declaration differs from it. Keyed by
 physical table and column name (`@@map`, `@map`). A hand-supplied `fieldMap`
 bypasses it. It records each index column's declaration and not whether the
 index serves or is building (#330), so the switch passes; a building index
-whose declaration changes under its column is refused like any other. Full
+whose declaration changes under its column is refused like any other. An index
+removed while its source stays encrypted moves to the table's `retired`, and
+declaring it again is refused, since no write filled it in between (#579). Full
 description: `docs/13` §1.
 
 ## Why the index sibling is optional and never unique

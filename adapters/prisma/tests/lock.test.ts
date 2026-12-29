@@ -847,8 +847,14 @@ describe("reconcileLock", () => {
     const without = lockOf({ noIndex: true });
     const updated = reconcileLock(created.text, without.lock, without.origins, "x");
     expect(updated.outcome).toBe("updated");
-    expect(updated.text).toBe(renderLock(without.lock));
-    expect(updated.summary).toBe("0 added, 1 removed, 0 rewritten");
+    // The index it lost is kept apart (#579), and nothing else is.
+    const gone = lock.tables["Patient"]!.columns["emailBidx"];
+    expect(parseLock(updated.text!, "x")).toEqual({
+      ...without.lock,
+      tables: { Patient: { ...without.lock.tables["Patient"]!, retired: { emailBidx: gone } } },
+    });
+    expect(updated.summary).toMatch(/^0 added, 1 removed, 0 rewritten; 1 removed index\(es\) recorded under "retired"/);
+    expect(reconcileLock(updated.text, without.lock, without.origins, "x").outcome).toBe("unchanged");
   });
 
   it("treats a lock that differs only in formatting as unchanged, and does not rewrite it", () => {
@@ -863,6 +869,117 @@ describe("reconcileLock", () => {
     const { lock, origins } = lockOf();
     const other = renderLock({ ...lock, schema: "other.prisma" });
     expect(() => reconcileLock(other, lock, origins, "x")).toThrow(/belongs to the schema other\.prisma/);
+  });
+});
+
+describe("reconcileLock: an index removed and declared again (#579)", () => {
+  // Before #579 the lock forgot a removed index, so declaring it again passed
+  // and every row written in between was missed.
+  type Built = ReturnType<typeof lockOf>;
+  /** The lock after each of `edits` in turn, the first with no lockfile yet. */
+  const after = (...edits: Built[]): string =>
+    edits.reduce<string | null>(
+      (text, e) => reconcileLock(text, e.lock, e.origins, "x").text ?? text, null)!;
+  const refusal = (text: string, e: Built): string => {
+    try {
+      reconcileLock(text, e.lock, e.origins, "x");
+    } catch (err) {
+      return (err as Error).message;
+    }
+    throw new Error("accepted");
+  };
+  const retired = (text: string): Record<string, string[]> =>
+    Object.fromEntries(Object.entries(parseLock(text, "x").tables).map(
+      ([t, v]) => [t, Object.keys(v.retired ?? {})]));
+  const mapped: Opts = { tableMap: "patients", emailMap: "email_enc", bidxMap: "email_bidx" };
+  const removed: Opts = { ...mapped, noIndex: true };
+
+  it.each<[string, Opts]>([
+    ["exactly as it was", {}],
+    ["under a new index_id, in the same column", { indexId: "exact-v2" }],
+    ["with another option changed", { truncateBits: 14 }],
+    ["under the same index_id, in another column", { bidxMap: "email_bidx_2" }],
+    ["with the table renamed", { tableMap: "clients" }],
+    ["with the source column renamed", { emailMap: "mail_enc" }],
+  ])("refuses it back %s", (_what, change) => {
+    const text = after(lockOf(mapped), lockOf(removed));
+    const msg = refusal(text, lockOf({ ...mapped, ...change }));
+    expect(msg).toContain("equality lookups would silently miss it");
+    expect(msg).toContain('tables["patients"].retired["email_bidx"]');
+    expect(msg).toContain("set it to NULL in every row");
+    expect(msg).toContain("declare the index `building`");
+  });
+
+  it("refuses it back declared `building` too: a reindex never rewrites a present value", () => {
+    const text = after(lockOf(mapped), lockOf(removed));
+    const m = model(mapped);
+    const building: ModelInput = {
+      ...m,
+      fields: m.fields.map((f) =>
+        f.name === "emailBidx"
+          ? { ...f, documentation: f.documentation!.replace(/\)$/, ", building)") }
+          : f),
+    };
+    const next = buildLock({ models: [building] }, buildFieldMap({ models: [building] }, "t"), SCHEMA);
+    expect(refusal(text, next)).toContain("declared again");
+  });
+
+  it("accepts it once its `retired` entry is deleted", () => {
+    const text = after(lockOf(mapped), lockOf(removed));
+    const doc = JSON.parse(text) as { tables: Record<string, { retired?: object }> };
+    delete doc.tables["patients"]!.retired;
+    const r = reconcileLock(JSON.stringify(doc), lockOf(mapped).lock, lockOf(mapped).origins, "x");
+    expect(r.text).toBe(renderLock(lockOf(mapped).lock));
+  });
+
+  it("accepts a new index_id in a new column, and keeps the old one recorded", () => {
+    const text = after(lockOf(mapped), lockOf(removed));
+    const fresh = lockOf({ ...mapped, indexId: "exact-v2", bidxMap: "email_bidx_2" });
+    expect(retired(after(lockOf(mapped), lockOf(removed), fresh))).toEqual({ patients: ["email_bidx"] });
+    expect(reconcileLock(text, fresh.lock, fresh.origins, "x").outcome).toBe("updated");
+  });
+
+  it("keeps the record through a renamed table and through later edits", () => {
+    const clients: Opts = { ...removed, tableMap: "clients" };
+    const text = after(lockOf(mapped), lockOf(removed), lockOf(clients));
+    expect(retired(text)).toEqual({ clients: ["email_bidx"] });
+    expect(refusal(text, lockOf({ ...mapped, tableMap: "clients" }))).toContain(
+      'tables["clients"].retired["email_bidx"]');
+  });
+
+  it("records an index removed in the same edit as a table rename", () => {
+    const text = after(lockOf(mapped), lockOf({ ...removed, tableMap: "clients" }));
+    expect(retired(text)).toEqual({ clients: ["email_bidx"] });
+  });
+
+  it("records nothing for an index column that was only renamed", () => {
+    expect(retired(after(lockOf(mapped), lockOf({ ...mapped, bidxMap: "mail_bidx" })))).toEqual({ patients: [] });
+  });
+
+  it("forgets it once the source column goes, whose values a new column does not have", () => {
+    const m = model(removed);
+    const none: ModelInput = {
+      ...m,
+      fields: m.fields.filter((f) => f.name !== "email" && f.name !== "emailBidx"),
+    };
+    const next = buildLock({ models: [none] }, buildFieldMap({ models: [none] }, "t"), SCHEMA);
+    const text = after(lockOf(mapped), lockOf(removed), next);
+    expect(text).not.toContain("retired");
+  });
+
+  it("writes no `retired` for a lock that never lost an index", () => {
+    expect(renderLock(lockOf(mapped).lock)).not.toContain("retired");
+  });
+
+  it.each<[string, unknown, RegExp]>([
+    ["a list", [], /retired is not an object/],
+    ["an entry that is not an index", { email_bidx: { kind: "encrypted", columnUuid: COL,
+      valueType: "string", storage: "binary", tenantBound: false } }, /kind is not "index"/],
+    ["an entry that is not an object", { email_bidx: 1 }, /is not an object/],
+  ])("refuses a `retired` that is %s", (_what, value, message) => {
+    const doc = JSON.parse(renderLock(lockOf(mapped).lock)) as { tables: Record<string, object> };
+    doc.tables["patients"] = { ...doc.tables["patients"], retired: value };
+    expect(() => parseLock(JSON.stringify(doc), "x")).toThrow(message);
   });
 });
 

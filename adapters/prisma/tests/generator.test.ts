@@ -215,6 +215,25 @@ describe("prisma generate", () => {
       expect(Object.keys(JSON.parse(readFileSync(t.lock, "utf8")).tables)).toEqual(["Client"]);
     });
 
+    it("refuses an index that was removed and is declared again (#579)", () => {
+      const t = setup();
+      t.schema();
+      expect(runGenerateFull(t.dir).ok).toBe(true);
+      const without = (s: string) => s.replace(/^.*@fieldseal\(index:.*\n/m, "");
+      t.schema(without);
+      const gone = runGenerateFull(t.dir);
+      expect(gone.ok).toBe(true);
+      expect(gone.stdout + gone.stderr).toContain('recorded under "retired"');
+      const lockBefore = readFileSync(t.lock, "utf8");
+      expect(Object.keys(JSON.parse(lockBefore).tables.Patient.retired)).toEqual(["emailBidx"]);
+
+      t.schema();
+      const back = runGenerateFull(t.dir);
+      expect(back.ok).toBe(false);
+      expect(back.stdout + back.stderr).toContain("declared again");
+      expect(readFileSync(t.lock, "utf8")).toBe(lockBefore);
+    });
+
     it("lets a projected_population change through and leaves the lock unchanged", () => {
       const t = setup();
       t.schema();
