@@ -797,6 +797,9 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         """
         if not self._verifying:
             return self
+        if _computes_over_rows(self.query):
+            # The query came with both, or the caller added the window to it.
+            self._refuse_window()
         query = self.query.clone()
         query.fieldseal_reading = True
         reader = self.__class__.__new__(self.__class__)

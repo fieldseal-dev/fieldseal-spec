@@ -92,6 +92,21 @@ def test_a_window_with_no_lookup_is_served(rows):
     assert [row.n for row in null] == [1]
 
 
+@pytest.mark.parametrize("read", [
+    list, len, lambda qs: qs.count(), lambda qs: qs.exists(),
+    lambda qs: list(qs.iterator()), lambda qs: qs.in_bulk(),
+], ids=["list", "len", "count", "exists", "iterator", "in_bulk"])
+def test_a_query_that_holds_both_is_refused_when_it_is_read(rows, read):
+    """No method of ours saw the window: a plain queryset, or the caller, put
+    it on the query."""
+    plain = given(Patient._base_manager.all(), ada().query).annotate(n=total())
+    added = ada()
+    added.query.add_annotation(total(), "n")
+    for qs in (given(objects.all(), plain.query), added):
+        with pytest.raises(FieldsealNotSupported, match="window function"):
+            read(qs)
+
+
 def test_a_window_over_the_rows_of_a_subquery_is_served(rows):
     """It counts the visits of one patient, and no other row of the lookup."""
     visits = Subquery(Visit.objects.filter(patient=OuterRef("pk")).annotate(

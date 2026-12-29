@@ -455,9 +455,10 @@ def test_a_filter_on_a_window_keeps_its_own_refusal(rows):
     first = ada()
     first.query.add_annotation(Window(Count("pk")), "n")
     first = first.filter(n=1)
-    for ask in (list, lambda qs: str(qs.query)):
-        with pytest.raises(FieldsealNotSupported, match="inside a subquery"):
-            ask(first)
+    with pytest.raises(FieldsealNotSupported, match="window function"):
+        list(first)
+    with pytest.raises(FieldsealNotSupported, match="inside a subquery"):
+        str(first.query)
 
 
 # -- a statement another package builds around the query ------------------------
