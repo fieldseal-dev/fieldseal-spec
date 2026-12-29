@@ -27,9 +27,9 @@ first.** Some queries, writes and migrations that ran now raise. The main change
 rows from `.candidates()` in Django or `candidateScope` in Prisma can be read, but
 no longer updated or deleted. Those rows are unchecked, so such a write could
 change rows that only share an index value, and without your own tenant filter,
-another tenant's. A few such writes in Django are not caught yet; the notes list
-them under *Known limits*. Upgrading does not repair rows already changed that
-way. The
+another tenant's. Some such writes in Django are not caught yet: see *Known
+limits* in the notes, and write by the primary keys of checked rows. Upgrading
+does not repair rows already changed that way. The
 [security advisory](https://github.com/fieldseal-dev/fieldseal-spec/security/advisories/GHSA-8j3g-9cp4-m55p)
 has the background.
 
