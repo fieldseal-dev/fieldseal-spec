@@ -226,6 +226,33 @@ describe("consumer (cross/v3)", () => {
   });
 });
 
+describe("producer: the Argon2id cost is the corpus's (docs/08 §4.7, #582)", () => {
+  /** The shared corpus with the raised-cost case as its only index case; it holds no `argon2id` case itself. */
+  function produceRaised(name: string, breakIt: (params: Record<string, unknown>) => void = () => {}) {
+    const corpus = JSON.parse(readFileSync(join(ROOT, "../../vectors/cross/corpus.json"), "utf-8")) as Record<string, unknown>;
+    const { id, index, ...inputs } = withRaisedCost().raised;
+    breakIt(inputs.declaration.idf_params as Record<string, unknown>);
+    const file = join(dir, `${name}.corpus.json`);
+    const out = join(dir, `${name}.json`);
+    writeFileSync(file, JSON.stringify({ ...corpus, index_cases: [{ case: id, ...inputs }] }));
+    return { ...node("produce.ts", ["--out", out, "--corpus", file]), out, index };
+  }
+
+  it("derives under the cost the corpus states, and gives the pinned vector's bytes", () => {
+    const r = produceRaised("corpus-raised");
+    expect(r.status, r.stderr).toBe(0);
+    const [c] = (JSON.parse(readFileSync(r.out, "utf-8")) as Doc).index_cases;
+    expect(c!.declaration.idf_params).toEqual({ memory_kib: 32768, time_cost: 4 });
+    expect(c!.index).toBe(r.index);
+  });
+
+  it("stops on a case that does not state it", () => {
+    const r = produceRaised("corpus-no-cost", (params) => delete params.time_cost);
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toMatch(/argon2id takes idf_params/);
+  });
+});
+
 describe("consumer: the Argon2id cost is the document's (docs/08 §4.7, #582)", () => {
   it("derives under the cost the case states", () => {
     const { doc } = withRaisedCost();

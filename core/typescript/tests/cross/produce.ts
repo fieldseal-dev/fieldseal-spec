@@ -7,7 +7,10 @@
  * vectors/keys/test-keys.json. The output differs on every run and is a CI
  * artifact, never committed.
  *
- * Usage: node tests/cross/produce.ts --out <file>
+ * Usage: node tests/cross/produce.ts --out <file> [--corpus <file>]
+ *
+ * `--corpus` is for `tests/cross.test.ts`, which gives it a case the shared corpus
+ * does not hold. CI passes none.
  */
 
 import { execFileSync } from "node:child_process";
@@ -161,12 +164,14 @@ function commit(): string {
 
 const outFlag = process.argv.indexOf("--out");
 if (outFlag === -1 || process.argv[outFlag + 1] === undefined) {
-  console.error("usage: produce.ts --out <file>");
+  console.error("usage: produce.ts --out <file> [--corpus <file>]");
   process.exit(2);
 }
 const outPath = process.argv[outFlag + 1]!;
+const corpusFlag = process.argv.indexOf("--corpus");
+const corpusPath = corpusFlag === -1 ? join(VECTORS, "cross", "corpus.json") : process.argv[corpusFlag + 1]!;
 
-const corpus = JSON.parse(readFileSync(join(VECTORS, "cross", "corpus.json"), "utf-8")) as {
+const corpus = JSON.parse(readFileSync(corpusPath, "utf-8")) as {
   suite_id: string;
   cases: { case: string; key_ref: string; context: Record<string, string | null>; plaintext: string }[];
   index_cases?: IndexCase[];
