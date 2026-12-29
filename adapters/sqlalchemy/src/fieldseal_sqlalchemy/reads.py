@@ -350,7 +350,7 @@ def _outer_aggregate(inner: Any, outer: Any) -> str | None:
     """An aggregate in the subquery `inner`, or in one nested in it wherever
     it stands, over columns of `outer` alone, or None."""
     rows = _read_by(_froms(outer))
-    return _aggregate_over(rows, rows, _Sight(rows, rows), inner, set())
+    return _aggregate_over(rows, rows, _Sight(rows, rows), inner, {})
 
 
 class _Sight(NamedTuple):
@@ -364,7 +364,8 @@ class _Sight(NamedTuple):
 
 
 def _aggregate_over(rows: set[int], around: set[int], sight: _Sight, el: Any,
-                    seen: set[tuple[int, frozenset[int]]]) -> str | None:
+                    seen: dict[tuple[int, frozenset[int]], Any]
+                    ) -> str | None:
     """An aggregate in the subquery `el` over columns of `rows` alone: the
     tables of the outer select that no select between it and `el` reads for
     itself, where `el` can see that one's. `around` holds the tables of every
@@ -374,7 +375,7 @@ def _aggregate_over(rows: set[int], around: set[int], sight: _Sight, el: Any,
     mark = (id(el), frozenset(rows))
     if not rows or mark in seen:  # a recursive CTE stands inside itself
         return None
-    seen.add(mark)
+    seen[mark] = el  # kept, so that no other element takes its id
     todo: list[Any] = []
     own: set[int] = set()
     if isinstance(el, CompoundSelect):
@@ -385,6 +386,7 @@ def _aggregate_over(rows: set[int], around: set[int], sight: _Sight, el: Any,
                 return hit
         todo = [*el._order_by_clauses, *el._group_by_clauses]
     elif isinstance(el, Select):
+        el = written(el)
         own = _own(el, sight)
         todo = [*el.get_children(), *_froms(el)]
     around = around | own
@@ -424,12 +426,12 @@ def _own(select: Any, sight: _Sight) -> set[int]:
     """The tables a select reads for itself, and not from the selects around
     it. A table inside a join is never taken from them."""
     froms = _froms(select)
-    whole = {id(bare(f)) for f in froms if not isinstance(f, Join)}
+    whole = {_which(f) for f in froms if not isinstance(f, Join)}
     read = _read_by(froms)
     if select._correlate_except is not None:
-        taken = sight.named - {id(bare(f)) for f in select._correlate_except}
+        taken = sight.named - {_which(f) for f in select._correlate_except}
     elif not select._auto_correlate:
-        taken = sight.named & {id(bare(f)) for f in select._correlate or ()}
+        taken = sight.named & {_which(f) for f in select._correlate or ()}
     elif read - sight.unasked:
         taken = sight.unasked
     else:
@@ -441,7 +443,7 @@ def _named_in(el: Any, sight: _Sight) -> set[int]:
     """The tables whose columns an expression names, without those that a
     subquery inside it reads for itself."""
     if isinstance(el, ColumnClause):
-        return {id(bare(el.table))} if el.table is not None else set()
+        return {_which(el.table)} if el.table is not None else set()
     if not isinstance(el, Select):
         return {t for part in el.get_children() for t in _named_in(part, sight)}
     own = _own(el, sight)
@@ -460,25 +462,79 @@ def _named_in(el: Any, sight: _Sight) -> set[int]:
     return out
 
 
-#: Compiles nothing: a statement's compile state asks for a compiler.
-_COMPILER = StrCompileDialect().statement_compiler(StrCompileDialect(), None)
+_DIALECT = StrCompileDialect()
+
+
+def _compile_state(select: Any) -> Any:
+    """What SQLAlchemy works out of a select before it writes any SQL. It asks
+    for a compiler, which compiles nothing here, and each call gets its own:
+    the ORM leaves every `with_loader_criteria()` it meets on the compiler."""
+    return select._compile_state_factory(
+        select, _DIALECT.statement_compiler(_DIALECT, None))
 
 
 def _froms(select: Any) -> list[Any]:
     """The FROMs of a select standing alone, a correlated one included.
     `Select.get_final_froms()` compiles the whole statement first, which fails
     where a subquery that correlates is taken out of the select around it."""
-    return list(select._compile_state_factory(
-        select, _COMPILER)._get_display_froms())
+    return list(_compile_state(select)._get_display_froms())
+
+
+def written(select: Any) -> Any:
+    """A select as the ORM writes it, or the select itself without the ORM.
+
+    What an entity loads beside its columns is in no element of the statement
+    the caller built: a `column_property()`, a `query_expression()` with its
+    default or a `with_expression()` option, and the same on the entity of a
+    `joinedload()`, with that relationship's `order_by` (#613). So the ORM's
+    own compile state is asked, rather than a list of those spellings."""
+    if select._propagate_attrs.get("compile_state_plugin") != "orm":
+        return select
+    return _compile_state(select).statement
+
+
+def _which(table: Any) -> int:
+    """The table a FROM stands for, by identity. An adapter of the ORM's
+    copies an alias where it rewrites an expression, and SQLAlchemy takes a
+    copy for its original when it correlates."""
+    table = bare(table)
+    while table._is_clone_of is not None:
+        table = bare(table._is_clone_of)
+    return id(table)
 
 
 def _read_by(froms: Iterable[Any]) -> set[int]:
-    return {id(bare(t)) for f in froms for t in _tables(f)}
+    return {_which(t) for f in froms for t in _tables(f)}
 
 
 def cuts(select: Any, nested: bool = False) -> str | None:
     """What makes a select's rows depend on how many rows matched, so that a
     wider bucket can push a right row out of it, or None."""
+    return cuts_as_built(select, nested) or adds(select)
+
+
+def adds(select: Any) -> str | None:
+    """What `cuts()` looks for, in what the ORM adds to the select."""
+    if not isinstance(select, Select):
+        return None
+    full = written(select)
+    hit = None if full is select else _computed(full)
+    return hit and (
+        f"{hit} that a mapped attribute or a loader option adds to it (a "
+        "column_property(), a query_expression(), with_expression() or a "
+        "relationship's order_by; defer() leaves an attribute out)")
+
+
+def _computed(select: Any) -> str | None:
+    for el in (*select._raw_columns, *select._order_by_clauses):
+        hit = computes(el, select)
+        if hit is not None:
+            return hit
+    return None
+
+
+def cuts_as_built(select: Any, nested: bool = False) -> str | None:
+    """`cuts()` without what the ORM adds, which costs a compile to tell."""
     if select._limit_clause is not None or select._offset_clause is not None \
             or select._fetch_clause is not None:
         return "LIMIT or OFFSET"
@@ -489,10 +545,7 @@ def cuts(select: Any, nested: bool = False) -> str | None:
             return "DISTINCT"
         if select._group_by_clauses:
             return "GROUP BY"
-        for el in (*select._raw_columns, *select._order_by_clauses):
-            hit = computes(el, select)
-            if hit is not None:
-                return hit
+        return _computed(select)
     return None
 
 

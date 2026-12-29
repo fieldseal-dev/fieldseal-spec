@@ -41,8 +41,17 @@ from .models import (
     TenantTextInPlace,
     Visit,
 )
-from .test_combined_querysets import ADA, ALL, BOB, GRACE, Rows, ada, joined_bucket, neo
-from .test_query_handover import given
+from .test_combined_querysets import (
+    ADA,
+    ALL,
+    BOB,
+    GRACE,
+    Rows,
+    ada,
+    given,
+    joined_bucket,
+    neo,
+)
 
 pytestmark = pytest.mark.django_db
 
@@ -141,9 +150,12 @@ OURS = {
         visit__in=Visit.objects.filter(patient__in=bucket())),
     "through a condition": lambda r: Patient.objects.annotate(
         found=Case(When(pk__in=bucket(), then=1), default=0)).filter(found=1),
-    "through a FilteredRelation": lambda r: Patient.objects.annotate(
-        seen=FilteredRelation("visit", condition=Q(Exists(
-            bucket().filter(pk=OuterRef("pk")))))).filter(seen__isnull=False),
+    # Annotated by Django's own: ours refuses the condition (#585).
+    "through a FilteredRelation": lambda r: given(
+        Patient.objects.all(), Patient._base_manager.annotate(
+            seen=FilteredRelation("visit", condition=Q(Exists(
+                bucket().filter(pk=OuterRef("pk")))))).filter(
+                    seen__isnull=False).query),
 }
 
 
