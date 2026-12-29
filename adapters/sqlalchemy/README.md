@@ -482,7 +482,7 @@ The full list of paths, each with the tests that prove its behaviour, is in
 [`REFERENCE.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/adapters/sqlalchemy/REFERENCE.md).
 
 Not built: the backfill frontend
-([`docs/31`](../../docs/31-adapter-sqlalchemy.md) §9).
+([`docs/31`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md) §9).
 
 ## Hazards
 
