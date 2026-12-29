@@ -254,6 +254,15 @@ def _check_lock(lockfile: Any, metadata: MetaData, plan: list[_TablePlan],
             f"{held.metadata}), run "
             f"`{lockfile_.command(path, held.metadata)}` and commit the "
             "result; otherwise give this MetaData a lockfile of its own."))
+    if found.unrecorded:
+        findings.add("FS-S010", (
+            f"the lockfile {path} still holds the index "
+            f"{', '.join(found.unrecorded)}, which is no longer declared over "
+            "a column that still is. No write derives it from now on, and the "
+            "lock has to say so, or declaring it again later would pass and "
+            "lookups would miss the rows written in between. Run "
+            f"`{lockfile_.command(path, held.metadata)}` and commit the "
+            "result."))
 
 
 _S011 = (
