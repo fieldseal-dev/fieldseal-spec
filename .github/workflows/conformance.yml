@@ -510,11 +510,25 @@ jobs:
           path: adapters/sqlalchemy/conformance-sqlalchemy-adapter.json
 
       # AD-1 (spec §11.3): zero cryptography in an adapter, asserted. The
-      # same patterns as Django's (tools/conformance/ad1_grep.py, #477); no
-      # file is excluded, since this adapter has no backfill frontend yet.
+      # same patterns as Django's (tools/conformance/ad1_grep.py, #477). One
+      # file is excluded by name, for the reason Django's is: the SHA-256 of
+      # the backfill's configuration document (tools/backfill/PROCEDURE.md
+      # §4), with the run id beside it. The lines after the grep keep it to
+      # those two functions.
       - name: No cryptographic code in the adapter
         working-directory: adapters/sqlalchemy
-        run: python3 ../../tools/conformance/ad1_grep.py --lang python src/
+        run: |
+          python3 ../../tools/conformance/ad1_grep.py --lang python --exclude confighash.py src/
+          excluded=src/fieldseal_sqlalchemy/backfill/confighash.py
+          test "$(find src -name confighash.py | wc -l)" -eq 1
+          test "$(grep -cE '^\s*(import|from)\s' "$excluded")" -eq 3
+          grep -qxF 'from __future__ import annotations' "$excluded"
+          grep -qxF 'import hashlib' "$excluded"
+          grep -qxF 'import uuid' "$excluded"
+          test "$(grep -cE '^\s*(def|class)\s' "$excluded")" -eq 2
+          grep -qxF 'def sha256_hex(data: bytes) -> str:' "$excluded"
+          grep -qxF 'def new_run_id() -> str:' "$excluded"
+          echo "confighash.py holds its imports and its two functions."
 
       - name: ruff and mypy --strict
         if: matrix.db == 'sqlite'

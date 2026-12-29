@@ -37,7 +37,8 @@ from __future__ import annotations
 
 import logging
 import weakref
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -207,7 +208,30 @@ class Installation:
         #: for another MetaData can tell a column that is not its own
         self.bindings = {id(b) for s in self.tables.values()
                          for b in (*s.encrypted.values(), *s.indexes.values())}
+        #: the backfill frontend's statements that may run, by identity
+        self._private: dict[int, Update] = {}
         _LIVE.add(self)
+
+    @contextmanager
+    def private_write(self, stmt: Update) -> Iterator[None]:
+        """Let the backfill frontend execute `stmt`, this very object, once
+        (`docs/31` §12.4).
+
+        The hook then seals nothing in it and checks nothing of it. What is
+        left are the types' guards: each encrypted or index column of the
+        statement binds only a `Sealed` or an `IndexValue` made for it. The
+        approval ends with the block, used or not. Not for an application:
+        a statement passed here writes an envelope without its indexes, or
+        an index without its source, if it is built to."""
+        if type(stmt) is not Update:
+            raise TypeError("private_write() takes an Update, got "
+                            f"{type(stmt).__name__}")
+        # the statement is held, so its id is no other object's meanwhile
+        self._private[id(stmt)] = stmt
+        try:
+            yield
+        finally:
+            self._private.pop(id(stmt), None)
 
     def named_like_installed(self, table: Any) -> str | None:
         """The installed fullname a table's name folds to, in this
@@ -276,6 +300,11 @@ class Installation:
                        execution_options: Any) -> tuple[Any, Any, Any]:
         if logs_rows(conn.engine):
             raise FieldsealNotSupported(ROW_LOGGING)
+        if self._private and self._private.get(
+                id(clauseelement)) is clauseelement:
+            del self._private[id(clauseelement)]
+            approve([], execution_options)  # no lookup, and none left over
+            return clauseelement, multiparams, params
         held = executed(clauseelement)
         if held is not clauseelement:  # a Sequence or a column default
             if held is not None:  # no type decrypts what it returns
