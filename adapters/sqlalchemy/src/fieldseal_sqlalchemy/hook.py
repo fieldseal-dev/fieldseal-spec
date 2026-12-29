@@ -53,7 +53,13 @@ from sqlalchemy.sql.util import find_tables
 from .binding import ColumnBinding, IndexBinding
 from .errors import FieldsealNotSupported
 from .lookups import approve
-from .reads import check_reads
+from .reads import (
+    check_created,
+    check_expression,
+    check_reads,
+    elements,
+    executed,
+)
 from .types import IndexValue, Sealed
 
 _MISSING: Any = object()
@@ -270,6 +276,12 @@ class Installation:
                        execution_options: Any) -> tuple[Any, Any, Any]:
         if logs_rows(conn.engine):
             raise FieldsealNotSupported(ROW_LOGGING)
+        held = executed(clauseelement)
+        if held is not clauseelement:  # a Sequence or a column default
+            if held is not None:  # no type decrypts what it returns
+                self._check_nested(held)
+                approve(check_expression(held), execution_options)
+            return clauseelement, multiparams, params
         self._check_nested(clauseelement)
         state = None
         is_insert = isinstance(clauseelement, Insert)
@@ -278,8 +290,9 @@ class Installation:
             self._check_other_tables(clauseelement, state)
             if state is not None:
                 self._check_statement(clauseelement, state, is_insert)
-        if not isinstance(clauseelement, ExecutableDDLElement):
-            approve(check_reads(clauseelement), execution_options)
+        approve(check_created(clauseelement)
+                if isinstance(clauseelement, ExecutableDDLElement)
+                else check_reads(clauseelement), execution_options)
         if state is None:
             return clauseelement, multiparams, params
         if multiparams:
@@ -295,7 +308,7 @@ class Installation:
         its values are inline or bound without a row the hook could seal, and
         when the statement executed is a `SELECT` nothing else would look at
         it (`docs/31` §2.1)."""
-        for el in visitors.iterate(stmt):
+        for el in elements(stmt):
             if el is stmt or not isinstance(el, (Insert, Update)):
                 continue
             state = self._target(el)

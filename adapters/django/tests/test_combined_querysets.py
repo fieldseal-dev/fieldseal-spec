@@ -27,7 +27,17 @@ import operator
 import pytest
 from asgiref.sync import sync_to_async
 from django.db import connection, transaction
-from django.db.models import Count, Exists, OuterRef, QuerySet
+from django.db.models import (
+    Case,
+    Count,
+    Exists,
+    FilteredRelation,
+    Max,
+    OuterRef,
+    Q,
+    QuerySet,
+    When,
+)
 from fieldseal.errors import CommitmentInvalid
 
 from fieldseal_django import FieldsealNotSupported, tenant_scope
@@ -305,6 +315,59 @@ def test_xor_is_refused_over_a_blind_index(rows, filtered, swap):
         a, b = (filtered(), plain) if swap else (plain, filtered())
         with pytest.raises(FieldsealNotSupported, match=r"`\^` is not avail"):
             a ^ b
+
+
+def picked(path="pk"):
+    return Exists(ada().candidates().filter(pk=OuterRef(path)))
+
+
+#: No WHERE of these compares a blind index, and it still decides their rows
+#: (#570). The first gave 3, 4, 5 and 6 against `all()`, for 2, 4, 5 and 6.
+CHOSEN = {
+    "slice": lambda m: m.order_by(picked().desc(), "pk")[:2],
+    "rest of a slice": lambda m: m.order_by(picked().desc(), "pk")[2:],
+    "slice by a Case": lambda m: m.order_by(Case(
+        When(pk__in=ada().candidates(), then=0), default=1), "pk")[:2],
+    "filtered relation": lambda m: m.annotate(seen=FilteredRelation(
+        "visit", condition=Q(picked()))).filter(seen__isnull=False),
+    "groups below": lambda m: m.filter(pk__in=Visit._base_manager.annotate(
+        q=picked("patient")).values("q").annotate(
+            p=Max("patient")).values("p")),
+}
+
+
+@pytest.mark.parametrize("swap", [False, True], ids=["as is", "swapped"])
+@pytest.mark.parametrize("chosen", CHOSEN.values(), ids=CHOSEN)
+def test_xor_is_refused_when_a_bucket_decides_the_rows(rows, chosen, swap):
+    for manager in (Patient._base_manager, Patient.objects):
+        for plain in (Patient.objects.all(), rows.plain(1, 2, 6)):
+            a, b = plain, chosen(manager)
+            if swap:
+                a, b = b, a
+            with pytest.raises(FieldsealNotSupported,
+                               match=r"`\^` is not avail"):
+                a ^ b
+
+
+@pytest.mark.parametrize("swap", [False, True], ids=["as is", "swapped"])
+def test_xor_is_refused_when_a_slice_is_ordered_by_an_alias(rows, swap):
+    """Only a plain queryset can hold the alias: ours refuses it."""
+    a, b = rows.plain(1, 2, 6), Patient._base_manager.alias(
+        z=picked()).order_by("-z", "pk")[:2]
+    with pytest.raises(FieldsealNotSupported, match=r"`\^` is not avail"):
+        b ^ a if swap else a ^ b
+
+
+def test_or_with_a_plain_slice_that_a_bucket_decides(rows):
+    """Ascending, it keeps the rows that are *not* in the bucket: 5 and 6 for
+    2 and 4. Our own queryset is served, and stays known as a bucket."""
+    order = picked().asc(), "pk"
+    with pytest.raises(FieldsealNotSupported, match="no fieldseal layer"):
+        rows.plain(6) | Patient._base_manager.order_by(*order)[:2]
+    both = rows.plain(1) | Patient.objects.order_by(*order)[:2]
+    assert rows.numbers(both) == {1, 5, 6}
+    with pytest.raises(FieldsealNotSupported, match="subtracts a queryset"):
+        Patient.objects.exclude(pk__in=both)
 
 
 def test_xor_without_a_blind_index_is_served(rows):

@@ -17,6 +17,8 @@ public class Plain {
 
     public String status;
 
+    public byte[] bytes;
+
     public Plain() {}
 
     public Plain(String status) {

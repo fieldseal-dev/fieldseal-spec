@@ -18,12 +18,19 @@
  *
  * **What it buys**, and why it exists at all: the shapes the *database* answers.
  * Prisma's extension cannot turn one operation into another, so a `count`, a
- * `take`/`skip` page, a `findFirst`, a `deleteMany` -- everything whose answer
- * is computed below the extension -- cannot be served with re-verification and
- * is refused. This is the way to say "bucket semantics are what I want".
+ * `take`/`skip` page, a `findFirst` -- every read whose answer is computed
+ * below the extension -- cannot be served with re-verification and is refused.
+ * This is the way to say "bucket semantics are what I want".
  *
  * **What it does not lift.**
  *
+ *  - A write whose rows a lookup picks or guards: `updateMany`, `deleteMany`,
+ *    `update`, `delete`, `upsert`, nested writes, and a relation filter inside
+ *    one. What the scope hands over is the duty to check, and a write leaves
+ *    nothing to check: the rows that do not match, another tenant's among them
+ *    on a `tenant_bound` field, are changed by the time it returns. Up to 0.4.1
+ *    these ran over the bucket. A write whose filter names no encrypted column
+ *    is served, because no unchecked row can reach it (`docs/13` §2.2).
  *  - The G20 family: ordering, grouping, `DISTINCT` and byte-reading aggregates
  *    over an encrypted column. Bucket semantics are a meaningful thing for a
  *    caller to accept; ciphertext order has no semantics to accept.
@@ -59,8 +66,10 @@ const storage = new AsyncLocalStorage<true>();
 
 /**
  * Run `fn` with spec §7.5 re-verification switched off for every fieldseal
- * operation inside it. What comes back is the raw index candidates: a superset
- * of the answer, and the caller takes on decrypt-and-compare.
+ * read inside it. What comes back is the raw index candidates: a superset of the
+ * answer, and the caller takes on decrypt-and-compare. A write filtered by an
+ * encrypted column is refused in here as it is outside: read the matches with
+ * `findMany`, with your own tenant filter, and write by primary key.
  *
  * **It awaits inside the scope, and it has to.** A Prisma client method returns
  * a lazy `PrismaPromise`: nothing is dispatched until something calls `.then`.
