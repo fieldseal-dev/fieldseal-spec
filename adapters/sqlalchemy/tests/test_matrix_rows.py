@@ -1,8 +1,8 @@
-"""Claims of the README's coverage matrix that no other file tested (#561).
+"""Claims of REFERENCE.md's coverage matrix that no other file tested (#561).
 
 `scripts/coverage_report.py` fails on a row that cites no test. Going through
 the rows, these were the claims the suite did not prove; each is named after
-the claim, and the README cites it on its row.
+the claim, and REFERENCE.md cites it on its row.
 """
 
 from __future__ import annotations

@@ -35,13 +35,13 @@ def report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     def run(rows: str = ROW, cases: str = OK + PARAMS,
             header: str = "| Path | Behaviour | Test |\n|---|---|---|"
             ) -> tuple[int, Any, str]:
-        readme, junit = tmp_path / "README.md", tmp_path / "junit.xml"
-        readme.write_text(f"# x\n\n## What is built\n\n{header}\n{rows}\n\n"
+        reference, junit = tmp_path / "REFERENCE.md", tmp_path / "junit.xml"
+        reference.write_text(f"# x\n\n## Coverage matrix\n\n{header}\n{rows}\n\n"
                           "Not built: y.\n\n## Hazards\n\n| a | b |\n",
                           encoding="utf-8")
         junit.write_text("<testsuites><testsuite>" + cases
                          + "</testsuite></testsuites>", encoding="utf-8")
-        monkeypatch.setattr(cr, "README", readme)
+        monkeypatch.setattr(cr, "REFERENCE", reference)
         code = cr.main([str(junit)])
         out = capsys.readouterr()
         return code, json.loads(out.out), out.err
@@ -131,7 +131,7 @@ def test_a_table_that_moved_is_an_error(report: Any) -> None:
     with pytest.raises(SystemExit, match="does not start with"):
         report(header="| Path | Behaviour |\n|---|---|")
     with pytest.raises(SystemExit, match="no single"):
-        cr.matrix("# x\n\n## Coverage matrix\n\n| Path |\n")
+        cr.matrix("# x\n\n## What is built\n\n| Path |\n")
 
 
 def test_a_per_database_row_is_scored_on_its_leg(
