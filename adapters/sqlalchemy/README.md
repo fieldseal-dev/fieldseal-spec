@@ -184,9 +184,8 @@ same dictionary.
   You supply the wrapper and a directory of wrapped keys. Keys are unwrapped
   only when the client is **warmed**, never while a statement runs, so a query
   does not wait on the key service, and a key that is not loaded raises
-  `KeyUnavailable`. Warm before you serve traffic, with
-  `client.warm_blocking(contexts)` or `await client.warm(contexts)`, and again
-  before the cached keys expire.
+  `KeyUnavailable`. Warm before you serve traffic, and again before the cached
+  keys expire: see [*Warm the keys*](#warm-the-keys).
 
 ## The lockfile
 
@@ -432,6 +431,10 @@ B = patient.c.email_bidx_v2
 write_back(engine, patient, {"email": "email"}, where=B.is_(None) & E.is_not(None))
 ```
 
+An index that was removed and is declared again needs its column emptied first
+(see [*The lockfile*](#the-lockfile)): this filter and this count both pass over
+a row that still holds an old index value.
+
 **Move every row to the current data key:**
 
 ```python
@@ -459,7 +462,7 @@ Know its limits before you use it on a table that matters:
 - **A `tenant_bound` column is done one tenant at a time,** with the scope and
   the filter together: `with tenant_scope(tenant):` around the call, and
   `patient.c.tenant_id == tenant` in `where=`.
-- **With an envelope key provider, warm first** (see [*Keys*](#keys)). A key can
+- **With an envelope key provider, warm first** (see [*Warm the keys*](#warm-the-keys)). A key can
   leave the cache during a long run, which then stops with `KeyUnavailable`:
   warm again, and run it again.
 - **It is a Core update.** Columns with `onupdate` change on every row, no ORM

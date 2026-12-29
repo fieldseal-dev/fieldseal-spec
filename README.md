@@ -144,7 +144,7 @@ The specification is written in RFC 2119 language with the justification for eve
 |---|---|
 | The cores agree with the pinned vectors | `vectors/`: 180 vectors, 214 results per core, hashed in `MANIFEST.json`. `python-core`, `typescript-core` and `java-core` jobs; the TypeScript core also runs every vector through its async companions (428 results in all). |
 | Every core produces identical result ids | `cross-core-result-ids`: Python, TypeScript and Java |
-| Each core decrypts what the other cores and the four adapters wrote, SQLAlchemy's (not yet published) included | `cross-produce` / `cross-consume`: every core encrypts a shared 17-case corpus, and every adapter writes its own rows, through its production path; every consumer decrypts every producer, self-pairs included (`docs/14` §3). |
+| Each core decrypts what the other cores and the four adapters wrote | `cross-produce` / `cross-consume`: every core encrypts a shared 17-case corpus, and every adapter writes its own rows, through its production path; every consumer decrypts every producer, self-pairs included (`docs/14` §3). |
 | Adapters render logical types identically | `vectors/codec/`: 133 vectors, both directions, refusals included; run by all four adapters, SQLAlchemy's included, skipping only what a platform's types cannot represent. |
 | Adapters contain no cryptography | A CI grep of each adapter's `src/` for crypto imports fails the build on a hit (spec §11.3). |
 | The vectors are reproducible | `vectors-reproducible` regenerates the suite from `tools/vector-gen` and diffs; `unicode-tables` regenerates the vendored UCD tables with `--check`. |
