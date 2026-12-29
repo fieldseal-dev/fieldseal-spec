@@ -415,6 +415,12 @@ reindex APP.Model --target FIELD=INDEX_ID`
 Changing an index's declaration in place is refused by `migrate`, and the
 message names this route.
 
+A first index over a column that already holds rows takes the same route, and
+so does an index you removed and want back: rows written without it have no
+index value, so a lookup would miss them. `migrate` refuses to put either
+straight into `index=` when the column holds values. To bring an index back,
+drop its column too, so that it starts empty.
+
 ## Settings
 
 | Key | Required | Meaning |
@@ -653,6 +659,18 @@ determinable for that column (`docs/12` §7).
 | | `distinct("other_field")` on a query filtered on the column |
 | `qs & other`: both sides' filters are re-checked | `qs \| other` and `qs ^ other` when either side filters on the column |
 
+The database cannot compare, order or group encrypted values, so a query that
+asks it to raises, on every model that can reach the column and not only on its
+own: with a foreign key to `Patient`,
+`Referral.objects.annotate(e=Cast("patient__email", TextField())).exclude(e=v)`
+raises too, for reads, `update()` and `delete()`. Fetch the rows, compare the
+decrypted values in Python, and act on the primary keys. Returning the column
+from another model (`values("patient__email")`, `select_related("patient")`)
+works, and so does `distinct()` or a group that names the related row as well,
+`values("patient", "patient__email").distinct()`. One shape is not seen: a
+subquery built from `Model._base_manager`, or from a model with no encrypted
+column, that returns the column to an outer expression.
+
 Counts, `exists()` and `get()` answer for the verified rows, not the
 candidates. Slicing is refused because the database would apply `LIMIT` before
 the re-check; to paginate, fetch the verified rows and page through them in
@@ -682,14 +700,18 @@ Clear caches that hold pickled querysets or queries when you upgrade from 0.4.0
 or roll back to it. A queryset cached by 0.4.0 keeps the rows it was cached
 with, so one built with `&`, `|` or `^` still returns unchecked or missing rows.
 It raises if it runs again, unless one side was `.candidates()`: then it stays
-unchecked, also for `update()` and `delete()`. And 0.4.0 cannot load a query on
-the column that a later version pickled: it raises `AttributeError` naming
+unchecked, also for `update()` and `delete()`. And 0.4.0 cannot load a query
+that a later version pickled: from 0.4.1 one that filters on the column, from
+the next version any query of the model. It raises `AttributeError` naming
 `_VerifiedQuery`. Rows cached without `prefetch_related()` are not affected.
 
 On a model with an encrypted column, `exclude(pk__in=...)`, `difference()` and
 `Exists()` refuse a queryset that holds `.candidates()` rows at any depth, not
-only directly. On any other model nothing refuses them, and the answer can miss
-rows. Use the verified primary keys in both.
+only directly. `^` does too. That includes a queryset that only sorts a slice,
+groups or joins (`FilteredRelation`) by them. On any other model nothing refuses
+them, and the answer can miss rows. The same goes for a condition in an
+annotation, such as `Case(When(pk__in=qs.candidates(), ...))`, on every model.
+Use the verified primary keys in all of these.
 
 Two more things do not go through the adapter:
 
@@ -699,9 +721,6 @@ Two more things do not go through the adapter:
 - **Raw SQL is not intercepted.** `.extra()`, `RawSQL()` and
   `cursor.execute()` write their parameters as given, which means plaintext
   in an encrypted column. Use the ORM, or encrypt with the core yourself.
-  The same holds for a positional lookup expression such as
-  `Exact(F("field"), v)` on `Model._base_manager` or a plain `QuerySet`,
-  where the adapter's queryset is not there to refuse it.
 
 The full list of query paths, each with the test that proves its behaviour, is
 in [`REFERENCE.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/adapters/django/REFERENCE.md).

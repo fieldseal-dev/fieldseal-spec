@@ -105,7 +105,8 @@ holds no secret. Commit it, and ship it with the application.
 - **`--check`** writes nothing, and exits 1 if a declaration changed or the lock
   is out of date. Run it in CI.
 - **`install(lockfile=...)`** makes the same comparison at startup and never
-  writes. It also refuses a column the lock does not hold.
+  writes. It also refuses a column the lock does not hold, and an index removed
+  without running the command.
 
 | Change | |
 |---|---|
@@ -115,7 +116,9 @@ holds no secret. Commit it, and ship it with the application.
 | a mapped attribute or class renamed, its column and table names kept | ✅ |
 | `projected_population`, `on_unindexable`, `skewed` | ✅ |
 | `building` | ⚠️ accepted, not checked: remove `building=True` only once a reindex run has filled the rows written before ([`PROCEDURE.md`](../../tools/backfill/PROCEDURE.md) §13.4). Until then a lookup misses them, with no error |
-| a column, a table or an index removed | ✅; run the command to drop its entry |
+| a column or a table removed | ✅; run the command to drop its entry |
+| an index removed, its column still encrypted | ✅; run the command, which keeps its entry under `retired`. `install()` refuses until it has |
+| that index declared again | 🛑 refused: rows written in between have no index value, or an old one, and a lookup would miss them. Empty its column (drop it, or set it to `NULL`), delete the `retired` entry, declare it `building=True` and fill it |
 
 To accept a refused change after you have re-encrypted or rebuilt the stored
 values yourself, delete the entry the message names and run the command again.
@@ -123,11 +126,13 @@ The deletion shows in review.
 
 What it does not catch:
 
-- **A column or table renamed in the database in the same edit as its UUID, type
-  or `tenant_bound`:** it reads as one removed and another added.
-- **A new index over a column that already has rows,** or an index column renamed
-  in the same edit as its declaration: a lookup finds none of the old rows, with
-  no error. Declare the index `building=True` first, and fill it.
+- **A column renamed in the database in the same edit as its UUID,** an index
+  column renamed in the same edit as its `index_id`, or a table renamed with
+  every UUID in it changed: each reads as one removed and another added. Any
+  other change made together with a rename is refused.
+- **A new index over a column that already has rows:** a lookup finds none of
+  the old rows, with no error. Declare the index `building=True` first, and fill
+  it.
 - **A lock written before every table was imported:** the command lists the
   entries it drops, so read that list. It refuses only when no encrypted column
   is left.
@@ -138,6 +143,39 @@ What it does not catch:
 The command imports the module you name, so what that module does on import
 happens. One that calls `install()` cannot be named, because `install()` needs
 the lock the command has not written yet.
+
+## Migrations with Alembic
+
+Pass the adapter's `render_item` where your `env.py` configures Alembic for an
+online run:
+
+```python
+# migrations/env.py
+from fieldseal_sqlalchemy.alembic import render_item
+
+context.configure(connection=connection, target_metadata=target_metadata,
+                  render_item=render_item)
+```
+
+`alembic revision --autogenerate` then writes an encrypted column and an index
+column as `sa.LargeBinary()`, the type both are stored under. Without it, the
+script names the adapter's types with no arguments and fails when it runs. If
+you have a `render_item` of your own, call this one first and return what it
+gives, unless that is `False`.
+
+Alembic does not see a changed declaration, only a changed column type. The
+lockfile catches the first.
+
+**To encrypt a text column that already has rows,** add an encrypted column
+beside it. If you change its type instead:
+
+- On PostgreSQL the generated `alter_column` is refused until you add
+  `postgresql_using="convert_to(email, 'UTF8')"` to it. Do not use the
+  `email::bytea` that PostgreSQL's error suggests: it rewrites a value that
+  holds a backslash, with no error.
+- The rows still hold plaintext, so `read_mode="strict"` refuses them until each
+  value is written again through the adapter.
+- The generated downgrade changes the type back and decrypts nothing.
 
 ## Look up a value
 
@@ -217,7 +255,9 @@ a mapped class and `t` its table.
 | an upsert `set_` key that names no column of the table exactly (a case or quoting variant, a `literal_column()`, another table's column) | 🛑 refused | `test_write_targets.test_upsert_set_keys_that_name_no_column_exactly_are_refused`, `test_write_targets.test_upsert_set_keyed_by_a_column_of_another_table_is_refused` |
 | a write to a table named like an installed one that is not that `Table` or an alias of it (`sa.table()`, another `MetaData` or schema, a name differing only in case or quoting, a join), on any engine, the installed table's own or another | 🛑 refused: a table that shares its name with an installed one cannot be written through Core or the ORM on any other engine in the process, even in another database (owner's decision, 2026-12-16); reads are served, and same-named tables in different schemas of one Postgres database, each installed, are unaffected | `test_write_targets.test_other_spellings_of_an_installed_table_are_refused`, `test_write_targets.test_case_and_quoting_variants_of_an_installed_name_are_refused`, `test_refusals.test_an_untyped_stand_in_for_another_installations_table_is_refused`, `test_refusals.test_a_same_named_table_on_another_engine_cannot_be_written`, `test_matrix_rows.test_same_named_tables_in_two_installed_schemas_are_both_written` |
 | a write to any table named by `quoted_name(..., quote=False)`, other than an installed `Table` declared so, on any engine | 🛑 refused | `test_write_targets.test_a_quote_false_write_target_is_refused`, `test_refusals.test_a_quote_false_stand_in_on_a_never_installed_engine_is_refused`, `test_write_targets.test_an_installed_table_named_with_quote_false_is_served` |
-| an `INSERT` or `UPDATE` on an installed table inside another statement (a data-modifying CTE, `add_cte()`) or built with `lambda_stmt()`, even one that sets only plain columns | 🛑 refused | `test_write_targets.test_a_data_modifying_cte_on_an_installed_table_is_refused`, `test_refusals.test_a_lambda_statement_writing_an_installed_table_is_refused`, `test_matrix_rows.test_a_nested_or_lambda_write_of_plain_columns_is_refused_too` |
+| an `INSERT` or `UPDATE` on an installed table inside another statement (a data-modifying CTE, `add_cte()`) or built with `lambda_stmt()`, even one that sets only plain columns | 🛑 refused | `test_write_targets.test_a_data_modifying_cte_on_an_installed_table_is_refused`, `test_reads.test_a_write_hidden_in_another_writes_from_is_refused`, `test_refusals.test_a_lambda_statement_writing_an_installed_table_is_refused`, `test_matrix_rows.test_a_nested_or_lambda_write_of_plain_columns_is_refused_too` |
+| an encrypted column compared, ordered or computed on in a subquery or CTE that an `UPDATE` or `DELETE` reads its rows from, or in the `SELECT` of `into()`, `CreateTableAs` or `CreateView` | 🛑 refused, as in any `SELECT`; a selected one is served, and reads back through the new table | `test_reads.test_a_position_that_reads_the_bytes_is_refused`, `test_reads.test_a_write_by_a_subquery_that_reads_no_bytes_is_served`, `test_reads.test_a_table_made_from_a_select_holds_readable_envelopes` |
+| `table.table_valued()`, a whole row as one value, of a table with an encrypted column | 🛑 refused | `test_reads.test_a_position_that_reads_the_bytes_is_refused` |
 | a multi-table `UPDATE` setting a column of an installed table | 🛑 refused | `test_write_targets.test_a_multi_table_update_setting_an_installed_column_is_refused`, `test_matrix_rows.test_a_multi_table_update_of_a_plain_column_is_refused_too` |
 | a pending change assigned under one tenant and flushed under another, including on a class mapped after `install()` | 🛑 refused, except through `merge()` | `test_unit_of_work.test_an_autoflush_under_another_tenant_is_refused`, `test_unit_of_work.test_a_change_flushed_under_another_tenant_is_refused`, `test_unit_of_work.test_a_class_mapped_after_install_is_watched`, `test_matrix_rows.test_a_merge_under_another_tenant_is_sealed_under_that_one` |
 | `INSERT … SELECT` naming an encrypted or index column | 🛑 refused | `test_refusals.test_insert_from_select_naming_an_encrypted_column_is_refused`, `test_matrix_rows.test_insert_from_select_naming_only_an_index_column_is_refused`, `test_write_targets.test_insert_from_select_by_physical_name_is_refused` |
@@ -230,7 +270,7 @@ a mapped class and `t` its table.
 | a lookup on a Core `connection.execute()` | 🛑 refused without `fieldseal_candidates` | `test_lookups.test_a_core_connection_never_returns_the_bucket` |
 | a lookup on a `tenant_bound` column that another tenant's row collides with | 🛑 raises `CommitmentInvalid` or `KeyUnavailable`, naming the tenant filter to check for; ✅ the right rows with that filter | `test_lookups.test_a_tenant_bound_lookup_needs_the_tenant_filter`, `test_lookups.test_an_unloaded_tenants_key_names_the_filter_too` |
 | a lookup under `OR`, in `EXISTS`, an `IN` subquery, a subquery or a CTE, a `UNION` or an `INTERSECT`; with `LIMIT` (the legacy `Query.first()` adds one), `OFFSET`, `DISTINCT`, `GROUP BY`, an aggregate or a window; streamed; or in a select that does not return the encrypted column | 🛑 refused without `fieldseal_candidates` | `test_lookups.test_a_shape_whose_rows_cannot_be_checked`, `test_lookups.test_streaming_is_refused`, `test_matrix_rows.test_a_streamed_lookup_is_served_by_request`, `test_lookups.test_the_legacy_query` |
-| a lookup negated, in `EXCEPT`, an outer join's condition, anything a `FULL` join follows, `HAVING`, `CASE`, a scalar or a cut-off subquery, a loader option, or an `UPDATE` or `DELETE` | 🛑 refused whatever the options say | `test_lookups.test_a_shape_no_option_lifts`, `test_lookups.test_a_lookup_in_a_loader_option_is_refused` |
+| a lookup negated, in `EXCEPT`, an outer join's condition, anything a `FULL` join follows, `HAVING`, `CASE`, a scalar or a cut-off subquery, a loader option, a table or view made from a `SELECT`, or an `UPDATE` or `DELETE` | 🛑 refused whatever the options say | `test_lookups.test_a_shape_no_option_lifts`, `test_lookups.test_a_lookup_in_a_loader_option_is_refused`, `test_reads.test_a_lookup_that_picks_the_rows_of_a_write_is_refused` |
 | a building index in any lookup, or a source with no serving index | 🛑 refused | `test_lookups.test_a_column_with_no_serving_index`, `test_lookups.test_the_hook_refuses_a_building_index_too` |
 | a lookup for a value the index cannot take | 🛑 refused under `on_unindexable="refuse"`; ✅ verified by raw bytes under `"bucket"` | `test_lookups.test_an_unindexable_value_is_refused_in_its_own_words`, `test_lookups.test_values_the_normalizer_refuses_are_told_apart` |
 | any other operator on `E` or `I` (`E > value`, `E.like(...)`, `E.desc()`, …), or a lookup whose operand is a SQL expression | 🛑 refused when built | `test_refusals.test_every_operator_but_equality_is_refused_when_built`, `test_lookups.test_an_operand_that_is_not_a_plain_value_is_refused` |
@@ -246,7 +286,9 @@ a mapped class and `t` its table.
 | a statement on any engine that reaches an encrypted or index column no `install()` bound: a `Table` added to the installed `MetaData` after `install()`, a column added with `extend_existing=True`, or a table of a `MetaData` never installed, once anything is installed | 🛑 refused, every statement over such a table included; DDL is served | `test_refusals.test_a_table_no_install_bound_is_refused`, `test_refusals.test_a_column_added_to_an_installed_table_is_refused` |
 | keys that come from a key service (`EnvelopeKeyProvider`) | ✅ served once the keys `contexts()` lists are warmed; 🛑 `KEY_UNAVAILABLE` until then | `test_warm.test_a_session_works_once_warmed_and_not_before`, `test_warm.test_an_async_session_works_once_warmed_and_not_before`, `test_warm.test_every_column_and_index_is_listed_a_building_one_included`, `test_warm.test_tenant_bound_columns_are_skipped_and_named` |
 | rows another language can read | ✅ the cross job (`cross/v3`): the Python, TypeScript and Java cores decrypt what this adapter wrote and re-derive its indexes; cited here, the Python consumer over the same document | `test_cross_produce.test_the_python_consumer_reads_every_case`, `test_cross_produce.test_one_altered_value_fails_the_consumer`, `test_cross_produce.test_contexts_are_the_declared_ones` |
-| a changed declaration, or an encrypted or index column the lockfile does not hold | 🛑 refused at `install()` and by the `lock` command | `test_lock.test_a_changed_attribute_is_refused`, `test_lock.test_a_declaration_removed_from_a_column_still_there`, `test_lock.test_an_unrecorded_column_is_refused_at_startup_and_added_by_the_command` |
+| a changed declaration, made together with a rename or not, an index declared again after it was removed, or an encrypted or index column the lockfile does not hold | 🛑 refused at `install()` and by the `lock` command | `test_lock.test_a_changed_attribute_is_refused`, `test_lock.test_a_declaration_removed_from_a_column_still_there`, `test_lock.test_an_unrecorded_column_is_refused_at_startup_and_added_by_the_command`, `test_lock.test_a_rename_does_not_hide_a_changed_index`, `test_lock.test_a_removed_index_declared_again_is_refused` |
+| an index removed without running the `lock` command | 🛑 refused at `install()` | `test_lock.test_install_refuses_a_removal_the_lock_does_not_record` |
+| a migration Alembic generates with the adapter's `render_item` | ✅ runs, and creates or adds each column under the type it is stored as | `test_alembic.test_a_generated_create_table_runs`, `test_alembic.test_a_generated_add_column_runs`, `test_alembic.test_a_migration_runs_beside_an_installed_application` |
 | two mappings of one physical table | ⚠️ not caught by the lock: where their declarations differ, each misses the rows the other wrote | `test_matrix_rows.test_two_mappings_of_one_table_miss_each_others_rows` |
 | `install()` on an `execution_options()` copy of an engine | 🛑 refused: install the engine itself, and every copy of it is served | `test_startup_checks.test_install_refuses_an_execution_options_copy`, `test_startup_checks.test_install_refuses_an_execution_options_copy_of_an_async_engine`, `test_refusals.test_an_execution_options_copy_of_an_installed_engine_is_served` |
 | `exec_driver_sql()`, an untyped `text()`, `literal_column()` | 🛑 **cannot intercept**: stored as given, read as envelope bytes (Hazards) | `test_matrix_rows.test_raw_sql_is_not_intercepted` |
@@ -307,7 +349,11 @@ Not built: the backfill frontend
   under the second, as a plain assignment under it would be. Merge inside
   the tenant scope the object was built in.
 - **The identity map holds plaintext**, as does any result cache the
-  application adds (spec §10.2).
+  application adds (spec §10.2). A result cache keyed by the statement and its
+  values, as SQLAlchemy's dogpile example is, keeps lookups apart, but it is
+  hit only when the same statement object runs again: two lookups built for
+  one value have different keys, so set an expiry. The key does not hold the
+  tenant bound by `tenant_scope`; put it there yourself.
 
 ## Develop
 

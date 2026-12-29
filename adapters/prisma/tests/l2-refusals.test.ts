@@ -129,10 +129,13 @@ describe("operations the database answers", () => {
   });
 
   it("measures why deleteMany is refused: it deletes rows that do not match", async () => {
-    await seedWithCollision();
-    const { count } = (await candidateScope(() =>
-      lp["patient"]!["deleteMany"]!({ where: { email: ADA } }),
-    )) as { count: number };
+    // The statement `candidateScope` served before 0.5.0, run on the unextended
+    // client: the only way left to produce it.
+    const { ada } = await seedWithCollision();
+    const bucket = (await rawColumn(base, "Patient", "emailBidx", ada)) as Uint8Array;
+    const { count } = await base.patient.deleteMany({
+      where: { emailBidx: Buffer.from(bucket) },
+    });
     expect(count).toBe(2); // Grace held a different value. This is not recoverable.
   });
 
@@ -650,19 +653,20 @@ describe("updateMany over an encrypted equality: the way out is served (#250)", 
     expect(err!.message).toMatch(/is refused for that \(#250\)/);
   });
 
-  it("says candidateScope alone does not lift the shared envelope", async () => {
+  it("names no scope as the way out, since neither one lifts it", async () => {
     const err = await refusal({ email: ADA }, { note: "x" });
-    expect(err!.message).toMatch(/candidateScope\(\(\) => …\)/);
-    expect(err!.message).toMatch(/also needs sharedEnvelopeScope\(\(\) => …\)/);
+    expect(err!.message).toMatch(/candidateScope\(\) does not lift this/);
+    expect(err!.message).not.toMatch(/candidateScope\(\(\) => …\)/);
+    expect(err!.message).not.toMatch(/sharedEnvelopeScope/);
   });
 
-  it("keeps the rider off operations it does not apply to", async () => {
+  it("says the same of deleteMany, without the per-row `update`", async () => {
     const err = await lp["patient"]!["deleteMany"]!({ where: { email: ADA } }).then(
       () => null,
       (e: unknown) => e as Error,
     );
     expect(err!.message).toMatch(/act on their primary keys/);
-    expect(err!.message).not.toMatch(/sharedEnvelopeScope/);
+    expect(err!.message).not.toMatch(/one `update` per row|sharedEnvelopeScope/);
   });
 
   it("serves the remedy it names: verified rows, then one write per primary key", async () => {
@@ -687,13 +691,319 @@ describe("updateMany over an encrypted equality: the way out is served (#250)", 
     }
   });
 
-  it("serves the bucket route with both scopes, and refuses it with candidateScope alone", async () => {
-    await lp["patient"]!["create"]!({ data: { email: ADA, note: "n", age: 1, plainName: "a" } });
-    const run = () =>
+  it("refuses the bucket route with both scopes open, and writes nothing", async () => {
+    const a = await lp["patient"]!["create"]!({
+      data: { email: ADA, note: "n", age: 1, plainName: "a" },
+    });
+    await expect(
+      sharedEnvelopeScope(() =>
+        candidateScope(() =>
+          lp["patient"]!["updateMany"]!({ where: { email: ADA }, data: { note: "bucket" } }),
+        ),
+      ),
+    ).rejects.toThrow(/candidateScope\(\) does not lift this/);
+    expect((await lp["patient"]!["findUnique"]!({ where: { id: a.id } }))["note"]).toBe("n");
+  });
+});
+
+// ---------------- candidateScope hands over reads, never a write (0.5.0) ----
+
+/**
+ * Every route by which a lookup can pick the rows a write acts on. Each one ran
+ * inside `candidateScope` up to 0.4.1 and acted on `0-grace`, which only shares
+ * the index value (GHSA-8j3g-9cp4-m55p, route A, is the same statement meeting
+ * another tenant's row).
+ */
+describe("candidateScope does NOT lift a write that a lookup picks the rows of", () => {
+  type Ids = { ada: string; grace: string };
+  const ADA_LINK = { patient: { email: ADA } };
+
+  const writes: Array<[string, (ids: Ids) => Promise<unknown>]> = [
+    [
+      "updateMany",
+      () => lp["patient"]!["updateMany"]!({ where: { email: ADA }, data: { plainName: "x" } }),
+    ],
+    [
+      "updateMany, by `in`",
+      () =>
+        lp["patient"]!["updateMany"]!({
+          where: { email: { in: [ADA, "x@example.com"] } },
+          data: { plainName: "x" },
+        }),
+    ],
+    [
+      "updateMany, with a plaintext term beside the lookup",
+      () =>
+        lp["patient"]!["updateMany"]!({
+          where: { AND: [{ email: ADA }, { plainName: { contains: "a" } }] },
+          data: { plainName: "x" },
+        }),
+    ],
+    [
+      "updateMany, with the lookup under `OR`",
+      () =>
+        lp["patient"]!["updateMany"]!({
+          where: { OR: [{ email: ADA }, { plainName: "2-alan" }] },
+          data: { plainName: "x" },
+        }),
+    ],
+    [
+      "updateManyAndReturn",
+      () =>
+        lp["patient"]!["updateManyAndReturn"]!({
+          where: { email: ADA },
+          data: { plainName: "x" },
+        }),
+    ],
+    ["deleteMany", () => lp["patient"]!["deleteMany"]!({ where: { email: ADA } })],
+    [
+      "deleteMany, through a relation filter",
+      () => lp["visit"]!["deleteMany"]!({ where: ADA_LINK }),
+    ],
+    [
+      "deleteMany, through `some` on an undeclared model's relation",
+      () => lp["referral"]!["deleteMany"]!({ where: { patient: { visits: { some: { reason: "x" } } } } }),
+    ],
+    [
+      "updateMany, through `is`",
+      () =>
+        lp["visit"]!["updateMany"]!({
+          where: { patient: { is: { email: ADA } } },
+          data: { patientId: "nobody" },
+        }),
+    ],
+    // By primary key, with the lookup as a guard: it lets the collision pass.
+    [
+      "update, guarded by the lookup",
+      ({ grace }) =>
+        lp["patient"]!["update"]!({ where: { id: grace, email: ADA }, data: { plainName: "x" } }),
+    ],
+    [
+      "delete, guarded by the lookup",
+      ({ grace }) => lp["visit"]!["delete"]!({ where: { id: "v-grace", patient: { id: grace, email: ADA } } }),
+    ],
+    [
+      "upsert, guarded by the lookup",
+      ({ grace }) =>
+        lp["patient"]!["upsert"]!({
+          where: { id: grace, email: ADA },
+          create: patient(ADA, "x"),
+          update: { plainName: "x" },
+        }),
+    ],
+    // Nested writes, from an update and from a create.
+    [
+      "a nested updateMany",
+      ({ grace }) =>
+        lp["patient"]!["update"]!({
+          where: { id: grace },
+          data: { visits: { updateMany: { where: ADA_LINK, data: { patientId: "nobody" } } } },
+        }),
+    ],
+    [
+      "a nested deleteMany",
+      ({ grace }) =>
+        lp["patient"]!["update"]!({
+          where: { id: grace },
+          data: { visits: { deleteMany: { reason: "x" } } },
+        }),
+    ],
+    [
+      "a nested update",
+      ({ grace }) =>
+        lp["patient"]!["update"]!({
+          where: { id: grace },
+          data: {
+            visits: { update: { where: { id: "v-grace", reason: "x" }, data: { reason: "y" } } },
+          },
+        }),
+    ],
+    [
+      "a nested upsert",
+      ({ grace }) =>
+        lp["patient"]!["update"]!({
+          where: { id: grace },
+          data: {
+            visits: {
+              upsert: {
+                where: { id: "v-grace", reason: "x" },
+                create: { reason: "y" },
+                update: { reason: "y" },
+              },
+            },
+          },
+        }),
+    ],
+    [
+      "a nested delete",
+      ({ grace }) =>
+        lp["patient"]!["update"]!({
+          where: { id: grace },
+          data: { visits: { delete: { id: "v-grace", reason: "x" } } },
+        }),
+    ],
+    ...(["connect", "disconnect", "set"] as const).map(
+      (op): [string, (ids: Ids) => Promise<unknown>] => [
+        `a nested ${op}`,
+        ({ ada }) =>
+          lp["patient"]!["update"]!({
+            where: { id: ada },
+            data: { visits: { [op]: [{ id: "v-grace", reason: "x" }] } },
+          }),
+      ],
+    ),
+    [
+      "a nested connect in a create",
+      ({ grace }) =>
+        lp["referral"]!["create"]!({
+          data: { source: "s", patient: { connect: { id: grace, email: ADA } } },
+        }),
+    ],
+    [
+      "a nested connectOrCreate in a create",
+      ({ grace }) =>
+        lp["referral"]!["create"]!({
+          data: {
+            source: "s",
+            patient: {
+              connectOrCreate: { where: { id: grace, email: ADA }, create: patient(ADA, "x") },
+            },
+          },
+        }),
+    ],
+    [
+      "a write two relations down",
+      () =>
+        lp["referral"]!["update"]!({
+          where: { id: "r-grace" },
+          data: { patient: { update: { visits: { deleteMany: { reason: "x" } } } } },
+        }),
+    ],
+  ];
+
+  async function seedAll(): Promise<Ids> {
+    const ids = await seedWithCollision();
+    await lp["visit"]!["create"]!({ data: { id: "v-ada", patientId: ids.ada, reason: "x" } });
+    await lp["visit"]!["create"]!({ data: { id: "v-grace", patientId: ids.grace, reason: "x" } });
+    await base.referral.create({ data: { id: "r-grace", source: "s", patientId: ids.grace } });
+    return ids;
+  }
+
+  /** Every stored byte, through the unextended client. */
+  const stored = async () =>
+    JSON.stringify([
+      await base.patient.findMany({ orderBy: { id: "asc" } }),
+      await base.visit.findMany({ orderBy: { id: "asc" } }),
+      await base.referral.findMany({ orderBy: { id: "asc" } }),
+    ]);
+
+  it.each(writes)("refuses %s, and writes nothing", async (_name, run) => {
+    const ids = await seedAll();
+    const before = await stored();
+    const err = await candidateScope(() => run(ids)).then(
+      () => null,
+      (e: unknown) => e as Error,
+    );
+    expect(err).toBeInstanceOf(FieldsealNotSupported);
+    // What to run instead, and no pointer back to the scope.
+    expect(err!.message).toMatch(/findMany/);
+    expect(err!.message).toMatch(/candidateScope\(\) does not lift this/);
+    expect(err!.message).not.toMatch(/candidateScope\(\(\) => …\)/);
+    expect(await stored()).toBe(before);
+  });
+
+  it("refuses it inside an interactive transaction and a batch one", async () => {
+    await seedAll();
+    const before = await stored();
+    await expect(
       candidateScope(() =>
-        lp["patient"]!["updateMany"]!({ where: { email: ADA }, data: { note: "bucket" } }),
-      );
-    await expect(run()).rejects.toThrow(/`updateMany` applies one payload/);
-    expect(await sharedEnvelopeScope(run)).toMatchObject({ count: 1 });
+        prisma.$transaction(async (tx) => {
+          await loose(tx as unknown as typeof prisma)["patient"]!["deleteMany"]!({
+            where: { email: ADA },
+          });
+        }),
+      ),
+    ).rejects.toThrow(/does not lift this/);
+    await expect(
+      candidateScope(() =>
+        prisma.$transaction([prisma.patient.deleteMany({ where: { email: ADA as never } })]),
+      ),
+    ).rejects.toThrow(/does not lift this/);
+    expect(await stored()).toBe(before);
+  });
+
+  it("refuses it wherever the promise was made, in the scope or before it", async () => {
+    await seedAll();
+    const before = await stored();
+    const made = lp["patient"]!["deleteMany"]!({ where: { email: ADA } });
+    await expect(candidateScope(() => made)).rejects.toThrow(/does not lift this/);
+    expect(await stored()).toBe(before);
+  });
+
+  it("keeps the no-index reason on a column that has none", async () => {
+    await expect(
+      candidateScope(() => lp["patient"]!["deleteMany"]!({ where: { note: "n" } })),
+    ).rejects.toThrow(/declares no blind index[\s\S]*act on their primary keys/);
+  });
+
+  // ---- what stays served: nothing here lets a lookup pick the rows ----
+
+  it("serves a write whose filter names no encrypted column", async () => {
+    const { ada } = await seedAll();
+    await candidateScope(async () => {
+      await lp["patient"]!["update"]!({ where: { id: ada }, data: { plainName: "by id" } });
+      await lp["patient"]!["updateMany"]!({
+        where: { plainName: "2-alan" },
+        data: { plainName: "by name" },
+      });
+      await lp["visit"]!["deleteMany"]!({ where: { patient: { plainName: "0-grace" } } });
+    });
+    const names = (await base.patient.findMany({ orderBy: { plainName: "asc" } })).map(
+      (r) => r.plainName,
+    );
+    expect(names).toEqual(["0-grace", "by id", "by name"]);
+    expect((await base.visit.findMany({})).map((r) => r.id)).toEqual(["v-ada"]);
+  });
+
+  it("serves a write filtered by an exact NULL, which touches no bucket", async () => {
+    const { ada } = await seedAll();
+    await lp["patient"]!["update"]!({ where: { id: ada }, data: { nickname: "ace" } });
+    expect(
+      await candidateScope(() =>
+        lp["patient"]!["updateMany"]!({ where: { nickname: null }, data: { plainName: "none" } }),
+      ),
+    ).toEqual({ count: 2 });
+  });
+
+  it("serves a lookup in what a write returns: that part only reads", async () => {
+    const { ada } = await seedAll();
+    const row = await candidateScope(() =>
+      lp["patient"]!["update"]!({
+        where: { id: ada },
+        data: { plainName: "read" },
+        select: {
+          visits: { where: { reason: "x" }, select: { id: true } },
+          _count: { select: { visits: { where: { reason: "x" } } } },
+        },
+      }),
+    );
+    expect(row).toEqual({ visits: [{ id: "v-ada" }], _count: { visits: 1 } });
+  });
+
+  it("serves the remedy it names, in the scope or out of it", async () => {
+    const { ada } = await seedWithCollision();
+    const rows = (await lp["patient"]!["findMany"]!({
+      where: { email: ADA },
+    })) as unknown as Array<{ id: string }>;
+    expect(rows.map((r) => r.id)).toEqual([ada]);
+    expect(
+      await candidateScope(() =>
+        lp["patient"]!["deleteMany"]!({ where: { id: { in: rows.map((r) => r.id) } } }),
+      ),
+    ).toEqual({ count: 1 });
+    expect((await base.patient.findMany({})).map((r) => r.plainName).sort()).toEqual([
+      "0-grace",
+      "2-alan",
+    ]);
   });
 });
