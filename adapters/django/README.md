@@ -684,10 +684,13 @@ says so; it does not lift the refusals on negation, ordering, `update()` or
 runs as usual. Primary keys you read from `.candidates()` are not checked
 either, so do not write by them.
 
-One write is not caught: with django-cte, a `CTE()` over `.candidates()` joined
-to a model that has no encrypted column, as in
-`with_cte(cte, select=cte.join(Note, patient_id=cte.col.pk)).delete()`. Build
-that CTE from the verified primary keys.
+Two writes are not caught, both on a model that has no encrypted column. With
+django-cte, a `CTE()` over `.candidates()` joined to such a model, as in
+`with_cte(cte, select=cte.join(Note, patient_id=cte.col.pk)).delete()`: build
+that CTE from the verified primary keys. And a subquery of such a model that is
+sliced or grouped and ordered by a `Subquery` over `.candidates()`, as in
+`Note.objects.filter(pk__in=Note.objects.order_by(Subquery(...))
+.values("pk")[:1]).delete()`: order by the verified rows instead.
 
 `qs | other` is refused because a row may be there only for the other side, so
 the re-check cannot decide it. For several values of one column use

@@ -113,7 +113,10 @@ def _positions(query: Any) -> Iterable[tuple[Iterable[Any], str, bool]]:
     yield _ordering(query), "the ordering", False
     yield query.distinct_fields, "DISTINCT ON", False
     if isinstance(query, UpdateQuery):
-        yield (value for _, _, value in query.values), "an update()", False
+        # A plain value is data: only an expression can read a column, and
+        # the text "email" is not the field of that name.
+        yield (value for _, _, value in query.values
+               if hasattr(value, "resolve_expression")), "an update()", False
 
 
 def _ordering(query: Any) -> Iterable[Any]:

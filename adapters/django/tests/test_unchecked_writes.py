@@ -284,6 +284,25 @@ def test_no_write_over_a_cte(rows, act):
     assert joined(rows.plain(1)).update(age=77) == 6
 
 
+def ordered_by_the_bucket(model):
+    """One row of `model`, picked by an ordering that reads the bucket."""
+    key = Subquery(bucket().filter(pk=OuterRef("patient")).values("pk")[:1])
+    return model.objects.filter(pk__in=model.objects.order_by(
+        key.desc(nulls_last=True)).values("pk")[:1])
+
+
+def test_a_write_ordered_by_the_bucket(rows):
+    """Review of #611. A queryset of ours walks the ordering of what it holds.
+    A model with no encrypted column has Django's own, and Django resolves an
+    ordering only when it compiles, so nothing marks the outer query: that
+    write is not seen, and the README and REFERENCE say so. This pins both."""
+    for pk in rows.pks:
+        Visit.objects.create(patient_id=pk, reason="r")
+    refused(lambda: ordered_by_the_bucket(Visit).delete())
+    refused(lambda: ordered_by_the_bucket(Visit).update(patient=rows.pks[0]))
+    assert ordered_by_the_bucket(Referral).delete()[0] == 1
+
+
 # -- the value written -----------------------------------------------------------
 
 def one():

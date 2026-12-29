@@ -443,6 +443,52 @@ def test_an_outer_aggregate_in_a_scalar_subquery(clinic: Clinic) -> None:
                 (2, "ann@x.com", 2), (3, "ann@x.com", 0)]
 
 
+@pytest.mark.parametrize("shape", [
+    "correlate_except", "correlate_except(None)", "wrapped",
+    "wrapped correlate_except", "in the WHERE"])
+def test_an_outer_aggregate_however_the_subquery_is_spelled(
+        clinic: Clinic, shape: str) -> None:
+    """Review of #611: the same count over the bucket, correlated another way
+    or one select deeper, was served, with two matching rows returned as one."""
+    P, V = clinic.Patient, clinic.Visit
+    count = sa.select(sa.func.count(P.id)).select_from(V).where(V.id == 1)
+    q = {
+        "correlate_except": lambda: count.correlate_except(V),
+        "correlate_except(None)": lambda: count.correlate_except(None),
+        "wrapped": lambda: sa.select(count.correlate(P).scalar_subquery()),
+        "wrapped correlate_except": lambda: sa.select(
+            count.correlate_except(V).scalar_subquery()),
+        "in the WHERE": lambda: sa.select(V.id).where(
+            V.id == sa.func.count(P.id)).correlate(P),
+    }[shape]().scalar_subquery()
+    with Session(clinic.engine) as s:
+        refused(lambda: s.execute(
+            sa.select(P.email, q).where(P.email == "ann@x.com")),
+            match="over the outer rows")
+
+
+def test_an_aggregate_of_a_subquery_s_own_rows_is_served(
+        clinic: Clinic) -> None:
+    P, V = clinic.Patient, clinic.Visit
+    own = sa.select(sa.func.count(V.id)).where(V.patient_id == P.id)
+    outer_count = sa.select(sa.func.count(P.id)).select_from(V).where(
+        V.id == 1).correlate(P).scalar_subquery()
+    shapes = {
+        "correlate_except": (own.correlate_except(V), [2, 0]),
+        # one select deeper nothing correlates by itself: every visit
+        "wrapped": (sa.select(own.scalar_subquery()), [3, 3]),
+        "every patient": (sa.select(sa.func.count(P.id)), [4, 4]),
+        # the select between reads fs_patient for itself: its one row
+        "a nearer fs_patient": (sa.select(outer_count).select_from(P).where(
+            P.id == 1).correlate(None), [1, 1]),
+    }
+    with Session(clinic.engine) as s:
+        for name, (q, want) in shapes.items():
+            got = s.execute(sa.select(P.email, q.scalar_subquery()).where(
+                P.email == "ann@x.com").order_by(P.id)).all()
+            assert got == [("ann@x.com", n) for n in want], name
+
+
 def test_a_column_of_no_table_that_reads_nothing_encrypted_is_served(
         clinic: Clinic) -> None:
     P = clinic.Patient

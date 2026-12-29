@@ -700,8 +700,14 @@ def _unfilled_indexes(migrations: list[Any], start: Any, end: Any,
             index_columns.items(), key=lambda item: item[0]):
         app_label, model_name, name = column
         fields = end.models[app_label, model_name].fields
-        source = fields[source_name]
-        if index_id is None or not _is_encrypted(source):
+        # A plan can end between two migrations that take a field and its
+        # index column away one at a time: no source left is no index served.
+        source = fields.get(source_name)
+        if index_id is None or source is None or not _is_encrypted(source):
+            continue
+        # A column that states an index its source no longer declares: no
+        # write derives it and no lookup reads it.
+        if all(d.index_id != index_id for d in _declared_indexes(source)):
             continue
         serving = source.index is not None and source.index.index_id == index_id
         source_was = _in_start(migrations, start, app_label,
