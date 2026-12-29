@@ -274,6 +274,45 @@ beside it. If you change its type instead:
   value is written again through the adapter.
 - The generated downgrade changes the type back and decrypts nothing.
 
+## Warm the keys
+
+With a provider that fetches its keys from a key service, such as the core's
+`EnvelopeKeyProvider`, no query may call that service (spec §11.2). Until the
+keys are loaded, every write, read and lookup of an encrypted column fails with
+`KEY_UNAVAILABLE`. So load them first, in each process, once `install()` has
+run. `StaticKeyProvider` holds its keys and needs none of this.
+
+`contexts()` lists what to load. Give it the installed `MetaData`, and the
+tenants whose rows this process will touch:
+
+```python
+from fieldseal_sqlalchemy import contexts
+
+def warm(client, tenants):  # a synchronous application
+    needed, skipped = contexts(Base.metadata, tenants=tenants)
+    if skipped:
+        raise RuntimeError(f"no tenant named for {', '.join(skipped)}")
+    client.warm_blocking(needed)
+```
+
+In an asynchronous application, await `client.warm(needed)` before opening the
+session; `warm_blocking()` refuses to run inside an event loop.
+
+- **`skipped` names the `tenant_bound` columns left out because no tenant was
+  named.** The adapter cannot list your tenants, and it does not count the one
+  bound by `tenant_scope`. A tenant you do not name stays cold:
+  its rows fail with `KEY_UNAVAILABLE`.
+- **Warm again before the keys expire.** The provider's `CachePolicy` drops
+  them after `max_age`, or a data key after `max_uses` writes, and the next
+  query fails. Warming again loads them afresh. Its `capacity` has to hold
+  every key version of every tenant you warm, index keys included, or the
+  oldest are dropped.
+- **Name a new tenant before its first request.** Warming only that tenant is
+  enough: the keys already loaded stay.
+- **Refused:** a `MetaData` that `install()` has not bound, an empty tenant,
+  and a single string as `tenants`, which would be read as one tenant per
+  character. Write `tenants=["acme"]`.
+
 ## Look up a value
 
 ```python
