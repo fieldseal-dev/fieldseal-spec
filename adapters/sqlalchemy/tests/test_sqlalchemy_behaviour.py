@@ -339,6 +339,34 @@ def test_a_mapper_unmarked_in_mapper_configured_stays_unconfigurable() -> None:
 # -- what `reads.py` and `lookups.py` lean on (docs/31 §3) --------------------
 
 
+def test_a_select_lists_its_froms_outside_its_statement() -> None:
+    """The read check lists the tables of a subquery that it takes out of its
+    statement. The public `get_final_froms()` compiles it there and fails; the
+    compile state behind it lists them, and compiles nothing."""
+    from sqlalchemy.engine.default import StrCompileDialect
+    from sqlalchemy.sql.selectable import _MemoizedSelectEntities
+
+    o = sa.Table("o", sa.MetaData(), sa.Column("id", sa.Integer))
+    inner = sa.select(sa.func.max(t.c.id)).where(t.c.id == o.c.id)
+    q = sa.select(t.c.id + o.c.id).where(inner.scalar_subquery() == 1)
+    blank = StrCompileDialect().statement_compiler(StrCompileDialect(), None)
+    with pytest.raises(sa.exc.InvalidRequestError, match="no FROM clauses"):
+        q.get_final_froms()
+    assert set(q._compile_state_factory(
+        q, blank)._get_display_froms()) == {t, o}
+    assert blank.string == ""
+    # what `.correlate()` leaves on a select, and the names it takes away
+    assert (q._auto_correlate, q._correlate, q._correlate_except) == (
+        True, (), None)
+    assert q.correlate(t)._correlate == (t,)
+    assert not q.correlate(None)._auto_correlate
+    assert q.correlate_except(o)._correlate_except == (o,)
+    joined = sa.select(t.c.id).join(o, o.c.id == t.c.id).with_only_columns(
+        o.c.id)
+    held, = joined._memoized_select_entities
+    assert isinstance(held, _MemoizedSelectEntities)
+
+
 def test_a_select_holds_what_the_read_check_walks() -> None:
     from sqlalchemy.dialects.postgresql import distinct_on
     from sqlalchemy.orm import joinedload, with_loader_criteria

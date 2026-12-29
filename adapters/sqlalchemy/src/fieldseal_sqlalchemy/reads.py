@@ -61,10 +61,11 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, IntEnum
-from typing import Any
+from typing import Any, NamedTuple
 
 from sqlalchemy import Table
 from sqlalchemy.dialects.postgresql.ext import DistinctOnClause
+from sqlalchemy.engine.default import StrCompileDialect
 from sqlalchemy.orm.context import FromStatement
 from sqlalchemy.sql import operators, visitors
 from sqlalchemy.sql.ddl import _TableViaSelect
@@ -101,11 +102,13 @@ from sqlalchemy.sql.selectable import (
     Exists,
     FromClause,
     Join,
+    Lateral,
     ScalarSelect,
     Select,
     SelectStatementGrouping,
     TextualSelect,
     _CompoundSelectKeyword,
+    _MemoizedSelectEntities,
 )
 
 from .errors import FieldsealNotSupported
@@ -246,6 +249,9 @@ _SCALAR = frozenset((
     "upper"))
 
 
+_SELECTS = (Select, CompoundSelect, SelectStatementGrouping)
+
+
 def computes(el: Any, outer: Any = None) -> str | None:
     """The first function in an expression that may answer over several rows,
     or a window. A subquery inside it answers over its own rows, but for an
@@ -262,7 +268,7 @@ def computes(el: Any, outer: Any = None) -> str | None:
         if name.lower() not in _SCALAR or tuple(
                 getattr(el, "packagenames", ())):
             return f"{name}()"
-    if isinstance(el, Select) and outer is not None:
+    if isinstance(el, _SELECTS) and outer is not None:
         return _outer_aggregate(el, outer)
     if isinstance(el, (Select, CompoundSelect, TextualSelect)) \
             or _is_from(el):
@@ -275,52 +281,133 @@ def computes(el: Any, outer: Any = None) -> str | None:
 
 
 def _outer_aggregate(inner: Any, outer: Any) -> str | None:
-    """An aggregate in the subquery `inner`, or in one nested in it, over
-    columns of `outer` alone, or None."""
-    return _aggregate_over({id(bare(t)) for f in outer.get_final_froms()
-                            for t in _tables(f)}, inner, nested=False)
+    """An aggregate in the subquery `inner`, or in one nested in it wherever
+    it stands, over columns of `outer` alone, or None."""
+    rows = _read_by(_froms(outer))
+    return _aggregate_over(rows, rows, _Sight(rows, rows), inner, set())
 
 
-def _aggregate_over(around: set[int], inner: Any, nested: bool) -> str | None:
-    """`around` holds the tables that `outer` reads and no select between it
-    and `inner` reads for itself. One of them that `inner` reads too is the
-    outer one's when it is correlated: named by `.correlate()`, left out of
-    `.correlate_except()`, or, by SQLAlchemy's own rule, when `inner` stands
-    directly in `outer` and reads another table beside it. Any other is a
-    table of `inner`'s own, for the selects inside it as well."""
-    within = {id(bare(t)) for f in inner.get_final_froms()
-              for t in _tables(f)}
-    if inner._correlate_except is not None:
-        outers = around - {id(bare(f)) for f in inner._correlate_except}
-    elif not inner._auto_correlate:
-        outers = around & {id(bare(f)) for f in inner._correlate or ()}
-    elif nested or not within - around:
-        outers = set()
-    else:
-        outers = set(around)
-    around = around - (within - outers)
-    if not around:
+class _Sight(NamedTuple):
+    """What a subquery may take from the selects around it, by SQLAlchemy's
+    rules for correlating."""
+
+    #: the tables that `.correlate()` and `.correlate_except()` choose from
+    named: set[int]
+    #: those taken with neither, when the subquery reads another one beside
+    unasked: set[int]
+
+
+def _aggregate_over(rows: set[int], around: set[int], sight: _Sight, el: Any,
+                    seen: set[tuple[int, frozenset[int]]]) -> str | None:
+    """An aggregate in the subquery `el` over columns of `rows` alone: the
+    tables of the outer select that no select between it and `el` reads for
+    itself, where `el` can see that one's. `around` holds the tables of every
+    select around `el`."""
+    if isinstance(el, SelectStatementGrouping):
+        return _aggregate_over(rows, around, sight, el.element, seen)
+    mark = (id(el), frozenset(rows))
+    if not rows or mark in seen:  # a recursive CTE stands inside itself
         return None
-    # An aggregate of the outer rows is one wherever it stands, the WHERE
-    # included: the database computes it for the select the rows belong to.
-    todo = [*inner._raw_columns, *inner._order_by_clauses,
-            *inner._having_criteria, *inner._where_criteria]
+    seen.add(mark)
+    todo: list[Any] = []
+    own: set[int] = set()
+    if isinstance(el, CompoundSelect):
+        # Each branch correlates as the compound would, standing in its place.
+        for branch in el.selects:
+            hit = _aggregate_over(rows, around, sight, branch, seen)
+            if hit is not None:
+                return hit
+        todo = [*el._order_by_clauses, *el._group_by_clauses]
+    elif isinstance(el, Select):
+        own = _own(el, sight)
+        todo = [*el.get_children(), *_froms(el)]
+    around = around | own
+    # An aggregate of the outer rows is one wherever it stands, the WHERE and
+    # the FROM included: the database computes it for the select the rows
+    # belong to.
     while todo:
-        el = todo.pop()
-        if isinstance(el, Select):
-            hit = _aggregate_over(around, el, nested=True)
+        part: Any = todo.pop()
+        if isinstance(part, (ColumnClause, _MemoizedSelectEntities)) \
+                or _is_table(part):
+            continue
+        within = _Sight(around, own)
+        left = rows - own
+        if isinstance(part, AliasedReturnsRows) \
+                and isinstance(part.element, _SELECTS):
+            if not isinstance(part, Lateral):
+                # A subquery in FROM does not see the tables beside it, so
+                # the same name in there is still the outer select's.
+                within, left = _Sight(around - own, set()), rows
+            part = part.element
+        if isinstance(part, _SELECTS):
+            hit = _aggregate_over(left, around, within, part, seen)
             if hit is not None:
                 return hit
             continue
-        if isinstance(el, FunctionElement):
-            tables = {id(bare(c.table)) for c in visitors.iterate(el)
-                      if isinstance(c, ColumnClause) and c.table is not None}
-            hit = computes(el)
-            if tables and hit is not None and tables <= around:
-                return f"{hit} over the outer rows"
-        if not _is_from(el):
-            todo.extend(el.get_children())
+        if isinstance(part, FunctionElement):
+            hit = computes(part)
+            if hit is not None:
+                tables = _named_in(part, within)
+                if tables and tables <= left:
+                    return f"{hit} over the outer rows"
+        todo.extend(part.get_children())
     return None
+
+
+def _own(select: Any, sight: _Sight) -> set[int]:
+    """The tables a select reads for itself, and not from the selects around
+    it. A table inside a join is never taken from them."""
+    froms = _froms(select)
+    whole = {id(bare(f)) for f in froms if not isinstance(f, Join)}
+    read = _read_by(froms)
+    if select._correlate_except is not None:
+        taken = sight.named - {id(bare(f)) for f in select._correlate_except}
+    elif not select._auto_correlate:
+        taken = sight.named & {id(bare(f)) for f in select._correlate or ()}
+    elif read - sight.unasked:
+        taken = sight.unasked
+    else:
+        taken = set()
+    return read - (whole & taken)
+
+
+def _named_in(el: Any, sight: _Sight) -> set[int]:
+    """The tables whose columns an expression names, without those that a
+    subquery inside it reads for itself."""
+    if isinstance(el, ColumnClause):
+        return {id(bare(el.table))} if el.table is not None else set()
+    if not isinstance(el, Select):
+        return {t for part in el.get_children() for t in _named_in(part, sight)}
+    own = _own(el, sight)
+    out: set[int] = set()
+    todo: list[Any] = [*el.get_children(), *_froms(el)]
+    while todo:
+        part: Any = todo.pop()
+        if isinstance(part, _MemoizedSelectEntities) or _is_table(part):
+            continue
+        if isinstance(part, Join):
+            todo.extend(part.get_children())
+        elif _is_from(part):  # it does not see the tables beside it
+            out |= _named_in(part, _Sight(sight.named - own, set()))
+        else:
+            out |= _named_in(part, _Sight(sight.named | own, own)) - own
+    return out
+
+
+#: Compiles nothing: a statement's compile state asks for a compiler.
+_COMPILER = StrCompileDialect().statement_compiler(StrCompileDialect(), None)
+
+
+def _froms(select: Any) -> list[Any]:
+    """The FROMs of a select standing alone, a correlated one included.
+    `Select.get_final_froms()` compiles the whole statement first, which fails
+    where a subquery that correlates is taken out of the select around it."""
+    return list(select._compile_state_factory(
+        select, _COMPILER)._get_display_froms())
+
+
+def _read_by(froms: Iterable[Any]) -> set[int]:
+    return {id(bare(t)) for f in froms for t in _tables(f)}
 
 
 def cuts(select: Any, nested: bool = False) -> str | None:
@@ -950,7 +1037,7 @@ def _selected(stmt: Any, name: str) -> list[Any]:
 def _from_named(stmt: Any, name: str) -> list[Any]:
     """The columns called `name` in the tables a statement reads."""
     if isinstance(stmt, Select):
-        froms = list(stmt.get_final_froms())
+        froms = _froms(stmt)
     elif isinstance(stmt, (Insert, Update, Delete)):
         froms = [stmt.table, *(f for w in getattr(stmt, "_where_criteria", ())
                                for f in w._from_objects)]

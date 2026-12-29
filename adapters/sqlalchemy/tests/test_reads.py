@@ -489,6 +489,147 @@ def test_an_aggregate_of_a_subquery_s_own_rows_is_served(
             assert got == [("ann@x.com", n) for n in want], name
 
 
+def _none() -> Any:
+    return sa.select(sa.literal(0)).where(sa.false())
+
+
+def _count_of_the_outer(P: Any, V: Any) -> dict[str, Any]:
+    """A count of the outer select's `P` for one visit, in every place that a
+    subquery can hold another select."""
+    count = sa.select(sa.func.count(P.id).label("n")).select_from(V).where(
+        V.id == 1)
+    c, z = count.correlate(P), _none()
+    sub, cte = c.subquery(), c.cte("counted")
+    return {
+        "union_all": sa.union_all(c, z),
+        "union_all, second branch": sa.union_all(z, c),
+        "union": sa.union(c, z),
+        "except": sa.except_(c, z),
+        "intersect": sa.intersect(c, c),
+        "union, correlated by itself": sa.union_all(count, z),
+        "union, correlate_except": sa.union_all(count.correlate_except(V), z),
+        "union in a union": sa.union_all(
+            sa.union_all(c, z).subquery().select(), z),
+        "union with LIMIT": sa.union_all(c, z).limit(1),
+        "wrapped union": sa.select(sa.union_all(c, z).scalar_subquery()),
+        "FROM": sa.select(sub.c.n),
+        "FROM, correlate_except": sa.select(
+            count.correlate_except(V).subquery().c.n),
+        "FROM, two deep": sa.select(sa.select(sub.c.n).subquery().c.n),
+        "FROM, a union": sa.select(sa.union_all(c, z).subquery().c.n),
+        "FROM, in a join": sa.select(sub.c.n).select_from(
+            V.__table__.join(sub, sa.true())).where(V.id == 1),
+        "FROM, in a join, not selected": sa.select(V.id).select_from(
+            V.__table__.join(sub, sa.true())).where(V.id == 1),
+        "FROM, beside its own fs_patient": sa.select(
+            sa.select(sa.select(sa.func.count(P.id)).correlate(P)
+                      .scalar_subquery().label("n")).select_from(V).where(
+                          V.id == 1).subquery().c.n).select_from(P).where(
+                              P.id == 1).correlate(None),
+        "CTE": sa.select(cte.c.n),
+        "CTE, nesting": sa.select(c.cte("counted", nesting=True).c.n),
+        "CTE, a union": sa.select(sa.union_all(c, z).cte("counted").c.n),
+        "in a function's subquery": sa.select(sa.func.coalesce(
+            sa.union_all(c, z).scalar_subquery(), 0)),
+    }
+
+
+def test_an_outer_aggregate_wherever_the_subquery_holds_it(
+        clinic: Clinic) -> None:
+    """The same count in a branch of a compound select, or in a FROM subquery
+    or CTE of the scalar subquery, was served: two matching rows came back as
+    one on SQLite, with the count of the bucket. Postgres refuses these
+    statements itself, so there only who refuses is different."""
+    P = clinic.Patient
+    served = {}
+    with Session(clinic.engine) as s:
+        for name, q in _count_of_the_outer(P, clinic.Visit).items():
+            stmt = sa.select(P.email, q.scalar_subquery()).where(
+                P.email == "ann@x.com")
+            try:
+                served[name] = s.execute(stmt).all()
+            except sa.exc.DBAPIError as e:
+                served[name] = [type(e.orig).__name__]
+                s.rollback()
+            except FieldsealNotSupported as e:
+                assert "over the outer rows" in str(e), name
+    assert served == {}
+
+
+@pytest.mark.parametrize("shape", ["EXISTS", "IN", "comparison", "LATERAL"])
+def test_an_outer_aggregate_in_a_nested_select_of_another_kind(
+        clinic: Clinic, shape: str) -> None:
+    P, V = clinic.Patient, clinic.Visit
+    c = sa.select(sa.func.count(P.id).label("n")).select_from(V).where(
+        V.id == 1).correlate(P)
+    union = sa.union_all(c, _none())
+    stmt = {
+        "EXISTS": lambda: sa.select(P.email, sa.exists(
+            sa.select(union.subquery().c.n))),
+        "IN": lambda: sa.select(P.email, sa.literal(2).in_(union)),
+        "comparison": lambda: sa.select(
+            P.email, sa.literal(2) == union.scalar_subquery()),
+        "LATERAL": lambda: sa.select(P.email, sa.select(
+            c.lateral().c.n).scalar_subquery()),
+    }[shape]().where(P.email == "ann@x.com")
+    with Session(clinic.engine) as s:
+        refused(lambda: s.execute(stmt), match="over the outer rows")
+
+
+def test_an_aggregate_of_own_rows_in_a_union_a_from_or_a_cte_is_served(
+        clinic: Clinic) -> None:
+    P, V = clinic.Patient, clinic.Visit
+    own = sa.select(sa.func.count(V.id).label("n")).where(
+        V.patient_id == P.id).correlate(P)
+    patients = sa.select(sa.func.count(P.id).label("n")).correlate(None)
+    one = sa.select(P.id).where(P.id == 1).correlate(None)
+    mine = one.subquery()
+    correlated = sa.select(sa.func.count(P.id).label("n")).select_from(
+        V).where(V.id == 1).correlate(P).subquery()
+    both = sa.select(sa.func.count(V.id + P.id - P.id)).where(
+        V.patient_id == P.id).correlate(P)
+    shapes = {
+        "union_all": (sa.union_all(own, _none()), [2, 0]),
+        "union_all, second branch": (sa.union_all(_none(), own), [2, 0]),
+        "except": (sa.except_(own, _none()), [2, 0]),
+        "of both": (sa.union_all(both, _none()), [2, 0]),
+        "FROM": (sa.select(patients.subquery().c.n), [4, 4]),
+        "FROM, a union": (sa.select(
+            sa.union_all(patients, _none()).subquery().c.n), [4, 4]),
+        # SQLAlchemy lets the one in FROM take nothing from beside it
+        "FROM, beside fs_patient": (sa.select(correlated.c.n).select_from(
+            P, correlated).where(P.id == 1).correlate(None), [4, 4]),
+        "CTE": (sa.select(patients.cte("counted").c.n), [4, 4]),
+        "over a FROM subquery": (
+            sa.select(sa.func.count(mine.c.id)), [1, 1]),
+        "beside an outer column": (sa.union_all(
+            sa.select(P.id).select_from(V).where(V.id == 1).correlate(P),
+            _none()), [2, 3]),
+    }
+    if DB == "sqlite":  # Postgres's FROM subquery cannot see the outer row
+        shapes["FROM, correlated"] = (sa.select(own.subquery().c.n), [2, 0])
+    with Session(clinic.engine) as s:
+        for name, (q, want) in shapes.items():
+            got = s.execute(sa.select(P.email, q.scalar_subquery()).where(
+                P.email == "ann@x.com").order_by(P.id)).all()
+            assert got == [("ann@x.com", n) for n in want], name
+
+
+def test_a_subquery_that_reads_the_outer_table_anew_is_served(
+        clinic: Clinic) -> None:
+    """Listing the tables of `q` compiled it outside its statement, where its
+    own subquery has nothing left to read, and SQLAlchemy raised that it
+    "returned no FROM clauses due to auto-correlation"."""
+    P, V = clinic.Patient, clinic.Visit
+    whose = sa.select(sa.func.max(P.id)).where(P.id == V.patient_id)
+    q = sa.select(P.id + V.id).where(
+        V.id == 3, whose.scalar_subquery() == 1).scalar_subquery()
+    with Session(clinic.engine) as s:
+        assert s.execute(sa.select(P.email, q).where(
+            P.email == "ann@x.com").order_by(P.id)).all() == [
+                ("ann@x.com", 5), ("ann@x.com", 6)]
+
+
 def test_a_column_of_no_table_that_reads_nothing_encrypted_is_served(
         clinic: Clinic) -> None:
     P = clinic.Patient
