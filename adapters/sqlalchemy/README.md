@@ -657,8 +657,8 @@ above has the ones that come from SQLAlchemy.
   access can swap encrypted values between rows of the same column.
 - **No async key lookup inside a query** (level L4): keys are loaded by warming
   the client, never while a statement runs.
-- **The backfill command only encrypts:** no key rotation, no filling of a new
-  index and no `verify` ([*Rows you already have*](#rows-you-already-have)).
+- **The backfill command encrypts rows and fills indexes, and no more:** it has no
+  key rotation and no `verify` ([*Rows you already have*](#rows-you-already-have)).
 
 ## Learn more
 
