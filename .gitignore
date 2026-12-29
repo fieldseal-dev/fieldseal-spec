@@ -52,6 +52,7 @@ internal/
 
 # Conformance reports (docs/14 §4) written in-tree by local harness runs
 conformance-*.json
+adapters/sqlalchemy/junit.xml
 cross-*.json
 verdict-*.json
 

@@ -1,12 +1,12 @@
 # SQLAlchemy Adapter Technical Specification
 
-**Date:** 2026-12-05 · **Status:** Draft 1, written before the code (`docs/26` §2.1, WS-M). The first increment is built (2026-12-12): §2's types, §2.1's engine hook and refusals, §2.2's codec, §4's tenant context and §5's startup checks. §3's query path is built (2026-12-28, [#553](https://github.com/fieldseal-dev/fieldseal-spec/issues/553)): §3.3's statement check for reads, and equality lookups with §7.5 re-verification. §2.4's lockfile, its command and FS-S010 are built (2026-12-28; §2.4 says where they differ from the design). §7's warm-up, the backfill frontend, the cross producer and the coverage report are not built yet. Every behaviour of SQLAlchemy this design leans on is marked *measured* (on the spike described in §1) or *design* (to be pinned by a test when the adapter is built) · **Purpose:** the engineering design for `adapters/sqlalchemy` (package `fieldseal-sqlalchemy`, module `fieldseal_sqlalchemy`), targeting **SQLAlchemy 2.1 only** (2.1.10, the latest release on 2026-12-05; 2.0, at 2.0.59, is out of v0 by §11 decision 1) on the Python core of `docs/10`. It follows Hibernate (`docs/29`) in `docs/26`'s order, and it starts before Hibernate's backfill frontend exists, on the owner's decision of 2026-12-05. `docs/04` §2 is checked against SQLAlchemy's own source and behaviour in §1 before any level is claimed here, as `docs/26` §6 requires.
+**Date:** 2026-12-05 · **Status:** Draft 1, written before the code (`docs/26` §2.1, WS-M). The first increment is built (2026-12-12): §2's types, §2.1's engine hook and refusals, §2.2's codec, §4's tenant context and §5's startup checks. §3's query path is built (2026-12-28, [#553](https://github.com/fieldseal-dev/fieldseal-spec/issues/553)): §3.3's statement check for reads, and equality lookups with §7.5 re-verification. §2.4's lockfile, its command and FS-S010 are built (2026-12-28; §2.4 says where they differ from the design). §7's list of the keys to warm ([#559](https://github.com/fieldseal-dev/fieldseal-spec/issues/559)), §8's cross-language producer ([#560](https://github.com/fieldseal-dev/fieldseal-spec/issues/560)) and §6's coverage report ([#561](https://github.com/fieldseal-dev/fieldseal-spec/issues/561)) are built (2026-12-28). The backfill frontend (§9) is not built yet. Every behaviour of SQLAlchemy this design leans on is marked *measured* (on the spike described in §1) or *design* (to be pinned by a test when the adapter is built) · **Purpose:** the engineering design for `adapters/sqlalchemy` (package `fieldseal-sqlalchemy`, module `fieldseal_sqlalchemy`), targeting **SQLAlchemy 2.1 only** (2.1.10, the latest release on 2026-12-05; 2.0, at 2.0.59, is out of v0 by §11 decision 1) on the Python core of `docs/10`. It follows Hibernate (`docs/29`) in `docs/26`'s order, and it starts before Hibernate's backfill frontend exists, on the owner's decision of 2026-12-05. `docs/04` §2 is checked against SQLAlchemy's own source and behaviour in §1 before any level is claimed here, as `docs/26` §6 requires.
 
 **Conformance target (spec §10.1):** L0 (the core's) · L1 ✅ · L2 (a) ✅ and (b) ✅, both with mandatory re-verification · L3 ⚠️ tenant through a contextvar, spec §10's documented side channel · L3-row ❌ not in v0 (§4) · L4 ❌ (§7).
 
 **Hard rule (spec §11.3, AD-1):** zero cryptography in this package. It builds the core's `Fieldseal` client (§4.1) and calls `encrypt`, `decrypt` and `blind_index` on it, and `warm` or `warm_blocking` (§7); the client's configuration reflection, `client.indexes`, `client.read_mode` and `client.write_suite` (`docs/09` §2); `validate_index_declaration` and `index_registry_key` (`docs/09` §7) for the startup checks (§5); `normalize` for spec §7.5's comparison; and `first_unassigned` with `UNICODE_VERSION` for §10's message. Each is a call spec §11.3 permits. CI greps `src/` for crypto imports, as it does for every adapter.
 
-**What this document does not cover:** the backfill frontend `docs/26` §5 item 4 requires of every Phase 2 adapter. §9 says what exists meanwhile, and it gets its own design step once this document is accepted.
+**The backfill frontend** `docs/26` §5 item 4 requires of every Phase 2 adapter is designed in §12 and not built. §9 says what exists meanwhile.
 
 ---
 
@@ -330,51 +330,19 @@ Run by `install()`, after `configure_mappers()` where an ORM registry is present
 
 ## 6. Coverage matrix (AD-2)
 
-Published in the package README, each row citing the tests that prove it; `scripts/coverage_report.py` fails if a cited test is missing or not green (`docs/14` §4). The rows as designed:
+The matrix is [the table in the package's `REFERENCE.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/dev/adapters/sqlalchemy/REFERENCE.md#coverage-matrix). Each row cites the tests that prove it, and `scripts/coverage_report.py` scores the table against a test run and fails on a cited test that is missing, failed or was skipped for anything but a platform capability, and on a row that claims behaviour and cites none (`docs/14` §4). CI runs it on the SQLite and the Postgres leg and uploads each report.
 
-| Path | Behaviour |
-|---|---|
-| flush insert and update, `merge`, cascades | ✅ encrypts; indexes derived |
-| ORM bulk insert and bulk update by primary key (`session.execute(insert/update(P), [dicts])`) | ✅ encrypts; indexes derived |
-| Core `connection.execute(insert/update(t), rows)` | ✅ encrypts; indexes derived |
-| upsert with `set_` copying `excluded` for the source and every index | ✅ |
-| inline `.values()` or another upsert `set_` naming an encrypted or index column, by key or physical name | 🛑 refused |
-| any write above through an alias (`t.alias()`, `aliased(P)`) | ✅ as without |
-| an upsert `set_` key that names no column of the table exactly (case or quoting variant, `literal_column()`, another table's column) | 🛑 refused |
-| a write to a target named like an installed table that is not it or an alias of it (`sa.table()`, another `MetaData` or schema, a case or quoting variant, a join), on any engine | 🛑 refused |
-| an `INSERT` or `UPDATE` on an installed table nested in another statement (data-modifying CTE, `add_cte()`), even one setting only plain columns | 🛑 refused |
-| an `INSERT` or `UPDATE` on an installed table built with `lambda_stmt()`, even one setting only plain columns | 🛑 refused |
-| a write to any table named by `quoted_name(..., quote=False)`, unless it is an installed `Table` declared so | 🛑 refused |
-| a `.values()` key that is an expression over an encrypted or index column (`type_coerce()`, a label) | 🛑 refused |
-| a non-string `.values()` key naming no column exactly (bare `bindparam()`, a quoted, case-variant or raw name, `literal_column()`) | 🛑 refused |
-| a `.values()` key that is another table's column: bare, naming a guarded column of the target by key or name | 🛑 refused as an inline value |
-| a `.values()` key wrapping another table's column (`type_coerce(other.c.x, …)`) | 🛑 refused |
-| a multi-table `UPDATE` setting an installed table's column | 🛑 refused |
-| a pending change assigned under one tenant and flushed under another | 🛑 refused at flush (§4); ⚠️ through `merge()`, documented |
-| a statement on an engine `install()` never saw, or installed for another `MetaData`, that touches a table bound elsewhere | 🛑 refused (§5) |
-| a statement on any engine that reaches an encrypted or index column no `install()` bound (a `Table` or an `extend_existing=True` column added after `install()`, a `MetaData` never installed), once anything is installed | 🛑 refused (§4.1, #457); DDL served |
-| `install()` on an `execution_options()` copy of an engine | 🛑 refused (§4.1, #457) |
-| `INSERT … SELECT` naming an encrypted or index column | 🛑 refused |
-| entity loads, relationship loads, projections, Core result rows | ✅ decrypts |
-| `AsyncSession`, `AsyncConnection` | ✅ as their sync counterparts; the tenant contextvar crosses the greenlet (§1) |
-| `where(E == v)`, `where(E.in_(vs))` (L2 b), `where(I == v)` (L2 a), in a `Session` or an `AsyncSession` | ✅ verified |
-| `execution_options(fieldseal_candidates=True)` | ⚠️ unverified bucket, by request |
-| Core `connection.execute(select(...))` with an index term | 🛑 refused without `fieldseal_candidates` |
-| §3.2's shapes (pagination, projection without the source, aggregates, `OR`, negation, subqueries, set operations, outer joins, bulk `update`/`delete` by criteria) | 🛑 refused as tabled; those marked *not lifted* on a Core connection with `fieldseal_candidates` too |
-| any other operator on `E`, or a column, expression, subquery or function operand (`P.email == Q.email`, `in_(select(...))`, `func.*`) | 🛑 refused |
-| legacy `Query.first()` with an index term | 🛑 refused (it adds `LIMIT`); `session.scalars(...).first()` ✅ |
-| `E` in any position but those §3.3 serves: ordering and grouping (by string too), `distinct`, functions, aggregates, a reversed or wrapped comparison, a compared subquery, a set operation | 🛑 refused; plain `func.count(E)` served |
-| `E == None`, `E.is_(None)`, `E.is_not(None)` | ✅ served exactly |
-| a building index | ✅ derived when its source is written; 🛑 refused in any predicate |
-| an index's declared suite | ✅ derived under it; 🛑 unregistered or mismatched, refused at startup |
-| a changed declaration, or one the committed lock does not hold | 🛑 refused at startup and by the lock command (§2.4) |
-| two mappings of one physical table | ⚠️ not caught by the lock (§2.4), documented |
-| `literal_binds` compile with an encrypted, index or lookup value | 🛑 refused |
-| a refusal's error message | ✅ no parameters: raised in the hook, and FS-S011 requires `hide_parameters=True` for the guards |
-| `exec_driver_sql` (fires no `before_execute`), untyped `text()`, `literal_column` | 🛑 **cannot intercept**: documented hazard |
-| identity map, `expire_on_commit=False`, any result cache the application adds (dogpile recipes) | ⚠️ hold plaintext (spec §10.2), documented; a result cache tells lookups apart (§3.1) |
-| SQL echo and logging | ✅ parameters hidden (`hide_parameters=True`, FS-S011, §1). The cost: echo, and the message of every database error, lose their parameters for all columns, not only encrypted ones. Row logging at DEBUG: 🛑 refused at startup and at every statement. Logging the application does with values it reads: not the adapter's to see, documented |
-| L3-row | ❌ not in v0 (§4) |
+**It is the only copy** ([#561](https://github.com/fieldseal-dev/fieldseal-spec/issues/561), 2026-12-28). This section used to hold the rows as designed, without tests, and the two had drifted: a building index, the declared suite, two mappings of one table, raw SQL, the identity map, statement logging and L3-row stood only here, and an index column given a value, a value the index cannot take and a class mapped after `install()` only in the package README. `REFERENCE.md` now has every row of both. What its short wording leaves out, and why the row is as it is:
+
+- **`AsyncSession` and `AsyncConnection`** behave as their sync counterparts because the tenant's context variable crosses SQLAlchemy's greenlet (§1).
+- **A pending change flushed under another tenant** is refused at flush (§4). `merge()` is documented instead, since nothing in it names the source object's tenant.
+- **A statement on another engine, or over a column no `install()` bound,** is §4.1's, as is the refusal of an `execution_options()` copy (#457).
+- **Legacy `Query.first()`** is refused on a lookup because it adds `LIMIT`; `session.scalars(...).first()` adds none and is served.
+- **`exec_driver_sql()`** fires no `before_execute` at all, so nothing of the adapter's runs (§1).
+- **Statement logging:** `hide_parameters=True` (FS-S011) costs the parameters of every column, not only the encrypted ones, in echo and in the message of every database error. What an application logs of the values it reads is not the adapter's to see.
+- **The identity map** holds plaintext longer under `expire_on_commit=False`, and so does any result cache the application adds.
+- **Two mappings of one physical table** are not caught by the lock (§2.4).
+- **L3-row and L4** are the two ❌ rows, for §4's and §7's reasons. The report has no value between true and false, so spec §10.1's ⚠️ for L3 is recorded as false with a note, as the Prisma adapter's is.
 
 ## 7. Warm-up, async and L4
 
@@ -389,7 +357,7 @@ The types and the hook call the core synchronously, inside the statement's execu
 
 ## 8. Test plan
 
-- **Path matrix:** one test per §6 row, on **SQLite and Postgres** (`FIELDSEAL_TEST_DB=sqlite|postgres`), and an **async leg** (aiosqlite and asyncpg) for the rows that have an async spelling. CI runs all three.
+- **Path matrix:** at least one test per row of §6's matrix, on **SQLite and Postgres** (`FIELDSEAL_TEST_DB=sqlite|postgres`), and an **async leg** (aiosqlite and asyncpg) for the rows that have an async spelling. CI runs all three.
 - **Refusals:** every 🛑 row asserts `FieldsealNotSupported` (or the startup error) by type, raised as itself from the hook. A guard refusal, tested directly (§3.3), asserts `StatementError` with `.orig` a `FieldsealNotSupported`. Each refusal test also asserts that the message holds no plaintext, and a bite check builds the engine without `hide_parameters=True`, so FS-S011 must fire.
 - **SQLAlchemy behaviour pins** (`SQLAlchemyBehaviourTest`): §1's measurements and §2.1's, including those this design refuses because of (the hook missing inline values and `INSERT … SELECT`, `_values`, `_multi_values` and `_select_names` still present, a bind processor's exception wrapped with the row's parameters, and `Engine.hide_parameters`, which FS-S011 reads and SQLAlchemy does not document, still readable on an `Engine` and on `AsyncEngine.sync_engine`), so an upgrade that changes any of them goes red.
 - **Statement cache across tenants:** one statement executed under two tenants, with SQLAlchemy's compiled cache on, stores and reads each under its own tenant. A bite check puts the tenant on the type.
@@ -400,14 +368,21 @@ The types and the hook call the core synchronously, inside the statement's execu
 - **Codec:** the whole `codec/` family through the adapter's codec, hash- and status-checked, with the skip count asserted.
 - **Cross-language:** a producer that writes rows through the real session path and emits a `fieldseal-vectors/cross/v3` document; CI adds `sqlalchemy` to `CROSS_PRODUCERS`. *Built 2026-12-28 ([#560](https://github.com/fieldseal-dev/fieldseal-spec/issues/560)):* `tests/cross_produce.py`, read by the Python, TypeScript and Java consumers unchanged. It has a case for each logical type, a tenant-bound column and its index, each normalizer, an index declared under `0xFF02`, the §7.2 marker, and one `argon2id` index. Contexts are read from the bindings and declarations from the client's validated registry. CI produces from SQLite; `tests/test_cross_produce.py` runs the producer on both databases, and alters one value at a time to show that the Python consumer fails.
 - **Lockfile (#317's cases):** every compared attribute changed alone, refused at `install()` and by the command, each naming its path; the let-through cases accepted; an unrecorded column refused at `install()` and added by the command; the escape hatch; a relative `lockfile=` path; a lock naming another `metadata`, refused by the command, and at `install()` as unheld columns; an unchanged metadata rewriting the lock byte-identical. The Prisma adapter's lockfile tests are the list to port. Also, on both databases, a row stored under the old declaration and read and looked up under the new one, for each attribute whose change is refused (the value does not decrypt, or the lookup returns nothing) and each that is let through (both still work).
-- **Coverage report and bite checks**, as `docs/29` §8.
+- **Coverage report**, as `docs/29` §8. *Built 2026-12-28 ([#561](https://github.com/fieldseal-dev/fieldseal-spec/issues/561)):* §6. `tests/test_coverage_report.py` runs the script over a table and results broken one way at a time, and each must exit 1. **Bite checks** as a script, which `docs/29` §8 has, are not built.
 
 ## 9. Deliberate non-goals (v0)
 
 No L3-row binding (§4); no `OR`, negation or pagination over an index term; no streaming of a verified result; no encrypted columns in composites or inheritance hierarchies; no base64 storage; no inline `.values()` or `INSERT … SELECT` on an encrypted column; no legacy `Query.first()` over an index term; SQLAlchemy 2.1 only (§11 decision 1). No Alembic check of declarations: the lockfile (§2.4) compares them, not a migration. In a migration an encrypted or index column is `sa.LargeBinary()`, the type it is stored under, which keeps the declaration out of a script that outlives it. Autogenerate writes that when `env.py` passes `fieldseal_sqlalchemy.alembic.render_item` to `context.configure()`; Alembic has no hook a package could register by itself for this. Without it, autogenerate writes `Encrypted()` and `IndexColumn()` with no arguments and no import, and the migration fails when it runs (*corrected*, measured 2026-12-28; this section said it wrote `LargeBinary`; [#590](https://github.com/fieldseal-dev/fieldseal-spec/issues/590)).
 
-**The backfill frontend is not designed here.** It implements `tools/backfill/PROCEDURE.md` (its §6.1 says each binding doc states which shapes it supports, which this document leaves to that design step), and `docs/26` §5 item 4 makes it part of WS-M's definition of done. Until it exists, a migration writes through the hook with `session.execute(update(P), [dicts])` in batches, which encrypts and indexes (§1, §2.1); a bulk `update` by criteria is refused (§3.2). With no frontend there is no `reindex` job, so a building index is filled from another frontend over the same database, such as the Django adapter's `manage.py fieldseal_backfill reindex`.
+**The backfill frontend is designed in §12 and not built.** Until it is, a migration reads rows through the adapter and writes them back with an update by key and a list of rows, which seals the value and derives every index (§1, §2.1). A bulk `update` by criteria is refused (§3.2). **That also fills a building index** (*corrected*, 2026-12-28: this section said only another adapter's frontend could). Measured on SQLite and Postgres, over 250 rows: every value got a new envelope under the current key, the building index was filled, and the serving index kept its value. So the loop stands in for `encrypt`, `rotate` and `reindex`, within these limits:
 
+- **It needs the row lock:** `with_for_update()` on Postgres and `BEGIN IMMEDIATE` before the read on SQLite, where `with_for_update()` does nothing. Without it, an application write that landed between the read and the write was overwritten with the old value, with nothing raised.
+- **It keeps no record of progress.** A filter (`E.is_(None)`, or the building index's `is_(None)`) makes a second run do what is left; after a key change the adapter serves nothing in SQL that tells the rows already done.
+- **One value that does not decrypt, or that an index refuses, stops it,** with that batch rolled back.
+- **A `tenant_bound` column needs `tenant_scope` and the application's own tenant filter,** one tenant at a time.
+- **An envelope provider's keys are warmed first,** with `contexts()` (§7), and again when they age out or use up their budget. Without that the first write stops with `KEY_UNAVAILABLE` (measured on both).
+- **`onupdate` columns fire, and a mapper's `version_id_col` does not advance** (§12.1, §12.4).
+- **It proves nothing about what is left.** There is no census, so it is no ground for destroying a key, and it cannot do `clear`: an index set without its source is refused (§2.1).
 
 ## 10. Unindexable values (`docs/09` §7.2, normative for this adapter)
 
@@ -429,3 +404,187 @@ Decided on PR #399:
 3. **Where encryption happens: sealed in the engine hook, with the types as guards** (§2.1). Encrypting in the type gives the silent 0-row `where(P.email == v)` that §1 measured, which spec §10.2 forbids. The undocumented `_values` and `_multi_values` stay pinned by `SQLAlchemyBehaviourTest`.
 4. **Declaration-change guard: a committed lockfile like Prisma's (#317)**, keyed by physical table and column, so that it covers Core-only users and those without Alembic. Designed in §2.4, before the code. An Alembic check may come later on top of it.
 5. **Spec prose: an issue** correcting spec §10's L4 sentence on `MissingGreenlet` (true under a sync `Session` only) and the matching line in `AGENTS.md`'s ORM list: filed as [#400](https://github.com/fieldseal-dev/fieldseal-spec/issues/400), fixed by [#401](https://github.com/fieldseal-dev/fieldseal-spec/pull/401). The level stays ❌ for §7's reason.
+
+## 12. Backfill frontend (`tools/backfill/PROCEDURE.md` version 5): designed, not built
+
+**Status, 2026-12-28 ([#562](https://github.com/fieldseal-dev/fieldseal-spec/issues/562)): a design, written before code, as §1 to §10 were.** The six choices marked **[decision N]** were decided by the maintainer on 2026-12-28, on [#592](https://github.com/fieldseal-dev/fieldseal-spec/pull/592), as this section proposed them; each gives the alternative that was set aside. Also decided that day: 0.5.0, the adapter's first release, does not wait for the frontend.
+
+The frontend would be the fourth over `PROCEDURE.md`, after Django's (`docs/12` §7), Prisma's (`docs/13` §10) and Hibernate's (`docs/29` §11). The procedure is its specification, and nothing it requires changes for this adapter; decision 3 needs one sentence of it clarified ([#608](https://github.com/fieldseal-dev/fieldseal-spec/issues/608), §12.4). This section states only what SQLAlchemy makes particular. Where it is silent, `PROCEDURE.md` and Django's spelling of it apply.
+
+**Measured** in this section means run on 2026-12-28 against `dev` at `218439a`, with §12.4's writes and §9's loop run again at `198c1c2`: SQLAlchemy 2.1.10, Python 3.13.18, SQLite 3.45.1 (`sqlite3`) and Postgres 16.16 (psycopg 3.3.11), Alembic 1.20.1, on both databases unless one is named. The scripts are kept with the task notes, as §1's are. The rest is *design*, to be pinned by tests.
+
+### 12.1 What SQLAlchemy makes particular
+
+- **The hook refuses three of the four writing jobs, and the public path cannot write a column alone.** Measured: an envelope from `rotate`, an index value alone (`reindex`) and an index set to NULL alone (`clear`) are each refused (§2.1). `encrypt` can go through the hook (`update(t)` by key, with a list of rows), and it writes the encrypted column and its indexes, but a Core `update()` also fires every `onupdate` of the table: an `updated_at` changed on every row.
+- **An `UPDATE` carries the changed columns only** (§2.1), so Hibernate's reason for a statement of its own, that every update re-encrypts the whole row (`docs/29` §11.1), does not arise.
+- **Stored bytes cannot be read through the installed `Table`.** Measured: `select(type_coerce(E, LargeBinary))` is refused (§3.3). A `sa.table()` stand-in with untyped columns is served, with `FOR UPDATE` too.
+- **A MetaData takes one client for the life of a process.** Measured: a second `install()` with another client is refused, so one process cannot hold `verify`'s `readonly` client beside a `permissive` one.
+- **The adapter knows what the engine was installed for.** Measured: from an installed `Engine` it reaches the `MetaData` and the client, so the user need not pass either.
+- **Nothing here needs a mapped class.** Encrypted columns, indexes, keys, tenant and legacy columns are all on the `Table`, so a Core-only table is backfilled as a mapped one is. The one thing only a mapper knows is `version_id_col` (§12.4).
+
+### 12.2 Where it lives [decision 1]
+
+**Inside `fieldseal-sqlalchemy`**, as `src/fieldseal_sqlalchemy/backfill/` and a `backfill` subcommand of the command the package already installs:
+
+```
+fieldseal-sqlalchemy backfill encrypt patient --setup app.backfill:setup \
+    --source email=email_legacy --tenant tenant_id
+```
+
+All three other frontends live inside their adapter, and this one needs what the adapter keeps private: each column's binding (`seal`, `decrypt`, `context`), each index's binding, and the hook. *Set aside:* a separate `fieldseal-sqlalchemy-backfill` package, which would need a public accessor for all of that and one more package in the release.
+
+The subcommands are Django's: `init`, `encrypt`, `rotate`, `reindex`, `clear`, `verify`, `resume`, `abandon`, with `reindex --check` and `clear --check`. Flags keep Django's spelling. A table is named by `Table.fullname` (`patient`, `auth.users`), a column by its key. The `frontend` column holds `sqlalchemy/<version>`.
+
+**AD-1.** The configuration hash is a SHA-256 (`PROCEDURE.md` §4). The hash and the run id are both made in one file, `backfill/confighash.py`, as Prisma's and Hibernate's are. The adapter's CI step passes `--exclude confighash.py` to `ad1_grep.py` and checks that file's contents, so a digest made anywhere else still fails.
+
+### 12.3 What the user gives it [decision 2]
+
+**`--setup <module>:<function>`: a function of the job that returns an installed engine.**
+
+```python
+# app/backfill.py
+from pathlib import Path
+from sqlalchemy import create_engine
+from fieldseal_sqlalchemy import install
+from app.keys import provider
+from app.models import Base          # a module that does not call install()
+
+def setup(job: str):
+    engine = create_engine(DATABASE_URL, hide_parameters=True)
+    install(engine, metadata=Base.metadata,
+            lockfile=Path(__file__).with_name("fieldseal.lock.json"),
+            client=dict(key_provider=provider, allowed_suites={0xFF01}, write_suite=0xFF01,
+                        read_mode="readonly" if job == "verify" else "permissive"))
+    return engine
+```
+
+- **It is a function of the job** because the read mode has to be (`PROCEDURE.md` §2 item 4) and a process gets one client (§12.1). `job` is the subcommand's name. `resume` is its own value, since the run's job is in the database and the engine is needed to read it; `permissive` suits every job that can be resumed.
+- **`install()` runs in full**, the lockfile comparison included, so a backfill never writes under a declaration the lock does not hold. It also refuses while the lock still lists an index the metadata no longer declares (§2.4, #579), so the `lock` command runs before a backfill that follows a removal.
+- **The frontend sets nothing on the client.** It reads the mode, the write suite and the validated index registry from it, and refuses a mode that does not fit the job.
+- **It refuses** an engine that was never installed, a dialect other than SQLite and PostgreSQL (`PROCEDURE.md` §3), and an async one (`engine.dialect.is_async`), saying to build a synchronous engine on the same database for this process.
+
+*Set aside:* `lock`'s `<module>:<attribute>`, which names a `MetaData` and has no engine, client or job; and two attributes, an engine and a `MetaData`, which cannot depend on the job.
+
+### 12.4 How it writes [decision 3]
+
+**One private path for all four jobs. The frontend writes with a stand-in of its own, whose columns carry the installed column types, and the hook lets that one statement through because the frontend approved that object.**
+
+1. The frontend builds `sa.table(name, …, schema=…)` with the key columns, the target columns and their index columns. Each encrypted or index column is given **the type object of the installed column**, so it binds through the same guard.
+2. It wraps what it writes as the hook does: `Sealed(envelope, binding)`, `IndexValue(value, binding)` or `None`.
+3. It registers the `Update` object with the installation, and the hook skips its checks for that object once. This is the shape `lookups.approve` already has: by identity, for one execution. A statement another listener replaces is a different object, and is refused.
+
+Measured with a prototype of item 3: envelopes with their index, an index alone, an index to NULL and the output of `rotate` were each written, alone or as a list of rows; **no `onupdate` fired**; `rowcount` counted the rows of a list, so a missing row shows. The guards still refused a plaintext, bare envelope bytes, and an index value made for another index. A second execution of a spent statement was refused.
+
+| Job | The values | The statement sets |
+|---|---|---|
+| `encrypt` | `ColumnBinding.seal`, the function the hook calls: one rendering, every index, the envelope | the column, all its indexes, and the version column (below) |
+| `rotate` | the core's `rotate`, checked as `PROCEDURE.md` §7.3 says | the column |
+| `reindex` | `ColumnBinding.decrypt`, the codec's rendering, then `IndexBinding.derive` for the target | the target index |
+| `clear` | `None` | every declared index of the column that is not NULL |
+
+For `encrypt` this is `PROCEDURE.md` §6.3 step 2's second form (D-8): the values are the write path's, and only the statement is the frontend's. **It needs a clarification there first.** The step allows that form where the ORM cannot write the column alone "because it rewrites the row's other encrypted columns with it or, in place, writes nothing". Here the reason is a third one, `onupdate` (§12.1), and on a table with no `onupdate` there is none but having one path for every job. [#608](https://github.com/fieldseal-dev/fieldseal-spec/issues/608) asks for that sentence to name it, as [#398](https://github.com/fieldseal-dev/fieldseal-spec/issues/398) did for Hibernate, and is closed before step 2 of §12.11. Nothing stored, written or hashed would change. Sealing value by value first also keeps a failure to its own value: a refusal raised by the hook would stop every row of the list. A database trigger, or a column the server updates by itself, still fires, as for any update.
+
+*Set aside:* `encrypt` through the public path, which needs no clarification and touches `onupdate` columns; and `exec_driver_sql`, which no hook sees. It works, and measured, it stored a plaintext it was handed with nothing raised.
+
+**The version column [decision 4]: `encrypt` advances it, the other jobs do not.** Where a mapper of the table has a `version_id_col`, a Core `update()` leaves it as it is (measured). Two kinds of stale object then differ:
+
+- **A flush is harmless.** It writes the changed columns only, so a session that loaded the row before the batch and then changed another column kept the envelope and its index.
+- **`Session.merge()` of a detached object is not.** It copies every attribute, so an object loaded while the target was NULL set the new envelope back to NULL, with nothing raised. With the version advanced it raised `StaleDataError`, and so did the harmless flush.
+
+So `encrypt` sets the version to `mapper.version_id_generator(current)` in the same statement, as Hibernate's does (`docs/29` §11.4 item 3). The cost is that a session open across the batch fails once and has to retry. Nothing is set where the version is the server's (`version_id_generator=False`), and a table with no version column has the window, as it has against any other writer. `rotate`, `reindex` and `clear` change no value the application reads, and D-2 accepts not advancing it. *Set aside:* advancing it in no job, which spares those retries and loses the merge case.
+
+### 12.5 Transactions
+
+One batch is one transaction on one `Connection` the frontend opens. No `Session` is involved.
+
+- **SQLite: `BEGIN IMMEDIATE`, as `PROCEDURE.md` §5.2 step 2 requires, issued on the driver's connection.** SQLAlchemy has no setting that begins one, and sent through SQLAlchemy it fails where the application's engine has already begun a transaction. So the frontend begins on its `Connection`, ends whatever transaction the driver has open, sets the driver connection to `sqlite3`'s manual mode (`isolation_level = None`), and issues it. Measured over three batches, the second rolled back, in six engine configurations (the default; `isolation_level="IMMEDIATE"` and `autocommit=False` in `connect_args`; `BEGIN` and `BEGIN IMMEDIATE` in a `begin` event; an `AUTOCOMMIT` engine), in rollback-journal and WAL modes: every batch held the write lock from its start, the commits and the rollback did what they say, and another writer got in between batches. With the lock held elsewhere it waited in the busy handler. The engine is the setup's own, so nothing of the application's is changed.
+- **Without it, on SQLAlchemy's defaults, a `SELECT` opens no transaction,** and a write that landed between a read and the update was overwritten, with nothing raised (measured).
+- **Postgres: `READ COMMITTED`, set on the connection** (§4 there, BF-32). Measured: it overrides an engine created with `REPEATABLE READ` or `AUTOCOMMIT`. The select ends `FOR UPDATE`, and a second connection's update of a selected row waited for the commit and then stood.
+- The transaction that inserts the run row begins the same way.
+
+### 12.6 Keys, names, tenant, configuration
+
+**Composite keys are supported [decision 5].** Django and Prisma refuse them and Hibernate supports them. Here the frontend works on the `Table`, so it costs a tuple comparison: `tuple_(*key) > tuple_(*last)`. Measured, a two-column key was walked once and in order, through the primary-key index on both databases. The key's order is the catalog's (`PROCEDURE.md` §5.1), from `inspect(engine).get_pk_constraint()`; a `Table` that declared the columns in another order gave another order in `Table.primary_key` (measured). A key holding other columns than the catalog's is refused.
+
+**Key types:** `Integer` is `int`, `Uuid` is `uuid`, `String` and `Text` are `text`; `Enum`, a `TypeDecorator` and every other type are refused. **The cost:** a table keyed by an application's own UUID type (SQLAlchemy's older GUID recipe) cannot be backfilled until it is mapped as `Uuid`. Key values go back into SQL through the column's own type, because `Uuid` is stored as 32 hex digits on SQLite and as a native UUID on Postgres (measured), while `cursor_value` holds §5.1's hyphenated form.
+
+**Names** are the catalog's, read with `get_columns()`. They can differ from the `Table`'s in two ways, both measured: Postgres folds a column named with `quoted_name(…, quote=False)`, and SQLite matches names without regard to case, so `Column("emailLegacy")` reads a column the catalog calls `emaillegacy`. The frontend matches a name as the database does and records the catalog's.
+
+**Tenant.** `--tenant COLUMN` names a column of the row, of type `String` or `Text` (`text`), `LargeBinary` (`binary`), `Integer` (`int`) or `Uuid` (`uuid`). A `ForeignKey` column has its target's type (measured). The frontend renders the stored value as `PROCEDURE.md` §5.5 says and opens `tenant_scope` around that one value's work, so `ColumnBinding.context` reads it as it does for the application. NULL and empty tenants are `CONTEXT_UNAVAILABLE`, decided before the adapter is called. A `TypeDecorator` is refused, because what the application binds from it is not what the column stores: a UUID kept as 32 hex digits and bound with hyphens would be written under a tenant nobody reads.
+
+**Configuration.** Every member of `config` is available: the write suite and each index from the client's validated registry (`index_key_version` included, which a `BlindIndex` here can name, unlike Prisma's and Hibernate's), `logical_type` from the `Encrypted` type, `storage` always `binary`. A `reindex` that rotates the tenant index key can therefore be run here.
+
+### 12.7 The jobs
+
+**`encrypt`, two columns.** Any type of §2.2. The legacy value is read in the batch's select through the legacy column's own type, which is what an application's `select` gives. **The codec coerces nothing** (§2.2), so a value of another type is `RENDERING_REFUSED` with no check of the frontend's. Text is not turned into a number: an operator whose legacy column holds numbers as text declares a `TypeDecorator` that converts them, and its result is what the application would read.
+
+Some reads change a value and keep its type (`PROCEDURE.md` §6.3 step 1, BF-68). Measured:
+
+| Legacy type | Read as another value of the same type |
+|---|---|
+| `Boolean` on SQLite | any stored value but 0: `2`, `-1`, `0.5`, `'t'` read as `True` |
+| `Numeric` on SQLite | a REAL is rounded to the type's scale, 10 places where it has none; an integer past 2^53 changes |
+| `Numeric` over `real` or `double precision` on Postgres | rounded the same way |
+| `Float` over `numeric` on Postgres | digits a double cannot hold are lost |
+
+So the select returns a `Boolean`, `Numeric` or `Float` legacy column twice, through its type and raw, and the frontend refuses the value where they differ: a raw boolean must be a `bool`, 0 or 1, and two numbers must be equal as decimals, a `float` taken by its `repr`. Measured with that rule: 0.1 in a `Float` and in a `Numeric` passes on both databases, and each numeric case of the table is refused. Every legacy column's `IS NULL` is selected too, and a NULL read where the column holds a value is refused.
+
+**What the check cannot find:** a `TypeDecorator`'s own conversion, whose result is taken as the application's value; and, on SQLite, a date-time stored with more than six fractional digits, which is read cut to six (measured).
+
+**A naive date-time.** SQLAlchemy reads a `DateTime` stored without an offset as a naive `datetime`, which the codec refuses (measured). On SQLite that is every value SQLAlchemy wrote, `timezone=True` or not, so a `datetime` target there needs a `TypeDecorator` that states the zone. The frontend says so at start.
+
+**A value the read cannot convert** fails the fetch of the whole batch, so the frontend then reads that batch's legacy values one row at a time and fails that one alone. Measured, each leaves the transaction usable: `ValueError` (text in a `Date` or `DateTime` on SQLite, a `TypeDecorator` that refuses), `TypeError` (an integer in a `Date` on SQLite), and a driver error with no code of the database's (`infinity` in a Postgres `date`; text that is not UTF-8 on SQLite). These and `ArithmeticError` are `RENDERING_REFUSED`. A driver error that carries a code, `sqlstate` on psycopg or `sqlite_errorcode` on `sqlite3`, is the database's (`PROCEDURE.md` §5.4), and anything else is `INTERNAL`, as in Django's frontend.
+
+**`encrypt`, in place.** `str` and `bytes` columns only, whose stored bytes are already the spec §3.6 rendering, under `permissive`. What the migration did to the column decides it:
+
+| Conversion to the encrypted column | Measured |
+|---|---|
+| Postgres, `USING convert_to(email, 'UTF8')` | every value kept |
+| Postgres, `USING email::bytea` | escapes decoded with no error (`a\101b` became `aAb`, `\x4142` became `AB`); an invalid escape fails the migration |
+| Postgres, Alembic's `alter_column` with no `postgresql_using` | refused by Postgres |
+| SQLite, Alembic's `batch_alter_table` on a text column | every value kept: Alembic casts to `BLOB` |
+| SQLite, a table copied by hand without `CAST(… AS BLOB)`, or a column left as `VARCHAR` | the values stay TEXT, and the adapter's read raises `TypeError` |
+
+So every in-place column on Postgres needs `--acknowledge-in-place-conversion` (`PROCEDURE.md` §6.1, §9 item 6), and none on SQLite, where a text column's value is kept or the failure is loud. (A number cast to `BLOB` can lose digits. It is a number's column, so it is migrated in two columns.) A stored value that is not a BLOB is `RENDERING_REFUSED`, decided from its storage class before the adapter reads it: today the adapter reads a stored integer as that many zero bytes ([#580](https://github.com/fieldseal-dev/fieldseal-spec/issues/580)).
+
+**`rotate`, `reindex`, `clear`** are §12.4's table and the procedure's sections. The write-key probe is `client.encrypt(b"", context)`, once per batch for each column and tenant. `reindex` refuses a target not declared `building=True`. It is also the step that fills an index removed and declared again (§2.4, #579), once the operator has emptied its column: `reindex` fills only values that are missing, and `clear` covers declared indexes only (`PROCEDURE.md` §13.2, §14.1). `clear` with a tenant adds an equality on the tenant column to its select, bound through the column's type, and then compares each row byte for byte.
+
+**`verify`** needs a `readonly` client. Its census is `encrypt`'s classification. Its sample reads each sampled row again by key in one select, legacy value included, decrypts those bytes, and compares the two renderings. `reindex --check` compares the pair its own pass read, as Django's and Hibernate's do, so no row is ever gone.
+
+**A missing key.** A cached key ages out or uses up its budget during a long run. On `KEY_UNAVAILABLE` the frontend calls `client.warm_blocking` for that value's contexts and tries once more, as Hibernate's and Prisma's do. Measured on SQLite with an envelope provider allowing 20 uses: 60 values sealed, each miss cured by one warm. The frontend builds those contexts from the column's binding, as `contexts()` (§7) does, and not with that function: it lists every encrypted column of the `MetaData` and needs the tenants named, and a run covers one table's columns and reads each tenant from its row.
+
+**State tables.** `init` creates them with a `MetaData` of the package's own. **Alembic then proposes to drop them:** `--autogenerate` with the application's `MetaData` alone wrote `op.drop_table('fieldseal_backfill_runs')` (measured). So the package exports that `MetaData`, and the README says to add it to `target_metadata`, which takes a list. With both listed, autogenerate proposed nothing once the tables existed, and before that proposed to create them, which replaces `init`.
+
+### 12.8 What is copied from Django
+
+§11 decision 2, a copy rather than a shared package, still holds at this size. Of Django's 4,577 lines under `backfill/`, five files (815 lines) import no Django themselves, but `report.py` (507 of them) imports two modules that do. That leaves `config.py`, `confighash.py`, `ratelimit.py` and `__init__.py`, 308 lines, to copy nearly as they are. The rest is written against Django's connection, fields and queryset. The worked examples of BF-17 and the shared scenarios guard the copies against drift, as the codec vectors do for §2.2.
+
+### 12.9 Tests
+
+pytest, on the adapter's two CI legs, SQLite and Postgres. Each of `PROCEDURE.md` §10's 69 scenarios is a test that cites its id, but for:
+
+| Scenario | Not applicable | Why |
+|---|---|---|
+| BF-66 | on both databases | the sample check compares the pair its own pass read (§12.7), so no row is read again |
+| BF-27 | on SQLite | no SQLite column is named under §6.1 (§12.7) |
+| BF-32, its last sentence | on SQLite | it is about Postgres's isolation level |
+| BF-49, two tenant columns | on both | a run names one, with `--tenant` |
+
+BF-67's names half runs on each database with its own way of differing (§12.6). BF-60 runs over a `TypeDecorator` that converts the text (§12.7). BF-58 and BF-64 run their writer in another process on SQLite. §12's measurements become pins, `onupdate` through the public path and not through the private one among them. The approval gets tests of its own: another statement, a second execution, a statement replaced by a listener, and each guard under an approved one. BF-07 runs on a table with no version column, and §12.4's stale flush and stale merge on one that has it.
+
+### 12.10 Not in this design
+
+- **MySQL and every other dialect** the adapter may otherwise run on: out of `PROCEDURE.md` version 5 (§3 there).
+- **An async driver.** A backfill is one process doing one thing at a time.
+- **A tenant outside the row** (`PROCEDURE.md` §5.5), and replication-lag throttling, which is optional; the start text says it is not active.
+- **Reading a legacy value through a mapped attribute** (`column_property`, a hybrid, a validator): the frontend reads the column.
+
+### 12.11 Order of work [decision 6]
+
+One PR into `dev` for each, in Hibernate's order (`docs/29` §11.9). Issues are filed from this list.
+
+1. **Groundwork:** the approved statement in the hook, the AD-1 exclusion, and `rotate` and `read_header` in the preamble's list of core calls. [#580](https://github.com/fieldseal-dev/fieldseal-spec/issues/580) lands before it or with it. No change to what the adapter does for an application.
+2. **The machinery and `encrypt`,** after [#608](https://github.com/fieldseal-dev/fieldseal-spec/issues/608): `backfill`, `--setup`, `init`, `resume`, `abandon`, the state tables, `config`, the cursor, sizing, the report, both shapes.
+3. **`reindex`** and its check. The lockfile's refusals of a changed index and of one declared again (§2.4), which send the operator to another adapter's frontend for this job, name this one from here on.
+4. **`verify`.**
+5. **`rotate` and `clear`** with its check. `docs/26` §5 item 4's part of WS-M's definition of done is met here.
