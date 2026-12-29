@@ -20,7 +20,9 @@ of the source's context its key is derived under, and those are compared
 rather than the source's name: a renamed source is no change, and a changed
 source identity is refused on the index too. An entry whose table or column is
 gone is looked for under another name by its UUIDs, so that a rename does not
-hide a change made in the same edit (#578).
+hide a change made in the same edit (#578). An index that was removed while its
+source stayed encrypted is kept under `retired`, because the rows written
+since have no value of it, and declaring it again is refused (#579).
 
 This module builds, parses, compares and renders, and reads and writes one
 file; only the command writes it. It imports nothing of the application.
@@ -105,6 +107,20 @@ class TableEntry:
     #: None only in a lock edited by hand: the UUID is then not held.
     table_uuid: str | None
     columns: Mapping[str, Entry]
+    #: Indexes removed while their source stayed encrypted, as last declared,
+    #: by the physical column they were in (#579). No write derives such an
+    #: index any more, so its values go stale.
+    retired: Mapping[str, IndexEntry] = field(default_factory=dict)
+
+    def json(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "tableUuid": self.table_uuid,
+            "columns": {c: self.columns[c].json()
+                        for c in sorted(self.columns)}}
+        if self.retired:  # absent otherwise, so other locks read as before
+            out["retired"] = {c: self.retired[c].json()
+                              for c in sorted(self.retired)}
+        return out
 
 
 @dataclass(frozen=True)
@@ -180,11 +196,7 @@ def render(lock: Lock) -> str:
     return json.dumps({
         "version": LOCK_VERSION,
         "metadata": lock.metadata,
-        "tables": {
-            t: {"tableUuid": tv.table_uuid,
-                "columns": {c: tv.columns[c].json()
-                            for c in sorted(tv.columns)}}
-            for t, tv in sorted(lock.tables.items())},
+        "tables": {t: tv.json() for t, tv in sorted(lock.tables.items())},
     }, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -275,15 +287,21 @@ def parse(text: str, where: Any) -> Lock:
     for t, tv in p.object(top.get("tables"), '"tables"').items():
         at = f"tables[{quote(t)}]"
         tv = p.object(tv, at)
-        p.keys(tv, at, ("tableUuid", "columns"))
+        p.keys(tv, at, ("tableUuid", "columns", "retired"))
         if "tableUuid" not in tv:
             _bad(where, f"{at}.tableUuid is missing")
         columns = {
             c: p.entry(cv, f"{at}.columns[{quote(c)}]")
             for c, cv in p.object(tv.get("columns"), f"{at}.columns").items()}
+        retired: dict[str, IndexEntry] = {}
+        for c, cv in p.object(tv.get("retired", {}), f"{at}.retired").items():
+            entry = p.entry(cv, f"{at}.retired[{quote(c)}]")
+            if not isinstance(entry, IndexEntry):
+                _bad(where, f'{at}.retired[{quote(c)}].kind is not "index"')
+            retired[c] = entry
         tables[t] = TableEntry(
             None if tv["tableUuid"] is None else p.uuid(tv, "tableUuid", at),
-            columns)
+            columns, retired)
     return Lock(metadata=metadata, tables=tables)
 
 
@@ -368,6 +386,10 @@ _LOOKUPS = (
     "stored index values no longer match, so equality lookups would silently "
     "return no rows, which spec §10.2 forbids an adapter to do")
 _WHY = {
+    "restored": (
+        "no write derived the index while it was gone, so a row written then "
+        "has no index value or the one of its old value, and equality lookups "
+        "would silently miss it, which spec §10.2 forbids an adapter to do"),
     "column": (
         "spec §6.1 binds each value's key derivation and context to the "
         "column UUID, so every stored value, written under the old one, no "
@@ -428,11 +450,14 @@ class Change:
     #: Where the entry is declared now, when the same edit renamed its table
     #: or column (#578).
     renamed_to: str | None = None
+    #: An index declared again after it was removed (#579).
+    restored: bool = False
 
     @property
     def path(self) -> str:
         """Where to delete the entry to accept the change."""
-        return entry_path(self.table, self.column)
+        return entry_path(self.table, self.column,
+                          "retired" if self.restored else "columns")
 
     def text(self, lockfile: Any) -> str:
         physical = (f"table {self.table}" if self.column is None
@@ -456,9 +481,10 @@ def quote(s: str) -> str:
     return json.dumps(s, ensure_ascii=False)
 
 
-def entry_path(table: str, column: str | None = None) -> str:
+def entry_path(table: str, column: str | None = None,
+               held: str = "columns") -> str:
     at = f"tables[{quote(table)}]"
-    return at if column is None else f"{at}.columns[{quote(column)}]"
+    return at if column is None else f"{at}.{held}[{quote(column)}]"
 
 
 @dataclass
@@ -468,6 +494,10 @@ class Comparison:
     #: Declared and not in the lock: refused by `install()`, added by the
     #: command.
     unheld: list[str] = field(default_factory=list)
+    #: Indexes removed over a source that is still encrypted, which the lock
+    #: does not record as removed yet: refused by `install()`, recorded by the
+    #: command (#579).
+    unrecorded: list[str] = field(default_factory=list)
 
 
 def _encrypted_uuids(t: TableEntry) -> set[str]:
@@ -543,6 +573,9 @@ def compare(old: Lock, now: Declared) -> Comparison:
                         "its declaration", "Encrypted",
                         "a column without one", _WHY["undeclared"],
                         renamed_to=renamed_to))
+                if isinstance(oc, IndexEntry) and nt is not None \
+                        and oc.source_column_uuid in _encrypted_uuids(nt):
+                    out.unrecorded.append(f"{table}.{column}")
                 continue
             if isinstance(oc, IndexEntry):
                 # A source renamed in the edit is still the same source.
@@ -555,6 +588,22 @@ def compare(old: Lock, now: Declared) -> Comparison:
                 replace(c, renamed_to=renamed_to) for c in _entry_changes(
                     table, column, _label(label, table_is, column_is), oc, nc,
                     ot, source_is))
+        for column, was in sorted(ot.retired.items()):
+            for c, nc in sorted(nt.columns.items() if nt is not None else ()):
+                if c in ot.columns or not isinstance(nc, IndexEntry) or not (
+                        c == column or (nc.index_id == was.index_id and
+                                        nc.source_column_uuid
+                                        == was.source_column_uuid)):
+                    continue
+                out.changes.append(Change(
+                    table, column,
+                    _label(now.labels.get((table_is, c)), table_is, c),
+                    "the index", f"{was.index_id}, removed earlier,",
+                    "declared again", _WHY["restored"], index=True,
+                    restored=True,
+                    renamed_to=None if (table_is, c) == (table, column)
+                    else f"{table_is}.{c}"))
+                break
     for table, nt in sorted(now.tables.items()):
         held = old.tables.get(table)
         if held is not None and held.table_uuid is None \
@@ -566,6 +615,27 @@ def compare(old: Lock, now: Declared) -> Comparison:
                 physical = f"{table}.{column}"
                 out.unheld.append(physical if label in ("", physical)
                                   else f"{label} ({physical})")
+    return out
+
+
+def with_retired(old: Lock, now: Declared) -> dict[str, TableEntry]:
+    """The entries `now` implies, with the indexes each table has lost and not
+    got back (#579): those the lock had retired, and those this edit removes.
+    Kept only while the source is still encrypted under the same UUID; with it
+    gone, there is nothing left for the index to be wrong about."""
+    out = dict(now.tables)
+    for table, ot in old.tables.items():
+        table_is = _table_now(table, ot, old, now)
+        nt = now.tables.get(table_is)
+        if nt is None:
+            continue
+        gone = {c: oc for c, oc in ot.columns.items()
+                if isinstance(oc, IndexEntry) and _column_now(
+                    c, oc, ot, table_is, nt, now) not in nt.columns}
+        uuids = _encrypted_uuids(nt)
+        out[table_is] = replace(nt, retired={
+            c: e for c, e in {**ot.retired, **gone}.items()
+            if e.source_column_uuid in uuids})
     return out
 
 
@@ -663,7 +733,7 @@ def routes(changes: list[Change], lockfile: Any) -> str:
     """What to do about refused changes, once for all of them: `docs/13` §1's
     routes and #342's notes, in this adapter's terms."""
     stale = {c.path for c in changes if c.source_identity}
-    routed = {c.path for c in changes if c.index} - stale
+    routed = {c.path for c in changes if c.index and not c.restored} - stale
     repointed = {c.path for c in changes if c.repoint} & routed
     sibling = bool(routed - repointed)
     out: list[str] = []
@@ -729,6 +799,18 @@ def routes(changes: list[Change], lockfile: Any) -> str:
             "the old source's own. Taken that way, the edit leaves the "
             "index's recorded entry as it was, so there is no entry to "
             "delete.")
+    if any(c.restored for c in changes):
+        out.append(
+            "An index that was removed comes back as a new one, over an empty "
+            "column. Drop its column with the declaration, or set it to NULL "
+            "in every row, because a reindex run fills an index value that is "
+            "missing and never rewrites one that is present (PROCEDURE.md "
+            "§13.2). Then delete the `retired` entry, declare the index "
+            "building=True, fill it with another frontend's reindex run (this "
+            "package has none yet, docs/31 §9), and remove building=True once "
+            "the four conditions of §13.4 hold. An index under a new index_id "
+            "in a new column takes the same steps and leaves the old column "
+            "alone.")
     out.append(
         f"Deleting an entry from {lockfile} and running `fieldseal-sqlalchemy "
         "lock` again is your reviewable statement that the stored values were "
@@ -745,6 +827,8 @@ def differences(old: Lock, new: Lock) -> dict[str, list[str]]:
             out[entry_path(t)] = tv.table_uuid
             out.update((entry_path(t, c), tv.columns[c])
                        for c in sorted(tv.columns))
+            out.update((entry_path(t, c, "retired"), tv.retired[c])
+                       for c in sorted(tv.retired))
         return out
 
     a, b = entries(old), entries(new)

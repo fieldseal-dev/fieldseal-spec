@@ -105,7 +105,8 @@ holds no secret. Commit it, and ship it with the application.
 - **`--check`** writes nothing, and exits 1 if a declaration changed or the lock
   is out of date. Run it in CI.
 - **`install(lockfile=...)`** makes the same comparison at startup and never
-  writes. It also refuses a column the lock does not hold.
+  writes. It also refuses a column the lock does not hold, and an index removed
+  without running the command.
 
 | Change | |
 |---|---|
@@ -115,7 +116,9 @@ holds no secret. Commit it, and ship it with the application.
 | a mapped attribute or class renamed, its column and table names kept | ✅ |
 | `projected_population`, `on_unindexable`, `skewed` | ✅ |
 | `building` | ⚠️ accepted, not checked: remove `building=True` only once a reindex run has filled the rows written before ([`PROCEDURE.md`](../../tools/backfill/PROCEDURE.md) §13.4). Until then a lookup misses them, with no error |
-| a column, a table or an index removed | ✅; run the command to drop its entry |
+| a column or a table removed | ✅; run the command to drop its entry |
+| an index removed, its column still encrypted | ✅; run the command, which keeps its entry under `retired`. `install()` refuses until it has |
+| that index declared again | 🛑 refused: rows written in between have no index value, or an old one, and a lookup would miss them. Empty its column (drop it, or set it to `NULL`), delete the `retired` entry, declare it `building=True` and fill it |
 
 To accept a refused change after you have re-encrypted or rebuilt the stored
 values yourself, delete the entry the message names and run the command again.
