@@ -748,6 +748,14 @@ def _check_mapper(mapper: Any, orm: _OrmView, findings: _Findings) -> None:
                 f"cannot be served: {read}. joinedload() adds that subquery "
                 "to a statement after the adapter has checked it (docs/31 "
                 "§3.3)."))
+        if any(_writes_guarded(part) for part in (
+                rel.entity.selectable, rel.primaryjoin, rel.secondaryjoin)):
+            findings.add("FS-S012", (
+                f"{name}.{rel.key} holds an INSERT or UPDATE on a table with "
+                "encrypted columns, in a CTE it joins on or loads its rows "
+                "from. The ORM adds it to a statement after the adapter has "
+                "checked it, so its values would be stored unsealed "
+                "(docs/31 §2.1, §3.3). Execute the write on its own."))
         for expr in rel.order_by or ():
             for c in _reads(expr):
                 findings.add("FS-S007", (
@@ -772,6 +780,16 @@ def _rows_read_bytes(selectable: Any) -> str | None:
         return str(e.args[0]).split(". ")[0]
     return "it holds a lookup, whose rows nothing would check" if terms \
         else None
+
+
+def _writes_guarded(part: Any) -> bool:
+    """Whether what a relationship adds to a statement writes to a table with
+    encrypted or index columns, which `hook._check_nested` never sees."""
+    return part is not None and any(
+        _guarded(c) for el in elements(part)
+        if isinstance(el, (Insert, Update))
+        for t in find_tables(el.table, include_aliases=True)
+        for c in getattr(t, "element", t).c)
 
 
 def _check_client_registry(client: Fieldseal, declared: Mapping[Any, Any],

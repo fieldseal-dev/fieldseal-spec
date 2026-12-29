@@ -369,7 +369,19 @@ def test_a_select_lists_its_froms_outside_its_statement() -> None:
 
 def test_a_select_holds_what_the_read_check_walks() -> None:
     from sqlalchemy.dialects.postgresql import distinct_on
-    from sqlalchemy.orm import joinedload, with_loader_criteria
+    from sqlalchemy.orm import (
+        aliased,
+        contains_eager,
+        defaultload,
+        immediateload,
+        joinedload,
+        lazyload,
+        query_expression,
+        selectinload,
+        subqueryload,
+        with_expression,
+        with_loader_criteria,
+    )
 
     q = sa.select(t.c.id).where(t.c.x == "a").distinct()
     assert q._raw_columns == [t.c.id] and len(q._where_criteria) == 1
@@ -395,6 +407,7 @@ def test_a_select_holds_what_the_read_check_walks() -> None:
         __tablename__ = "a"
         id: Mapped[int] = mapped_column(primary_key=True)
         bs: Mapped[list["B"]] = relationship()
+        expr: Mapped[int | None] = query_expression()
 
     class B(Base):
         __tablename__ = "b"
@@ -405,6 +418,30 @@ def test_a_select_holds_what_the_read_check_walks() -> None:
     assert with_loader_criteria(A, crit).where_criteria is not None
     load, = joinedload(A.bs.and_(B.id == 1)).context
     assert len(load._extra_criteria) == 1
+
+    # what names an alias that no element of the statement holds
+    # (`reads.joined_from()`, `loaded_from()`)
+    sub = sa.select(B).subquery()
+    X = aliased(B, sub)
+    assert sa.inspect(X).selectable is sub
+    (target, *_), = sa.select(A.id).join(A.bs.of_type(X))._setup_joins
+    assert target.parent is sa.inspect(A)
+    assert target._of_type is sa.inspect(X)
+    lazies = {joinedload: "joined", selectinload: "selectin",
+              subqueryload: "subquery", lazyload: "select",
+              immediateload: "immediate"}
+    for option, lazy in lazies.items():
+        part, = option(A.bs.of_type(X)).context
+        assert dict(part.strategy)["lazy"] == lazy
+        assert part._of_type is sa.inspect(X)
+        assert "eager_from_alias" not in part.local_opts
+    part, = defaultload(A.bs.of_type(X)).context
+    assert part.strategy is None and part._of_type is sa.inspect(X)
+    part, = contains_eager(A.bs, alias=sub).context
+    assert dict(part.strategy)["lazy"] == "joined"
+    assert part.local_opts["eager_from_alias"].compare(sub)
+    part, = with_expression(A.expr, X.id).context
+    assert len(part._extra_criteria) == 1
     Base.registry.dispose()
 
 

@@ -18,6 +18,7 @@ from sqlalchemy.orm import (
     Session,
     aliased,
     contains_eager,
+    defaultload,
     joinedload,
     load_only,
     selectinload,
@@ -318,8 +319,8 @@ def test_the_same_through_an_alias_and_a_core_table(
             refused(lambda stmt=stmt: s.execute(stmt))  # type: ignore[misc]
 
 
-#: A join along a relationship of an alias, which alone names the subquery
-#: the alias stands for: (V, A) -> statement.
+#: A join along a relationship of an alias or to one, which alone names the
+#: subquery the alias stands for: (V, A) -> statement.
 NAMED_BY_A_JOIN: dict[str, Shape] = {
     "target": lambda V, A: sa.select(V.id).join(A.visits),
     "onclause": lambda V, A: sa.select(V.id).join(V, A.visits),
@@ -331,32 +332,126 @@ NAMED_BY_A_JOIN: dict[str, Shape] = {
         A.visits).with_only_columns(V.id),
     "in a subquery": lambda V, A: sa.select(
         sa.select(V.id).join(A.visits).subquery().c.id),
+    "to it": lambda V, A: sa.select(V.id).join(V.patient.of_type(A)),
+    "to it with criteria": lambda V, A: sa.select(V.id).join(
+        V.patient.of_type(A).and_(A.id > 0)),
+    "to it from another alias": lambda V, A: _from_alias(aliased(V), A),
+    "to it, loaded": lambda V, A: sa.select(V).join(
+        V.patient.of_type(A)).options(contains_eager(V.patient.of_type(A))),
 }
+
+
+def _from_alias(W: Any, A: Any) -> Any:
+    return sa.select(W.id).join(W.patient.of_type(A))
+
+
+#: A loader option that alone names it: (V, A) -> statement.
+NAMED_BY_AN_OPTION: dict[str, Shape] = {
+    "joinedload": lambda V, A: sa.select(V).options(
+        joinedload(V.patient.of_type(A))),
+    "joinedload, inner": lambda V, A: sa.select(V).options(
+        joinedload(V.patient.of_type(A), innerjoin=True)),
+    "under a joinedload": lambda V, A: _two_down(
+        V, A, lambda P: joinedload(V.patient).joinedload(
+            P.visits).joinedload(V.patient.of_type(A))),
+    "under a joinedload's options": lambda V, A: _two_down(
+        V, A, lambda P: joinedload(V.patient).options(
+            joinedload(P.visits).options(joinedload(V.patient.of_type(A))))),
+    "under a selectinload": lambda V, A: _two_down(
+        V, A, lambda P: selectinload(V.patient).joinedload(
+            P.visits).joinedload(V.patient.of_type(A))),
+    "under a defaultload": lambda V, A: _two_down(
+        V, A, lambda P: defaultload(V.patient).joinedload(
+            P.visits).joinedload(V.patient.of_type(A))),
+    # joined in where the relationship is mapped lazy="joined"; refused
+    # without looking at the mapping
+    "defaultload": lambda V, A: sa.select(V).options(
+        defaultload(V.patient.of_type(A)).load_only(A.id)),
+    "a from_statement's": lambda V, A: sa.select(V).from_statement(
+        sa.select(V)).options(selectinload(V.patient).joinedload(
+            V.patient.property.mapper.class_.visits).joinedload(
+                V.patient.of_type(A))),
+    "contains_eager with no join": lambda V, A: sa.select(V).options(
+        contains_eager(V.patient.of_type(A))),
+    "contains_eager's alias": lambda V, A: sa.select(V).options(
+        contains_eager(V.patient, alias=sa.inspect(A).selectable)),
+    "a join in with_loader_criteria": lambda V, A: sa.select(V).options(
+        with_loader_criteria(V, V.id.in_(
+            sa.select(V.id).join(V.patient.of_type(A))))),
+    # the column brings its subquery into the FROM
+    "a column in with_loader_criteria": lambda V, A: sa.select(V).options(
+        with_loader_criteria(V, V.patient_id == A.id)),
+    "a column in with_loader_criteria's lambda": lambda V, A: sa.select(
+        V).options(with_loader_criteria(V, lambda c: c.patient_id == A.id)),
+    "a column in a loader's and_": lambda V, A: _two_down(
+        V, A, lambda P: selectinload(V.patient).selectinload(
+            P.visits.and_(V.patient_id == A.id))),
+}
+
+
+def _two_down(V: Any, A: Any, option: Callable[[Any], Any]) -> Any:
+    return sa.select(V).options(option(V.patient.property.mapper.class_))
+
+
+def _reading(P: Any) -> list[tuple[Any, str]]:
+    """Selects of `P` no statement may hold, and what each is refused for."""
+    return [(sa.select(P).order_by(P.email).limit(1), "ORDER BY"),
+            (sa.select(P).where(sa.func.length(P.email) < 9), "length"),
+            (sa.select(P).where(P.plain == P.email), "comparison")]
 
 
 @pytest.mark.parametrize("name", NAMED_BY_A_JOIN)
 def test_a_subquery_that_only_a_join_names_is_read(
         clinic: Clinic, name: str) -> None:
-    """`Select.join(A.visits)` keeps the attribute, and `A`'s subquery is
-    among no element's children. Each of these ran, over envelope bytes."""
+    """`Select.join(A.visits)` and `join(V.patient.of_type(A))` keep the
+    attribute, and `A`'s subquery is among no element's children. Each of
+    these ran, over envelope bytes."""
     P, V = clinic.Patient, clinic.Visit
     build = NAMED_BY_A_JOIN[name]
-    for inner, what in (
-            (sa.select(P).order_by(P.email).limit(1), "ORDER BY"),
-            (sa.select(P).where(sa.func.length(P.email) < 9), "length"),
-            (sa.select(P).where(P.plain == P.email), "comparison")):
+    for inner, what in _reading(P):
         stmt = build(V, aliased(P, inner.subquery()))
         with Session(clinic.engine) as s:
             refused(lambda stmt=stmt: s.execute(stmt),  # type: ignore[misc]
                     match=what)
     plain = sa.select(P).where(P.plain == "x").subquery()
     with Session(clinic.engine) as s:
-        assert sorted(s.scalars(build(V, aliased(P, plain)))) == [1, 2]
-        lookup = sa.select(P).where(P.email == "bob@x.com").subquery()
-        stmt = build(V, aliased(P, lookup))
+        got = s.scalars(build(V, aliased(P, plain)))
+        assert sorted(getattr(v, "id", v) for v in got) == [1, 2]
+    lookup = sa.select(P).where(P.email == "bob@x.com").subquery()
+    stmt = build(V, aliased(P, lookup))
+    with Session(clinic.engine) as s:
         refused(lambda: s.execute(stmt), match="in a subquery or a CTE")
-        assert s.scalars(stmt, execution_options={
-            "fieldseal_candidates": True}).all() == [3]
+        got = s.scalars(stmt, execution_options={"fieldseal_candidates": True})
+        assert [getattr(v, "id", v) for v in got] == [3]
+
+
+@pytest.mark.parametrize("name", NAMED_BY_AN_OPTION)
+def test_a_subquery_that_only_a_loader_option_names_is_read(
+        clinic: Clinic, name: str) -> None:
+    """The ORM reads the option only when it compiles the statement, and
+    joins `A`'s subquery in then. None of these was refused."""
+    P, V = clinic.Patient, clinic.Visit
+    build = NAMED_BY_AN_OPTION[name]
+    for inner, what in _reading(P):
+        stmt = build(V, aliased(P, inner.subquery()))
+        with Session(clinic.engine) as s:
+            refused(lambda stmt=stmt: s.execute(  # type: ignore[misc]
+                stmt).unique().all(), match=what)
+    plain = sa.select(P).where(P.plain == "x").subquery()
+    with Session(clinic.engine) as s:
+        assert s.execute(build(V, aliased(P, plain))).unique().all()
+
+
+def test_a_subquery_a_loader_selects_from_is_read_by_its_own_statement(
+        clinic: Clinic) -> None:
+    P, V = clinic.Patient, clinic.Visit
+    for load in (selectinload, subqueryload):
+        for inner, what in _reading(P):
+            q = sa.select(V).options(load(V.patient.of_type(
+                aliased(P, inner.subquery()))))
+            with Session(clinic.engine) as s:
+                refused(lambda q=q: s.execute(q).all(),  # type: ignore[misc]
+                        match=what)
 
 
 def test_a_lambda_statement_is_walked(clinic: Clinic) -> None:

@@ -438,6 +438,42 @@ def test_s012_relationship_to_a_subquery_that_reads_the_bytes(
         in findings[0][1]
 
 
+def test_s012_a_write_a_relationship_brings_in(
+        engine: Engine, registries: list[Any]) -> None:
+    """`joinedload()` of a relationship to a data-modifying CTE added the
+    write after the hook had looked for one (#643)."""
+    Base = _base(registries)
+
+    class Owner(Base):
+        __tablename__ = "owner"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        seen: Mapped[int | None] = mapped_column()
+
+    class Pet(Base):
+        __tablename__ = "pet"
+        __table_args__ = {"info": fieldseal_table(T_PATIENT)}
+        id: Mapped[int] = mapped_column(primary_key=True)
+        owner_id: Mapped[int] = mapped_column()
+        name: Mapped[str] = mapped_column(Encrypted(str, column=C_EMAIL))
+
+    p, o = Pet.__table__, Owner.__table__
+    wrote = aliased(Pet, sa.update(p).values(name="x").returning(p).cte())
+    ids = sa.update(p.alias()).values(owner_id=1).returning(p.c.id).cte()
+    plain = aliased(Owner, sa.update(o).values(seen=1).returning(o).cte())
+    for key, target, on in (
+            ("target", wrote, Owner.id == foreign(wrote.owner_id)),
+            ("join", Pet, sa.and_(Owner.id == foreign(Pet.owner_id),
+                                  Pet.id.in_(sa.select(ids.c.id)))),
+            ("other", plain, Owner.id == foreign(plain.id))):
+        setattr(Owner, key, relationship(
+            target, primaryjoin=on, viewonly=True, uselist=False))
+
+    findings = _findings(engine, Base.metadata)
+    assert _ids(findings) == ["FS-S012", "FS-S012"]
+    assert all("holds an INSERT or UPDATE" in text for _, text in findings)
+    assert not any("Owner.other" in text for _, text in findings)
+
+
 def test_s008_inheritance(engine: Engine, registries: list[Any]) -> None:
     Base = _base(registries)
 
