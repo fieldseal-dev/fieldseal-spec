@@ -22,6 +22,8 @@ from django.db.models import (
     F,
     FilteredRelation,
     Func,
+    Max,
+    Min,
     OuterRef,
     Q,
     Subquery,
@@ -252,6 +254,57 @@ def test_a_condition_that_only_its_use_would_place_is_refused(rows, build):
     """`filter(has=1)` was right and `filter(has=0)` gave 5 and 6."""
     with pytest.raises(FieldsealNotSupported, match="does not say how it is"):
         build()
+
+
+NAMED = {
+    "c = count - F(b)": {"c": lambda: Count("pk") - F("b")},
+    "c = F(a) - F(b)": {"a": lambda: Count("pk"), "c": lambda: F("a") - F("b")},
+    "by a function": {"c": lambda: Coalesce("b", 0)},
+    "by a Case": {"c": lambda: Case(When(b=0, then=1), default=0)},
+    "by a Case with a lookup": {
+        "c": lambda: Case(When(b__gt=0, then=0), default=1)},
+    "by a Case over a Q": {
+        "c": lambda: Case(When(Q(pk=0) | Q(b=0), then=1), default=0)},
+    "by a comparison": {"c": lambda: Exact(F("b"), 0)},
+    "by a comparison's right side": {"c": lambda: Exact(Value(0), F("b"))},
+    "in a Q's value": {"c": lambda: Case(When(Q(pk=F("b")), then=1), default=0)},
+    "two steps away": {"c": lambda: F("b") + 0, "d": lambda: Count("pk") - F("c")},
+}
+
+
+@pytest.mark.parametrize("more", NAMED.values(), ids=NAMED)
+def test_an_aggregate_that_computes_with_one_over_a_bucket_is_refused(rows, more):
+    """`c = Count("pk") - F("b")` gave 2 for 4: the subtraction refused in one
+    expression, spread over two (review of #634)."""
+    built = {name: build() for name, build in more.items()}
+    for first in (Count("pk", filter=plain()), Count("pk", filter=member()),
+                  Coalesce(Sum("pk", filter=plain()), 0)):
+        with pytest.raises(FieldsealNotSupported, match="computes with `"):
+            objects.aggregate(b=first, **built)
+        with pytest.raises(FieldsealNotSupported, match="computes with `"):
+            objects.aggregate(**built, b=first)
+
+
+def test_a_positional_aggregate_over_a_bucket_has_no_name(rows):
+    with pytest.raises(TypeError, match="require an alias"):
+        objects.aggregate(Count("pk", filter=plain()), c=Count("pk"))
+    with pytest.raises(FieldsealNotSupported, match="computes with `b`"):
+        objects.aggregate(Count("pk"), b=Count("pk", filter=plain()),
+                          c=F("pk__count") - F("b"))
+
+
+def test_aggregates_beside_one_over_a_bucket_are_served(rows):
+    """Asked for by name, and computing with each other but not with it."""
+    assert objects.aggregate(
+        b=Count("pk", filter=plain()), a=Count("pk"), v=Count("visit"),
+        d=F("a") - F("v"), top=Max("pk")) == {
+            "b": 4, "a": 6, "v": 6, "d": 0, "top": rows.pk(6)}
+    assert objects.annotate(b=F("pk")).aggregate(
+        n=Count("pk", filter=plain()), low=Min("b")) == {
+            "n": 4, "low": rows.pk(1)}
+    checked = [row.pk for row in ada()]
+    assert objects.aggregate(b=Count("pk", filter=Q(pk__in=checked)),
+                             c=Count("pk") - F("b")) == {"b": 2, "c": 4}
 
 
 def test_the_message_names_the_method_that_was_called(rows):
