@@ -144,6 +144,39 @@ The command imports the module you name, so what that module does on import
 happens. One that calls `install()` cannot be named, because `install()` needs
 the lock the command has not written yet.
 
+## Migrations with Alembic
+
+Pass the adapter's `render_item` where your `env.py` configures Alembic for an
+online run:
+
+```python
+# migrations/env.py
+from fieldseal_sqlalchemy.alembic import render_item
+
+context.configure(connection=connection, target_metadata=target_metadata,
+                  render_item=render_item)
+```
+
+`alembic revision --autogenerate` then writes an encrypted column and an index
+column as `sa.LargeBinary()`, the type both are stored under. Without it, the
+script names the adapter's types with no arguments and fails when it runs. If
+you have a `render_item` of your own, call this one first and return what it
+gives, unless that is `False`.
+
+Alembic does not see a changed declaration, only a changed column type. The
+lockfile catches the first.
+
+**To encrypt a text column that already has rows,** add an encrypted column
+beside it. If you change its type instead:
+
+- On PostgreSQL the generated `alter_column` is refused until you add
+  `postgresql_using="convert_to(email, 'UTF8')"` to it. Do not use the
+  `email::bytea` that PostgreSQL's error suggests: it rewrites a value that
+  holds a backslash, with no error.
+- The rows still hold plaintext, so `read_mode="strict"` refuses them until each
+  value is written again through the adapter.
+- The generated downgrade changes the type back and decrypts nothing.
+
 ## Look up a value
 
 ```python
