@@ -404,6 +404,15 @@ class IndexValue:
         return "<fieldseal index value>"
 
 
+def _unconverted(column: TypeDecorator[Any], dialect: Dialect) -> Any:
+    """A result processor that hands the driver's own value to the type.
+    Where a dialect's `returns_native_bytes` is false, as psycopg2's is,
+    `LargeBinary` calls `bytes()` on it first (#580)."""
+    def process(value: Any) -> Any:
+        return column.process_result_value(value, dialect)
+    return process
+
+
 class Encrypted(TypeDecorator[Any]):
     """An encrypted column (`docs/31` §2): `Encrypted(str, column="<uuid>")`.
 
@@ -479,7 +488,10 @@ class Encrypted(TypeDecorator[Any]):
                 "an Encrypted column was read before "
                 "fieldseal_sqlalchemy.install() bound it, so there is no "
                 "client to decrypt it with (docs/31 §4.1)")
-        return binding.decrypt(bytes(value))
+        return binding.decrypt(value)
+
+    def result_processor(self, dialect: Dialect, coltype: object) -> Any:
+        return _unconverted(self, dialect)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -567,4 +579,17 @@ class IndexColumn(TypeDecorator[Any]):
             "print it into the SQL text (docs/31 §2.1)")
 
     def process_result_value(self, value: Any, dialect: Dialect) -> Any:
-        return None if value is None else bytes(value)
+        if value is None or isinstance(value, bytes | bytearray | memoryview):
+            return None if value is None else bytes(value)
+        # `bytes(3)` is three zero bytes (#580)
+        binding = self._slot.binding
+        label = binding.label if binding is not None else "an IndexColumn"
+        raise FieldsealNotSupported(
+            f"{label}: the stored value is not an index value: the database "
+            f"returned {type(value).__name__}, not bytes. An index column "
+            "holds only what the adapter derives, so this one held something "
+            "else before it was declared; empty it and fill it again (docs/31 "
+            "§2.4)")
+
+    def result_processor(self, dialect: Dialect, coltype: object) -> Any:
+        return _unconverted(self, dialect)
