@@ -404,6 +404,15 @@ class IndexValue:
         return "<fieldseal index value>"
 
 
+def _unconverted(column: TypeDecorator[Any], dialect: Dialect) -> Any:
+    """A result processor that hands the driver's own value to the type.
+    Where a dialect's `returns_native_bytes` is false, as psycopg2's is,
+    `LargeBinary` calls `bytes()` on it first (#580)."""
+    def process(value: Any) -> Any:
+        return column.process_result_value(value, dialect)
+    return process
+
+
 class Encrypted(TypeDecorator[Any]):
     """An encrypted column (`docs/31` §2): `Encrypted(str, column="<uuid>")`.
 
@@ -480,6 +489,9 @@ class Encrypted(TypeDecorator[Any]):
                 "fieldseal_sqlalchemy.install() bound it, so there is no "
                 "client to decrypt it with (docs/31 §4.1)")
         return binding.decrypt(value)
+
+    def result_processor(self, dialect: Dialect, coltype: object) -> Any:
+        return _unconverted(self, dialect)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -578,3 +590,6 @@ class IndexColumn(TypeDecorator[Any]):
             "holds only what the adapter derives, so this one held something "
             "else before it was declared; empty it and fill it again (docs/31 "
             "§2.4)")
+
+    def result_processor(self, dialect: Dialect, coltype: object) -> Any:
+        return _unconverted(self, dialect)

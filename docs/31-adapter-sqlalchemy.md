@@ -119,7 +119,9 @@ The table is the Django adapter's mapping (`docs/12` §2), written for Python ty
 
 - in `strict` it is refused unread, with the core's `NOT_CIPHERTEXT`;
 - in `permissive` and `readonly`, text is read as its UTF-8 and then held to the canonical rendering above, a value already of the column's Python type is rendered as a write renders it, and SQLite's 0 and 1 are a `bool`. The core passes that through and counts it (spec §10.3);
-- anything else is refused with a message naming the column, and is counted too. That is an integer or a float under another type, text in a `bytes` column, text that is not the rendering (`042` in an `int` column, and every `DateTime` SQLAlchemy stores on SQLite, which holds no offset), and **every number in a `decimal` column**: `Numeric` rounds what SQLite holds to its scale when it reads, and the stored number does not carry the scale.
+- anything else is refused with a message naming the column, and is counted too. That is an integer or a float under another type, text in a `bytes` column, text that is not the rendering (`042` in an `int` column, and every `DateTime` SQLAlchemy stores on SQLite, which holds no offset), and **every number in a `decimal` column**: `Numeric` rounds what SQLite holds to its scale when it reads, and the stored number does not carry the scale. (A Postgres `NUMERIC` column left as it is returns a `Decimal`, which is read.)
+
+This holds whatever the driver: where a dialect does not return native bytes, as psycopg2's does not, `LargeBinary` would call `bytes()` on the value first, so both types take the driver's own value.
 
 This is stricter than the Django adapter (`docs/12` §2, #251), which reads the value through the inner field. `Encrypted(...)` names a Python type and keeps nothing of the column type it replaced, so there is no reader to ask. An index column that holds something other than bytes is refused by name in every mode.
 

@@ -205,8 +205,32 @@ def test_a_legacy_text_value_is_sealed_by_writing_it_back(
     assert client.plaintext_reads == 1
 
 
+@pytest.mark.parametrize("case", [
+    (sa.Integer, 3, str), (sa.Integer, 3, int), (sa.String(50), "abc", str),
+    (sa.String(50), "abc", bytes)], ids=_id)
+def test_a_dialect_that_converts_to_bytes_first_changes_nothing(
+        legacy: Any, make_engine: Callable[..., Engine],
+        monkeypatch: pytest.MonkeyPatch, case: Any) -> None:
+    """`LargeBinary` calls `bytes()` itself where a dialect says its driver
+    returns none, as psycopg2's does; the adapter must see the value first."""
+    dialect = type(make_engine().dialect)
+    monkeypatch.setattr(dialect, "returns_native_bytes", False)
+    engine, t, client = legacy(case, "permissive", "left")
+    assert not engine.dialect.returns_native_bytes
+    if case in READ or type(case[1]) is case[2]:
+        assert _read(engine, t) == case[1]
+    else:
+        with pytest.raises(FieldsealNotSupported, match=r"fs_patient\.email: "):
+            _read(engine, t)
+    assert client.plaintext_reads == 1
+
+
+@pytest.mark.parametrize("native", [True, False])
 def test_an_index_column_holding_something_else_is_refused(
-        make_engine: Callable[..., Engine], md: sa.MetaData) -> None:
+        make_engine: Callable[..., Engine], md: sa.MetaData,
+        monkeypatch: pytest.MonkeyPatch, native: bool) -> None:
+    monkeypatch.setattr(type(make_engine().dialect), "returns_native_bytes",
+                        native)
     t = sa.Table("fs_patient", md,
                  sa.Column("id", sa.Integer, primary_key=True),
                  sa.Column("email", Encrypted(str, column=C_EMAIL)),
