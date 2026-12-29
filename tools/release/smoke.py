@@ -3,7 +3,8 @@
     python tools/release/smoke.py dist-release
 
 `check_release_conditions.py` reads the artifacts; this runs them. A fresh
-virtualenv gets the two wheels, a fresh npm project gets the two tarballs
+virtualenv gets the core and Django wheels, a second one the core and
+SQLAlchemy wheels, a fresh npm project gets the two tarballs
 (plus `@prisma/client`, the adapter's peer), a fresh Gradle project resolves
 `fieldseal-hibernate` from the unzipped Maven bundle, and nothing from the
 checkout is importable in any of them. Then:
@@ -22,17 +23,26 @@ checkout is importable in any of them. Then:
   Hibernate adapter loads with the core and Hibernate its POM names. Gradle
   reads the POMs, not the Gradle module files, so what resolves is what a
   Maven user gets.
+- **The SQLAlchemy adapter's quickstart runs as its README gives it.** The
+  files and the `fieldseal-sqlalchemy lock` command are taken from the README
+  inside the wheel: the command writes the lockfile, and the demo writes, reads
+  and looks up a row on SQLite. What was stored is then read with `sqlite3`.
+  With the arming line changed to `False` the same demo must refuse to write.
 
-Needs network access for dependencies (cryptography, django, @prisma/client,
-Hibernate ORM and BouncyCastle) and a JDK 21 for Gradle.
-The Python side uses `--no-index` for our own two wheels' names, so a PyPI
-`fieldseal` can never stand in for the one being tested.
+Needs network access for dependencies (cryptography, django, sqlalchemy,
+@prisma/client, Hibernate ORM and BouncyCastle) and a JDK 21 for Gradle.
+Our own wheels are given to pip as files, the core's always among them, so a
+PyPI `fieldseal` can never stand in for the one being tested.
 """
 
 from __future__ import annotations
 
+import email.parser
 import json
 import os
+import re
+import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -209,12 +219,80 @@ def run(cmd: list[str], cwd: Path, env: dict[str, str]) -> None:
     subprocess.run(cmd, cwd=cwd, env=env, check=True)
 
 
+def venv_bin(root: Path) -> Path:
+    venv.create(root, with_pip=True)
+    return root / ("Scripts" if sys.platform == "win32" else "bin")
+
+
+def pip_install(py: Path, wheels: list[Path], cwd: Path, env: dict[str, str]) -> None:
+    run([py, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+         *map(str, wheels)], cwd, env)
+
+
+def readme_blocks(wheel: Path) -> dict[str, str]:
+    """The fenced blocks of the README inside `wheel`, by their first line."""
+    with zipfile.ZipFile(wheel) as z:
+        name = next(n for n in z.namelist() if n.endswith(".dist-info/METADATA"))
+        text = email.parser.Parser().parsestr(z.read(name).decode("utf-8")).get_payload()
+    return {body.split("\n", 1)[0]: body for body in re.findall(r"^```\w+\n(.*?)^```$", text, re.M | re.S)}
+
+
+def sqlalchemy_quickstart(core: Path, adapter: Path, tmp: Path, env: dict[str, str]) -> None:
+    """The README's quickstart, from the wheel, in an environment of its own:
+    in the Django adapter's, a dependency missing here could come from there."""
+    bin_dir = venv_bin(tmp / "venv-sqlalchemy")
+    py = bin_dir / "python"
+    pip_install(py, [core, adapter], tmp, env)
+
+    app = tmp / "sqlalchemy"
+    (app / "app").mkdir(parents=True)
+    blocks = readme_blocks(adapter)
+    for name in ("app/models.py", "app/db.py", "demo.py"):
+        (app / name).write_text(blocks[f"# {name}"], "utf-8")
+    (command,) = (b for b in blocks if b.startswith("fieldseal-sqlalchemy lock "))
+    prog, *args = shlex.split(command)
+    env = {**env, "FIELDSEAL_KEY_ID": "00" * 16, "FIELDSEAL_DEK": "11" * 32, "FIELDSEAL_INDEX_KEY": "22" * 32}
+    run([bin_dir / prog, *args], app, env)
+    run([bin_dir / prog, *args, "--check"], app, env)
+
+    db = app / "app" / "db.py"
+    armed = db.read_text("utf-8")
+    assert armed.count("arm_provisional_suites=True") == 1, armed
+    db.write_text(armed.replace("arm_provisional_suites=True", "arm_provisional_suites=False"), "utf-8")
+    refused = subprocess.run([py, "demo.py"], cwd=app, env=env, capture_output=True, text=True)
+    assert refused.returncode != 0 and "SUITE_PROVISIONAL" in refused.stderr, refused
+    assert stored(app) == [], "the unarmed demo stored a row"
+
+    db.write_text(armed, "utf-8")
+    run([py, "demo.py"], app, env)
+    ((email_, bidx),) = stored(app)
+    assert isinstance(email_, bytes) and len(email_) == 126 and b"ada" not in email_, email_
+    assert isinstance(bidx, bytes) and len(bidx) == 2, bidx
+    where = subprocess.run([py, "-c", "import fieldseal_sqlalchemy as f; print(f.__version__, f.__file__)"],
+                           cwd=tmp, env=env, capture_output=True, text=True, check=True).stdout
+    assert "site-packages" in where, f"not the installed wheel: {where}"
+    print(f"sqlalchemy: fieldseal-sqlalchemy {where.split()[0]}: the README's quickstart ran: lockfile written; "
+          f"unarmed refuses; a row encrypted, read back and looked up")
+
+
+def stored(app: Path) -> list[tuple[object, object]]:
+    db = sqlite3.connect(app / "app.db")
+    try:
+        return db.execute("SELECT email, email_bidx FROM patient").fetchall()
+    finally:
+        db.close()
+
+
 def main(argv: list[str]) -> int:
     out = Path(argv[1] if len(argv) > 1 else REPO / "dist-release").resolve()
-    wheels = sorted(out.glob("*.whl"))
+    # check_release_conditions.py says which artifact is missing; here an
+    # unpacking error is enough.
+    (core,) = out.glob("fieldseal-*.whl")
+    (django,) = out.glob("fieldseal_django-*.whl")
+    (sqlalchemy,) = out.glob("fieldseal_sqlalchemy-*.whl")
     tgzs = sorted(out.glob("*.tgz"))
     (bundle,) = sorted(out.glob("fieldseal-java-*-bundle.zip"))
-    assert len(wheels) == 2 and len(tgzs) == 2, (wheels, tgzs)
+    assert len(tgzs) == 2, tgzs
     keyfile = REPO / "vectors" / "keys" / "test-keys.json"
     # The default is what is under test: nothing may arrive armed.
     env = {k: v for k, v in os.environ.items()
@@ -224,10 +302,8 @@ def main(argv: list[str]) -> int:
         tmp_path = Path(tmp)
         io = tmp_path / "envelope.json"
 
-        venv.create(tmp_path / "venv", with_pip=True)
-        py = tmp_path / "venv" / ("Scripts" if sys.platform == "win32" else "bin") / "python"
-        run([py, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
-             *map(str, wheels)], tmp_path, env)
+        py = venv_bin(tmp_path / "venv") / "python"
+        pip_install(py, [core, django], tmp_path, env)
         (tmp_path / "side.py").write_text(PY_SIDE, "utf-8")
         run([py, "side.py", "produce", keyfile, io, PLAINTEXT], tmp_path, env)
 
@@ -258,6 +334,8 @@ def main(argv: list[str]) -> int:
         run(["node", "side.mjs", "consume-then-produce", keyfile, io, PLAINTEXT], node_dir, env)
 
         run([py, "side.py", "consume", keyfile, io, PLAINTEXT], tmp_path, env)
+
+        sqlalchemy_quickstart(core, sqlalchemy, tmp_path, env)
     print("\nsmoke: the three published cores interoperate, and none writes unarmed.")
     return 0
 

@@ -2,6 +2,7 @@
 [![Build and deploy fieldseal.dev](https://github.com/fieldseal-dev/fieldseal-spec/actions/workflows/pages.yml/badge.svg)](https://github.com/fieldseal-dev/fieldseal-spec/actions/workflows/pages.yml)
 [![PyPI: fieldseal](https://img.shields.io/pypi/v/fieldseal?label=pypi%20fieldseal)](https://pypi.org/project/fieldseal/)
 [![PyPI: fieldseal-django](https://img.shields.io/pypi/v/fieldseal-django?label=pypi%20fieldseal-django)](https://pypi.org/project/fieldseal-django/)
+[![PyPI: fieldseal-sqlalchemy](https://img.shields.io/pypi/v/fieldseal-sqlalchemy?label=pypi%20fieldseal-sqlalchemy)](https://pypi.org/project/fieldseal-sqlalchemy/)
 [![npm: @fieldseal/core](https://img.shields.io/npm/v/%40fieldseal%2Fcore?label=npm%20%40fieldseal%2Fcore)](https://www.npmjs.com/package/@fieldseal/core)
 [![npm: @fieldseal/prisma](https://img.shields.io/npm/v/%40fieldseal%2Fprisma?label=npm%20%40fieldseal%2Fprisma)](https://www.npmjs.com/package/@fieldseal/prisma)
 [![Maven Central: dev.fieldseal:fieldseal-core](https://img.shields.io/maven-central/v/dev.fieldseal/fieldseal-core?label=maven%20fieldseal-core)](https://central.sonatype.com/artifact/dev.fieldseal/fieldseal-core)
@@ -25,22 +26,24 @@ Rendered docs: **[fieldseal.dev](https://fieldseal.dev)**. Specification: [`docs
 
 ## Packages
 
-All six are at the same version and release together from one tag (`tools/release/`). Each core is a complete implementation of the format; each adapter contains no cryptographic code and delegates everything to its core.
+All seven are at the same version and release together from one tag (`tools/release/`). Each core is a complete implementation of the format; each adapter contains no cryptographic code and delegates everything to its core.
 
 | Package | Registry | What it is |
 |---|---|---|
 | [`fieldseal`](https://pypi.org/project/fieldseal/) | PyPI | Python core: envelope, key hierarchy, blind indexes, key providers. Python ≥ 3.10. |
 | [`fieldseal-django`](https://pypi.org/project/fieldseal-django/) | PyPI | Django adapter: `Encrypted(...)` model fields, `BlindIndex`, query rewriting and refusals. Python ≥ 3.12, Django ≥ 5.2. |
+| [`fieldseal-sqlalchemy`](https://pypi.org/project/fieldseal-sqlalchemy/) | PyPI | SQLAlchemy adapter: `Encrypted(...)` and `BlindIndex` columns for the ORM and Core, sync and async, with a declaration lockfile. First release: 0.5.0. No backfill tool yet. Python ≥ 3.12, SQLAlchemy 2.1. |
 | [`@fieldseal/core`](https://www.npmjs.com/package/@fieldseal/core) | npm | TypeScript core, zero runtime dependencies, `node:crypto` only. Node ≥ 24.7, server-side. |
 | [`@fieldseal/prisma`](https://www.npmjs.com/package/@fieldseal/prisma) | npm | Prisma Client extension plus a generator that reads `/// @fieldseal(...)` schema comments. Prisma ≥ 7.10, < 8. |
 | [`dev.fieldseal:fieldseal-core`](https://central.sonatype.com/artifact/dev.fieldseal/fieldseal-core) | Maven Central | Java core. BouncyCastle for Argon2id only; the rest is the JDK's own cryptography. JDK ≥ 21. |
 | [`dev.fieldseal:fieldseal-hibernate`](https://central.sonatype.com/artifact/dev.fieldseal/fieldseal-hibernate) | Maven Central | Hibernate adapter: `@Encrypted` and `@BlindIndex` attributes, a finder for equality lookups, and query refusals. JDK ≥ 21, Hibernate ORM 7.4. |
 
-A seventh package, `dev.fieldseal:fieldseal-core-testing`, holds the deterministic encrypt the test vectors need. It is a test dependency only.
+An eighth package, `dev.fieldseal:fieldseal-core-testing`, holds the deterministic encrypt the test vectors need. It is a test dependency only.
 
 ```sh
 pip install "fieldseal[argon2]"        # Python core
 pip install fieldseal-django           # Django adapter (pulls in the core)
+pip install fieldseal-sqlalchemy       # SQLAlchemy adapter (pulls in the core)
 npm install @fieldseal/core            # TypeScript core
 npm install @fieldseal/prisma @fieldseal/core @prisma/client@7.10   # Prisma adapter
 ```
@@ -51,9 +54,9 @@ implementation("dev.fieldseal:fieldseal-core:VERSION")        // Java core
 implementation("dev.fieldseal:fieldseal-hibernate:VERSION")   // Hibernate adapter (pulls in the core)
 ```
 
-Each package README carries an install, a quickstart and the limitations: [`core/python/`](core/python/README.md), [`core/typescript/`](core/typescript/README.md), [`core/java/`](core/java/README.md), [`adapters/django/`](adapters/django/README.md), [`adapters/prisma/`](adapters/prisma/README.md), [`adapters/hibernate/`](adapters/hibernate/README.md).
+Each package README carries an install, a quickstart and the limitations: [`core/python/`](core/python/README.md), [`core/typescript/`](core/typescript/README.md), [`core/java/`](core/java/README.md), [`adapters/django/`](adapters/django/README.md), [`adapters/prisma/`](adapters/prisma/README.md), [`adapters/hibernate/`](adapters/hibernate/README.md), [`adapters/sqlalchemy/`](adapters/sqlalchemy/README.md).
 
-A SQLAlchemy adapter is in progress under [`adapters/sqlalchemy/`](adapters/sqlalchemy/README.md): the value path, equality lookups and the declaration lockfile are built, and the backfill frontend is not ([`docs/31`](docs/31-adapter-sqlalchemy.md)). Nothing is published for it yet.
+The SQLAlchemy adapter is the one without a backfill tool: encrypting existing rows, rotating keys and filling a new index are a loop its README gives ([`docs/31`](docs/31-adapter-sqlalchemy.md) §9).
 
 ## Sixty seconds of the API
 
@@ -114,7 +117,7 @@ fs.decrypt(env, ctx);
 fs.blindIndex("Ada@Example.com", ctx.forIndex("exact"));
 ```
 
-The adapters hide all of this behind the ORM: a Django `Encrypted(models.EmailField(), column_uuid=..., index=BlindIndex(...))` field, a Prisma `/// @fieldseal(encrypted, column_uuid: "...")` comment, or a Hibernate `@Encrypted(column = "...")` attribute. `filter(email=...)` and `findMany({ where: { email } })` keep working through the blind index; Hibernate's lookups go through the adapter's own finder, `FieldsealQueries`. By default, all three decrypt and re-compare every candidate row before returning it.
+The adapters hide all of this behind the ORM: a Django `Encrypted(models.EmailField(), column_uuid=..., index=BlindIndex(...))` field, a Prisma `/// @fieldseal(encrypted, column_uuid: "...")` comment, a Hibernate `@Encrypted(column = "...")` attribute, or a SQLAlchemy `Encrypted(str, column="...")` column. `filter(email=...)` and `findMany({ where: { email } })` keep working through the blind index; Hibernate's lookups go through the adapter's own finder, `FieldsealQueries`, and SQLAlchemy's through `where(User.email == ...)`. By default, all four decrypt and re-compare every candidate row before returning it.
 
 ## The format
 
@@ -146,7 +149,7 @@ The specification is written in RFC 2119 language with the justification for eve
 | Adapters contain no cryptography | A CI grep of each adapter's `src/` for crypto imports fails the build on a hit (spec §11.3). |
 | The vectors are reproducible | `vectors-reproducible` regenerates the suite from `tools/vector-gen` and diffs; `unicode-tables` regenerates the vendored UCD tables with `--check`. |
 | A Django app and a Prisma app share one table | `examples/patient-directory`: a scripted seven-act scenario over one Postgres table, gated in CI ([`docs/20`](docs/20-demo-patient-directory.md)). |
-| Releases meet the PRD §8 conditions | `release-readiness`: build, check and smoke-test all seven artifacts on every run (`tools/release/`). |
+| Releases meet the PRD §8 conditions | `release-readiness`: build, check and smoke-test all eight packages on every run (`tools/release/`). |
 
 The TypeScript core was built without reading the Python core or the generator, under the protocol in [`docs/17`](docs/17-m2-implementer-brief.md); the result and the twenty ambiguities it surfaced are in [`docs/18`](docs/18-m2-report.md). The Java core was built the same way; its result is in [`docs/28`](docs/28-java-core-report.md).
 
@@ -159,18 +162,17 @@ core/
   python/  typescript/  java/    the three released cores
   dotnet/  go/         placeholders
 adapters/
-  django/  prisma/  hibernate/   the three released adapters
-  sqlalchemy/          in progress, unpublished (docs/31)
+  django/  prisma/  hibernate/  sqlalchemy/   the four adapters built so far
   efcore/  gorm/  typeorm/       placeholders
 tools/
   vector-gen/          emits the vector suite; imports no core
   ucd-gen/             regenerates the vendored Unicode 17.0.0 tables
   conformance/         the result-id comparison and the no-cryptography grep CI runs
-  release/             builds, checks and smoke-tests the seven release artifacts
+  release/             builds, checks and smoke-tests the eight release packages
   figures/             extracts the static SVGs in docs/figures/
   brand/               generates the logo mark and favicons
-  backfill/            PROCEDURE.md, the shared backfill procedure (version 5); each
-                       released adapter carries its own frontend
+  backfill/            PROCEDURE.md, the shared backfill procedure (version 5); the Django,
+                       Prisma and Hibernate adapters carry its frontends
   leakage-estimator/   placeholder (docs/15)
 examples/
   patient-directory/   Django + Prisma over one Postgres table (docs/20)
@@ -207,7 +209,7 @@ Independently claimable (spec §10). The matrix of which ORM can reach which lev
 | L3 | Context binding to tenant; L3-row binds the row ID |
 | L4 | Async key acquisition in the value path |
 
-The Django adapter is gated at L1 and L2 in CI; the Prisma adapter at L1, L2 and L4; the Hibernate adapter at L1, L2(a) and L3 (tenant, not row). The unpublished SQLAlchemy adapter runs at L1 and L2.
+The Django adapter is gated at L1 and L2 in CI; the Prisma adapter at L1, L2 and L4; the Hibernate adapter at L1, L2(a) and L3 (tenant, not row). The SQLAlchemy adapter is tested at L1 and L2 on both its databases.
 
 ## Limitations
 
@@ -246,7 +248,7 @@ Everything under `docs/` is published at [fieldseal.dev/docs](https://fieldseal.
 
 ## Status
 
-Phase 1 ("prove the format") is done: two cores, two adapters, one demo, all gated in CI. Phase 2 ("prove the breadth", [`docs/26`](docs/26-phase-2-plan.md)) is under way: the Java core and the Hibernate adapter are released, SQLAlchemy is in progress, and .NET, EF Core, Go and GORM follow in that order.
+Phase 1 ("prove the format") is done: two cores, two adapters, one demo, all gated in CI. Phase 2 ("prove the breadth", [`docs/26`](docs/26-phase-2-plan.md)) is under way: the Java core and the Hibernate adapter are released, the SQLAlchemy adapter has its first release in 0.5.0, without a backfill tool, and .NET, EF Core, Go and GORM follow in that order.
 
 **Gate 0b is open.** The format freezes only after review by at least two people with cryptographic credentials. Until then no suite identifier is final, no stable vector suite is published, nothing reaches 1.0, and no production adoption is invited. The five review-gated spec gaps ([#1](https://github.com/fieldseal-dev/fieldseal-spec/issues/1), [#2](https://github.com/fieldseal-dev/fieldseal-spec/issues/2), [#4](https://github.com/fieldseal-dev/fieldseal-spec/issues/4), [#5](https://github.com/fieldseal-dev/fieldseal-spec/issues/5), [#7](https://github.com/fieldseal-dev/fieldseal-spec/issues/7)) are provisionally adopted and marked `[PROVISIONAL]` in the spec.
 

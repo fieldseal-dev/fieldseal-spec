@@ -1451,7 +1451,7 @@ jobs:
         run: python -m mypy src
 
   # PRD §8: an experimental release must meet five conditions, and a release
-  # that misses one is a breach of Gate 0b. This builds the seven artifacts the
+  # that misses one is a breach of Gate 0b. This builds the eight packages the
   # way the release would (tools/release/build_dists.py), checks the
   # conditions against the artifacts themselves rather than the source, and
   # installs them into clean environments to show that they refuse to write
@@ -1506,7 +1506,7 @@ jobs:
           (cd core/typescript && npm ci --no-audit --no-fund)
           (cd adapters/prisma && npm ci --no-audit --no-fund)
 
-      - name: Build the seven release artifacts
+      - name: Build the eight release packages
         run: python tools/release/build_dists.py --out dist-release
 
       - name: Check the PRD §8 conditions against the artifacts
@@ -1514,8 +1514,9 @@ jobs:
 
       # The check above, broken on purpose: each adapter artifact is rewritten
       # with its dependency on the core removed, doubled, moved or widened,
-      # and the check must refuse every one (#483).
-      - name: The core-dependency check refuses broken adapter artifacts
+      # and the check must refuse every one (#483). So must it when an
+      # adapter's artifact is missing or at another version (#563).
+      - name: The release check refuses broken, missing and mis-versioned artifacts
         run: python tools/release/test_check_release_conditions.py dist-release
 
       - name: Install the artifacts and use them
