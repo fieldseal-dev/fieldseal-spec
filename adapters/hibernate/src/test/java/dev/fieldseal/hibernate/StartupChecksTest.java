@@ -207,6 +207,52 @@ class StartupChecksTest {
         refusedWith("FS-H003", BadOverrideDate.class);
     }
 
+    @Entity @FieldsealTable(T) public static class IndexNotUpdatable {
+        @Id UUID id;
+        @Encrypted(column = "018f3c2e-7a1b-7c3d-8e4f-0000000000a2") String v;
+        @Column(updatable = false)
+        @BlindIndex(source = "v", suiteId = 0xFF01, idf = Idf.HMAC_SHA512, normalize = Normalizer.IDENTITY,
+                truncateBits = 15, projectedPopulation = 100_000) byte[] vIndex;
+    }
+
+    @Entity @FieldsealTable(T) public static class IndexNotInsertable {
+        @Id UUID id;
+        @Encrypted(column = "018f3c2e-7a1b-7c3d-8e4f-0000000000a2") String v;
+        @Column(insertable = false)
+        @BlindIndex(source = "v", suiteId = 0xFF01, idf = Idf.HMAC_SHA512, normalize = Normalizer.IDENTITY,
+                truncateBits = 15, projectedPopulation = 100_000) byte[] vIndex;
+    }
+
+    @Entity @FieldsealTable(T) public static class SourceNotUpdatable {
+        @Id UUID id;
+        @Column(updatable = false)
+        @Encrypted(column = "018f3c2e-7a1b-7c3d-8e4f-0000000000a2") String v;
+        @BlindIndex(source = "v", suiteId = 0xFF01, idf = Idf.HMAC_SHA512, normalize = Normalizer.IDENTITY,
+                truncateBits = 15, projectedPopulation = 100_000) byte[] vIndex;
+    }
+
+    @Entity @FieldsealTable(T) public static class WrittenOnce {
+        @Id UUID id;
+        @Column(updatable = false)
+        @Encrypted(column = "018f3c2e-7a1b-7c3d-8e4f-0000000000a2") String v;
+        @Column(updatable = false)
+        @BlindIndex(source = "v", suiteId = 0xFF01, idf = Idf.HMAC_SHA512, normalize = Normalizer.IDENTITY,
+                truncateBits = 15, projectedPopulation = 100_000) byte[] vIndex;
+    }
+
+    /**
+     * An index that one statement leaves out and its source is in: before the check, the session
+     * factory started, a changed value kept the old value's index, and a lookup of the new value
+     * returned no rows.
+     */
+    @Test
+    void fsH003WrittenByTheSameStatements() {
+        refusedWith("FS-H003", IndexNotUpdatable.class);
+        refusedWith("FS-H003", IndexNotInsertable.class);
+        refusedWith("FS-H003", SourceNotUpdatable.class);
+        TestSupport.sessionFactory(WrittenOnce.class).close();
+    }
+
     // ---- FS-H004 --------------------------------------------------------------------------
 
     @Test

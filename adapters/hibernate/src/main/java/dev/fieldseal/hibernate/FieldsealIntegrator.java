@@ -123,6 +123,16 @@ public final class FieldsealIntegrator implements Integrator {
                     throw new FieldsealConfigurationException("FS-H003: " + label + " is a "
                             + "@BlindIndex and must be a byte[] (spec §7.11's raw index bytes)");
                 }
+                Property from = d.pc.getProperty(a.source());
+                if (p.isInsertable() != from.isInsertable()
+                        || p.isUpdatable() != from.isUpdatable()) {
+                    throw new FieldsealConfigurationException("FS-H003: " + label + " and its "
+                            + "source " + source.label + " are not written by the same statements: "
+                            + "one is insertable or updatable where the other is not. The index "
+                            + "would keep the value of another write than the envelope's, and a "
+                            + "lookup would miss the row with nothing raised (spec §10.2). Give "
+                            + "both the same insertable and updatable");
+                }
                 IndexDeclaration decl = declaration(a, source, label);
                 try {
                     Fieldseal.validateIndexDeclaration(decl);
