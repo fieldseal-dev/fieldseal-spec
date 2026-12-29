@@ -374,6 +374,8 @@ def _read_by(frame: FrameType | None) -> list[Any]:
     in between.
     """
     while frame is not None and not _asks(frame):
+        if _running(frame, Query, "sql_with_params"):
+            return []  # `str(query)` fetches nothing.
         frame = frame.f_back
     found: list[Any] = []
     while frame is not None and _asks(frame):
@@ -428,14 +430,6 @@ def compiles_for_a_write() -> str | None:
     return None
 
 
-def _hands_on(frame: FrameType, queryset: Any) -> bool:
-    """Whether `frame` holds `queryset`, as a method of it or a wrapper of one
-    does."""
-    return any(value is queryset
-               or (isinstance(value, tuple) and value and value[0] is queryset)
-               for value in frame.f_locals.values())
-
-
 def picks_a_row_to_write() -> bool:
     """Whether the rows being read are those `QuerySet.update_or_create()`
     picks the one it saves into from.
@@ -443,22 +437,21 @@ def picks_a_row_to_write() -> bool:
     On a queryset of Django's own it is an ordinary locked `get()`, and then a
     `save()` by primary key: neither the query nor the statement differs from
     `qs.select_for_update().get()`, which is a read and stays served. So this
-    asks who is reading, on the call stack. It follows the queryset itself
-    from the read to `get()`, `get_or_create()` and `update_or_create()`, so a
-    read that something else makes meanwhile, a signal receiver or a callable
-    in `defaults`, is not taken for it. An override that calls `super()` and a
-    wrapper around any of them are stepped over, as in `compiles_for_a_write`.
+    asks who is reading, on the call stack, and follows the queryset itself
+    from the read (`_read_by`) to its `get()` and `get_or_create()`. The next
+    of these methods further out says what it is for. It is
+    `update_or_create()`, which has no row yet; or that method with its row,
+    busy with a callable in `defaults` or with a signal receiver, and the read
+    is theirs; or another `get_or_create()`, in the same way. Nothing is
+    assumed of the frames in between, so a wrapper around any of the methods
+    is stepped over however it calls them.
     `tests/test_query_private_api.py` pins the names.
     """
     frame: FrameType | None = sys._getframe(1)
-    while frame is not None and not _running(frame, models.QuerySet, "_fetch_all"):
-        frame = frame.f_back
-    if frame is None:
-        return False
-    read = frame.f_locals["self"]
+    read = _read_by(frame)
     while frame is not None and not (
             _running(frame, models.QuerySet, "get")
-            and frame.f_locals.get("clone") is read):
+            and any(frame.f_locals.get("clone") is one for one in read)):
         frame = frame.f_back
     if frame is None:
         return False
@@ -467,10 +460,13 @@ def picks_a_row_to_write() -> bool:
             _running(frame, models.QuerySet, "get_or_create")
             and frame.f_locals["self"] is picked):
         frame = frame.f_back
-    while frame is not None and _hands_on(frame, picked):
+    while frame is not None and not (
+            _running(frame, models.QuerySet, "update_or_create")
+            or (_running(frame, models.QuerySet, "get_or_create")
+                and frame.f_locals["self"] is not picked)):
         frame = frame.f_back
-    return frame is not None and _running(
-        frame, models.QuerySet, "update_or_create")
+    return (frame is not None and frame.f_code.co_name == "update_or_create"
+            and "created" not in frame.f_locals)
 
 
 def mark_unchecked(query: Any) -> None:

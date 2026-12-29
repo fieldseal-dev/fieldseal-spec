@@ -681,8 +681,10 @@ the re-check; to paginate, fetch the verified rows and page through them in
 Python. If you need the unchecked candidates, `.candidates()` returns them and
 says so; it does not lift the refusals on negation, ordering, `update()` or
 `delete()`. With no filter on an encrypted column it changes nothing, so a write
-runs as usual. Primary keys you read from `.candidates()` are not checked
-either, so do not write by them.
+runs as usual. Rows and primary keys you read from `.candidates()` are not
+checked either, and a write by them runs: `obj.save()`, `obj.delete()`, and a
+related manager's `set(qs.candidates())` and `add(*qs.candidates())`. Read the
+checked rows for those.
 
 On a model that has no encrypted column, `update()`, `bulk_update()` and
 `delete()` still ran in two places in 0.5.0, and are refused since. One is a

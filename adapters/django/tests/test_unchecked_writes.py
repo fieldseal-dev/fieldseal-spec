@@ -828,6 +828,77 @@ def test_update_or_create_of_djangos_own_writes_to_no_unchecked_row(rows, write)
     assert Referral.objects.count() == 6
 
 
+ALL_STEPS = ("get", "get_or_create", "update_or_create", "_fetch_all")
+
+
+@pytest.mark.parametrize("names", [*((name,) for name in ALL_STEPS), ALL_STEPS],
+                         ids=[*ALL_STEPS, "all"])
+def test_update_or_create_is_refused_through_wrapped_methods(rows, wrap, names):
+    second = the_second(rows)
+    wrap(QuerySet, *names)
+    if len(names) > 1:
+        wrap(SQLCompiler, "execute_sql", "execute_returning_sql")
+    for write in PICKS.values():
+        refused(lambda write=write: write(rows), "update_or_create()")
+    # The same reads as below, and a write over checked rows, through them too.
+    unchecked = Referral.objects.filter(patient__in=bucket())
+    assert unchecked.get_or_create(pk=second)[1] is False
+
+    def value():
+        assert unchecked.get_or_create(pk=second)[1] is False
+        assert unchecked.select_for_update().get(pk=second).pk == second
+        return rows.pk(5)
+
+    sixth = Referral.objects.filter(patient=rows.pk(6))
+    assert sixth.update_or_create(defaults={"patient_id": value})[1] is False
+    assert sixth.update_or_create(create_defaults={"patient_id": value})[1]
+
+
+@pytest.mark.parametrize("read", READS.values(), ids=READS)
+@pytest.mark.parametrize("signal", [post_init, pre_save])
+def test_a_receiver_may_ask_while_update_or_create_runs(rows, read, signal):
+    """`post_init` is sent while the row is being fetched, and an `exists()`
+    fetches nothing of its own (review of #646)."""
+    checked = Referral.objects.get(patient=rows.pk(6)).pk
+    asked = []
+
+    def receiver(**kwargs):
+        asked.append(read(bucket()))
+
+    signal.connect(receiver, sender=Referral)
+    try:
+        assert Referral.objects.update_or_create(
+            pk=checked, defaults={"patient_id": rows.pk(5)})[1] is False
+        assert Referral.objects.update_or_create(
+            pk=checked + 1000, defaults={"patient_id": rows.pk(5)})[1]
+        assert asked
+        with pytest.raises(FieldsealNotSupported):
+            PICKS["the queryset"](rows)
+    finally:
+        signal.disconnect(receiver, sender=Referral)
+    assert Referral.objects.get(pk=checked).patient_id == rows.pk(5)
+
+
+@pytest.mark.parametrize("give", [
+    lambda manager, qs: manager.set(qs), lambda manager, qs: manager.add(*qs),
+], ids=["set", "add"])
+def test_a_related_manager_given_the_rows_is_a_residue(rows, give):
+    """It has the rows, as a caller's own loop has. `docs/12` §3.2 says so."""
+    fifth = Patient.objects.get(pk=rows.pk(5))
+    give(fifth.referral_set, Referral.objects.filter(patient__in=bucket()))
+    assert fifth.referral_set.count() >= 4
+    checked = Referral.objects.filter(patient__in=list(ada()))
+    assert not checked.exists()
+
+
+@pytest.mark.parametrize("iterable", [ACopy, ACopysIterable])
+def test_a_row_fetched_through_a_copy_is_still_the_one_picked(rows, iterable):
+    unchecked = Referral.objects.filter(patient__in=bucket())
+    unchecked._iterable_class = iterable
+    refused(lambda: unchecked.update_or_create(
+        pk=the_second(rows), defaults={"patient_id": rows.pk(6)}))
+
+
 def test_what_only_reads_beside_update_or_create_runs(rows):
     """The same `get()` alone, `get_or_create()`, and a read that something
     else makes while an `update_or_create()` over checked rows is running."""

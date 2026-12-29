@@ -517,11 +517,14 @@ def test_a_write_still_compiles_below_the_method_that_runs_it():
 
 def test_update_or_create_still_reads_through_these_frames():
     """`picks_a_row_to_write` follows a read up to the call it is for, by these
-    methods and by the names of two locals. If one goes, `update_or_create()`
+    methods and by the names of three locals. If one goes, `update_or_create()`
     of a plain queryset writes over `.candidates()` rows again."""
     get = QuerySet.get.__code__
     assert "self" in get.co_varnames and "clone" in get.co_varnames
     assert "num = len(clone)" in inspect.getsource(QuerySet.get)
+    # `created` is missing from the frame until the row is picked.
+    assert ("obj, created = self.select_for_update().get_or_create("
+            in inspect.getsource(QuerySet.update_or_create))
     assert "self._fetch_all()" in inspect.getsource(QuerySet.__len__)
     assert "self._iterable_class(self)" in inspect.getsource(QuerySet._fetch_all)
     for method in (QuerySet._fetch_all, QuerySet.get_or_create):
