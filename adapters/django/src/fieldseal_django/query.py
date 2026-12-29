@@ -355,8 +355,13 @@ def compiles_for_a_write() -> str | None:
     - an `UPDATE`, a `DELETE` or an `INSERT`; or a `SELECT` that Django runs
       to find the rows of an `UPDATE` that reaches a parent table;
     - or the read `QuerySet.delete()` starts with, where the model has a
-      cascade or a signal receiver. It is told by the queryset it reads, so
-      a read that a receiver makes meanwhile is not taken for it.
+      cascade or a signal receiver. It is told by the queryset it reads and
+      by that queryset's own query, so a read that a receiver makes
+      meanwhile, an `exists()` included, is not taken for it.
+
+    The methods are found by name and by what they run for, not by the code
+    object Django defines, so a wrapper another package puts around one, a
+    tracer for example, is stepped over.
 
     With neither on the stack it is `str(query)`, which writes nothing.
     `tests/test_query_private_api.py` pins the names.
@@ -367,19 +372,23 @@ def compiles_for_a_write() -> str | None:
         frame = frame.f_back
     if frame is None:
         return None
-    caller = frame.f_back
-    if (isinstance(frame.f_locals["self"].query,
-                   (UpdateQuery, DeleteQuery, InsertQuery))
-            or (caller is not None
-                and _running(caller, SQLUpdateCompiler, "pre_sql_setup"))):
+    compiler = frame.f_locals["self"]
+    if isinstance(compiler.query, (UpdateQuery, DeleteQuery, InsertQuery)):
         return "An UPDATE, DELETE or INSERT"
+    caller = frame.f_back
+    while caller is not None and not (
+            _running(caller, SQLCompiler, "execute_sql", "execute_returning_sql")
+            and caller.f_locals["self"] is not compiler):
+        if _running(caller, SQLUpdateCompiler, "pre_sql_setup"):
+            return "An UPDATE, DELETE or INSERT"
+        caller = caller.f_back
     while frame is not None and not _running(frame, models.QuerySet, "_fetch_all"):
         frame = frame.f_back
-    if frame is None:
+    if frame is None or frame.f_locals["self"].query is not compiler.query:
         return None
     read = frame.f_locals["self"]
     while frame is not None and not (
-            frame.f_code is models.QuerySet.delete.__code__
+            _running(frame, models.QuerySet, "delete")
             and frame.f_locals.get("del_query") is read):
         frame = frame.f_back
     return None if frame is None else "`delete()`"

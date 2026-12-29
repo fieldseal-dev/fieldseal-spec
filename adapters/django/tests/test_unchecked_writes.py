@@ -10,6 +10,7 @@ and 3 hold ada's address, 2 and 4 share its index value.
 
 from __future__ import annotations
 
+import functools
 import pickle
 
 import pytest
@@ -27,7 +28,8 @@ from django.db.models import (
     When,
 )
 from django.db.models.functions import Coalesce
-from django.db.models.signals import post_delete, pre_delete
+from django.db.models.signals import post_delete, post_init, pre_delete
+from django.db.models.sql.compiler import SQLCompiler
 from django.utils import timezone
 
 from fieldseal_django import FieldsealNotSupported, tenant_scope
@@ -392,6 +394,57 @@ def test_a_receiver_may_read_while_checked_rows_are_deleted(rows):
     finally:
         pre_delete.disconnect(receiver, sender=Referral)
     assert read == [{4}]
+
+
+def test_a_receiver_may_ask_while_the_rows_are_fetched(rows, receivers):
+    """`exists()` and `count()` fetch nothing of their own, so the nearest
+    fetch on the stack is the delete's."""
+    asked = []
+
+    def receiver(sender, instance, **kwargs):
+        of = Referral.objects.filter(pk=instance.pk, patient__in=bucket())
+        asked.append((of.exists(), of.count()))
+
+    post_init.connect(receiver, sender=Referral)
+    try:
+        assert Referral.objects.filter(patient=rows.pk(6)).delete()[0] == 1
+    finally:
+        post_init.disconnect(receiver, sender=Referral)
+    assert set(asked) <= {(False, 0)}
+
+
+@pytest.mark.parametrize("keeps_the_name", [True, False])
+def test_a_wrapped_method_is_stepped_over(rows, monkeypatch, keeps_the_name):
+    """A package can replace a method of Django's by one that calls it, a
+    tracer for example. The write is refused through it as without it."""
+    def wrap(owner, name):
+        method = getattr(owner, name)
+
+        def wrapper(self, *args, **kwargs):
+            return method(self, *args, **kwargs)
+
+        if keeps_the_name:
+            wrapper = functools.wraps(method)(wrapper)
+            wrapper.__code__ = wrapper.__code__.replace(co_name=name)
+        monkeypatch.setattr(owner, name, wrapper)
+
+    wrap(QuerySet, "delete")
+    wrap(QuerySet, "_fetch_all")
+    for name in ("execute_sql", "execute_returning_sql"):
+        if hasattr(SQLCompiler, name):
+            wrap(SQLCompiler, name)
+
+    def receiver(**kwargs):
+        pass
+
+    chosen = Referral.objects.filter(pk__in=sliced())
+    refused(lambda: chosen.update(patient=rows.pk(6)))
+    pre_delete.connect(receiver, sender=Referral)
+    try:
+        refused(lambda: Referral.objects.filter(pk__in=sliced()).delete())
+        assert Referral.objects.filter(patient=rows.pk(6)).delete()[0] == 1
+    finally:
+        pre_delete.disconnect(receiver, sender=Referral)
 
 
 class With:
