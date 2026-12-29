@@ -684,15 +684,18 @@ says so; it does not lift the refusals on negation, ordering, `update()` or
 runs as usual. Primary keys you read from `.candidates()` are not checked
 either, so do not write by them.
 
-Two writes are not caught, both on a model that has no encrypted column. With
-django-cte, a `CTE()` over `.candidates()` joined to such a model, as in
-`with_cte(cte, select=cte.join(Note, patient_id=cte.col.pk)).delete()`: build
-that CTE from the verified primary keys. And a subquery of such a model that is
-sliced or grouped and has an expression over `.candidates()` in its
-`order_by()`, be it a `Subquery`, an `Exists`, a condition such as
-`Case(When(patient__in=...))` or a function of one, as in
+On a model that has no encrypted column, `update()`, `bulk_update()` and
+`delete()` still ran in two places in 0.5.0, and are refused since. One is a
+django-cte `CTE()` that holds `.candidates()` rows and is joined to such a
+model, as in
+`with_cte(cte, select=cte.join(Note, patient_id=cte.col.pk)).delete()`. The
+other is a sliced or grouped subquery of such a model with an expression over
+`.candidates()` in its `order_by()`, as in
 `Note.objects.filter(pk__in=Note.objects.order_by(Exists(...))
-.values("pk")[:1]).delete()`: order by the verified rows instead.
+.values("pk")[:1]).delete()`. Nothing is written, but these two are found only
+while the statement is built, so inside an `atomic()` block the error can leave
+the block unusable, as a database error does. Build the CTE from the verified
+primary keys, and order by the verified rows.
 
 `qs | other` is refused because a row may be there only for the other side, so
 the re-check cannot decide it. For several values of one column use

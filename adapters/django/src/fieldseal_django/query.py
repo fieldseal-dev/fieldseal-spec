@@ -62,7 +62,9 @@ above) makes it equal the plaintext count exactly, so it is served.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import AsyncIterator, Iterator
+from types import FrameType
 from typing import Any, NoReturn
 
 from django.db import models
@@ -74,6 +76,7 @@ from django.db.models.sql import (
     Query,
     UpdateQuery,
 )
+from django.db.models.sql.compiler import SQLCompiler, SQLUpdateCompiler
 from django.db.models.sql.where import WhereNode
 
 from .columnref import refuse_ciphertext_use, returned_column
@@ -331,6 +334,57 @@ def writes(query: Any) -> bool:
                 and not isinstance(query, _UncheckedQuery)))
 
 
+def _running(frame: FrameType, kind: Any, *names: str) -> bool:
+    """Whether `frame` runs one of these methods of an instance of `kind`."""
+    return (frame.f_code.co_name in names
+            and isinstance(frame.f_locals.get("self"), kind))
+
+
+def compiles_for_a_write() -> str | None:
+    """What writes, if the statement being compiled is a write or picks the
+    rows of one; None for a read.
+
+    The mark on the outer query is not always there in time. Django resolves
+    an ordering only while it compiles, so `Note.objects.order_by(
+    Exists(bucket))[:1]` has no mark when `update()` and `delete()` ask, and a
+    django-cte body is never resolved into the query around it. But every
+    query is compiled before its statement is sent, by the one around it, and
+    the call stack says which that is. The nearest `execute_sql()`, or
+    Django 6's `execute_returning_sql()`, runs the statement:
+
+    - an `UPDATE`, a `DELETE` or an `INSERT`; or a `SELECT` that Django runs
+      to find the rows of an `UPDATE` that reaches a parent table;
+    - or the read `QuerySet.delete()` starts with, where the model has a
+      cascade or a signal receiver. It is told by the queryset it reads, so
+      a read that a receiver makes meanwhile is not taken for it.
+
+    With neither on the stack it is `str(query)`, which writes nothing.
+    `tests/test_query_private_api.py` pins the names.
+    """
+    frame: FrameType | None = sys._getframe(1)
+    while frame is not None and not _running(
+            frame, SQLCompiler, "execute_sql", "execute_returning_sql"):
+        frame = frame.f_back
+    if frame is None:
+        return None
+    caller = frame.f_back
+    if (isinstance(frame.f_locals["self"].query,
+                   (UpdateQuery, DeleteQuery, InsertQuery))
+            or (caller is not None
+                and _running(caller, SQLUpdateCompiler, "pre_sql_setup"))):
+        return "An UPDATE, DELETE or INSERT"
+    while frame is not None and not _running(frame, models.QuerySet, "_fetch_all"):
+        frame = frame.f_back
+    if frame is None:
+        return None
+    read = frame.f_locals["self"]
+    while frame is not None and not (
+            frame.f_code is models.QuerySet.delete.__code__
+            and frame.f_locals.get("del_query") is read):
+        frame = frame.f_back
+    return None if frame is None else "`delete()`"
+
+
 def mark_unchecked(query: Any) -> None:
     """Give `query` the class that no write runs over.
 
@@ -391,6 +445,17 @@ class _UncheckedQuery(Query):  # type: ignore[misc]
                 and self.__dict__.get("select_related") is False):
             refuse_unchecked_write("`delete()`")
         super().clear_ordering(force=force, clear_default=clear_default)
+
+    def get_compiler(self, using: Any = None, connection: Any = None,
+                     elide_empty: bool = True) -> Any:
+        # Whatever is compiled passes here: a subquery, wherever it stands,
+        # and the body of a CTE. The two checks above come first where the
+        # mark was there in time, and leave the caller's transaction usable.
+        if self._refuses_writes:
+            method = compiles_for_a_write()
+            if method is not None:
+                refuse_unchecked_write(method)
+        return super().get_compiler(using, connection, elide_empty)
 
     def as_sql(self, compiler: Any, connection: Any) -> Any:
         # Only a subquery compiles through here, for the statement around it.

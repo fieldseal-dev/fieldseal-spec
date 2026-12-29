@@ -314,13 +314,13 @@ ORDERED_WRITES = {
 
 @pytest.mark.parametrize("write", ORDERED_WRITES.values(), ids=ORDERED_WRITES)
 @pytest.mark.parametrize("ordering", ORDERINGS.values(), ids=ORDERINGS)
-def test_a_write_ordered_by_the_bucket(rows, ordering, write):
-    """Review of #611. A queryset of ours walks the ordering of what it holds.
+def test_a_write_ordered_by_the_bucket(rows, receivers, ordering, write):
+    """Reviews of #611. A queryset of ours walks the ordering of what it holds.
     A model with no encrypted column has Django's own, and Django resolves an
-    ordering only when it compiles, so nothing marks the outer query: that
-    write is not seen, whatever expression reads the bucket, and the README
-    and REFERENCE say so. This pins both, and that an ordering given a name
-    first is seen, because Django resolves an annotation at once."""
+    ordering only when it compiles, so nothing marked the outer query, and the
+    write ran: row 4 changed. It is refused while its statement is built, or
+    while the rows of a delete are read. An ordering given a name first is
+    resolved at once."""
     def first(model):
         return model.objects.filter(pk__in=model.objects.order_by(
             ordering(), "-patient").values("pk")[:1])
@@ -329,13 +329,129 @@ def test_a_write_ordered_by_the_bucket(rows, ordering, write):
         return model.objects.filter(pk__in=model.objects.annotate(
             key=in_the_bucket()).order_by("-key", "-patient").values("pk")[:1])
 
+    assert rows.numbers(r.patient_id for r in first(Referral)) == {4}
     refused(lambda: write(first(Visit), rows.pk(6)))
     refused(lambda: write(named(Referral), rows.pk(6)))
-    before = dict(Referral.objects.values_list("pk", "patient"))
-    write(first(Referral), rows.pk(6))
-    after = dict(Referral.objects.values_list("pk", "patient"))
-    assert [rows.numbers([was]) for pk, was in before.items()
-            if after.get(pk) != was] == [{4}]
+    refused(lambda: write(first(Referral), rows.pk(6)))
+
+
+def sliced(model=Referral):
+    return model.objects.order_by(
+        in_the_bucket().desc(), "-patient").values("pk")[:1]
+
+
+SELECTED = {
+    "Subquery": lambda: Referral.objects.filter(pk=Subquery(sliced())),
+    "two deep": lambda: Referral.objects.filter(
+        pk__in=Referral.objects.filter(pk__in=sliced())),
+    "a union": lambda: Referral.objects.filter(
+        pk__in=Referral.objects.filter(pk=-1).values("pk").union(
+            Referral.objects.filter(pk__in=sliced()).values("pk"))),
+    "Exists": lambda: Referral.objects.filter(Exists(Referral.objects.filter(
+        pk=OuterRef("pk"), pk__in=sliced()))),
+    "groups": lambda: Referral.objects.filter(
+        patient__in=Referral.objects.values("patient").annotate(
+            n=Count("pk")).order_by(Case(When(
+                patient__in=bucket(), then=1), default=0).desc(), "-patient"
+            ).values("patient")[:1]),
+}
+
+
+@pytest.mark.parametrize("build", SELECTED.values(), ids=SELECTED)
+@pytest.mark.parametrize("act", PLAIN_ACTS.values(), ids=PLAIN_ACTS)
+def test_no_write_over_a_slice_the_bucket_orders(rows, receivers, act, build):
+    assert rows.numbers(r.patient_id for r in build()) == {4}
+    refused(lambda: act(build(), rows))
+
+
+def test_a_read_and_a_write_no_bucket_decides_still_run(rows, receivers):
+    """Django drops an ordering that keeps every row, and a statement that is
+    only read, or printed, is no write."""
+    key = in_the_bucket().desc()
+    chosen = Referral.objects.filter(pk__in=sliced())
+    assert len(chosen) == chosen.count() == 1 and chosen.exists()
+    assert "ORDER BY" in str(chosen.query) and chosen.explain()
+    all_of_them = Referral.objects.filter(
+        pk__in=Referral.objects.order_by(key).values("pk"))
+    assert all_of_them.update(patient=rows.pk(5)) == 6
+    assert Referral.objects.order_by(key).update(patient=rows.pk(6)) == 6
+    assert Referral.objects.order_by(key).delete()[0] == 6
+
+
+def test_a_receiver_may_read_while_checked_rows_are_deleted(rows):
+    """The read belongs to the receiver, and not to the delete around it."""
+    read = []
+
+    def receiver(**kwargs):
+        read.append(rows.numbers(r.patient_id for r in Referral.objects.filter(
+            pk__in=sliced())))
+
+    pre_delete.connect(receiver, sender=Referral)
+    try:
+        assert Referral.objects.filter(patient=rows.pk(6)).delete()[0] == 1
+    finally:
+        pre_delete.disconnect(receiver, sender=Referral)
+    assert read == [{4}]
+
+
+class With:
+    """What django-cte adds to a `Query`: the `WITH` before the statement, its
+    body compiled when the statement is. A stand-in, so that the suite needs no
+    third package; 5.0.1 was run by hand."""
+
+    def get_compiler(self, *args, **kwargs):
+        compiler = super().get_compiler(*args, **kwargs)
+        compiler.__class__ = type("", (WithCompiler, type(compiler)), {})
+        return compiler
+
+    def chain(self, klass=None):
+        clone = super().chain(klass)
+        if not isinstance(clone, With):
+            clone.__class__ = type("", (With, type(clone)), {})
+        return clone
+
+
+class WithCompiler:
+    def as_sql(self, *args, **kwargs):
+        body, first = self.query.body.get_compiler(
+            connection=self.connection).as_sql()
+        sql, params = super().as_sql(*args, **kwargs)
+        return f"WITH cte AS ({body}) {sql}", (*first, *params)
+
+
+@pytest.mark.parametrize("body", [
+    lambda: bucket().values("pk"),
+    lambda: Patient.objects.filter(pk__in=bucket()).values("pk"),
+    lambda: Referral.objects.filter(patient__in=bucket()).values("patient"),
+], ids=["the bucket", "over the bucket", "of a plain model"])
+def test_no_write_joined_to_a_cte_over_the_bucket(rows, body):
+    """Neither query learns of the other before the statement is compiled."""
+    def joined(inner):
+        qs = Referral.objects.extra(where=["patient_id IN (SELECT * FROM cte)"])
+        qs.query.__class__ = type("", (With, type(qs.query)), {})
+        qs.query.body = inner.query
+        return qs
+
+    def receiver(**kwargs):
+        pass
+
+    assert rows.numbers(r.patient_id for r in joined(body())) == {1, 2, 3, 4}
+    assert joined(body()).count() == 4
+    refused(lambda: joined(body()).update(patient=rows.pk(6)))
+    refused(lambda: joined(body()).bulk_update(
+        [Referral(pk=pk, patient_id=rows.pk(6)) for pk in
+         Referral.objects.values_list("pk", flat=True)], ["patient"]))
+    # In one statement Django builds the DELETE without the WITH, and the
+    # database refuses it.
+    pre_delete.connect(receiver, sender=Referral)
+    try:
+        refused(lambda: joined(body()).delete())
+        assert joined(rows.plain(5).values("pk")).delete()[0] == 1
+    finally:
+        pre_delete.disconnect(receiver, sender=Referral)
+    # SQLite counts no rows for an UPDATE that starts with WITH.
+    joined(rows.plain(1).values("pk")).update(patient=rows.pk(6))
+    assert Referral.objects.filter(patient=rows.pk(6)).count() == 2
 
 
 # -- the value written -----------------------------------------------------------
