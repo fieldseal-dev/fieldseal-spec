@@ -292,63 +292,105 @@ primary keys.
 ## Rows you already have
 
 There is no backfill command in this package. Encrypting the rows a table
-already holds, rotating a data key and filling a new index all come down to
-writing the value again through the adapter, and this loop does that. It was
-run on PostgreSQL and SQLite.
+already holds, moving them to a new data key and filling a new index all come
+down to writing each value again through the adapter, and this loop does that.
+The test suite runs it on PostgreSQL and SQLite.
 
 ```python
+import time
 from sqlalchemy import bindparam, select, update
 
-def write_back(engine, rows, key, source, target, batch=100):
-    """Write `source` into the encrypted column `target`, in every row of the
-    select `rows`. `key` is the table's single-column primary key."""
-    last = None
+
+def write_back(engine, table, columns, *, where=None, batch=100, after=None):
+    """Read each row's values and write them back through the adapter.
+
+    `columns` maps each encrypted column to the column its value comes from:
+    itself, or a plaintext column. Returns the number of rows written.
+    """
+    key = table.c.id                       # a single-column primary key
+    write = update(table).where(key == bindparam("pk"))
+    done = 0
     while True:
-        page = rows.with_only_columns(key, source).order_by(key).limit(batch).with_for_update()
-        if last is not None:
-            page = page.where(key > last)
-        with engine.begin() as connection:
-            found = connection.execute(page).all()
-            if not found:
-                return
-            connection.execute(
-                update(key.table).where(key == bindparam("pk")),
-                [{"pk": pk, target.key: value} for pk, value in found])
-        last = found[-1][0]
+        read = (select(key.label("pk"), *[table.c[source].label(target)
+                                          for target, source in columns.items()])
+                .order_by(key).limit(batch).with_for_update())
+        if after is not None:
+            read = read.where(key > after)
+        if where is not None:
+            read = read.where(where)
+        with engine.connect() as conn:
+            if engine.dialect.name == "sqlite":
+                conn.exec_driver_sql("BEGIN IMMEDIATE")  # FOR UPDATE does nothing here
+            rows = [dict(row) for row in conn.execute(read).mappings()]
+            if not rows:
+                return done
+            conn.execute(write, rows)
+            conn.commit()
+        after, done = rows[-1]["pk"], done + len(rows)
+        print(f"{done} rows written, last key {after}")
+        if engine.dialect.name == "sqlite":
+            time.sleep(0.25)  # lets a waiting writer in
 ```
 
-- **Encrypt a plaintext column.** Add the encrypted column, and its index
-  column, beside the old one. Deploy an application that writes both and still
-  reads the old one. Then run
-  `write_back(engine, select(t), t.c.id, t.c.email, t.c.email_enc)`. Move reads
-  and lookups to the new column only after it finishes: a lookup does not find
-  a row the loop has not reached, and nothing says so. Then drop the old
-  column. Backups made before that still hold the plaintext.
-- **Rotate a data key, or fill a `building=True` index.** Run
-  `write_back(engine, select(t), t.c.id, t.c.email, t.c.email)`. Every value is
-  sealed again under the key version that is active now, and every index of the
-  column is written, the building one included.
+**Encrypt a plaintext column.** Add the encrypted column and its index column
+beside the old one, and deploy an application that writes both. Then fill the
+rows not done yet:
+
+```python
+E, L = patient.c.email, patient.c.email_legacy
+write_back(engine, patient, {"email": "email_legacy"}, where=E.is_(None) & L.is_not(None))
+```
+
+Move reads and lookups to the new column only when it has finished: a lookup
+does not find a row the loop has not reached, and nothing says so. Then drop
+the old column. Backups, replicas and exports made before that still hold the
+plaintext.
+
+**Fill an index declared `building=True`.** Then remove `building=True` once no
+row lacks it, that is, once
+`select(func.count()).where(E.is_not(None), B.is_(None))` returns 0:
+
+```python
+B = patient.c.email_bidx_v2
+write_back(engine, patient, {"email": "email"}, where=B.is_(None) & E.is_not(None))
+```
+
+**Move every row to the current data key:**
+
+```python
+write_back(engine, patient, {"email": "email"})
+```
 
 Know its limits before you use it on a table that matters:
 
-- **It is not resumable.** If it stops, run it again from the start, which is
-  safe: it writes the same values.
-- **Nothing checks the result.** There is no `verify` job, so keep the old key
-  version, the old column or the old index until you have checked every row
-  yourself.
-- **Each batch locks its rows on PostgreSQL** until it commits, so that a write
-  made meanwhile is not overwritten with the old value. An Argon2id index costs
-  10 to 100 ms for each row, so keep `batch` small. SQLite has no row locks:
-  stop every other writer while it runs.
-- **A `tenant_bound` column is done one tenant at a time**, inside
-  `with tenant_scope(tenant):` and with
-  `select(t).where(t.c.tenant_id == tenant)`.
-- **It is a Core update**, so no ORM event runs and a mapper's
-  `version_id_col` does not advance.
+- **Every writer must already write the new form,** the new column, index or
+  key, before it starts. A row an old process writes behind it is missed.
+- **Keep the filter when you encrypt from a plaintext column.** Without
+  `E.is_(None)`, a second run writes the old plaintext over newer values.
+- **It keeps no record of progress.** With the filters above, running it again
+  does what is left. Moving to a new key has no such filter: pass the last key
+  it printed as `after=`.
+- **It proves nothing about old keys.** There is no `verify` job and no count of
+  the rows still under a key, so do not destroy a key because this loop ran.
+- **Keep the lock.** Without it, a write that lands between the read and the
+  write is overwritten with the old value, with no error. The rows of a batch
+  (on SQLite, the whole database) stay locked until it commits, and an Argon2id
+  index costs 10 to 100 ms for each value, so use a smaller `batch` there.
+  `BEGIN IMMEDIATE` needs SQLAlchemy's default SQLite transaction settings.
+- **One bad value stops it.** A value that does not decrypt, or that the index
+  refuses, raises, and its batch is rolled back; the batches before it stay.
+- **A `tenant_bound` column is done one tenant at a time,** with the scope and
+  the filter together: `with tenant_scope(tenant):` around the call, and
+  `patient.c.tenant_id == tenant` in `where=`.
+- **With an envelope key provider, warm first** (see [*Keys*](#keys)). A key can
+  leave the cache during a long run, which then stops with `KeyUnavailable`:
+  warm again, and run it again.
+- **It is a Core update.** Columns with `onupdate` change on every row, no ORM
+  event runs, and a mapper's `version_id_col` does not advance.
 
-Do not change the type of the old column in place instead. On PostgreSQL a
-`::bytea` cast rewrites any value that holds a backslash, and on SQLite the old
-values are not bytes, which this version misreads
+Prefer a new column to changing the type of the old one. On PostgreSQL an
+`email::bytea` cast rewrites a value that holds a backslash, with no error, and
+on SQLite the old values are not bytes, which this version misreads
 ([#580](https://github.com/fieldseal-dev/fieldseal-spec/issues/580)).
 
 ## What is built

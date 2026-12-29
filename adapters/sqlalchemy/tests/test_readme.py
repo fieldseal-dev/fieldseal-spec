@@ -51,13 +51,13 @@ README = Path(__file__).parents[1] / "README.md"
 MakeEngine = Callable[..., Engine]
 
 
-def _write_back() -> Callable[..., None]:
+def _write_back() -> Callable[..., int]:
     (code,) = [b for b in re.findall(r"^```python\n(.*?)^```$",
                                      README.read_text("utf-8"), re.M | re.S)
                if "def write_back(" in b]
     scope: dict[str, Any] = {}
     exec(compile(code, str(README), "exec"), scope)
-    found: Callable[..., None] = scope["write_back"]
+    found: Callable[..., int] = scope["write_back"]
     return found
 
 
@@ -117,11 +117,13 @@ def test_the_loop_encrypts_a_plaintext_column(
     with engine.begin() as c:
         c.execute(sa.insert(t), ROWS)
 
-    write_back(engine, sa.select(t), t.c.id, t.c.email, t.c.email_enc)
+    todo = t.c.email_enc.is_(None) & t.c.email.is_not(None)
+    held = sum(r["email"] is not None for r in ROWS)
+    assert write_back(engine, t, {"email_enc": "email"}, where=todo) == held
     for tenant in "ab":
         with tenant_scope(tenant):
-            write_back(engine, sa.select(t).where(t.c.tenant_id == tenant),
-                       t.c.id, t.c.born, t.c.born_enc)
+            write_back(engine, t, {"born_enc": "born"},
+                       where=t.c.tenant_id == tenant)
 
     for (sealed, index), row in zip(_raw(engine, "email_enc", "email_bidx"),
                                     ROWS, strict=True):
@@ -139,6 +141,15 @@ def test_the_loop_encrypts_a_plaintext_column(
                     t.c.tenant_id == tenant)).all()
             assert {r.id: r.born_enc for r in got} == {
                 r["id"]: r["born"] for r in ROWS if r["tenant_id"] == tenant}
+
+    # run again after a newer write, it leaves that write alone
+    with engine.begin() as c:
+        c.execute(sa.update(t).where(t.c.id == sa.bindparam("pk")),
+                  [{"pk": 1, "email_enc": "newer@example.com"}])
+    assert write_back(engine, t, {"email_enc": "email"}, where=todo) == 0
+    with engine.connect() as c:
+        assert c.scalar(sa.select(t.c.email_enc).where(t.c.id == 1)) == \
+            "newer@example.com"
 
 
 class _Wrapper:
@@ -171,7 +182,7 @@ def _install(engine: Engine, md: sa.MetaData, active: int) -> None:
                              ctx.for_index("v2")]))
 
 
-def test_the_loop_rotates_a_key_and_fills_a_building_index(
+def test_the_loop_fills_a_building_index_and_rotates_a_key(
         make_engine: MakeEngine, md: sa.MetaData, clean: None) -> None:
     t = _table(md)
     engine = make_engine()
@@ -192,7 +203,21 @@ def test_the_loop_rotates_a_key_and_fills_a_building_index(
     t = _table(after, second_index=True)
     again = sa.create_engine(engine.url, hide_parameters=True)
     _install(again, after, active=2)
-    write_back(again, sa.select(t), t.c.id, t.c.email_enc, t.c.email_enc)
+    held = sum(r["email"] is not None for r in ROWS)
+    lacking = t.c.email_v2.is_(None) & t.c.email_enc.is_not(None)
+    count = sa.select(sa.func.count()).where(lacking)
+    with again.connect() as c:
+        assert c.scalar(count) == held
+    same = {"email_enc": "email_enc"}
+    assert write_back(again, t, same, where=lacking) == held
+    with again.connect() as c:
+        assert c.scalar(count) == 0
+    filled = _raw(again, "email_enc")
+    # and every row again, from where a stopped run left off
+    assert write_back(again, t, same) == len(ROWS)
+    assert write_back(again, t, same, after=200) == len(ROWS) - 200
+    assert all(a[0] is None or a != b
+               for a, b in zip(filled, _raw(again, "email_enc"), strict=True))
 
     new = _raw(again, "email_enc", "email_bidx", "email_v2")
     assert {read_header(r[0]).key_id for r in new if r[0]} == {NEW}
@@ -204,8 +229,6 @@ def test_the_loop_rotates_a_key_and_fills_a_building_index(
     again.dispose()
 
 
-@pytest.mark.skipif(DB != "postgres", reason="SQLite has no row locks; the "
-                    "README says to stop other writers there")
 def test_the_loop_does_not_undo_a_write_made_meanwhile(
         make_engine: MakeEngine, md: sa.MetaData, clean: None) -> None:
     """A write that starts after the page is read waits for the batch, and is
@@ -235,7 +258,7 @@ def test_the_loop_does_not_undo_a_write_made_meanwhile(
             writer.join(timeout=1)
             waited.append(writer.is_alive())
 
-    write_back(engine, sa.select(t), t.c.id, t.c.email_enc, t.c.email_enc)
+    write_back(engine, t, {"email_enc": "email_enc"})
     writer.join(timeout=30)
     assert waited == [True]
     with engine.connect() as c:
