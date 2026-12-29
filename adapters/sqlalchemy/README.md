@@ -208,6 +208,8 @@ primary keys.
 | a write to a table named like an installed one that is not that `Table` or an alias of it (`sa.table()`, another `MetaData` or schema, a name differing only in case or quoting, a join), on any engine, the installed table's own or another | 🛑 refused: a table that shares its name with an installed one cannot be written through Core or the ORM on any other engine in the process, even in another database (owner's decision, 2026-12-16); reads are served, and same-named tables in different schemas of one Postgres database, each installed, are unaffected |
 | a write to any table named by `quoted_name(..., quote=False)`, other than an installed `Table` declared so, on any engine | 🛑 refused |
 | an `INSERT` or `UPDATE` on an installed table inside another statement (a data-modifying CTE, `add_cte()`) or built with `lambda_stmt()`, even one that sets only plain columns | 🛑 refused |
+| an encrypted column compared, ordered or computed on in a subquery or CTE that an `UPDATE` or `DELETE` reads its rows from, or in the `SELECT` of `into()`, `CreateTableAs` or `CreateView` | 🛑 refused, as in any `SELECT`; a selected one is served, and reads back through the new table |
+| `table.table_valued()`, a whole row as one value, of a table with an encrypted column | 🛑 refused |
 | a multi-table `UPDATE` setting a column of an installed table | 🛑 refused |
 | a pending change assigned under one tenant and flushed under another, including on a class mapped after `install()` | 🛑 refused, except through `merge()` |
 | `INSERT … SELECT` naming an encrypted or index column | 🛑 refused |
@@ -219,7 +221,7 @@ primary keys.
 | the same with `execution_options(fieldseal_candidates=True)` | ⚠️ the unverified bucket, by request |
 | a lookup on a Core `connection.execute()` | 🛑 refused without `fieldseal_candidates` |
 | a lookup under `OR`, in `EXISTS`, an `IN` subquery, a subquery or a CTE, a `UNION` or an `INTERSECT`; with `LIMIT`, `OFFSET`, `DISTINCT`, `GROUP BY`, an aggregate or a window; streamed; or in a select that does not return the encrypted column | 🛑 refused without `fieldseal_candidates` |
-| a lookup negated, in `EXCEPT`, an outer join's condition, anything a `FULL` join follows, `HAVING`, `CASE`, a scalar or a cut-off subquery, a loader option, or an `UPDATE` or `DELETE` | 🛑 refused whatever the options say |
+| a lookup negated, in `EXCEPT`, an outer join's condition, anything a `FULL` join follows, `HAVING`, `CASE`, a scalar or a cut-off subquery, a loader option, a table or view made from a `SELECT`, or an `UPDATE` or `DELETE` | 🛑 refused whatever the options say |
 | a building index in any lookup, or a source with no serving index | 🛑 refused |
 | a lookup for a value the index cannot take | 🛑 refused under `on_unindexable="refuse"`; ✅ verified by raw bytes under `"bucket"` |
 | any other operator on `E` or `I` (`E > value`, `E.like(...)`, `E.desc()`, …), or a lookup whose operand is a SQL expression | 🛑 refused when built |

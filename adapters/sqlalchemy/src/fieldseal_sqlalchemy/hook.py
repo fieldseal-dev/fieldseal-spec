@@ -53,7 +53,13 @@ from sqlalchemy.sql.util import find_tables
 from .binding import ColumnBinding, IndexBinding
 from .errors import FieldsealNotSupported
 from .lookups import approve
-from .reads import check_expression, check_reads, executed
+from .reads import (
+    check_created,
+    check_expression,
+    check_reads,
+    elements,
+    executed,
+)
 from .types import IndexValue, Sealed
 
 _MISSING: Any = object()
@@ -284,8 +290,9 @@ class Installation:
             self._check_other_tables(clauseelement, state)
             if state is not None:
                 self._check_statement(clauseelement, state, is_insert)
-        if not isinstance(clauseelement, ExecutableDDLElement):
-            approve(check_reads(clauseelement), execution_options)
+        approve(check_created(clauseelement)
+                if isinstance(clauseelement, ExecutableDDLElement)
+                else check_reads(clauseelement), execution_options)
         if state is None:
             return clauseelement, multiparams, params
         if multiparams:
@@ -301,7 +308,7 @@ class Installation:
         its values are inline or bound without a row the hook could seal, and
         when the statement executed is a `SELECT` nothing else would look at
         it (`docs/31` §2.1)."""
-        for el in visitors.iterate(stmt):
+        for el in elements(stmt):
             if el is stmt or not isinstance(el, (Insert, Update)):
                 continue
             state = self._target(el)
