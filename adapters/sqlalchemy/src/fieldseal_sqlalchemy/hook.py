@@ -321,7 +321,7 @@ class Installation:
         if held is not clauseelement:  # a Sequence or a column default
             if held is not None:  # no type decrypts what it returns
                 self._check_nested(held)
-                approve(check_expression(held), execution_options)
+                approve(check_expression(held), execution_options, held)
             return clauseelement, multiparams, params
         self._check_nested(clauseelement)
         state = None
@@ -333,7 +333,7 @@ class Installation:
                 self._check_statement(clauseelement, state, is_insert)
         approve(check_created(clauseelement)
                 if isinstance(clauseelement, ExecutableDDLElement)
-                else check_reads(clauseelement), execution_options)
+                else check_reads(clauseelement), execution_options, clauseelement)
         if state is None:
             return clauseelement, multiparams, params
         if multiparams:

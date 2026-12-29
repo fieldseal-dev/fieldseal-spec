@@ -18,7 +18,16 @@ import sqlalchemy as sa
 from fieldseal import Fieldseal
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, aliased, mapped_column
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    Session,
+    aliased,
+    contains_eager,
+    joinedload,
+    mapped_column,
+    with_loader_criteria,
+)
 
 from fieldseal_sqlalchemy import (
     Encrypted,
@@ -31,6 +40,7 @@ from .conftest import (
     C_EMAIL,
     DB,
     T_PATIENT,
+    Clinic,
     client_kwargs,
     email_index,
     install,
@@ -320,6 +330,47 @@ def test_a_data_modifying_cte_on_an_installed_table_is_refused(
     _refused(engine, stmt, match="inside another statement")
     raw = _raw(engine, 1)
     assert raw.email_bidx == _expected_index(client, "old@x.com")
+
+
+#: What names the CTE an alias stands for, and no element of the statement
+#: holds: (P, V, A) -> statement.
+NAMES_A_CTE: dict[str, Callable[[Any, Any, Any], Any]] = {
+    "join(A.visits)": lambda P, V, A: sa.select(V.id).join(A.visits),
+    "join(of_type(A))": lambda P, V, A: sa.select(V.id).join(
+        V.patient.of_type(A)),
+    "contains_eager": lambda P, V, A: sa.select(V).join(
+        V.patient.of_type(A)).options(contains_eager(V.patient.of_type(A))),
+    "contains_eager, alone": lambda P, V, A: sa.select(V).options(
+        contains_eager(V.patient.of_type(A))),
+    "joinedload": lambda P, V, A: sa.select(V).options(
+        joinedload(V.patient.of_type(A))),
+    "joinedload, nested": lambda P, V, A: sa.select(P).options(
+        joinedload(P.visits).joinedload(V.patient.of_type(A))),
+    "with_loader_criteria": lambda P, V, A: sa.select(V).options(
+        with_loader_criteria(V, V.patient_id.in_(sa.select(A.id)))),
+    "with_loader_criteria, a column": lambda P, V, A: sa.select(V).options(
+        with_loader_criteria(V, V.patient_id == A.id)),
+    "a loader's and_": lambda P, V, A: sa.select(P).options(joinedload(
+        P.visits.and_(V.patient_id.in_(sa.select(A.id))))),
+}
+
+
+@pytest.mark.parametrize("name", NAMES_A_CTE)
+def test_a_data_modifying_cte_that_no_element_holds_is_refused(
+        clinic: Clinic, name: str) -> None:
+    """A join along a relationship keeps the attribute, and a loader option
+    is read when the ORM compiles the statement (#643). On Postgres each of
+    these set the row's email to NULL."""
+    P, V = clinic.Patient, clinic.Visit
+    t = P.__table__
+    cte = sa.update(t).where(t.c.id == 1).values(email=None).returning(t).cte()
+    stmt = NAMES_A_CTE[name](P, V, aliased(P, cte))
+    with Session(clinic.engine) as s, pytest.raises(
+            FieldsealNotSupported, match="inside another statement"):
+        s.execute(stmt)
+    with clinic.engine.connect() as c:
+        assert c.execute(sa.select(t.c.email).where(
+            t.c.id == 1)).scalar_one() == "bob@x.com"
 
 
 def test_a_read_only_cte_over_an_installed_table_is_served(

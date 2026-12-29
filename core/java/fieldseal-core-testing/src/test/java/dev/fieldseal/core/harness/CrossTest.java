@@ -438,6 +438,73 @@ class CrossTest {
         failsOnce(doc, "index", "unknown [salt]");
     }
 
+    /**
+     * The produced document plus one {@code argon2id} case at {@code time_cost} 4, whose index is
+     * the pinned vector's and not one this core derived here (docs/08 §4.7, #582).
+     */
+    private static ObjectNode withRaisedCost() throws IOException {
+        JsonNode pinned = Cross.JSON.readTree(
+                Files.readString(VECTORS.resolve("blind-index/argon2id.json")));
+        JsonNode v = null;
+        for (JsonNode x : pinned.path("vectors")) {
+            if (x.path("id").asText().equals("blind-index/argon2id/raised-cost-t4-b15")) {
+                v = x;
+            }
+        }
+        ObjectNode doc = copy();
+        ObjectNode c = doc.withArray("index_cases").addObject();
+        c.put("id", "cross/pinned/index/argon2id-raised-cost").put("key_ref", "tenant-a-dek-v1");
+        ObjectNode d = c.putObject("declaration");
+        for (String member : List.of("index_id", "suite_id", "idf", "normalize", "truncate_bits")) {
+            d.set(member, v.path(member));
+        }
+        d.put("projected_population", 100_000).put("on_unindexable", "refuse");
+        d.putObject("idf_params").put("time_cost", v.path("idf_params").path("time_cost").asInt())
+                .put("memory_kib", v.path("idf_params").path("memory_kib").asInt());
+        c.set("context", v.path("context"));
+        c.set("value_text", v.path("plaintext_preimage"));
+        c.set("index", v.path("expected").path("index"));
+        return doc;
+    }
+
+    private static ObjectNode raisedCost(ObjectNode doc) {
+        return (ObjectNode) indexCase(doc, "argon2id-raised-cost")
+                .path("declaration").path("idf_params");
+    }
+
+    @Test
+    void anArgon2idCaseIsDerivedUnderTheCostItStates() throws IOException {
+        assertEquals(List.of(), consume(withRaisedCost()).stream()
+                .flatMap(p -> p.failures().stream()).toList());
+    }
+
+    @Test
+    void anArgon2idCaseThatStatesAWrongCostFails() throws IOException {
+        for (Map.Entry<String, Integer> wrong : Map.of("time_cost", 3, "memory_kib", 40960)
+                .entrySet()) {
+            ObjectNode doc = withRaisedCost();
+            raisedCost(doc).put(wrong.getKey(), wrong.getValue());
+            failsOnce(doc, "index", "derives");
+        }
+    }
+
+    @Test
+    void anArgon2idCaseWithoutBothCostsFails() throws IOException {
+        for (String member : List.of("time_cost", "memory_kib")) {
+            ObjectNode doc = withRaisedCost();
+            raisedCost(doc).remove(member);
+            failsOnce(doc, "index", "argon2id idf_params");
+        }
+    }
+
+    @Test
+    void anHmacCaseThatStatesACostFails() throws IOException {
+        ObjectNode doc = copy();
+        ((ObjectNode) indexCase(doc, "exact-ascii").path("declaration").path("idf_params"))
+                .put("time_cost", 4);
+        failsOnce(doc, "index", "hmac-sha512 with idf_params");
+    }
+
     @Test
     void anUnbuiltSuiteIsSkippedVisibly() throws IOException {
         List<CrossConsume.Pair> pairs = consume(copy().put("suite_id", "0xFF02"));

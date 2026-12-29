@@ -335,7 +335,12 @@ follow:
   rows, so a lookup there is refused.
 - **Pagination on a lookup is refused,** because `LIMIT` would count rows the
   check then drops. Read the rows, which one bucket bounds, and slice them in
-  Python. Counting, grouping and `OR` are the same.
+  Python. Counting, grouping and `OR` are the same. So is a mapped attribute
+  that counts: a `column_property()` or a `with_expression()` with an aggregate
+  or a window in it, on the class or on one loaded beside it. A function the
+  adapter does not know, such as `initcap()`, is taken for an aggregate. Leave
+  such an attribute out with `defer()` and read it afterwards. One that counts
+  the row's own children in a subquery is served.
 - **On a `tenant_bound` column, filter on your plaintext tenant column too:**
   `where(P.ssn == v, P.tenant_id == tenant)`. Another tenant's row can share
   the bucket by chance, and it cannot be decrypted under this tenant, so
@@ -544,8 +549,11 @@ Know its limits before you use it on a table that matters:
 
 Prefer a new column to changing the type of the old one.
 [*Migrations with Alembic*](#migrations-with-alembic) says what a changed type
-does on PostgreSQL. On SQLite the old values are then not bytes, which this
-version misreads ([#580](https://github.com/fieldseal-dev/fieldseal-spec/issues/580)).
+does on PostgreSQL. On SQLite the old values may then not be bytes. In
+`permissive` and `readonly` the adapter reads one that is already of the
+column's type, so text in a `str` column and an integer in an `int` one, and
+refuses the rest by name. What a `Numeric` or a `DateTime` stored on SQLite is
+always refused: give those a new column.
 
 ## What is built
 

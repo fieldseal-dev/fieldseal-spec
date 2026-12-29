@@ -1347,8 +1347,8 @@ jobs:
 
       # The SQLAlchemy adapter as a producer (docs/31 §8): rows written
       # through an installed engine and a Session, the columns read back past
-      # the types. Its corpus holds the matrix's one Argon2id index case
-      # (docs/08 §4.7). Produced from SQLite; the Postgres leg of
+      # the types. Its corpus holds the matrix's Argon2id index cases, one of
+      # them at a raised cost (docs/08 §4.7). Produced from SQLite; the Postgres leg of
       # sqlalchemy-adapter runs the same producer through
       # tests/test_cross_produce.py. `[dev]` because the producer shares the
       # test suite's conftest, which imports pytest.
