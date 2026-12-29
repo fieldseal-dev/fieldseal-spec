@@ -396,16 +396,22 @@ def _named_in(el: Any, sight: _Sight) -> set[int]:
     return out
 
 
-#: Compiles nothing: a statement's compile state asks for a compiler.
-_COMPILER = StrCompileDialect().statement_compiler(StrCompileDialect(), None)
+_DIALECT = StrCompileDialect()
+
+
+def _compile_state(select: Any) -> Any:
+    """What SQLAlchemy works out of a select before it writes any SQL. It asks
+    for a compiler, which compiles nothing here, and each call gets its own:
+    the ORM leaves every `with_loader_criteria()` it meets on the compiler."""
+    return select._compile_state_factory(
+        select, _DIALECT.statement_compiler(_DIALECT, None))
 
 
 def _froms(select: Any) -> list[Any]:
     """The FROMs of a select standing alone, a correlated one included.
     `Select.get_final_froms()` compiles the whole statement first, which fails
     where a subquery that correlates is taken out of the select around it."""
-    return list(select._compile_state_factory(
-        select, _COMPILER)._get_display_froms())
+    return list(_compile_state(select)._get_display_froms())
 
 
 def written(select: Any) -> Any:
@@ -418,7 +424,7 @@ def written(select: Any) -> Any:
     own compile state is asked, rather than a list of those spellings."""
     if select._propagate_attrs.get("compile_state_plugin") != "orm":
         return select
-    return select._compile_state_factory(select, _COMPILER).statement
+    return _compile_state(select).statement
 
 
 def _which(table: Any) -> int:

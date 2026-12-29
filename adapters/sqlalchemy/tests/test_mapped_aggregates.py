@@ -36,7 +36,9 @@ from sqlalchemy.orm import (
     undefer,
     undefer_group,
     with_expression,
+    with_loader_criteria,
 )
+from sqlalchemy.orm.util import LoaderCriteriaOption
 
 from fieldseal_sqlalchemy import (
     Encrypted,
@@ -372,6 +374,28 @@ def test_an_option_another_listener_adds_is_read_too(world: World) -> None:
         event.listen(s, "do_orm_execute", add)
         refused(lambda: s.scalars(
             sa.select(P).where(P.email == world.two)).all(), match=ADDED)
+
+
+def test_no_lookup_leaves_its_criteria_for_the_next(
+        world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SQLAlchemy keeps the `with_loader_criteria()` of a compile on its
+    compiler. One compiler for every check kept them all, and each lookup
+    resolved every one before it (review of #628)."""
+    held: list[int] = []
+    given = LoaderCriteriaOption.get_global_criteria
+
+    def note(self: Any, attributes: Any) -> None:
+        given(self, attributes)
+        held.append(max(len(v) for k, v in attributes.items()
+                        if k[0] == "additional_entity_criteria"))
+
+    monkeypatch.setattr(LoaderCriteriaOption, "get_global_criteria", note)
+    P = world.P
+    with Session(world.engine) as s:
+        for n in range(3):
+            assert s.scalars(sa.select(P).where(P.email == world.two).options(
+                with_loader_criteria(P, P.plain != f"no{n}"))).one().id == 2
+    assert set(held) == {1}
 
 
 def test_the_legacy_query_and_a_projection(world: World) -> None:
