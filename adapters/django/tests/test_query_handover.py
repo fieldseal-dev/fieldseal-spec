@@ -42,7 +42,15 @@ from fieldseal_django.query import FieldsealQuerySet
 
 from . import test_tenant_lookup as tenants
 from .models import LoyaltyAccount, Patient, TenantTextInPlace, Visit
-from .test_combined_querysets import ADA, ALL, Rows, ada, joined_bucket, neo
+from .test_combined_querysets import (
+    ADA,
+    ALL,
+    Rows,
+    ada,
+    given,
+    joined_bucket,
+    neo,
+)
 
 pytestmark = pytest.mark.django_db
 
@@ -60,11 +68,6 @@ def manager(queryset_class):
     made = Manager.from_queryset(queryset_class)()
     made.model = Patient
     return made
-
-
-def given(queryset, query):
-    queryset.query = query
-    return queryset
 
 
 # -- a queryset of ours takes the obligations over -----------------------------
@@ -702,13 +705,11 @@ GROUPED = {
 JOINED = {
     "the relation is there": lambda: _visited(
         seen__isnull=False).values("pk"),
-    "of our own queryset": lambda: Patient.objects.annotate(
-        seen=FilteredRelation("visit", condition=Q(_in_bucket("pk")))
-        ).filter(seen__isnull=False).values("pk"),
-    "merged by |": lambda: (Patient.objects.filter(pk=-1) | (
-        Patient.objects.annotate(seen=FilteredRelation(
-            "visit", condition=Q(_in_bucket("pk"))))
-        .filter(seen__isnull=False))).values("pk"),
+    # Only by its query: `annotate()` of ours refuses the condition (#585).
+    "of our own queryset": lambda: given(
+        Patient.objects.all(), _visited(seen__isnull=False).query).values("pk"),
+    "merged by |": lambda: (Patient.objects.filter(pk=-1) | given(
+        Patient.objects.all(), _visited(seen__isnull=False).query)).values("pk"),
     "counted": lambda: _visited().annotate(
         n=Count("seen")).filter(n__gt=0).values("pk"),
     "one level down": lambda: Patient._base_manager.filter(

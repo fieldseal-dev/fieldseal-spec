@@ -733,10 +733,13 @@ naming `_UncheckedQuery`.
 On a model with an encrypted column, `exclude(pk__in=...)`, `difference()` and
 `Exists()` refuse a queryset that holds `.candidates()` rows at any depth, not
 only directly. `^` does too. That includes a queryset that only sorts a slice,
-groups or joins (`FilteredRelation`) by them. On any other model nothing refuses
-them, and the answer can miss rows. The same goes for a condition in an
-annotation, such as `Case(When(pk__in=qs.candidates(), ...))`, on every model.
-Use the verified primary keys in all of these.
+groups or joins (`FilteredRelation`) by them, and one that an expression
+negates, as in `annotate(rest=Case(When(~Q(pk__in=...), ...)))` or
+`aggregate(n=Count("pk", filter=~Q(pk__in=...)))`. On any other model nothing
+refuses them, and the answer can miss rows. A condition that is not negated,
+such as `annotate(has=Case(When(pk__in=qs.candidates(), then=1), default=0))`,
+is served on every model: `filter(has=1)` returns the candidates, and
+`filter(has=0)` misses rows. Use the verified primary keys in all of these.
 
 Two more things do not go through the adapter:
 

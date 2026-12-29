@@ -66,6 +66,7 @@ from collections.abc import AsyncIterator, Iterator
 from typing import Any, NoReturn
 
 from django.db import models
+from django.db.models.expressions import NegatedExpression
 from django.db.models.query import EmptyQuerySet, ValuesIterable
 from django.db.models.sql import (
     AND,
@@ -117,7 +118,8 @@ class _Bucketed:
 
 
 def _embedded_index_query(value: Any, bucket_only: bool = False,
-                          expressions_only: bool = False) -> Any:
+                          expressions_only: bool = False,
+                          subtracted_only: bool = False) -> Any:
     """The first embedded `Query` a blind index selected the rows of, or None.
 
     `filter(x__in=qs)` hands Django the queryset, so `resolve_expression`
@@ -132,6 +134,10 @@ def _embedded_index_query(value: Any, bucket_only: bool = False,
     `Subquery` *wrapping* the same queryset has no layer beneath it and is
     refused wherever it appears.
 
+    `subtracted_only` finds the ones below a negation or an XOR inside
+    `value`: `Case(When(~Q(pk__in=bucket), ...))` (#585). There the wider
+    bucket takes rows out, whatever is later done with the expression.
+
     An iterable operand is deliberately not iterated. `__in` values are
     consumed twice -- here and again by the SQL compiler -- and a generator
     handed to both would arrive at the second exhausted, which is the hazard
@@ -145,18 +151,27 @@ def _embedded_index_query(value: Any, bucket_only: bool = False,
     is exact by its own marks, and the bucket one level below it is what gets
     subtracted. So are the values it returns (`index_lookups`).
     """
-    stack = [value]
+    stack = [(value, not subtracted_only)]
     while stack:
-        node = stack.pop()
-        if expressions_only and isinstance(node, (models.QuerySet, models.Q)):
+        node, wanted = stack.pop()
+        if expressions_only and isinstance(node, models.QuerySet):
             continue
         query = getattr(node, "query", node)
-        if (isinstance(query, Query)
+        if (wanted and isinstance(query, Query)
                 and not (bucket_only and is_verifying(query))
                 and index_lookups(query, embedded=True, returned=True)):
             return query
-        stack.extend(_parts(node))
+        wanted = wanted or _subtracts(node)
+        stack.extend((part, wanted) for part in _parts(node))
     return None
+
+
+def _subtracts(node: Any) -> bool:
+    """Whether what is below `node` is negated: `~Q(...)`, `~Exists(...)`, and
+    XOR, which is negation once expanded."""
+    return (isinstance(node, NegatedExpression)
+            or (isinstance(node, (models.Q, WhereNode))
+                and (node.negated or node.connector == models.Q.XOR)))
 
 
 def _parts(node: Any) -> list[Any]:
@@ -164,7 +179,10 @@ def _parts(node: Any) -> list[Any]:
 
     An operand, and the ordering of a query, are not resolved yet when they
     are read: a condition in them (`Case(When(pk__in=bucket, ...))`) is still
-    a `Q`, which has no source expressions and holds the queryset itself.
+    a `Q`, which has no source expressions and holds the queryset itself. A
+    `FilteredRelation` holds its condition the same way, and a lookup built by
+    hand takes a queryset (`In(F("pk"), bucket)`) or a `Q`
+    (`Exact(Value(True), ~Q(pk__in=bucket))`) on its right for a plain value.
     """
     if isinstance(node, (list, tuple, set, frozenset)):
         # `pk__in=[Subquery(bucket)]`; plain values are not walked.
@@ -172,8 +190,14 @@ def _parts(node: Any) -> list[Any]:
     if isinstance(node, models.Q):
         return [child[1] if isinstance(child, (list, tuple)) else child
                 for child in node.children]
+    if isinstance(node, models.FilteredRelation):
+        return [node.condition]
     getter = getattr(node, "get_source_expressions", None)
-    return [] if getter is None else list(getter())
+    parts = [] if getter is None else list(getter())
+    if (isinstance(node, models.Lookup)
+            and isinstance(node.rhs, (models.QuerySet, models.Q))):
+        parts.append(node.rhs)
+    return parts
 
 
 def index_lookups(query: Any, embedded: bool = False,
@@ -948,8 +972,11 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         # than the queryset, so `resolve_expression` never sees it either.
         # Measured before this call existed: served, unverified, in both
         # directions.
-        self._refuse_embedded_index(args, kwargs, "exclude" if negate
-                                    else "filter")
+        # A `Q` is read by its own walk, which knows more of the position.
+        method = "exclude" if negate else "filter"
+        self._refuse_embedded_index(
+            [arg for arg in args if not isinstance(arg, models.Q)], kwargs,
+            method)
         out: list[_Obligation | _Bucketed] = []
         for key in list(kwargs):
             ob = self._predicate(key, kwargs, negate, verifying)
@@ -958,8 +985,10 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         for arg in args:
             if not isinstance(arg, models.Q):
                 self._refuse_expression_predicate(
-                    arg, "exclude" if negate else "filter",
-                    "as a positional argument")
+                    arg, method, "as a positional argument")
+                if negate:
+                    self._refuse_bucket_operand(
+                        f"exclude({type(arg).__name__}(...))", arg)
             # `exclude(Q(...))` enters the walk already negated on both
             # counts: verification cannot decide the row, and the row may not
             # be there to decide. The two are separate below.
@@ -1331,10 +1360,15 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
                 self._refuse_embedded_index((child,), {}, "filter")
                 self._refuse_expression_predicate(child, "filter",
                                                   "inside a Q")
+                if subtractive is not None:
+                    self._refuse_bucket_operand(
+                        f"Q({type(child).__name__}(...))", child)
                 continue
             key, value = str(child[0]), child[1]
             if subtractive is not None:
                 self._refuse_bucket_operand(f"Q({key}=...)", value)
+            else:
+                self._refuse_subtracted_index((value,), f"Q({key}=...)")
             field, lookup, traversed = self._resolve(key)
             if not isinstance(field, Encrypted):
                 continue
@@ -1654,6 +1688,7 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
             self._refuse_sql_answered("aggregate")
         for expr in (*args, *kwargs.values()):
             self._check_computed_expression(expr, "aggregate")
+        self._refuse_subtracted_index((*args, *kwargs.values()), "aggregate()")
         return super().aggregate(*args, **kwargs)
 
     def update(self, **kwargs: Any) -> int:
@@ -2034,6 +2069,7 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         keys. Per spec §10.2 it does not point at `.candidates()`, which
         would be the wrong answer for half the callers who followed it.
         """
+        self._refuse_subtracted_index((*args, *kwargs.values()), f"{method}()")
         for expr in (*args, *kwargs.values()):
             query = _embedded_index_query(expr, expressions_only=True)
             if query is None:
@@ -2051,6 +2087,24 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
                 "from their primary keys "
                 "(Exists(Model.objects.filter(pk__in=[o.pk for o in qs])))."
             )
+
+    def _refuse_subtracted_index(self, exprs: Any, at: str) -> None:
+        """Refuse a bucket that an expression negates, at any depth (#585).
+
+        `exclude()` and `~Q` in a `filter()` were read, and the same `~Q` in
+        the condition of a `When`, of an aggregate or of `annotate()` itself
+        was not: `annotate(rest=Case(When(~Q(pk__in=bucket), then=1),
+        default=0)).filter(rest=1)` lost the rows that only share the index
+        value. Here the position is in the expression, so it needs no guess
+        about what the name is used for later.
+        """
+        for expr in exprs:
+            if _embedded_index_query(expr, bucket_only=True,
+                                     subtracted_only=True) is not None:
+                self._refuse_subtractive(
+                    f"`{at}` negates, inside an expression, a queryset whose "
+                    "rows a blind index selected (`.candidates()`)."
+                )
 
     def _refuse_ciphertext_computation(self, args: Any, kwargs: Any,
                                        method: str) -> None:
