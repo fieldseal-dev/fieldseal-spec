@@ -16,6 +16,7 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+import textwrap
 import threading
 import uuid
 from collections.abc import Callable
@@ -272,9 +273,10 @@ def test_the_loop_does_not_undo_a_write_made_meanwhile(
 
 @pytest.mark.skipif(DB != "sqlite", reason="the README's engine is SQLite")
 def test_the_backfill_command_runs_as_printed(tmp_path: Path) -> None:
-    blocks = {b.splitlines()[0]: b for b in re.findall(
-        r"^```(?:python|sh)\n(.*?)^```$", README.read_text("utf-8"),
-        re.M | re.S)}
+    blocks = {b.splitlines()[0]: b for b in (
+        textwrap.dedent(found[2]) for found in re.finditer(
+            r"^( *)```(?:python|sh)\n(.*?)^\1```$",
+            README.read_text("utf-8"), re.M | re.S))}
     app = tmp_path / "app"
     app.mkdir()
     old = "    id: Mapped[int] = mapped_column(primary_key=True)\n"
@@ -301,15 +303,35 @@ def test_the_backfill_command_runs_as_printed(tmp_path: Path) -> None:
              script.replace("\\\n", " ").splitlines() if line]
     assert [line[1:3] for line in lines] == [
         ["lock", "app.models:Base"], ["backfill", "init"],
-        ["backfill", "encrypt"]]
-    for _, *args in lines:
+        ["backfill", "encrypt"], ["backfill", "reindex"],
+        ["backfill", "reindex"]]
+
+    def tool(args: list[str]) -> str:
         done = subprocess.run(
             [sys.executable, "-c", "import sys; from fieldseal_sqlalchemy"
              ".cli import main; sys.exit(main())", *args],
             cwd=tmp_path, env=env, capture_output=True, text=True)
         assert done.returncode == 0, done.stderr
-    assert '"values_written": 1' in done.stdout
+        return done.stdout
+
+    lock, init, encrypt, fill, check = (args for _, *args in lines)
+    for args in (lock, init):
+        tool(args)
+    assert '"values_written": 1' in tool(encrypt)
     with sqlite3.connect(tmp_path / "app.db") as c:
         rows = c.execute("SELECT length(email), length(email_bidx) "
                          "FROM patient ORDER BY id").fetchall()
+        c.execute("ALTER TABLE patient ADD COLUMN email_v2 BLOB")
     assert rows == [(126, 2), (None, None)]
+
+    # *Fill a new index*: the second index, declared, locked and filled
+    index = models[models.index("    email_bidx:"):].rstrip("\n")
+    second = index.replace("email_bidx", "email_v2").replace(
+        'source="email"', 'source="email", index_id="v2", building=True')
+    with (app / "models.py").open("a", encoding="utf-8") as f:
+        f.write(second + "\n")
+    tool(lock)
+    assert '"index_complete": true' in (out := tool(fill))
+    assert '"values_written": 1' in out
+    assert '"matched": 1, "mismatched": 0' in tool(check)
+    assert '"values_written": 0' in tool(fill)

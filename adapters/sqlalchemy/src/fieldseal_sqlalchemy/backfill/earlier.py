@@ -171,7 +171,10 @@ def check_earlier_runs(conn: Connection, p: Plan) -> list[str]:
                         f"added since run {run.run_id} ({run.status}) wrote "
                         "values in it. The rows that run converted have no "
                         f"value in {index_id!r} until a reindex run fills "
-                        "it (PROCEDURE §4, §13).")
+                        "it: `fieldseal-sqlalchemy backfill reindex "
+                        f"{p.table.fullname} --target "
+                        f"{by_uuid.get(uuid_hex, uuid_hex)}={index_id}` "
+                        "(PROCEDURE §4, §13).")
         if members:
             raise BackfillError(
                 f"refused: run {run.run_id} ({run.status}), a {run.job} "
@@ -208,14 +211,15 @@ def _route(members: list[str]) -> str:
     if any(m.endswith("serves lookups)") for m in members):
         return (" An index added since a run converted the column has no "
                 "value in the rows that run converted: declare it with "
-                "building=True, fill it with a reindex run, and switch to it "
-                "once that run completes with no failure in the column "
-                "(PROCEDURE §13.4).")
+                "building=True, fill it with `fieldseal-sqlalchemy backfill "
+                "reindex`, and remove building=True once that run completes "
+                "with no failure in the column (PROCEDURE §13.4).")
     if any(".indexes[" in m for m in members):
         return (" A changed declaration under the same index_id is never "
                 "the way to change an index: declare the new one under a "
-                "new index_id with building=True and fill it with a reindex "
-                "run (spec §7.8; PROCEDURE §13).")
+                "new index_id with building=True and fill it with "
+                "`fieldseal-sqlalchemy backfill reindex` (spec §7.8; "
+                "PROCEDURE §13).")
     return ""
 
 
@@ -260,8 +264,9 @@ def _declared_again(history: dict[str, list[tuple[state.Run, set[str]]]],
                 continue
             gap = next((r for r, ids in runs
                         if r.job == "encrypt" and index_id not in ids
-                        and (r.started_at, r.run_id)
-                        > (first.started_at, first.run_id)), None)
+                        # Times are whole seconds: of two runs started
+                        # within one, neither is known to be the later.
+                        and r.started_at > first.started_at), None)
             if gap is None:
                 continue
             out.append(
@@ -271,9 +276,9 @@ def _declared_again(history: dict[str, list[tuple[state.Run, set[str]]]],
                 f"{gap.run_id}, and is declared again now under the same "
                 "index_id. Its column may hold values that the writers of "
                 "the window in which it was not declared left stale, and "
-                "nothing re-derives them: run reindex's sample check over it, "
-                "or declare it under a new index_id (PROCEDURE §4, §13.2, "
-                "§13.5).")
+                "nothing re-derives them: run `fieldseal-sqlalchemy backfill "
+                "reindex --check` over it, or declare it under a new index_id "
+                "(PROCEDURE §4, §13.2).")
     return out
 
 

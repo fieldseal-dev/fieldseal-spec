@@ -249,3 +249,87 @@ def test_alembic_leaves_the_state_tables_alone(tool: Tool) -> None:
     assert {f"DropTableOp {n}" for n in ours} <= set(alone)
     both = proposed([tool.app.md, state_metadata])
     assert not [op for op in both if op.split()[-1] in ours]
+
+
+# -- reindex and its check -------------------------------------------------
+
+def test_bf33_reindex_through_the_command(
+        open_app: Any, capsys: Any, monkeypatch: Any) -> None:
+    values = emails(12)
+    first = open_app()
+    first.seed("email_old", values)
+    first.go(sources={"email": "email_old"})
+    tool = Tool(lambda: open_app(email_new={}), capsys, monkeypatch)
+    assert report.REINDEX_END == text(7)
+    fill = ("reindex", "bf_person", "--target", "email=v2",
+            "--rows-per-second", "100000")
+    # before the run, the check compares nothing, which is not a pass
+    code, out, err = tool(*fill, "--check")
+    assert code == 1 and "compared nothing" in err
+    assert "none has a value in v2" in out
+    # no acknowledgement: no plaintext is converted (PROCEDURE §9 item 1)
+    code, out, err = tool(*fill)
+    assert (code, err) == (0, "")
+    assert report.REINDEX_END in out and report.NOT_INDEXED not in out
+    doc = json.loads(out.splitlines()[-1])
+    assert (doc["job"], doc["index_complete"], doc["values_written"]) == (
+        "reindex", True, 12)
+    assert "fully_converted" not in doc
+    code, out, err = tool(*fill, "--check", "--sample", "5")
+    assert (code, err) == (0, "")
+    doc = json.loads(out.splitlines()[-1])
+    assert (doc["n"], doc["targets"][0]["sampled"],
+            doc["targets"][0]["matched"]) == (5, 5, 5)
+    assert "reservoir sampling" in doc["method"]
+    assert set(tool.jobs) == {"reindex"}
+    # a planted value, and one for no value
+    tool.app.sql("UPDATE bf_person SET email_new = :v WHERE id = 1",
+                 {"v": b"\x00\x01"})
+    code, out, err = tool(*fill, "--check")
+    assert code == 1 and "1 mismatch(es) and 0 failure(s)" in err
+    assert "A mismatch is a row" in out
+    tool.app.sql("UPDATE bf_person SET email = NULL WHERE id = 1")
+    # a value that no longer decrypts is a failure, and not a pass either
+    damaged = bytearray(tool.app.raw("email")[2])
+    damaged[-1] ^= 1
+    tool.app.sql("UPDATE bf_person SET email = :v WHERE id = 2",
+                 {"v": bytes(damaged)})
+    code, _, err = tool(*fill, "--check")
+    assert code == 1 and "0 mismatch(es) and 1 failure(s)" in err
+    code, out, _ = tool(*fill)
+    assert code == 0 and out.splitlines()[4] == report.NOT_INDEXED
+    assert report.REINDEX_END in out
+    assert json.loads(out.splitlines()[-1])["index_complete"] is False
+    assert leaks(tool.output, tool.app, values) == []
+
+
+def test_bf45_a_column_with_no_envelope_passes_the_check(
+        open_app: Any, capsys: Any, monkeypatch: Any) -> None:
+    tool = Tool(lambda: open_app(email_new={}), capsys, monkeypatch)
+    code, out, err = tool("reindex", "bf_person", "--target", "email=v2",
+                          "--check")
+    assert (code, err) == (0, "")
+    assert "holds no envelope" in out
+
+
+@pytest.mark.parametrize("args, message", [
+    (("--target", "email"), "COLUMN=INDEX_ID"),
+    (("--target", "email=v2", "--sample", "5"), "add --check"),
+    (("--target", "email=v2", "--check", "--sample", "0"), "at least 1")])
+def test_bad_reindex_arguments_are_refused(
+        open_app: Any, capsys: Any, monkeypatch: Any,
+        args: tuple[str, ...], message: str) -> None:
+    tool = Tool(lambda: open_app(email_new={}), capsys, monkeypatch)
+    code, _, err = tool("reindex", "bf_person", *args)
+    assert code == 1 and message in err
+    assert tool.app.runs() == []
+
+
+def test_a_run_left_running_blocks_another_job(
+        open_app: Any, capsys: Any, monkeypatch: Any) -> None:
+    app = open_app()
+    app.seed("email_old", emails(20))
+    run_id = app.killed(2, sources={"email": "email_old"})
+    tool = Tool(lambda: open_app(email_new={}), capsys, monkeypatch)
+    code, _, err = tool("reindex", "bf_person", "--target", "email=v2")
+    assert code == 1 and run_id in err

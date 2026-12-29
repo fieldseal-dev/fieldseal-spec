@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import sqlalchemy as sa
@@ -28,7 +28,7 @@ from .database import Database, check_engine
 MIN_SQLITE_YIELD = 0.1
 
 #: The jobs this version runs.
-JOBS = ("encrypt",)
+JOBS = ("encrypt", "reindex")
 
 #: §3.6 types whose legacy column already holds the rendering, so that a
 #: value converted to bytes by a migration can be encrypted in place.
@@ -129,6 +129,8 @@ class Target:
     source: sa.Column[Any] | None
     #: every declared index, serving and building, and the key of its column
     indexes: tuple[tuple[str, IndexBinding], ...]
+    #: for `reindex`, the one it fills
+    fill: tuple[str, IndexBinding] | None = None
 
     @property
     def uuid(self) -> str:
@@ -158,6 +160,12 @@ class Plan:
     notes: tuple[str, ...] = ()
 
     @property
+    def index_columns(self) -> list[sa.Column[Any]]:
+        """The index columns a batch selects: `reindex`'s targets."""
+        return [self.table.c[t.fill[0]] for t in self.targets
+                if t.fill is not None]
+
+    @property
     def in_place_conversions(self) -> list[str]:
         """The targets PROCEDURE §6.1 and §9 item 6 name for this binding:
         every in-place one on Postgres, where a cast to `bytea` decodes
@@ -177,17 +185,45 @@ def encrypt_plan(at: Site, table: str, columns: Sequence[str] | None = None,
     `sources` maps one to its legacy column (the two-column shape). `tenant`
     is the column that holds each row's tenant (PROCEDURE §5.5).
     """
-    return _plan(at, at.table(table), columns, sources or {}, tenant)
+    return _plan("encrypt", at, at.table(table), columns, tenant,
+                 sources=sources)
 
 
-def _plan(at: Site, installed: TableState, columns: Sequence[str] | None,
-          sources: Mapping[str, str], tenant: str | None,
+def reindex_plan(at: Site, table: str, targets: Sequence[tuple[str, str]],
+                 tenant: str | None = None, *, check: bool = False) -> Plan:
+    """Resolve and check a `reindex` run over `table` (PROCEDURE §13), or
+    with `check` §13.5's sample check, which writes nothing: it runs under
+    any read mode, and also over an index that serves lookups.
+
+    `targets` are `(encrypted column, index_id)` pairs, one per column.
+    """
+    fill: dict[str, str] = {}
+    for column, index_id in targets:
+        if column in fill:
+            raise BackfillError(
+                f"--target names {column} twice ({fill[column]!r} and "
+                f"{index_id!r}). A reindex run fills one index per column "
+                "(PROCEDURE §13.1); run them one after the other.")
+        fill[column] = index_id
+    if not fill:
+        raise BackfillError(
+            "a reindex run needs a target: --target COLUMN=INDEX_ID "
+            "(PROCEDURE §13.1).")
+    return _plan("reindex", at, at.table(table), list(fill), tenant,
+                 fill=fill, check=check)
+
+
+def _plan(job: str, at: Site, installed: TableState,
+          columns: Sequence[str] | None, tenant: str | None, *,
+          sources: Mapping[str, str] | None = None,
+          fill: Mapping[str, str] | None = None, check: bool = False,
           members: dict[str, dict[str, str] | None] | None = None) -> Plan:
-    """`encrypt_plan`. A resume passes `members`, each column's `tenant`
-    member as `plan_for` read it from the live declarations; the refusals
-    that a tenant is missing or unused are then not made, because the
-    comparison names the member."""
-    job = "encrypt"
+    """Every job's plan. With `check`, it is for a check, which writes
+    nothing. A resume passes `members`, each column's `tenant` member as
+    `plan_for` read it from the live declarations; the refusals that a tenant
+    is missing or unused are then not made, because the comparison names the
+    member."""
+    sources, fill = sources or {}, fill or {}
     table: sa.Table = installed.table
     name = table.fullname
     names = list(installed.encrypted) if columns is None else list(columns)
@@ -211,7 +247,16 @@ def _plan(at: Site, installed: TableState, columns: Sequence[str] | None,
     targets = tuple(Target(
         table.c[c], installed.encrypted[c], _source(table, c, sources.get(c)),
         tuple(installed.siblings.get(c, ()))) for c in names)
-    _check_shapes(at, name, targets)
+    if at.client.read_mode == "readonly" and not check:
+        raise BackfillError(
+            f"the client is `readonly`, and `{job}` writes (PROCEDURE §2 "
+            "item 4). In the setup function, build it with "
+            "read_mode='permissive' for this job.")
+    if job == "encrypt":
+        _check_shapes(at, name, targets)
+    if job == "reindex":
+        targets = tuple(replace(t, fill=_fill(name, t, fill[t.column.key],
+                                              check)) for t in targets)
 
     dialect = at.db.engine.dialect
     tenant_column, kind = None, None
@@ -249,18 +294,21 @@ def _plan(at: Site, installed: TableState, columns: Sequence[str] | None,
         document = config.build(
             job=job,
             table_uuid=targets[0].binding.table_uuid,
-            write_suite=at.client.write_suite,
+            # a job that writes no envelope records none (PROCEDURE §4)
+            write_suite=at.client.write_suite if job == "encrypt" else None,
             cursor=[(k.name, k.kind) for k in key],
             targets=[config.Target(
                 t.uuid, t.binding.kind,
                 None if t.source is None else catalog.name(t.source),
-                tuple(i.index_id for _, i in t.indexes), members[t.uuid])
+                tuple(i.index_id for _, i in (
+                    t.indexes if t.fill is None else [t.fill])),
+                members[t.uuid])
                 for t in targets],
             indexes=at.client.indexes,
         )
     if not any(members.values()):
         tenant_column = kind = None
-    versions, notes = _versions(at, table)
+    versions, notes = _versions(at, table) if job == "encrypt" else ((), [])
     text = config.serialize(document)
     return Plan(
         site=at, job=job, table=table, key=key, targets=targets,
@@ -282,13 +330,34 @@ def _source(table: sa.Table, target: str,
     return found
 
 
+def _fill(table: str, t: Target, index_id: str,
+          check: bool) -> tuple[str, IndexBinding]:
+    """The index a `reindex` run fills on `t` (PROCEDURE §13.1)."""
+    label = f"--target {t.column.key}={index_id}"
+    found = next((i for i in t.indexes if i[1].index_id == index_id), None)
+    if found is None:
+        raise BackfillError(
+            f"{label}: {table}.{t.column.key} declares no index "
+            f"{index_id!r} (it declares "
+            f"{', '.join(repr(i.index_id) for _, i in t.indexes) or 'none'})."
+            " Declare it beside the serving one, in its own IndexColumn, with "
+            "building=True (PROCEDURE §13.1, docs/31 §2.3).")
+    if not found[1].building and not check:
+        raise BackfillError(f"{label}: " + _SERVES.format(
+            index=repr(index_id), column=f"{table}.{t.column.key}"))
+    return found
+
+
+_SERVES = (
+    "{index} serves {column}'s lookups. A reindex target must not: until "
+    "every row has it, a lookup through it misses every row the run has not "
+    "reached, with nothing raised (PROCEDURE §13.1). Declare it with "
+    "building=True, and remove that only once the conditions of PROCEDURE "
+    "§13.4 hold.")
+
+
 def _check_shapes(at: Site, name: str, targets: Sequence[Target]) -> None:
     mode = at.client.read_mode
-    if mode == "readonly":
-        raise BackfillError(
-            "the client is `readonly`, and `encrypt` writes (PROCEDURE §2 "
-            "item 4). In the setup function, build it with "
-            "read_mode='permissive' for this job.")
     in_place = [t for t in targets if t.source is None]
     refused = [f"{t.column.key} ({t.binding.kind})" for t in in_place
                if t.binding.kind not in _IN_PLACE_KINDS]
@@ -385,6 +454,7 @@ def plan_for(at: Site, run: state.Run) -> Plan:
     gone: list[str] = []
     columns: list[str] = []
     sources: dict[str, str] = {}
+    fill: dict[str, str] = {}
     tenants: dict[str, dict[str, str] | None] = {}
     tenant: str | None = None
     for entry in stored["columns"]:
@@ -394,6 +464,21 @@ def plan_for(at: Site, run: state.Run) -> Plan:
             gone.append(f"columns[{u}]")
             continue
         columns.append(key)
+        if run.job == "reindex":
+            # The targets are the run's own (PROCEDURE §13.1).
+            ids = [i.get("index_id") for i in entry["indexes"]]
+            declared = {i.index_id: i
+                        for _, i in installed.siblings.get(key, ())}
+            if len(ids) != 1 or ids[0] not in declared:
+                gone.append(f"columns[{u}].indexes{ids}{config.REMOVED}")
+                continue
+            if not declared[ids[0]].building:
+                raise BackfillError(
+                    f"run {run.run_id} cannot be resumed: " + _SERVES.format(
+                        index=repr(ids[0]), column=f"{table.fullname}.{key}")
+                    + " Then resume, or abandon the run. Nothing was "
+                    "written.")
+            fill[key] = ids[0]
         if entry["source"] is not None:
             source = by_name.get(entry["source"])
             if source is None or isinstance(source.type,
@@ -440,7 +525,8 @@ def plan_for(at: Site, run: state.Run) -> Plan:
         members[u] = shared if b.tenant_bound else None
         if b.tenant_bound and shared is None:
             unplaced.append(f"columns[{u}].tenant")
-    live = _plan(at, installed, columns, sources, tenant, members)
+    live = _plan(run.job, at, installed, columns, tenant, sources=sources,
+                 fill=fill, members=members)
     differing = sorted({*config.differences(stored, live.config), *unplaced})
     if differing or live.config_hash != run.config_hash:
         raise BackfillError(_refusal(run.run_id, differing or ["config"]))

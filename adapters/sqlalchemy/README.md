@@ -451,11 +451,43 @@ can start.
 - **There is no `verify` job yet,** so nothing here proves that no plaintext is
   left ([`docs/31`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md) §12).
 
-### Rotate keys, or fill an index
+### Fill a new index
 
-The command does neither yet. Both come down to writing each value again through
-the adapter, and this loop does that. The test suite runs it on PostgreSQL and
-SQLite.
+A new index, or one that replaces another, starts empty for the rows you already
+have. `backfill reindex` fills it from the encrypted values and changes nothing
+else. For a second index on `patient.email`:
+
+1. Declare it beside the old one, in its own column, under a new `index_id` and
+   with `building=True`: every write fills it, and lookups still use the old one.
+   Add its column, update the lockfile, and deploy to every process that writes.
+2. Fill the rows written before, then check a random sample of them:
+
+   ```sh
+   fieldseal-sqlalchemy backfill reindex patient --setup app.backfill:setup \
+       --target email=v2
+   fieldseal-sqlalchemy backfill reindex patient --setup app.backfill:setup \
+       --target email=v2 --check
+   ```
+
+3. Run the first command again. When the first run failed no value, the second
+   wrote and failed none, and the check found no mismatch, remove
+   `building=True` from the new index, delete the old one or mark it
+   `building=True`, and deploy.
+
+- **Switch only then.** A row without the new value is missed by a lookup, with no
+  error.
+- **It fills what is missing and never corrects what is there.** An index that was
+  removed and is declared again needs its column emptied first (see
+  [*The lockfile*](#the-lockfile)).
+- `--check` exits 1 on a mismatch, a failure, or when there was nothing to
+  compare. `--sample N` sets how many rows it takes (1,000).
+- `--tenant`, the limits, `resume` and `abandon` are `encrypt`'s.
+
+### Rotate keys
+
+The command has no `rotate` job yet. Until it does, write each value again
+through the adapter, which this loop does. The test suite runs it on PostgreSQL
+and SQLite.
 
 ```python
 import time
@@ -493,19 +525,6 @@ def write_back(engine, table, columns, *, where=None, batch=100, after=None):
             time.sleep(0.25)  # lets a waiting writer in
 ```
 
-**Fill an index declared `building=True`.** Then remove `building=True` once no
-row lacks it, that is, once
-`select(func.count()).where(E.is_not(None), B.is_(None))` returns 0:
-
-```python
-E, B = patient.c.email, patient.c.email_bidx_v2
-write_back(engine, patient, {"email": "email"}, where=B.is_(None) & E.is_not(None))
-```
-
-An index that was removed and is declared again needs its column emptied first
-(see [*The lockfile*](#the-lockfile)): this filter and this count both pass over
-a row that still holds an old index value.
-
 **Move every row to the current data key:**
 
 ```python
@@ -514,11 +533,10 @@ write_back(engine, patient, {"email": "email"})
 
 Know its limits before you use it on a table that matters:
 
-- **Every writer must already write the new form,** the new index or key,
-  before it starts. A row an old process writes behind it is missed.
-- **It keeps no record of progress.** With the filter above, running it again
-  does what is left. Moving to a new key has no such filter: pass the last key
-  it printed as `after=`.
+- **Every writer must already use the new key** before it starts. A row an old
+  process writes behind it is missed.
+- **It keeps no record of progress.** To go on where it stopped, pass the last
+  key it printed as `after=`.
 - **It proves nothing about old keys.** There is no `verify` job and no count of
   the rows still under a key, so do not destroy a key because this loop ran.
 - **Keep the lock.** Without it, a write that lands between the read and the
@@ -550,8 +568,8 @@ serve is refused with an error; the few it cannot see are under Hazards.
 The full list of paths, each with the tests that prove its behaviour, is in
 [`REFERENCE.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/adapters/sqlalchemy/REFERENCE.md).
 
-The backfill command encrypts old rows. Not built: its other jobs, `verify`,
-`rotate`, `reindex` and `clear` ([`docs/31`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md) §12).
+The backfill command encrypts old rows and fills new indexes. Not built: its other
+jobs, `verify`, `rotate` and `clear` ([`docs/31`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md) §12).
 
 ## Hazards
 

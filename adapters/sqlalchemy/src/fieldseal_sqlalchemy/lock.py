@@ -757,10 +757,8 @@ def routes(changes: list[Change], lockfile: Any) -> str:
                "declared building=True, which every write of the source "
                "derives ")
             + "(docs/31 §2.3; tools/backfill/PROCEDURE.md §13). Fill it for "
-            "the rows written before with a reindex run. This package has no "
-            "backfill frontend yet (docs/31 §9), so run another frontend's "
-            "over the same database, such as the Django adapter's `manage.py "
-            "fieldseal_backfill reindex`. Only once all four conditions of "
+            "the rows written before with `fieldseal-sqlalchemy backfill "
+            "reindex`. Only once all four conditions of "
             "PROCEDURE.md §13.4 hold, switch: "
             + ("remove building=True from the new index, and delete the old "
                "one or mark it building=True."
@@ -806,8 +804,8 @@ def routes(changes: list[Change], lockfile: Any) -> str:
             "in every row, because a reindex run fills an index value that is "
             "missing and never rewrites one that is present (PROCEDURE.md "
             "§13.2). Then delete the `retired` entry, declare the index "
-            "building=True, fill it with another frontend's reindex run (this "
-            "package has none yet, docs/31 §9), and remove building=True once "
+            "building=True, fill it with `fieldseal-sqlalchemy backfill "
+            "reindex`, and remove building=True once "
             "the four conditions of §13.4 hold. An index under a new index_id "
             "in a new column takes the same steps and leaves the old column "
             "alone.")

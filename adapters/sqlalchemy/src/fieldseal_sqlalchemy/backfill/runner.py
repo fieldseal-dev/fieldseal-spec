@@ -10,34 +10,22 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
 import sqlalchemy as sa
-from fieldseal.errors import FieldsealError, KeyUnavailable
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError, StatementError
 
-from ..binding import ColumnBinding, IndexBinding
-from ..context import tenant_scope
-from ..errors import FieldsealNotSupported, FieldsealUnindexable
 from ..types import IndexValue, Sealed
 from . import state
 from .base import BackfillError
-from .catalog import decode_key, tenant_bytes
+from .catalog import decode_key
 from .plan import Limits, Plan, Target
 from .ratelimit import TokenBucket
 from .rows import Reader, Row, Unreadable
+from .values import Refused, derive, work_on
 from .write import ColumnWrite
-
-#: PROCEDURE §7.4: the codes a core error may be recorded under.
-_CORE_CODES = frozenset({
-    "KEY_UNAVAILABLE", "SUITE_NOT_ALLOWED", "AAD_MISMATCH", "TAG_INVALID",
-    "COMMITMENT_INVALID", "UNKNOWN_FORMAT_VERSION", "NOT_CIPHERTEXT",
-    "LENGTH_EXCEEDED", "SUITE_PROVISIONAL", "MODE_VIOLATION",
-    "CONTEXT_LENGTH_EXCEEDED", "INVALID_ARGUMENT",
-})
 
 #: PROCEDURE §5.4: consecutive database errors before the process exits.
 _MAX_DB_ERRORS = 8
@@ -133,7 +121,9 @@ class Runner:
         self._reader = Reader(
             p.table, p.key, [(t.column, t.source) for t in p.targets],
             tenant=p.tenant, versions=[v.column for v in p.versions],
-            sqlite=self._db.sqlite)
+            indexes=p.index_columns, sqlite=self._db.sqlite)
+        self._job = {"encrypt": self._encrypt,
+                     "reindex": self._reindex}[p.job]
         self._failures = 0
         self._rows = 0
         # §5.3: the rows each committed batch processed, which a resume
@@ -246,7 +236,7 @@ class Runner:
                 self.hooks.after_select(rows)
             tally = _Tally.of(self.plan.targets)
             for row in self._each(rows, begun):
-                self._encrypt(conn, row, tally)
+                self._job(conn, row, tally)
             processed = self._processed
             tally.counts["rows_scanned"] = processed
             # Complete only if the select ran dry and every row it returned
@@ -283,7 +273,7 @@ class Runner:
                 continue
             try:
                 sealed.append((target, self._seal(row, i, target)))
-            except _Refused as e:
+            except Refused as e:
                 tally.fail(target, row, e.code)
         if not sealed:
             return
@@ -296,62 +286,27 @@ class Runner:
 
     def _seal(self, row: Row, i: int, target: Target) -> dict[str, Any]:
         """The adapter's own sealing of one legacy value: what the statement
-        sets, by column key. Raises `_Refused` with the value's code."""
+        sets, by column key. Raises `Refused` with the value's code."""
         b = target.binding
         stored = row.stored[i]
         legacy = row.legacy[i]
         for value in (stored, legacy):
             if isinstance(value, Unreadable):
-                raise _Refused(value.code)
-        tenant = None
-        if b.tenant_bound:
-            # The row's own tenant, from the row's own column (§5.5). A
-            # tenant the process has bound is never used: one carried over
-            # from elsewhere is a guess (§6.3).
-            tenant = tenant_bytes(self.plan.tenant_kind or "", row.tenant)
-            if tenant is None:
-                raise _Refused("CONTEXT_UNAVAILABLE")
-
-        def seal() -> tuple[bytes, dict[IndexBinding, bytes]]:
-            # In place, the adapter's own permissive read of the bytes this
-            # batch selected and locked.
-            return b.seal(b.decrypt(stored) if isinstance(stored, bytes)
-                          else legacy)
-
-        try:
-            with nullcontext() if tenant is None else tenant_scope(tenant):
-                try:
-                    envelope, derived = seal()
-                except KeyUnavailable:
-                    # A cached key ages out, or uses up its budget, during a
-                    # long run. One warm for this value's keys, and one more
-                    # try (docs/31 §12.7).
-                    self._warm(b)
-                    envelope, derived = seal()
-        except _Refused:
-            raise
-        except Exception as e:  # noqa: BLE001 - a value failure, by its code
-            raise _Refused(error_code(e)) from None
+                raise Refused(value.code)
+        # In place, the adapter's own permissive read of the bytes this batch
+        # selected and locked.
+        envelope, derived = work_on(
+            self._client, b, row, self.plan.tenant_kind, b.indexes,
+            lambda: b.seal(b.decrypt(stored) if isinstance(stored, bytes)
+                           else legacy))
         return {target.column.key: Sealed(envelope, b),
                 **{key: IndexValue(derived[index], index)
                    for key, index in target.indexes}}
 
-    def _warm(self, b: ColumnBinding) -> None:
-        """Fetch what one value of the column needs: its data key and the key
-        of each index, under the tenant bound now. Whatever the key service
-        raises, the key is what is missing."""
-        ctx = b.context()
-        try:
-            self._client.warm_blocking(
-                [ctx, *(ctx.for_index(i.index_id) for i in b.indexes)])
-        except Exception:  # noqa: BLE001 - a value failure, by its code
-            raise _Refused("KEY_UNAVAILABLE") from None
-
     def _write(self, conn: Connection, row: Row,
                values: Sequence[dict[str, Any]]) -> str | None:
         """That row's pending columns, their indexes and the version, in one
-        statement (`docs/31` §12.4). Returns None, or the failure's code. A
-        database error is not caught: it aborts the batch (§5.2 step 6)."""
+        statement (`docs/31` §12.4)."""
         p = self.plan
         sets = {k: v for one in values for k, v in one.items()}
         for version, current in zip(p.versions, row.versions, strict=True):
@@ -361,6 +316,14 @@ class Runner:
                 sets[version.column.key] = version.advance(current)
             except Exception:  # noqa: BLE001 - the application's generator
                 return "INTERNAL"
+        return self._set(conn, row, sets)
+
+    def _set(self, conn: Connection, row: Row,
+             sets: dict[str, Any]) -> str | None:
+        """Those columns of that row and nothing else of it. Returns None, or
+        the failure's code. A database error is not caught: it aborts the
+        batch (§5.2 step 6)."""
+        p = self.plan
         write = ColumnWrite(p.table, [k.column.key for k in p.key], list(sets))
         stmt = write.statement()
         try:
@@ -372,13 +335,48 @@ class Runner:
             return "INTERNAL"  # a type refused its parameter: nothing ran
         return None if done.rowcount == 1 else "INTERNAL"
 
+    # -- the `reindex` job (PROCEDURE §13) ----------------------------------
 
-class _Refused(Exception):
-    """One value's failure, by its PROCEDURE §7.4 code."""
+    def _reindex(self, conn: Connection, row: Row, tally: _Tally) -> None:
+        """One row: each pending value's target index, derived from the
+        adapter's own read and written alone."""
+        for i, target in enumerate(self.plan.targets):
+            kind = reindex_class(row, i, self._client.is_ciphertext)
+            if kind == "STALE_INDEX":
+                tally.fail(target, row, kind)
+                continue
+            if kind == "pending":
+                try:
+                    code = self._fill(conn, row, i, target)
+                except Refused as e:
+                    code = e.code
+                if code is not None:
+                    tally.fail(target, row, code)
+                    continue
+                kind = "written"
+            tally.add(target, kind)
 
-    def __init__(self, code: str) -> None:
-        super().__init__(code)
-        self.code = code
+    def _fill(self, conn: Connection, row: Row, i: int,
+              target: Target) -> str | None:
+        assert target.fill is not None
+        key, index = target.fill
+        b, stored = target.binding, row.stored[i]
+        assert isinstance(stored, bytes)
+        value = work_on(self._client, b, row, self.plan.tenant_kind, [index],
+                        lambda: derive(b, index, stored))
+        return self._set(conn, row, {key: IndexValue(value, index)})
+
+
+def reindex_class(row: Row, i: int,
+                  is_ciphertext: Callable[[bytes], bool]) -> str:
+    """PROCEDURE §13.2's class, from the stored bytes alone: `null`,
+    `anomalous`, `current`, `pending`, or `STALE_INDEX` for a failure."""
+    stored, index = row.stored[i], row.index_stored[i]
+    if stored is None:
+        return "null" if index is None else "STALE_INDEX"
+    if not isinstance(stored, bytes) or not is_ciphertext(stored):
+        return "anomalous"
+    return "pending" if index is None else "current"
 
 
 def classify(row: Row, i: int, target: Target,
@@ -395,17 +393,6 @@ def classify(row: Row, i: int, target: Target,
     if target.source is None or row.source_null[i]:
         return "null"
     return "pending"
-
-
-def error_code(e: Exception) -> str:
-    """PROCEDURE §7.4. Only ever a code: a message can carry a value."""
-    if isinstance(e, FieldsealUnindexable):
-        return "INVALID_ARGUMENT"
-    if isinstance(e, FieldsealNotSupported):
-        return "RENDERING_REFUSED"
-    if isinstance(e, FieldsealError) and e.code in _CORE_CODES:
-        return str(e.code)
-    return "INTERNAL"
 
 
 def error_name(e: Exception) -> str:

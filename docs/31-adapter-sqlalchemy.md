@@ -6,7 +6,7 @@
 
 **Hard rule (spec §11.3, AD-1):** zero cryptography in this package. It builds the core's `Fieldseal` client (§4.1) and calls `encrypt`, `decrypt` and `blind_index` on it, and `warm` or `warm_blocking` (§7); the client's configuration reflection, `client.indexes`, `client.read_mode` and `client.write_suite` (`docs/09` §2); `validate_index_declaration` and `index_registry_key` (`docs/09` §7) for the startup checks (§5); `normalize` for spec §7.5's comparison; and `first_unassigned` with `UNICODE_VERSION` for §10's message. The backfill frontend (§12) adds `rotate` and `read_header`. Each is a call spec §11.3 permits. CI greps `src/` for crypto imports, as it does for every adapter; the one file it excludes is the backfill's configuration hash (§12.2).
 
-**The backfill frontend** `docs/26` §5 item 4 requires of every Phase 2 adapter is designed in §12 and part built: `encrypt` is, and §9 says what stands in for the other jobs meanwhile.
+**The backfill frontend** `docs/26` §5 item 4 requires of every Phase 2 adapter is designed in §12 and part built: `encrypt` and `reindex` are, and §9 says what stands in for the other jobs meanwhile.
 
 ---
 
@@ -374,7 +374,7 @@ The types and the hook call the core synchronously, inside the statement's execu
 
 No L3-row binding (§4); no `OR`, negation or pagination over an index term; no streaming of a verified result; no encrypted columns in composites or inheritance hierarchies; no base64 storage; no inline `.values()` or `INSERT … SELECT` on an encrypted column; no legacy `Query.first()` over an index term; SQLAlchemy 2.1 only (§11 decision 1). No Alembic check of declarations: the lockfile (§2.4) compares them, not a migration. In a migration an encrypted or index column is `sa.LargeBinary()`, the type it is stored under, which keeps the declaration out of a script that outlives it. Autogenerate writes that when `env.py` passes `fieldseal_sqlalchemy.alembic.render_item` to `context.configure()`; Alembic has no hook a package could register by itself for this. Without it, autogenerate writes `Encrypted()` and `IndexColumn()` with no arguments and no import, and the migration fails when it runs (*corrected*, measured 2026-12-28; this section said it wrote `LargeBinary`; [#590](https://github.com/fieldseal-dev/fieldseal-spec/issues/590)).
 
-**Of the backfill frontend, `encrypt` is built (§12).** Until the other jobs are, a migration reads rows through the adapter and writes them back with an update by key and a list of rows, which seals the value and derives every index (§1, §2.1). A bulk `update` by criteria is refused (§3.2). **That also fills a building index** (*corrected*, 2026-12-28: this section said only another adapter's frontend could). Measured on SQLite and Postgres, over 250 rows: every value got a new envelope under the current key, the building index was filled, and the serving index kept its value. So the loop stands in for `encrypt`, `rotate` and `reindex`, within these limits:
+**Of the backfill frontend, `encrypt` and `reindex` are built (§12).** Until the other jobs are, a migration reads rows through the adapter and writes them back with an update by key and a list of rows, which seals the value and derives every index (§1, §2.1). A bulk `update` by criteria is refused (§3.2). **That also fills a building index** (*corrected*, 2026-12-28: this section said only another adapter's frontend could). Measured on SQLite and Postgres, over 250 rows: every value got a new envelope under the current key, the building index was filled, and the serving index kept its value. So the loop stands in for `encrypt`, `rotate` and `reindex`, within these limits:
 
 - **It needs the row lock:** `with_for_update()` on Postgres and `BEGIN IMMEDIATE` before the read on SQLite, where `with_for_update()` does nothing. Without it, an application write that landed between the read and the write was overwritten with the old value, with nothing raised.
 - **It keeps no record of progress.** A filter (`E.is_(None)`, or the building index's `is_(None)`) makes a second run do what is left; after a key change the adapter serves nothing in SQL that tells the rows already done.
@@ -405,7 +405,7 @@ Decided on PR #399:
 4. **Declaration-change guard: a committed lockfile like Prisma's (#317)**, keyed by physical table and column, so that it covers Core-only users and those without Alembic. Designed in §2.4, before the code. An Alembic check may come later on top of it.
 5. **Spec prose: an issue** correcting spec §10's L4 sentence on `MissingGreenlet` (true under a sync `Session` only) and the matching line in `AGENTS.md`'s ORM list: filed as [#400](https://github.com/fieldseal-dev/fieldseal-spec/issues/400), fixed by [#401](https://github.com/fieldseal-dev/fieldseal-spec/pull/401). The level stays ❌ for §7's reason.
 
-## 12. Backfill frontend (`tools/backfill/PROCEDURE.md` version 5): `encrypt` built, the other jobs designed
+## 12. Backfill frontend (`tools/backfill/PROCEDURE.md` version 5): `encrypt` and `reindex` built, the other jobs designed
 
 **Status, 2026-12-28 ([#562](https://github.com/fieldseal-dev/fieldseal-spec/issues/562)): a design, written before code, as §1 to §10 were.** The six choices marked **[decision N]** were decided by the maintainer on 2026-12-28, on [#592](https://github.com/fieldseal-dev/fieldseal-spec/pull/592), as this section proposed them; each gives the alternative that was set aside. Also decided that day: 0.5.0, the adapter's first release, does not wait for the frontend.
 
@@ -422,7 +422,12 @@ Step 2 is built too ([#619](https://github.com/fieldseal-dev/fieldseal-spec/issu
 - **A legacy `Enum` that reads a value it does not declare** raises `LookupError`, which is `RENDERING_REFUSED` there and `INTERNAL` from any other type.
 - **A warm-up that fails** is `KEY_UNAVAILABLE`, whatever the key service raised.
 - **A mapper whose version column is in another table** (joined inheritance) is not advanced: the statement writes one table. The run says so before it starts, and `Session.merge()` of an object loaded before it can then undo the write (§12.4).
-- **The refusals and notes that lead to `reindex`** say "a reindex run" and name no command until that job exists.
+
+Step 3 is built too ([#620](https://github.com/fieldseal-dev/fieldseal-spec/issues/620), 2026-12-29): `reindex` and `reindex --check`. The lockfile's messages (§2.4) and `encrypt`'s refusals name the command. What the build settled:
+
+- **An index value of another storage class,** which SQLite allows, is `current` to a run, since presence decides (`PROCEDURE.md` §13.2), and a mismatch to the check. It is not read.
+- **Of two runs that started in the same second, neither is known to be the later.** So §4's warning of an index declared again needs a run that started in a later second. Ordered by run id, as Django's frontend does, an `encrypt` run and the `reindex` run of a new index that started within one second can draw that warning with nothing wrong (a test here did).
+- **The setup function is called with `reindex` for the check too.** It can return a client of any read mode then.
 
 ### 12.1 What SQLAlchemy makes particular
 
