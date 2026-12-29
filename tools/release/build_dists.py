@@ -2,8 +2,8 @@
 
     python tools/release/build_dists.py --out dist-release
 
-Python: an sdist and a wheel for `fieldseal` and `fieldseal-django`, built by
-`python -m build`.
+Python: an sdist and a wheel for `fieldseal`, `fieldseal-django` and
+`fieldseal-sqlalchemy`, built by `python -m build`.
 
 npm: a tarball for `@fieldseal/core` and `@fieldseal/prisma`, packed by
 `npm pack` from a **staging copy** of each package. The staging copy exists for
@@ -39,7 +39,7 @@ import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-PYTHON = ["core/python", "adapters/django"]
+PYTHON = ["core/python", "adapters/django", "adapters/sqlalchemy"]
 NPM = ["core/typescript", "adapters/prisma"]
 NPM_CMD = "npm.cmd" if sys.platform == "win32" else "npm"
 JAVA = ["core/java", "adapters/hibernate"]

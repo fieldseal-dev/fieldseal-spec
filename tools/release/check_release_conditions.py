@@ -7,6 +7,12 @@ package.json and README, the POMs in the Maven Central bundle and the README
 inside each jar -- not the source tree, so what it checks is what would
 be uploaded. Stdlib only. Exit status 1 on any failure.
 
+Before the conditions, the set itself: every published package is there, once,
+a Python package as a wheel and an sdist, nothing else is, and all of them are
+at one version. The publish jobs upload whatever the directory holds, so a
+package left out of the build would otherwise be left out of the release with
+nothing said.
+
 What each condition is checked by, stated so the check does not overclaim:
 
 1. Below 1.0, maturity marker set -- here: every version's major is 0; every
@@ -47,7 +53,7 @@ from pathlib import Path
 # `packaging`, so it is there wherever this script runs after a build.
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
-from packaging.utils import canonicalize_name
+from packaging.utils import InvalidSdistFilename, canonicalize_name, parse_sdist_filename
 from packaging.version import InvalidVersion, Version
 
 WARN = "EXPERIMENTAL, NOT INDEPENDENTLY REVIEWED, NOT FOR PRODUCTION DATA"
@@ -75,11 +81,16 @@ OVERCLAIM = [r"production[- ]ready", r"battle[- ]tested", r"military[- ]grade",
              r"bank[- ]grade",
              r"\b(has|have|is|are) been (independently |externally )?(reviewed|audited)\b",
              r"\b(is|are) (independently |externally )?audited\b"]
-ADAPTERS = {"fieldseal-django", "@fieldseal/prisma", "dev.fieldseal:fieldseal-hibernate"}
+ADAPTERS = {"fieldseal-django", "fieldseal-sqlalchemy", "@fieldseal/prisma",
+            "dev.fieldseal:fieldseal-hibernate"}
 # The core each adapter must depend on, by registry name (#483).
-CORE_OF = {"fieldseal-django": "fieldseal", "@fieldseal/prisma": "@fieldseal/core",
+CORE_OF = {"fieldseal-django": "fieldseal", "fieldseal-sqlalchemy": "fieldseal",
+           "@fieldseal/prisma": "@fieldseal/core",
            "dev.fieldseal:fieldseal-hibernate": "dev.fieldseal:fieldseal-core"}
-# What the Maven Central bundle must hold, by artifact id.
+# What a release holds, by registry name. The Maven Central bundle's are by
+# artifact id.
+PYTHON_PACKAGES = {"fieldseal", "fieldseal-django", "fieldseal-sqlalchemy"}
+NPM_PACKAGES = {"@fieldseal/core", "@fieldseal/prisma"}
 JAVA_ARTIFACTS = {"fieldseal-core", "fieldseal-core-testing", "fieldseal-hibernate"}
 POM_NS = {"m": "http://maven.apache.org/POM/4.0.0"}
 
@@ -129,7 +140,7 @@ def check_overclaim(pkg: str, where: str, text: str) -> None:
             fail(pkg, f"{where} contains {m.group(0)!r} (condition 5)")
 
 
-def wheel(path: Path) -> None:
+def wheel(path: Path) -> tuple[str, str]:
     with zipfile.ZipFile(path) as z:
         meta_name = next(n for n in z.namelist() if n.endswith(".dist-info/METADATA"))
         meta = email.parser.Parser().parsestr(z.read(meta_name).decode())
@@ -157,6 +168,7 @@ def wheel(path: Path) -> None:
                     fail(pkg, f"{str(req)!r} has a marker, so a plain install would leave the core out")
                 check_core_pin(pkg, meta["Version"], str(req), req.specifier)
         print(f"ok  {path.name}: {pkg} {meta['Version']}")
+        return pkg, meta["Version"]
 
 
 def check_core_pin(pkg: str, version: str, shown: str, allowed: SpecifierSet) -> None:
@@ -237,7 +249,7 @@ def _set(text: str) -> SpecifierSet | None:
         return None
 
 
-def tarball(path: Path) -> None:
+def tarball(path: Path) -> tuple[str, str]:
     with tarfile.open(path) as t:
         manifest = json.load(t.extractfile("package/package.json"))
         pkg = manifest["name"]
@@ -275,9 +287,10 @@ def tarball(path: Path) -> None:
                     check_core_pin(pkg, manifest["version"], f"{core}@{spec}", allowed)
         check_readme(pkg, t.extractfile("package/README.md").read().decode())
         print(f"ok  {path.name}: {pkg} {manifest['version']}")
+        return pkg, manifest["version"]
 
 
-def bundle(path: Path) -> None:
+def bundle(path: Path) -> list[tuple[str, str]]:
     """The Maven Central bundle: every module complete, and each POM and jar checked.
 
     Central rejects a module without sources and javadoc jars or without
@@ -287,6 +300,7 @@ def bundle(path: Path) -> None:
     with zipfile.ZipFile(path) as z:
         names = set(z.namelist())
         found = set()
+        packages = []
         for pom_name in sorted(n for n in names if n.endswith(".pom")):
             pom = ET.fromstring(z.read(pom_name))
             text = lambda el, tag: (el.findtext(f"m:{tag}", "", POM_NS) or "").strip()
@@ -335,25 +349,58 @@ def bundle(path: Path) -> None:
                     if text(d, "version") != version:
                         fail(pkg, f"'{CORE_OF[pkg]}:{text(d, 'version')}' does not pin the core to "
                                   f"{version}, the adapter's own version")
+            packages.append((pkg, version))
             print(f"ok  {path.name}: {pkg} {version}")
         if found != JAVA_ARTIFACTS:
             fail(path.name, f"holds {sorted(found)}, needs {sorted(JAVA_ARTIFACTS)}")
+        return packages
+
+
+def check_names(kind: str, found: list[str], wanted: set[str]) -> None:
+    """`found` is exactly `wanted`, each once."""
+    for name in sorted(wanted - set(found)):
+        fail(name, f"there is no {kind} for it")
+    for name in sorted(set(found) - wanted):
+        fail(name, f"has a {kind}, and is not a package this project releases")
+    for name in sorted({n for n in found if found.count(n) > 1}):
+        fail(name, f"has {found.count(name)} {kind}s, needs exactly one")
+
+
+def release(out: Path) -> None:
+    """Every artifact in the directory, the set they make, and their versions."""
+    wheels = [wheel(p) for p in sorted(out.glob("*.whl"))]
+    npm = [tarball(p) for p in sorted(out.glob("*.tgz"))]
+    bundles = sorted(out.glob("fieldseal-java-*-bundle.zip"))
+    java = [found for p in bundles for found in bundle(p)]
+    sdists = []
+    for p in sorted(out.glob("*.tar.gz")):
+        try:
+            name, version = parse_sdist_filename(p.name)
+            sdists.append((str(name), str(version)))
+        except InvalidSdistFilename as e:
+            fail(p.name, str(e))
+
+    check_names("wheel", [name for name, _ in wheels], PYTHON_PACKAGES)
+    check_names("sdist", [name for name, _ in sdists], PYTHON_PACKAGES)
+    check_names("npm tarball", [name for name, _ in npm], NPM_PACKAGES)
+    if len(bundles) != 1:
+        fail(out.name, f"holds {len(bundles)} Maven Central bundles, needs exactly one")
+
+    # One tag releases all of them, so one version. release.yml compares the
+    # sources with the tag; this compares the artifacts with each other, on
+    # every pull request. An adapter left at an older version would also be
+    # skipped by the PyPI upload as already there, with nothing said.
+    core = dict(wheels).get("fieldseal")
+    for kind, packages in (("wheel", wheels), ("sdist", sdists), ("npm tarball", npm), ("POM", java)):
+        for name, version in packages:
+            if core is not None and version != core:
+                fail(name, f"its {kind} is at {version}, and `fieldseal` is at {core}: "
+                           f"every package is released at one version")
 
 
 def main(argv: list[str]) -> int:
     out = Path(argv[1] if len(argv) > 1 else "dist-release")
-    wheels = sorted(out.glob("*.whl"))
-    tgzs = sorted(out.glob("*.tgz"))
-    bundles = sorted(out.glob("fieldseal-java-*-bundle.zip"))
-    if len(wheels) != 2 or len(tgzs) != 2 or len(bundles) != 1:
-        print(f"expected 2 wheels, 2 npm tarballs and 1 Maven bundle in {out}, "
-              f"found {len(wheels)}, {len(tgzs)} and {len(bundles)}")
-        return 1
-    for w in wheels:
-        wheel(w)
-    for t in tgzs:
-        tarball(t)
-    bundle(bundles[0])
+    release(out)
     if failures:
         print("\nPRD §8 release conditions NOT met:")
         for f in failures:

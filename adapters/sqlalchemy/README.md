@@ -1,18 +1,64 @@
 # fieldseal-sqlalchemy
 
-> **EXPERIMENTAL, NOT INDEPENDENTLY REVIEWED, NOT FOR PRODUCTION DATA.** The
-> format may change before 1.0, and data may need re-encrypting. This version
-> builds [`docs/31`](../../docs/31-adapter-sqlalchemy.md)'s value path, its
-> equality lookups and the lockfile that guards declarations against a silent
-> change. It is not published.
+Encrypt SQLAlchemy columns at rest, and keep looking rows up by them.
 
-Field-level encryption for SQLAlchemy 2.1 (2.1 only), on the Python core
-`fieldseal`. This package contains no cryptography (spec §11.3, AD-1): every
-encryption, decryption and blind-index derivation is a call into the core.
+> **Experimental release: not independently reviewed, not for production data.**
+> The cryptographic design this package implements has not been reviewed by
+> anyone outside the project. It is pre-1.0: the stored format may change
+> before 1.0, and data written with it now may have to be re-encrypted if
+> review changes a construction. Writing refuses until you explicitly arm
+> provisional use (spec §4.8). This release is for evaluation and feedback;
+> the terms it is published under are in [PRD §8](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/01-prd.md#8-scope-and-phasing).
 
-## Use
+`fieldseal-sqlalchemy` encrypts the columns you choose inside your application,
+before they reach the database, and decrypts them when you read them back. A
+blind index keeps `where(Patient.email == ...)` working on an encrypted column.
+It works with the ORM and with Core, through a `Session` or an `AsyncSession`.
 
-Declare the columns in a module that does not call `install()`:
+It is the SQLAlchemy adapter for [Fieldseal](https://fieldseal.dev), an open
+specification for field-level encryption. This package contains no cryptography
+(spec §11.3): every encryption, decryption and blind-index derivation is a call
+into the [`fieldseal`](https://pypi.org/project/fieldseal/) core. In this page,
+"spec" is the [specification](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/02-spec-v0.1.md)
+and `docs/31` is this adapter's [design](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md).
+
+**There is no backfill tool yet.** The Django, Prisma and Hibernate adapters
+have one, for encrypting the rows a table already holds, rotating keys and
+filling a new index. Here you do it with a loop of your own: see
+[*Rows you already have*](#rows-you-already-have).
+
+## Requirements
+
+Python 3.12 or later, and SQLAlchemy 2.1 (not 2.0). CI runs the test suite on
+PostgreSQL and SQLite.
+
+## Install
+
+```sh
+pip install fieldseal-sqlalchemy
+```
+
+This also installs the `fieldseal` core and `argon2-cffi`, which the default
+blind index needs. Add your database driver, and `sqlalchemy[asyncio]` if you
+use `AsyncSession`.
+
+## Quickstart
+
+**1. Create evaluation keys.** This example uses static keys from environment
+variables, which is fine for evaluation and wrong for anything else (see
+[*Keys*](#keys)):
+
+```sh
+export FIELDSEAL_KEY_ID=$(python -c "import secrets; print(secrets.token_hex(16))")
+export FIELDSEAL_DEK=$(python -c "import secrets; print(secrets.token_hex(32))")
+export FIELDSEAL_INDEX_KEY=$(python -c "import secrets; print(secrets.token_hex(32))")
+```
+
+Keep them: data written under one set of keys cannot be read under another.
+
+**2. Declare the columns**, in a module that does not call `install()`. Each
+encrypted table and column needs a UUID of its own that never changes; make
+them with `python -c "import uuid; print(uuid.uuid4())"`.
 
 ```python
 # app/models.py
@@ -37,28 +83,59 @@ class Patient(Base):
         projected_population=100_000)))
 ```
 
-Record the declarations in a lockfile, and commit it:
+**3. Record the declarations in a lockfile**, and commit it (see
+[*The lockfile*](#the-lockfile)):
 
-```
+```sh
 fieldseal-sqlalchemy lock app.models:Base --lockfile app/fieldseal.lock.json
 ```
 
-Install the adapter on the engine:
+**4. Install the adapter on the engine:**
 
 ```python
 # app/db.py
+import os
 from pathlib import Path
 from sqlalchemy import create_engine
+from fieldseal.keyprovider import StaticKeyProvider
 from fieldseal_sqlalchemy import install
 from app.models import Base
 
-engine = create_engine(url, hide_parameters=True)  # required (FS-S011)
+keys = StaticKeyProvider(
+    key_id=bytes.fromhex(os.environ["FIELDSEAL_KEY_ID"]),              # 16 bytes
+    tenant_dek=bytes.fromhex(os.environ["FIELDSEAL_DEK"]),             # 32 bytes
+    tenant_index_key=bytes.fromhex(os.environ["FIELDSEAL_INDEX_KEY"]), # 32 bytes, not the DEK
+)
+engine = create_engine("sqlite:///app.db", hide_parameters=True)  # required (FS-S011)
 client = install(
     engine, metadata=Base.metadata,
     lockfile=Path(__file__).with_name("fieldseal.lock.json"),  # absolute
     client=dict(key_provider=keys, allowed_suites={0xFF01},
-                write_suite=0xFF01, read_mode="strict"))
+                write_suite=0xFF01, read_mode="strict",
+                arm_provisional_suites=True))  # writing refuses without it; see the warning above
 ```
+
+**5. Use it** like any other model:
+
+```python
+# demo.py
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from app.db import engine
+from app.models import Base, Patient
+
+Base.metadata.create_all(engine)
+with Session(engine) as session:
+    session.add(Patient(email="ada@example.com"))
+    session.commit()
+    found = session.scalars(select(Patient).where(Patient.email == "ADA@example.com")).one()
+    print(found.email)   # ada@example.com
+```
+
+The `email` column now holds a binary envelope of 126 bytes, and `email_bidx`
+holds a 2-byte index value, not the address.
+
+## Declaring and installing
 
 `install()` runs the startup checks (`docs/31` §5), compares the declarations
 with the lockfile (below), builds the core client
@@ -91,6 +168,25 @@ seals at flush, so a value assigned under one tenant and flushed under another
 is refused: flush before leaving the scope, or use one `Session` per tenant.
 `Session.merge()` is the exception (see Hazards).
 
+`client=` takes the core's own arguments. `read_mode="strict"`, the default,
+refuses a stored value that is not an envelope; `"permissive"` and
+`"readonly"` return it as it is, for a migration only, and warn while active.
+The client `install()` returns counts those reads in `client.plaintext_reads`,
+over all columns together: unlike the Django and Prisma adapters, this one does
+not say which column they came from. `metrics=` and `on_warning=` go in the
+same dictionary.
+
+## Keys
+
+- **`StaticKeyProvider`** holds one data key and one index key in memory. It is
+  for tests and evaluation only.
+- **`EnvelopeKeyProvider`** holds data keys wrapped by your key service (KMS).
+  You supply the wrapper and a directory of wrapped keys. Keys are unwrapped
+  only when the client is **warmed**, never while a statement runs, so a query
+  does not wait on the key service, and a key that is not loaded raises
+  `KeyUnavailable`. Warm before you serve traffic, and again before the cached
+  keys expire: see [*Warm the keys*](#warm-the-keys).
+
 ## The lockfile
 
 Changing a declaration produces no migration, and some changes break the rows
@@ -115,7 +211,7 @@ holds no secret. Commit it, and ship it with the application.
 | `Encrypted` removed from a column that is still in the table | 🛑 refused: it still holds envelopes |
 | a mapped attribute or class renamed, its column and table names kept | ✅ |
 | `projected_population`, `on_unindexable`, `skewed` | ✅ |
-| `building` | ⚠️ accepted, not checked: remove `building=True` only once a reindex run has filled the rows written before ([`PROCEDURE.md`](../../tools/backfill/PROCEDURE.md) §13.4). Until then a lookup misses them, with no error |
+| `building` | ⚠️ accepted, not checked: remove `building=True` only once the rows written before have been filled ([*Rows you already have*](#rows-you-already-have); [`PROCEDURE.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/tools/backfill/PROCEDURE.md) §13.4). Until then a lookup misses them, with no error |
 | a column or a table removed | ✅; run the command to drop its entry |
 | an index removed, its column still encrypted | ✅; run the command, which keeps its entry under `retired`. `install()` refuses until it has |
 | that index declared again | 🛑 refused: rows written in between have no index value, or an old one, and a lookup would miss them. Empty its column (drop it, or set it to `NULL`), delete the `retired` entry, declare it `building=True` and fill it |
@@ -269,6 +365,114 @@ primary keys.
 | Range, `LIKE`, full text | No | a coarse plaintext bucket column, or decrypt and filter a bounded set |
 | Join on encrypted columns, unique constraint, foreign key | No | keep the key in plaintext |
 
+## Rows you already have
+
+There is no backfill command in this package. Encrypting the rows a table
+already holds, moving them to a new data key and filling a new index all come
+down to writing each value again through the adapter, and this loop does that.
+The test suite runs it on PostgreSQL and SQLite.
+
+```python
+import time
+from sqlalchemy import bindparam, select, update
+
+
+def write_back(engine, table, columns, *, where=None, batch=100, after=None):
+    """Read each row's values and write them back through the adapter.
+
+    `columns` maps each encrypted column to the column its value comes from:
+    itself, or a plaintext column. Returns the number of rows written.
+    """
+    key = table.c.id                       # a single-column primary key
+    write = update(table).where(key == bindparam("pk"))
+    done = 0
+    while True:
+        read = (select(key.label("pk"), *[table.c[source].label(target)
+                                          for target, source in columns.items()])
+                .order_by(key).limit(batch).with_for_update())
+        if after is not None:
+            read = read.where(key > after)
+        if where is not None:
+            read = read.where(where)
+        with engine.connect() as conn:
+            if engine.dialect.name == "sqlite":
+                conn.exec_driver_sql("BEGIN IMMEDIATE")  # FOR UPDATE does nothing here
+            rows = [dict(row) for row in conn.execute(read).mappings()]
+            if not rows:
+                return done
+            conn.execute(write, rows)
+            conn.commit()
+        after, done = rows[-1]["pk"], done + len(rows)
+        print(f"{done} rows written, last key {after}")
+        if engine.dialect.name == "sqlite":
+            time.sleep(0.25)  # lets a waiting writer in
+```
+
+**Encrypt a plaintext column.** Add the encrypted column and its index column
+beside the old one, and deploy an application that writes both. Then fill the
+rows not done yet:
+
+```python
+E, L = patient.c.email, patient.c.email_legacy
+write_back(engine, patient, {"email": "email_legacy"}, where=E.is_(None) & L.is_not(None))
+```
+
+Move reads and lookups to the new column only when it has finished: a lookup
+does not find a row the loop has not reached, and nothing says so. Then drop
+the old column. Backups, replicas and exports made before that still hold the
+plaintext.
+
+**Fill an index declared `building=True`.** Then remove `building=True` once no
+row lacks it, that is, once
+`select(func.count()).where(E.is_not(None), B.is_(None))` returns 0:
+
+```python
+B = patient.c.email_bidx_v2
+write_back(engine, patient, {"email": "email"}, where=B.is_(None) & E.is_not(None))
+```
+
+An index that was removed and is declared again needs its column emptied first
+(see [*The lockfile*](#the-lockfile)): this filter and this count both pass over
+a row that still holds an old index value.
+
+**Move every row to the current data key:**
+
+```python
+write_back(engine, patient, {"email": "email"})
+```
+
+Know its limits before you use it on a table that matters:
+
+- **Every writer must already write the new form,** the new column, index or
+  key, before it starts. A row an old process writes behind it is missed.
+- **Keep the filter when you encrypt from a plaintext column.** Without
+  `E.is_(None)`, a second run writes the old plaintext over newer values.
+- **It keeps no record of progress.** With the filters above, running it again
+  does what is left. Moving to a new key has no such filter: pass the last key
+  it printed as `after=`.
+- **It proves nothing about old keys.** There is no `verify` job and no count of
+  the rows still under a key, so do not destroy a key because this loop ran.
+- **Keep the lock.** Without it, a write that lands between the read and the
+  write is overwritten with the old value, with no error. The rows of a batch
+  (on SQLite, the whole database) stay locked until it commits, and an Argon2id
+  index costs 10 to 100 ms for each value, so use a smaller `batch` there.
+  `BEGIN IMMEDIATE` needs SQLAlchemy's default SQLite transaction settings.
+- **One bad value stops it.** A value that does not decrypt, or that the index
+  refuses, raises, and its batch is rolled back; the batches before it stay.
+- **A `tenant_bound` column is done one tenant at a time,** with the scope and
+  the filter together: `with tenant_scope(tenant):` around the call, and
+  `patient.c.tenant_id == tenant` in `where=`.
+- **With an envelope key provider, warm first** (see [*Warm the keys*](#warm-the-keys)). A key can
+  leave the cache during a long run, which then stops with `KeyUnavailable`:
+  warm again, and run it again.
+- **It is a Core update.** Columns with `onupdate` change on every row, no ORM
+  event runs, and a mapper's `version_id_col` does not advance.
+
+Prefer a new column to changing the type of the old one.
+[*Migrations with Alembic*](#migrations-with-alembic) says what a changed type
+does on PostgreSQL. On SQLite the old values are then not bytes, which this
+version misreads ([#580](https://github.com/fieldseal-dev/fieldseal-spec/issues/580)).
+
 ## What is built
 
 Every row cites the tests that prove it. `scripts/coverage_report.py` reads
@@ -350,8 +554,8 @@ Not built: the backfill frontend
   column added to the installed `MetaData` afterwards is never bound, and
   every statement reaching it is refused until the process starts again
   with it declared before `install()`.
-- **`connection.exec_driver_sql()`, an untyped `text()` and
-  `literal_column()` cannot be intercepted**: they store what they are given,
+- **Raw SQL is not encrypted: `connection.exec_driver_sql()`, an untyped
+  `text()` and `literal_column()` cannot be intercepted**: they store what they are given,
   and what they compare or order is envelope bytes. That includes a `text()`
   or `literal_column()` fragment inside a statement the adapter otherwise
   checks: `order_by(text("email"))` runs, in envelope order. Beside a lookup,
@@ -394,7 +598,53 @@ Not built: the backfill frontend
   one value have different keys, so set an expiry. The key does not hold the
   tenant bound by `tenant_scope`; put it there yourself.
 
+## Limitations
+
+The specification requires every implementation to state these. *Hazards*
+above has the ones that come from SQLAlchemy.
+
+- **No protection against a compromised application process.** The keys are in
+  that process, so anything the application can read, an attacker inside it can
+  read.
+- **Logs and caches can hold sensitive data.** A lookup sends the index value
+  as a query parameter, so database query logs, slow-query logs and replication
+  logs record it. The identity map and any result cache hold plaintext.
+- **Storage overhead.** Each encrypted value carries 111 bytes of overhead: a
+  9-byte value becomes 120 bytes. Across a 20-column, 100-million-row table the
+  overhead alone is about 220 GB, before the index columns.
+- **Argon2id costs 10 to 100 ms per query term,** and the same on every write
+  that derives an index value. It is a security property, not a tuning option.
+- **The key service is a hard dependency in the read path.** With
+  `EnvelopeKeyProvider`, a KMS outage means `KeyUnavailable` for every key not
+  already in the cache.
+- **The key cache holds plaintext keys in memory,** exposed to memory dumps,
+  core files and swap. Evicted keys are overwritten, but Python copies `bytes`
+  freely and cannot lock memory, so this narrows the exposure rather than
+  closing it.
+- **Equality is the normalizer's.** A lookup matches values that are equal
+  after Unicode normalization and case folding, not only identical strings.
+- **No row binding.** A value is bound to its table, its column and, where
+  declared, its tenant, but not to its row, so someone with database write
+  access can swap encrypted values between rows of the same column.
+- **No async key lookup inside a query** (level L4): keys are loaded by warming
+  the client, never while a statement runs.
+- **No backfill tool:** see [*Rows you already have*](#rows-you-already-have).
+
+## Learn more
+
+- [Adapter design](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md)
+  and the [specification](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/02-spec-v0.1.md).
+- [Reviewer brief](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/16-reviewer-brief.md):
+  if you can review the cryptographic design, this is where to start.
+- Bugs and interoperability problems:
+  [issues](https://github.com/fieldseal-dev/fieldseal-spec/issues).
+  Suspected vulnerabilities:
+  [`SECURITY.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/SECURITY.md),
+  not a public issue.
+
 ## Develop
+
+From a checkout of the repository, in `adapters/sqlalchemy`:
 
 ```
 pip install -e "../../core/python[argon2]"
