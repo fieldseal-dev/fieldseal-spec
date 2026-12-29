@@ -39,7 +39,7 @@ from sqlalchemy.sql.selectable import Select
 
 from .binding import IndexBinding
 from .errors import FieldsealNotSupported
-from .reads import Bucket, Term, bare, check_reads, cuts, result_columns
+from .reads import Bucket, Term, bare, check_reads, cuts, executed, result_columns
 from .tenantlookup import naming_the_tenant_filter
 from .types import DERIVED, Lookup, LookupValue, _label_of
 
@@ -138,7 +138,7 @@ def verify(state: Any) -> Any:
     """`SessionEvents.do_orm_execute`: run a select that holds lookups and
     return its verified rows, or None for any other statement."""
     stmt = state.statement
-    if not _has_lookup(stmt):
+    if executed(stmt) is not stmt or not _has_lookup(stmt):
         return None
     options = state.execution_options
     if options.get(CANDIDATES) is True:

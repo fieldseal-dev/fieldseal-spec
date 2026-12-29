@@ -135,8 +135,7 @@ def _lock(target: str, path: Path, check: bool) -> int:
                         *lines]))
         return 1
     try:
-        # bytes, so that a checkout on Windows gets the same file
-        path.write_bytes(lock.render(new).encode("utf-8"))
+        lock.write(path, new)
     except (OSError, ValueError) as e:
         raise FieldsealConfigurationError(
             f"the lockfile {path} cannot be written: "

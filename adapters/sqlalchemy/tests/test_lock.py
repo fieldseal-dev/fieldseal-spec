@@ -797,6 +797,50 @@ def test_a_metadata_nothing_was_imported_into_does_not_erase_the_lock(
     assert path.read_bytes() == recorded
 
 
+def test_a_failed_write_leaves_the_lock_as_it_was(run: Any,
+                                                  path: Path) -> None:
+    """It was cut short, and the next run refused it as malformed (#575)."""
+    resource = pytest.importorskip("resource")
+    run(patients())
+    before = path.read_bytes()
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (100, hard))  # a full disk
+    try:
+        code, err = run(patients(extra=(phone(),)))
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    assert code == 1 and "cannot be written: File too large" in err
+    assert path.read_bytes() == before
+    assert list(path.parent.iterdir()) == [path]
+    assert run(patients(extra=(phone(),)))[0] == 0
+
+
+def test_a_rewritten_lock_keeps_its_link_and_mode(run: Any,
+                                                  path: Path) -> None:
+    held = path.with_name("held.json")
+    path.symlink_to(held)
+    plain = path.with_name("plain")
+    plain.touch()
+    assert run(patients())[0] == 0
+    assert path.is_symlink()
+    assert held.stat().st_mode == plain.stat().st_mode
+    held.chmod(0o640)
+    assert run(patients(extra=(phone(),)))[0] == 0
+    assert path.is_symlink() and held.stat().st_mode & 0o777 == 0o640
+    assert run(patients(extra=(phone(),)), "--check")[0] == 0
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="root writes a read-only file")
+def test_a_read_only_lock_is_not_replaced(run: Any, path: Path) -> None:
+    run(patients())
+    before = path.read_bytes()
+    path.chmod(0o444)
+    code, err = run(patients(extra=(phone(),)))
+    assert code == 1 and "cannot be written: Permission denied" in err
+    assert path.read_bytes() == before
+
+
 def test_the_command_does_not_make_a_directory(run: Any, path: Path) -> None:
     missing = path.parent / "typo" / "l.json"
     code, err = run(patients(), to=missing)

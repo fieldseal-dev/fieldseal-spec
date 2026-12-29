@@ -52,6 +52,15 @@ REFUSED: dict[str, Shape] = {
     "select distinct, another table's key": lambda P, V: sa.select(
         P.email, V.id).join(P.visits).distinct(),
     "distinct(E)": lambda P, V: sa.select(sa.distinct(P.email)),
+    # `SELECT DISTINCT x, E`, which is what these compile to (#575)
+    "distinct(x) first": lambda P, V: sa.select(
+        sa.distinct(P.plain), P.email),
+    "distinct(x) first, labelled": lambda P, V: sa.select(
+        sa.distinct(P.plain).label("p"), P.email),
+    "distinct(x) first, in an expression": lambda P, V: sa.select(
+        P.plain.distinct().op("||")("."), P.email),
+    "distinct(x) first, in a subquery": lambda P, V: sa.select(
+        sa.select(sa.distinct(P.plain), P.email).subquery()),
     "distinct on": lambda P, V: sa.select(P.id).ext(
         postgresql.distinct_on(P.email)),
     "count distinct": lambda P, V: sa.select(
@@ -406,6 +415,24 @@ def test_distinct_beside_the_primary_key_is_served(clinic: Clinic) -> None:
             postgresql.distinct_on(P.plain)))) == 4
 
 
+@pytest.mark.filterwarnings("ignore:Column-expression-level unary distinct")
+def test_distinct_of_the_primary_key_itself_is_served(clinic: Clinic) -> None:
+    """`distinct(x)` first is a SELECT DISTINCT, so it is exact beside the
+    key, the `x` in it included; in a function or a subquery it is theirs,
+    and the select has no DISTINCT of its own (#575)."""
+    P, V = clinic.Patient, clinic.Visit
+    for key in (sa.distinct(P.id), sa.distinct(P.id).label("k")):
+        assert sorted(_rows(clinic, sa.select(key, P.email).join(
+            P.visits))) == [(1, "bob@x.com"), (2, "ann@x.com")]
+    assert sorted(_rows(clinic, sa.select(
+        sa.func.count(sa.distinct(V.room)), P.email).join(
+            P.visits).group_by(P.id))) == [(1, "bob@x.com"),
+                                           (2, "ann@x.com")]
+    room = sa.select(sa.distinct(V.room)).where(V.id == 2).scalar_subquery()
+    assert _rows(clinic, sa.select(room, P.email).where(
+        P.id.in_([2, 3]))) == [("b", "ann@x.com")] * 2
+
+
 def test_the_index_column_orders_groups_and_deduplicates(
         clinic: Clinic) -> None:
     """Spec §7.10's row for the sibling: it groups by index value."""
@@ -478,3 +505,50 @@ def test_statements_over_plain_columns_are_untouched(clinic: Clinic) -> None:
     assert len(_rows(clinic, q)) == 3
     assert len(_rows(clinic, sa.union(sa.select(V.room), sa.select(
         V.room)))) == 3
+
+
+# -- what connection.scalar() takes that is no SQL element (#575) ------------
+
+
+@pytest.mark.skipif(DB != "postgres", reason="SQLite has no sequences")
+def test_a_sequence_is_served(
+        clinic: Clinic, make_engine: Callable[..., Any]) -> None:
+    """Each raised AttributeError, the first on any engine of the process."""
+    V = clinic.Visit
+    seq = sa.Sequence("fs_reads_seq", start=100)
+    with clinic.engine.begin() as c:
+        seq.drop(c, checkfirst=True)
+        seq.create(c)
+        try:
+            assert c.scalar(seq) == 100
+            assert c.scalar(seq.next_value()) == 101
+            assert c.scalar(sa.select(seq.next_value())) == 102
+            c.execute(sa.insert(V).values(id=seq.next_value(), patient_id=1))
+            assert c.scalar(sa.select(sa.func.max(V.id))) == 103
+            with Session(c) as s:
+                assert s.scalar(seq) == 104
+        finally:
+            seq.drop(c)
+    with make_engine().begin() as c:  # one install() never saw
+        seq.create(c)
+        assert c.scalar(seq) == 100
+        seq.drop(c)
+
+
+def test_a_column_default_is_served_unless_it_reads_the_bytes(
+        clinic: Clinic, make_engine: Callable[..., Any]) -> None:
+    P = clinic.Patient
+    reads = sa.ColumnDefault(sa.select(sa.func.max(P.email)).scalar_subquery())
+    shows = sa.ColumnDefault(
+        sa.select(P.email).where(P.id == 1).scalar_subquery())
+    lookup = sa.ColumnDefault(
+        sa.select(P.id).where(P.email == SECRET).scalar_subquery())
+    with clinic.engine.connect() as c, Session(c) as s, \
+            make_engine().connect() as other:
+        for conn in (c, s, other):
+            assert conn.scalar(sa.ColumnDefault(5)) == 5
+            assert conn.scalar(sa.ColumnDefault(sa.literal(6) + 1)) == 7
+        for default in (reads, shows, lookup):
+            for conn in (c, s, other):
+                refused(lambda conn=conn, default=default:  # type: ignore[misc]
+                        conn.scalar(default))
