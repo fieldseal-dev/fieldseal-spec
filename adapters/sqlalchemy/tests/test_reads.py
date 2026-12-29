@@ -16,6 +16,7 @@ from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.orm import (
     Bundle,
     Session,
+    UserDefinedOption,
     aliased,
     contains_eager,
     defaultload,
@@ -423,6 +424,17 @@ def test_a_subquery_that_only_a_join_names_is_read(
         refused(lambda: s.execute(stmt), match="in a subquery or a CTE")
         got = s.scalars(stmt, execution_options={"fieldseal_candidates": True})
         assert [getattr(v, "id", v) for v in got] == [3]
+
+
+def test_an_option_of_the_applications_own_may_hold_anything(
+        clinic: Clinic) -> None:
+    """Its `context` is not SQLAlchemy's (review of #644)."""
+    class Odd(UserDefinedOption):
+        context = ("junk", 3)
+
+    with Session(clinic.engine) as s:
+        assert len(s.scalars(sa.select(clinic.Visit).options(
+            Odd())).all()) == 3
 
 
 @pytest.mark.parametrize("name", NAMED_BY_AN_OPTION)

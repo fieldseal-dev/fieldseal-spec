@@ -257,9 +257,11 @@ def loaded_from(stmt: Any) -> list[tuple[Any, bool]]:
     out = []
     for option in getattr(stmt, "_with_options", ()):
         for part in getattr(option, "context", ()):
-            if dict(part.strategy or ()).get("lazy", "joined") != "joined":
+            # an option of the application's own can hold anything here
+            strategy = getattr(part, "strategy", None) or ()
+            if dict(strategy).get("lazy", "joined") != "joined":
                 continue
-            given = part.local_opts.get("eager_from_alias")
+            given = getattr(part, "local_opts", {}).get("eager_from_alias")
             frm = _subquery_of(getattr(part, "_of_type", None))
             if _element(given) and not _is_table(given):
                 out.append((given, False))
