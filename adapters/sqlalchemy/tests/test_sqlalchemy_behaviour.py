@@ -367,6 +367,74 @@ def test_a_select_lists_its_froms_outside_its_statement() -> None:
     assert isinstance(held, _MemoizedSelectEntities)
 
 
+def test_the_orm_writes_out_what_an_entity_loads() -> None:
+    """`reads.written()` asks for the select the ORM will emit, where an
+    entity's expressions and its joined relationships' are columns (#613), and
+    the batch check knows a `selectinload()` by the name of its keys."""
+    from sqlalchemy import event
+    from sqlalchemy.engine.default import StrCompileDialect
+    from sqlalchemy.orm import (
+        DeclarativeBase,
+        column_property,
+        joinedload,
+        mapped_column,
+        relationship,
+        selectinload,
+        undefer,
+    )
+    from sqlalchemy.sql import visitors
+    from sqlalchemy.sql.elements import Over
+
+    class Base(DeclarativeBase):
+        pass
+
+    class B(Base):
+        __tablename__ = "b"
+        id = mapped_column(sa.Integer, primary_key=True)
+        a_id = mapped_column(sa.ForeignKey("a.id"))
+        n = column_property(sa.func.count().over(), deferred=True)
+
+    class A(Base):
+        __tablename__ = "a"
+        id = mapped_column(sa.Integer, primary_key=True)
+        n = column_property(sa.func.count().over(), deferred=True)
+        bs = relationship(B, order_by=B.id)
+
+    def written(q: Any) -> Any:
+        assert q._propagate_attrs["compile_state_plugin"] == "orm"
+        blank = StrCompileDialect().statement_compiler(
+            StrCompileDialect(), None)
+        return q._compile_state_factory(q, blank).statement
+
+    def windows(q: Any) -> int:
+        return sum(isinstance(el, Over) for c in written(q)._raw_columns
+                   for el in visitors.iterate(c))
+
+    q = sa.select(A)
+    assert windows(q) == 0
+    assert windows(q.options(undefer(A.n))) == 1
+    assert windows(q.options(joinedload(A.bs).undefer(B.n))) == 1
+    assert len(written(q.options(joinedload(A.bs)))._order_by_clauses) == 1
+    # a select of the ORM's that has no ORM left in it is itself
+    assert "compile_state_plugin" not in sa.select(
+        A.__table__)._propagate_attrs
+
+    engine = sa.create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    keys: list[Any] = []
+    with Session(engine) as s:
+        s.add_all([A(id=1), A(id=2)])
+        s.commit()
+
+        def note(state: Any) -> None:
+            keys.append(dict(state.parameters or {}))
+
+        event.listen(s, "do_orm_execute", note)
+        s.scalars(q.options(selectinload(A.bs))).all()
+    assert keys == [{}, {"primary_keys": [1, 2]}]
+    Base.registry.dispose()
+
+
 def test_a_select_holds_what_the_read_check_walks() -> None:
     from sqlalchemy.dialects.postgresql import distinct_on
     from sqlalchemy.orm import joinedload, with_loader_criteria
