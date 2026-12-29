@@ -161,6 +161,19 @@ def test_a_legacy_value_of_the_columns_type_is_read(
     assert client.plaintext_reads == 1  # spec §10.3's count
 
 
+@pytest.mark.skipif(DB != "postgres", reason="SQLite has no decimal storage; "
+                                             "its numbers are refused")
+@pytest.mark.parametrize("mode", ["permissive", "readonly"])
+def test_a_numeric_column_left_on_postgres_is_read_by_value(
+        legacy: Any, mode: str) -> None:
+    """The driver hands back a `Decimal`. The value is equal and the scale is
+    §3.6's, as it is after an encrypted write."""
+    engine, t, client = legacy(
+        (sa.Numeric(10, 2), Decimal("12.50"), Decimal), mode, "left")
+    assert str(_read(engine, t)) == "12.5"
+    assert client.plaintext_reads == 1
+
+
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("mode", ["permissive", "readonly"])
 @pytest.mark.parametrize("case", REFUSED, ids=_id)
