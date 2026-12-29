@@ -450,8 +450,11 @@ def test_a_lookup_ored_or_negated_on_its_query_is_refused(rows, change):
 
 
 def test_a_filter_on_a_window_keeps_its_own_refusal(rows):
-    """Django compiles its inner query as it does one side of a `union()`."""
-    first = ada().annotate(n=Window(Count("pk"))).filter(n=1)
+    """Django compiles its inner query as it does one side of a `union()`.
+    `annotate()` refuses the window itself (#632), so it is put on the query."""
+    first = ada()
+    first.query.add_annotation(Window(Count("pk")), "n")
+    first = first.filter(n=1)
     for ask in (list, lambda qs: str(qs.query)):
         with pytest.raises(FieldsealNotSupported, match="inside a subquery"):
             ask(first)
