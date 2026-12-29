@@ -67,6 +67,7 @@ from typing import Any, NoReturn
 
 from django.db import models
 from django.db.models.expressions import NegatedExpression
+from django.db.models.functions import Coalesce
 from django.db.models.query import EmptyQuerySet, ValuesIterable
 from django.db.models.sql import (
     AND,
@@ -166,17 +167,44 @@ def _embedded_index_query(value: Any, bucket_only: bool = False,
     return None
 
 
-def _conditions_of_cases(value: Any) -> list[Any]:
-    """Every `Case` in `value`: what a condition in one selects depends on the
-    results beside it, `then=1` or `then=0`, which are not read."""
+def _unplaced(value: Any, kind: str) -> list[Any]:
+    """The parts of an expression below which a bucket has no position.
+
+    `kind` says what `value` is given for: the "condition" of a `filter()`,
+    the "operand" of one (`filter(name=value)`), or an "aggregate". Followed
+    from the outside in, a bucket has a position where every step keeps it: a
+    `Q` that joins with AND or OR, a lookup with the queryset on its right,
+    `ExpressionWrapper`, the `filter=` of an aggregate. Whatever else holds it
+    decides: `then=0` in a `Case`, `Exact(In(...), False)`, a function, one
+    aggregate minus another. None of these is read for what it does, so each
+    is given back whole. A negation is refused before this is asked
+    (`_refuse_subtracted_index`).
+    """
     found: list[Any] = []
-    stack = [value]
+    stack = [(value, kind)]
     while stack:
-        node = stack.pop()
-        if isinstance(node, models.Case):
+        node, kind = stack.pop()
+        if isinstance(node, (models.QuerySet, models.Subquery)):
+            continue
+        if isinstance(node, (list, tuple, set, frozenset, models.ExpressionWrapper)):
+            stack.extend((part, kind) for part in _parts(node))
+        elif kind == "condition" and isinstance(node, models.Q):
+            stack.extend(
+                (child[1], "operand") if isinstance(child, (list, tuple))
+                else (child, "condition") for child in node.children)
+        elif kind == "condition" and isinstance(node, models.Lookup):
+            found.append(node.lhs)
+            if not isinstance(node.rhs, models.QuerySet):
+                found.append(node.rhs)
+        elif kind == "aggregate" and isinstance(node, models.Aggregate):
+            # Django 6 keeps the condition in an expression of its own.
+            where = node.filter
+            found.extend(part for part in _parts(node) if part is not where)
+            stack.append((getattr(where, "condition", where), "condition"))
+        elif kind == "aggregate" and isinstance(node, Coalesce):
+            stack.extend((part, kind) for part in _parts(node))
+        else:
             found.append(node)
-        elif not isinstance(node, models.QuerySet):
-            stack.extend(_parts(node))
     return found
 
 
@@ -1365,8 +1393,7 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
                 self._refuse_bucket_operand(f"Q({key}=...)", value)
             else:
                 self._refuse_subtracted_index((value,), f"Q({key}=...)")
-                self._refuse_unplaced_index(
-                    _conditions_of_cases(value), "filter")
+                self._refuse_unplaced_index(_unplaced(value, "operand"), "filter")
             field, lookup, traversed = self._resolve(key)
             if not isinstance(field, Encrypted):
                 continue
@@ -1689,7 +1716,7 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         exprs = (*args, *kwargs.values())
         self._refuse_subtracted_index(exprs, "aggregate()")
         self._refuse_unplaced_index(
-            [case for expr in exprs for case in _conditions_of_cases(expr)],
+            [part for expr in exprs for part in _unplaced(expr, "aggregate")],
             "aggregate")
         return super().aggregate(*args, **kwargs)
 
@@ -2072,11 +2099,13 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
                 "(Exists(Model.objects.filter(pk__in=[o.pk for o in qs])))."
             )
         # A bucket that an annotation holds is refused wherever it stands. One
-        # that `filter()` is given has a position, unless a `Case` decides it.
-        exprs = (*args, *kwargs.values())
+        # that `filter()` is given has a position, unless something around it
+        # decides.
         self._refuse_unplaced_index(
-            exprs if method in ("annotate", "alias")
-            else [case for expr in exprs for case in _conditions_of_cases(expr)],
+            [part for given, kind in ((args, "condition"),
+                                      (kwargs.values(), "operand"))
+             for expr in given for part in _unplaced(expr, kind)]
+            if method in ("filter", "exclude") else (*args, *kwargs.values()),
             method)
 
     def _refuse_unplaced_index(self, exprs: Any, method: str) -> None:
@@ -2085,21 +2114,25 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         `annotate(has=Case(When(pk__in=bucket, then=1), default=0))` is right
         with `filter(has=1)` and drops rows with `filter(has=0)`, and the name
         cannot tell which is coming (#585). `annotate(has=Exists(bucket))` is
-        refused for that reason, and this is the same question in a `Q`.
+        refused for that reason, and this is the same question in a `Q`. In
+        `filter()` the use is in the expression itself, `then=False` or
+        `Exact(In(...), False)`, but as one of any number of forms.
         """
         for expr in exprs:
             if _embedded_index_query(expr, bucket_only=True) is None:
                 continue
             raise FieldsealNotSupported(
                 f"`{method}()` holds a queryset whose rows a blind index "
-                "selected (`.candidates()`) in a condition of an expression. "
-                "The expression does not say how it is used: "
-                "`filter(name=1)` keeps the rows spec §7.4 adds to the match, "
-                "and `filter(name=0)` drops them from the answer, where "
-                "nothing can put them back (spec §10.2, G24 [#100]). "
-                "Materialize the verified rows first and use their primary "
-                "keys (`When(pk__in=[row.pk for row in rows], ...)`), or put "
-                "the candidates in a `filter()` of their own."
+                "selected (`.candidates()`) inside an expression that does "
+                "not say how it is used. Kept for its match, as by "
+                "`filter(name=1)`, it brings the rows spec §7.4 adds; kept "
+                "for the rest, as by `filter(name=0)`, `then=False`, a "
+                "comparison with `False` or a subtraction of counts, it "
+                "drops them from the answer, where nothing can put them back "
+                "(spec §10.2, G24 [#100]). Materialize the verified rows "
+                "first and use their primary keys "
+                "(`When(pk__in=[row.pk for row in rows], ...)`), or put the "
+                "candidates in a `filter()` of their own."
             )
 
     def _refuse_subtracted_index(self, exprs: Any, at: str) -> None:
@@ -2672,12 +2705,14 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
             self._refuse_projection("values")
         self._refuse_projection_hazards(
             "values", (*fields, *expressions.values()))
+        self._refuse_embedded_index(fields, expressions, "values")
         return super().values(*fields, **expressions)
 
     def values_list(self, *fields: Any, **kwargs: Any) -> Any:
         if self._verifying:
             self._refuse_projection("values_list")
         self._refuse_projection_hazards("values_list", fields)
+        self._refuse_embedded_index(fields, {}, "values_list")
         return super().values_list(*fields, **kwargs)
 
     def only(self, *fields: Any) -> Any:

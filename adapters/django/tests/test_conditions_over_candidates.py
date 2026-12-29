@@ -21,6 +21,7 @@ from django.db.models import (
     ExpressionWrapper,
     F,
     FilteredRelation,
+    Func,
     OuterRef,
     Q,
     Subquery,
@@ -28,7 +29,7 @@ from django.db.models import (
     Value,
     When,
 )
-from django.db.models.functions import Coalesce
+from django.db.models.functions import Coalesce, NullIf
 from django.db.models.lookups import Exact, In
 
 from fieldseal_django import FieldsealNotSupported
@@ -225,6 +226,24 @@ UNPLACED = {
     "filter(Q(col=Case))": lambda: objects.filter(
         Q(pk=Case(When(plain(), then=0), default=F("pk")))),
     "aggregate(Sum(Case))": lambda: objects.aggregate(n=Sum(flag(plain()))),
+    "filter(= False)": lambda: objects.filter(Exact(member(), False)),
+    "filter(a Q = False)": lambda: objects.filter(Exact(plain(), False)),
+    "filter(False =)": lambda: objects.filter(Exact(Value(False), plain())),
+    "filter(= False) in a Q": lambda: objects.filter(
+        Q(pk=0) | Q(Exact(member(), False))),
+    "filter(a function)": lambda: objects.filter(Func(
+        member(), template="NOT (%(expressions)s)",
+        output_field=BooleanField())),
+    "filter(a wrapped function)": lambda: objects.filter(ExpressionWrapper(
+        Coalesce(member(), False), output_field=BooleanField())),
+    "filter(col=a lookup)": lambda: objects.filter(pk=member()),
+    "filter(col=a Q)": lambda: objects.filter(pk=plain()),
+    "a count minus a count": lambda: objects.aggregate(
+        n=Count("pk") - Count("pk", filter=plain())),
+    "a count with = False": lambda: objects.aggregate(
+        n=Count("pk", filter=Exact(member(), False))),
+    "a count of a condition": lambda: objects.aggregate(
+        n=Count(NullIf(member(), Value(False)))),
 }
 
 
@@ -233,6 +252,25 @@ def test_a_condition_that_only_its_use_would_place_is_refused(rows, build):
     """`filter(has=1)` was right and `filter(has=0)` gave 5 and 6."""
     with pytest.raises(FieldsealNotSupported, match="does not say how it is"):
         build()
+
+
+def test_the_message_names_the_method_that_was_called(rows):
+    for name in ("values", "values_list"):
+        with pytest.raises(FieldsealNotSupported, match=rf"`{name}\(\)` holds"):
+            getattr(objects, name)(flag(plain()))
+
+
+def test_a_bucket_with_a_position_is_served(rows):
+    found = {1, 2, 3, 4}
+    wrapped = ExpressionWrapper(plain(), output_field=BooleanField())
+    for condition in (plain(), member(), wrapped, Q(member()),
+                      Q(pk=0) | plain(), Q(pk__gt=0) & Q(wrapped)):
+        assert rows.numbers(objects.filter(condition)) == found
+        assert objects.aggregate(n=Count("pk", filter=condition)) == {"n": 4}
+    assert objects.aggregate(n=Coalesce(Sum("pk", filter=plain()), 0)) == {
+        "n": sum(rows.pks[:4])}
+    assert objects.aggregate(all=Count("pk"), ada=Count("pk", filter=plain())
+                             ) == {"all": 6, "ada": 4}
 
 
 def test_the_ways_out_the_message_names(rows):
@@ -253,3 +291,10 @@ def test_a_model_with_no_encrypted_column_is_a_residue(rows):
     rest = Referral.objects.annotate(
         rest=flag(~Q(patient__in=bucket()))).filter(rest=1)
     assert rows.numbers(r.patient_id for r in rest) == {5, 6}
+
+
+def test_a_plain_manager_of_the_model_is_a_residue(rows):
+    """The same, on the model itself, and inside a queryset of ours too."""
+    rest = Patient._base_manager.annotate(has=flag(plain())).filter(has=0)
+    assert rows.numbers(rest) == {5, 6}
+    assert rows.numbers(objects.filter(pk__in=rest)) == {5, 6}
