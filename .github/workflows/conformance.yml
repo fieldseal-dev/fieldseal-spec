@@ -493,7 +493,7 @@ jobs:
           PGDATABASE: fieldseal_test
         run: python -m pytest tests -q --junitxml=junit.xml
 
-      # Generated FROM the README's coverage matrix ("What is built"), not
+      # Generated FROM the coverage matrix in REFERENCE.md, not
       # written to match it (docs/31 §6, #561): every row is scored against
       # this run's results; a row naming a test that did not run or did not
       # pass, or claiming behaviour with none, fails the step.

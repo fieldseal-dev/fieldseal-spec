@@ -1,8 +1,8 @@
 """The SQLAlchemy adapter's docs/14 §4 report, from its coverage matrix.
 
-The table under "What is built" in adapters/sqlalchemy/README.md names, on every row,
-the tests that prove it. This reads that table and the JUnit XML of a pytest run, and
-takes each row's status from the tests it names:
+The table under "Coverage matrix" in adapters/sqlalchemy/REFERENCE.md names, on
+every row, the tests that prove it. This reads that table and the JUnit XML of a
+pytest run, and takes each row's status from the tests it names:
 
 - `pass`: every named test ran and passed;
 - `fail`: one failed, was skipped, or did not run;
@@ -53,8 +53,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent  # adapters/sqlalchemy
 REPO = ROOT.parent.parent
-README = ROOT / "README.md"
-HEADING = "## What is built"
+REFERENCE = ROOT / "REFERENCE.md"
+HEADING = "## Coverage matrix"
 HEADER = ["Path", "Behaviour", "Test"]
 CITATION = re.compile(r"`(test_\w+)\.(test_\w+)`")
 LEGS = {"on SQLite (": "sqlite", "on Postgres (": "postgres"}
@@ -66,7 +66,7 @@ Run = Mapping[tuple[str, str, str], str]
 def matrix(text: str) -> list[dict[str, Any]]:
     """The rows of the table under HEADING, each with the tests it cites."""
     if text.count(f"\n{HEADING}\n") != 1:
-        raise SystemExit(f"coverage matrix: README.md has no single {HEADING!r}")
+        raise SystemExit(f"coverage matrix: REFERENCE.md has no single {HEADING!r}")
     section = text.split(f"\n{HEADING}\n", 1)[1].split("\n## ", 1)[0]
     lines = [ln for ln in section.splitlines() if ln.startswith("|")]
     table = [[c.strip() for c in ln.strip().strip("|").split(" | ")]
@@ -220,7 +220,7 @@ def build(readme: str, run: Run, database: str) -> tuple[dict[str, Any], list[st
             "pinned_decisions keys docs/14 §4 obliges a core to carry, belong to "
             "the Python core's own report. The keys above are this adapter's own, "
             "which docs/14 §4 permits.",
-            "coverage_matrix is parsed out of README.md and each row's status is "
+            "coverage_matrix is parsed out of REFERENCE.md and each row's status is "
             "the status of the tests that row names. A row naming a test that did "
             "not run fails this report.",
             "L3 (tenant binding) works through a ContextVar, the documented side "
@@ -238,7 +238,7 @@ def build(readme: str, run: Run, database: str) -> tuple[dict[str, Any], list[st
         "out_of_band": [],
         "async_companions": False,
         "coverage_matrix": {
-            "source": "adapters/sqlalchemy/README.md#what-is-built",
+            "source": "adapters/sqlalchemy/REFERENCE.md#coverage-matrix",
             "rows": rows,
             "summary": {"rows": len(rows),
                         **{k.replace("-", "_"): v for k, v in counts.items()},
@@ -255,7 +255,7 @@ def build(readme: str, run: Run, database: str) -> tuple[dict[str, Any], list[st
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="docs/14 §4 report from the README's coverage matrix")
+        description="docs/14 §4 report from REFERENCE.md's coverage matrix")
     parser.add_argument("junit", type=Path,
                         help="the file pytest wrote with --junitxml")
     junit = parser.parse_args(argv).junit
@@ -271,7 +271,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run = results(junit)
     if not run:
         raise SystemExit(f"{junit} holds no test case")
-    report, problems = build(README.read_text(encoding="utf-8"), run, database)
+    report, problems = build(REFERENCE.read_text(encoding="utf-8"), run, database)
     sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     for p in problems:
         print(f"coverage matrix: {p}", file=sys.stderr)
