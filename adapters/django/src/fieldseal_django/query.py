@@ -279,6 +279,19 @@ def _row_expressions(query: Any) -> list[Any]:
     return found
 
 
+def _computes_over_rows(query: Any) -> bool:
+    """Whether an annotation or the ordering of `query` holds a window
+    function over its rows. One inside a subquery is over the subquery's."""
+    stack = [*query.annotations.values(), *query.order_by]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, models.Window):
+            return True
+        if not isinstance(node, (models.Subquery, Query)):
+            stack.extend(_parts(node))
+    return False
+
+
 def _statements(query: Any) -> list[Any]:
     return [cte.query for cte in getattr(query, "_with_ctes", ())]
 
@@ -808,6 +821,9 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         """
         if not self._verifying:
             return self
+        if _computes_over_rows(self.query):
+            # The query came with both, or the caller added the window to it.
+            self._refuse_window()
         query = self.query.clone()
         query.fieldseal_reading = True
         reader = self.__class__.__new__(self.__class__)
@@ -921,6 +937,8 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
                 self._refuse_projection(projected, before_filter=True)
             if clone.query.distinct_fields:
                 self._refuse_distinct_on()
+            if _computes_over_rows(clone.query):
+                self._refuse_window()
             # Reads before it writes even when `clone is self`: the tuple on
             # the right is built whole before the name is rebound.
             clone._fieldseal_obligations = (*self._fieldseal_obligations, *found)
@@ -1940,6 +1958,19 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
             "bucket semantics. `distinct()` with no fields is served."
         )
 
+    def _refuse_window(self) -> None:
+        raise FieldsealNotSupported(
+            "A window function (`Window(...)`) is not available together with "
+            "a filter on an encrypted column, in either order. The database "
+            "computes it over every row whose index value matches, before "
+            "spec §7.5 re-verification drops the collisions spec §7.4 "
+            "mandates: a count is too high, and a rank skips numbers. "
+            "Materialize the verified rows and compute it in Python, or "
+            "filter by their primary keys first "
+            "(`Model.objects.filter(pk__in=[row.pk for row in rows])`). With "
+            ".candidates() it is served, and covers the candidates."
+        )
+
     def _refuse_limit_one(self, method: str) -> None:
         raise FieldsealNotSupported(
             f"`{method}()` is not available on a queryset filtered by an "
@@ -1983,7 +2014,12 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
             cond = self._encrypted_condition_ref(item)
             if cond is not None:
                 self._refuse_ungoverned_condition(cond, "order_by")
-        return super().order_by(*field_names)
+        return self._checked_for_windows(super().order_by(*field_names))
+
+    def _checked_for_windows(self, clone: Any) -> Any:
+        if self._verifying and _computes_over_rows(clone.query):
+            self._refuse_window()
+        return clone
 
     def distinct(self, *field_names: Any) -> Any:
         if field_names and self._verifying:
@@ -2001,12 +2037,12 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
     def annotate(self, *args: Any, **kwargs: Any) -> Any:
         self._refuse_ciphertext_computation(args, kwargs, "annotate")
         self._refuse_embedded_index(args, kwargs, "annotate")
-        return super().annotate(*args, **kwargs)
+        return self._checked_for_windows(super().annotate(*args, **kwargs))
 
     def alias(self, *args: Any, **kwargs: Any) -> Any:
         self._refuse_ciphertext_computation(args, kwargs, "alias")
         self._refuse_embedded_index(args, kwargs, "alias")
-        return super().alias(*args, **kwargs)
+        return self._checked_for_windows(super().alias(*args, **kwargs))
 
     def _refuse_embedded_index(self, args: Any, kwargs: Any,
                                method: str) -> None:
@@ -2555,6 +2591,8 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
                     "matches. Remove it from the right side, materialize the "
                     "verified rows and pick the columns in Python."
                 )
+            if _computes_over_rows(combined.query):
+                self._refuse_window()
             combined._fieldseal_verify = True
         combined._fieldseal_obligations = obligations
         combined._fieldseal_tenant_lookup = any(
