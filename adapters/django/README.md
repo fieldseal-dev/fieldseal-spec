@@ -688,8 +688,11 @@ the column that a later version pickled: it raises `AttributeError` naming
 
 On a model with an encrypted column, `exclude(pk__in=...)`, `difference()` and
 `Exists()` refuse a queryset that holds `.candidates()` rows at any depth, not
-only directly. On any other model nothing refuses them, and the answer can miss
-rows. Use the verified primary keys in both.
+only directly. `^` does too. That includes a queryset that only sorts a slice,
+groups or joins (`FilteredRelation`) by them. On any other model nothing refuses
+them, and the answer can miss rows. The same goes for a condition in an
+annotation, such as `Case(When(pk__in=qs.candidates(), ...))`, on every model.
+Use the verified primary keys in all of these.
 
 Two more things do not go through the adapter:
 
