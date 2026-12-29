@@ -17,6 +17,7 @@ import dev.fieldseal.hibernate.fixture.Schemed;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
+import jakarta.persistence.MappedSuperclass;
 import jakarta.persistence.SecondaryTable;
 import jakarta.persistence.Table;
 import java.io.IOException;
@@ -251,6 +252,22 @@ class LockTest {
         @Id UUID id;
         @Encrypted(column = OTHER) String name;
     }
+
+    /** Gives every table under it one column UUID. */
+    @MappedSuperclass
+    public static class Shared {
+        @Id UUID id;
+        @Encrypted(column = EMAIL) String email;
+    }
+
+    @Entity(name = "SharedKept") @Table(name = "lk_shared_kept") @FieldsealTable(T)
+    public static class SharedKept extends Shared {}
+
+    @Entity(name = "SharedOld") @Table(name = "lk_shared_old") @FieldsealTable(T2)
+    public static class SharedOld extends Shared {}
+
+    @Entity(name = "SharedNew") @Table(name = "lk_shared_new") @FieldsealTable(OTHER)
+    public static class SharedNew extends Shared {}
 
     @Entity(name = "Nothing") @Table(name = "lk_nothing")
     public static class Nothing {
@@ -591,6 +608,20 @@ class LockTest {
         contains(refusedByBoth(EditedInRenamedTable.class), "(lk_person.emailIndex, now "
                 + "lk_people.emailIndex): normalize changed",
                 "delete tables[\"lk_person\"].columns[\"emailIndex\"]");
+    }
+
+    /** Read as a rename, which it may be, so it is refused; the message says what else it can be. */
+    @Test
+    void aTableReplacedByOneThatSharesItsColumnUuidIsRefusedWithTheWayOut() throws IOException {
+        lock(SharedKept.class, SharedOld.class);
+        contains(refusedByBoth(SharedKept.class, SharedNew.class), "1 declaration change refused",
+                "table lk_shared_old, now lk_shared_new: the table UUID changed",
+                "lk_shared_new is read as lk_shared_old renamed", "no stored value changed",
+                "delete tables[\"lk_shared_old\"] and run");
+        // The same edit in two steps passes.
+        lock(SharedKept.class);
+        lock(SharedKept.class, SharedNew.class);
+        starts(SharedKept.class, SharedNew.class);
     }
 
     @Test

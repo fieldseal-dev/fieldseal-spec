@@ -622,6 +622,18 @@ record DeclarationLock(String setup, SortedMap<String, TableEntry> tables) {
                     + "must be re-encrypted by other means, or the data moved to a new column; a "
                     + "blind index over the column must be rebuilt as well.");
         }
+        // The two tables share a column UUID and not the table's: a rename with its UUID edited,
+        // or two tables whose column comes from one @MappedSuperclass.
+        for (Change c : changes) {
+            if (c.column() == null && c.renamedTo() != null) {
+                out.add(c.renamedTo() + " is read as " + c.table() + " renamed, because both hold "
+                        + "an encrypted column with the same UUID. If " + c.table() + " was "
+                        + "removed and " + c.renamedTo() + " is a new table, as when both take the "
+                        + "column from one @MappedSuperclass, no stored value changed and nothing "
+                        + "needs re-encrypting: delete " + c.path() + " and run "
+                        + FieldsealLock.class.getSimpleName() + " again.");
+            }
+        }
         if (routed) {
             out.add("An index's declaration changed under the same id is never the route: the id "
                     + "names one declaration (spec §7.8) and is part of the index key's derivation "
