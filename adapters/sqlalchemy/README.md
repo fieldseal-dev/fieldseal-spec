@@ -402,8 +402,10 @@ def setup(job):
 
 The engine is a synchronous one, also where your application uses an
 `AsyncEngine`, and has no `schema_translate_map`. With one schema for each
-tenant, run the job once for each, on an engine whose `search_path` starts with
-that schema. Tables that declare a schema the map replaces cannot be converted
+tenant, run the job once for each, on an engine whose `search_path` is that
+schema alone, and run `backfill init` on it first. Each schema needs its own
+state tables: they know a table by its UUID, which every schema's copy shares, so
+in a shared set one schema's run counts as another's. Tables that declare a schema the map replaces cannot be converted
 yet ([#641](https://github.com/fieldseal-dev/fieldseal-spec/issues/641)).
 
 **3. Create its three state tables, once, and run it:**
