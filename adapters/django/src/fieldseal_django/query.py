@@ -104,8 +104,7 @@ class _Bucketed:
 
 
 def _embedded_index_query(value: Any, bucket_only: bool = False,
-                          expressions_only: bool = False,
-                          subtracted: bool = False) -> Any:
+                          expressions_only: bool = False) -> Any:
     """The first embedded `Query` a blind index selected the rows of, or None.
 
     `filter(x__in=qs)` hands Django the queryset, so `resolve_expression`
@@ -131,32 +130,41 @@ def _embedded_index_query(value: Any, bucket_only: bool = False,
     The query is read all the way down (#558's follow-up): in
     `exclude(pk__in=Model.objects.filter(pk__in=qs.candidates()))` the operand
     is exact by its own marks, and the bucket one level below it is what gets
-    subtracted. `subtracted` says that the values the operand itself returns
-    are (`index_lookups`).
+    subtracted. So are the values it returns (`index_lookups`).
     """
     stack = [value]
     while stack:
         node = stack.pop()
-        if isinstance(node, (list, tuple, set, frozenset)):
-            # `pk__in=[Subquery(bucket)]`; plain values are not walked.
-            stack.extend(item for item in node
-                         if hasattr(item, "resolve_expression"))
-            continue
-        if expressions_only and isinstance(node, models.QuerySet):
+        if expressions_only and isinstance(node, (models.QuerySet, models.Q)):
             continue
         query = getattr(node, "query", node)
         if (isinstance(query, Query)
                 and not (bucket_only and is_verifying(query))
-                and index_lookups(query, embedded=True, subtracted=subtracted)):
+                and index_lookups(query, embedded=True, returned=True)):
             return query
-        getter = getattr(node, "get_source_expressions", None)
-        if getter is not None:
-            stack.extend(getter())
+        stack.extend(_parts(node))
     return None
 
 
+def _parts(node: Any) -> list[Any]:
+    """The expressions `node` is made of, resolved or not.
+
+    An operand, and the ordering of a query, are not resolved yet when they
+    are read: a condition in them (`Case(When(pk__in=bucket, ...))`) is still
+    a `Q`, which has no source expressions and holds the queryset itself.
+    """
+    if isinstance(node, (list, tuple, set, frozenset)):
+        # `pk__in=[Subquery(bucket)]`; plain values are not walked.
+        return [item for item in node if hasattr(item, "resolve_expression")]
+    if isinstance(node, models.Q):
+        return [child[1] if isinstance(child, (list, tuple)) else child
+                for child in node.children]
+    getter = getattr(node, "get_source_expressions", None)
+    return [] if getter is None else list(getter())
+
+
 def index_lookups(query: Any, embedded: bool = False,
-                  subtracted: bool = False) -> list[Any]:
+                  returned: bool = False) -> list[Any]:
     """The blind-index comparisons in `query`'s WHERE.
 
     Read off the compiled-to-be lookups rather than off the queryset's marks,
@@ -164,45 +172,67 @@ def index_lookups(query: Any, embedded: bool = False,
     queryset's (`Model._base_manager`), or one changed after the queryset
     walked its filters. `embedded` also descends into subqueries and set
     operations, which is what a subtractive position has to ask
-    (`_refuse_bucket_operand`), and reads what decides the values each of those
-    returns (`_value_expressions`): `exclude(pk__in=visits.annotate(p=Subquery(
-    bucket)).values("p"))` has no comparison in any WHERE but the bucket's.
-    `subtracted` reads that of `query` itself too. Without it the caller only
-    asks which rows `query` holds, which its columns do not change.
+    (`_refuse_bucket_operand`, `_refuse_xor`), and reads what else decides the
+    rows of each query (`_row_expressions`), and the columns the embedded ones
+    return: `exclude(pk__in=visits.annotate(p=Subquery(bucket)).values("p"))`
+    has no comparison in any WHERE but the bucket's. `returned` reads the
+    columns of `query` itself too. Without it the caller only asks which rows
+    `query` holds, which its columns do not change.
     """
     from .fields import _IndexedLookup
 
     found: list[Any] = []
     stack = [*query.where.children,
-             *(query.combined_queries if embedded else ()),
-             *(_value_expressions(query) if subtracted else ())]
+             *(_row_expressions(query) if embedded else ()),
+             *(query.annotation_select.values() if returned else ())]
     while stack:
         node = stack.pop()
+        if isinstance(node, models.QuerySet):
+            node = node.query  # In a `Q` that is not resolved yet.
         if isinstance(node, Query):
             if embedded:
                 stack.extend(node.where.children)
-                stack.extend(node.combined_queries)
-                stack.extend(_value_expressions(node))
-            continue
-        if isinstance(node, _IndexedLookup):
+                stack.extend(_row_expressions(node))
+                stack.extend(node.annotation_select.values())
+        elif isinstance(node, _IndexedLookup):
             found.append(node)
-            continue
-        getter = getattr(node, "get_source_expressions", None)
-        if getter is not None:
-            stack.extend(getter())
+        else:
+            stack.extend(_parts(node))
     return found
 
 
-def _value_expressions(query: Any) -> list[Any]:
-    """What decides the values `query` returns, beside its WHERE: the
-    annotations it selects, and, where it keeps only some rows (a slice,
-    `DISTINCT ON`), its ordering. The ordering can name any annotation, so
-    all of them are read then."""
-    if query.is_sliced or query.distinct_fields:
-        return [*query.annotations.values(),
-                *(item for item in query.order_by
-                  if hasattr(item, "resolve_expression"))]
-    return [*query.annotation_select.values()]
+def _row_expressions(query: Any) -> list[Any]:
+    """What decides the rows of `query`, beside its WHERE.
+
+    - The queries a set operation combines.
+    - The condition of a `FilteredRelation`, which is in the `ON` of a join.
+      Both places are read: only the join is left once `|` merged the query
+      into another, and only the declaration is there while nothing but the
+      ordering names the relation.
+    - What a grouped query groups by. `.values("q").annotate(p=Max(...))
+      .values("p")` no longer selects `q`, and `q` still decides each `p`.
+    - The ordering, where the query keeps only some rows (a slice, `DISTINCT
+      ON`) or is grouped, since Django adds the ordering to the GROUP BY. It
+      can name any annotation, so all of them are read then.
+    """
+    found = [*query.combined_queries,
+             *(relation.condition
+               for relation in query._filtered_relations.values())]
+    for join in query.alias_map.values():
+        relation = getattr(join, "filtered_relation", None)
+        if relation is not None:
+            found.append(relation.resolved_condition)
+    grouped = query.group_by is not None
+    if query.group_by is True:
+        for selected in query.annotation_select.values():
+            found.extend(selected.get_group_by_cols())
+    elif grouped:
+        found.extend(query.group_by)
+    if (query.is_sliced or query.distinct_fields
+            or (grouped and query.order_by)):
+        found.extend(query.annotations.values())
+        found.extend(_parts(query.order_by))
+    return found
 
 
 def conjoined_lookups(query: Any) -> list[Any]:
@@ -1057,8 +1087,7 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         `filter(...__in=qs.candidates())` -- the shape three refusal
         messages recommend.
         """
-        if _embedded_index_query(value, bucket_only=True,
-                                 subtracted=True) is None:
+        if _embedded_index_query(value, bucket_only=True) is None:
             return
         self._refuse_subtractive(
             f"`{at}` subtracts a queryset whose rows a blind index selected "
