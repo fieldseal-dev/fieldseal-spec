@@ -713,14 +713,16 @@ or roll back to it. A queryset cached by 0.4.0 keeps the rows it was cached
 with, so one built with `&`, `|` or `^` still returns unchecked or missing rows.
 It raises if it runs again, unless one side was `.candidates()`: then it stays
 unchecked, and only `update()` and `delete()` raise. And 0.4.0 cannot load a
-query on the column that a later version pickled: it raises `AttributeError`
-naming `_VerifiedQuery`. Rows cached without `prefetch_related()` are not affected.
+query that a later version pickled: from 0.4.1 one that filters on the column,
+from 0.5.0 any query of the model. It raises `AttributeError` naming
+`_VerifiedQuery`. Rows cached without `prefetch_related()` are not affected.
 
 Clear them again when you upgrade from 0.4.1 to 0.5.0, or roll back to it. A
 plain Django `QuerySet` given a `.candidates()` query that 0.4.1 or earlier
-pickled still updates and deletes the unchecked rows. And 0.4.1 cannot load a
-`.candidates()` query that 0.5.0 pickled, nor 0.4.0 any query of the model: it
-raises `AttributeError` naming `_UncheckedQuery` or `_VerifiedQuery`.
+pickled still updates and deletes the unchecked rows. After a rollback, 0.4.1
+updates and deletes them again. It cannot load a plain `QuerySet`'s query that
+0.5.0 pickled with a `.candidates()` queryset inside: it raises `AttributeError`
+naming `_UncheckedQuery`.
 
 On a model with an encrypted column, `exclude(pk__in=...)`, `difference()` and
 `Exists()` refuse a queryset that holds `.candidates()` rows at any depth, not
