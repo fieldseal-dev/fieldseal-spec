@@ -665,7 +665,7 @@ class StartupChecksTest {
     void everyIdIsDocumented() throws Exception {
         String doc = java.nio.file.Files.readString(TestSupport.VECTORS.resolve(
                 "../docs/29-adapter-hibernate.md"));
-        for (int i = 1; i <= 11; i++) {
+        for (int i = 1; i <= 13; i++) {
             String id = String.format("| FS-H%03d |", i);
             assertEquals(1, doc.split(java.util.regex.Pattern.quote(id), -1).length - 1, id);
         }

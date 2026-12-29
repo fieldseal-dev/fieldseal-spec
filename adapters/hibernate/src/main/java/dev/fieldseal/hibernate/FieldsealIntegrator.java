@@ -9,10 +9,12 @@ import java.nio.ByteBuffer;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -25,7 +27,6 @@ import org.hibernate.event.service.spi.EventListenerRegistry;
 import org.hibernate.event.spi.EventType;
 import org.hibernate.integrator.spi.Integrator;
 import org.hibernate.mapping.BasicValue;
-import org.hibernate.mapping.Collection;
 import org.hibernate.mapping.Column;
 import org.hibernate.mapping.Component;
 import org.hibernate.mapping.PersistentClass;
@@ -45,14 +46,10 @@ public final class FieldsealIntegrator implements Integrator {
     @Override
     public void integrate(Metadata metadata, BootstrapContext bootstrapContext,
             SessionFactoryImplementor sessionFactory) {
-        Map<String, EntityDraft> drafts = new LinkedHashMap<>();
-        for (PersistentClass pc : metadata.getEntityBindings()) {
-            EntityDraft d = scan(pc);
-            if (d != null) {
-                drafts.put(pc.getEntityName(), d);
-            }
-        }
+        List<EntityDraft> drafts = scan(metadata);
         if (drafts.isEmpty()) {
+            // Not a way out: a lock that holds a column whose declaration is gone refuses it.
+            LockCheck.run(metadata, List.of(), sessionFactory);
             return;
         }
 
@@ -75,11 +72,62 @@ public final class FieldsealIntegrator implements Integrator {
                     + "query cache off for this session factory");
         }
 
-        // Build the specs and the index declarations.
+        Resolved resolved = resolve(drafts);
+        SharedTables.check(metadata, resolved.plans().values());
+        LockCheck.run(metadata, resolved.plans().values(), sessionFactory);
+
+        Fieldseal client = client(sessionFactory, resolved.declarations());
+        FieldsealRuntime runtime = new FieldsealRuntime(client, resolved.plans());
+        resolved.types().forEach((t, spec) -> t.bind(spec, client));
+        translator.bind(runtime);
+
+        SealingListener listener = new SealingListener(runtime);
+        EventListenerRegistry listeners =
+                sessionFactory.getServiceRegistry().requireService(EventListenerRegistry.class);
+        listeners.appendListeners(EventType.PRE_INSERT, listener);
+        listeners.appendListeners(EventType.PRE_UPDATE, listener);
+        listeners.appendListeners(EventType.PRE_UPSERT, listener);
+    }
+
+    @Override
+    public void disintegrate(SessionFactoryImplementor sessionFactory,
+            SessionFactoryServiceRegistry serviceRegistry) {}
+
+    /**
+     * What the entities declare: each one's plan, by entity name; the index declarations, each
+     * once; and the column each mapped type instance reads.
+     */
+    private record Resolved(Map<String, FieldsealRuntime.EntityPlan> plans,
+            List<IndexDeclaration> declarations, Map<EncryptedType, ColumnSpec> types) {}
+
+    /**
+     * The plans {@code metadata}'s entities declare, after every startup check that needs neither
+     * a session factory nor a client: what {@link FieldsealLock} records (docs/29 §12).
+     */
+    static Collection<FieldsealRuntime.EntityPlan> plans(Metadata metadata) {
+        Collection<FieldsealRuntime.EntityPlan> plans = resolve(scan(metadata)).plans().values();
+        SharedTables.check(metadata, plans);
+        return plans;
+    }
+
+    private static List<EntityDraft> scan(Metadata metadata) {
+        List<EntityDraft> drafts = new ArrayList<>();
+        for (PersistentClass pc : metadata.getEntityBindings()) {
+            EntityDraft d = scan(pc);
+            if (d != null) {
+                drafts.add(d);
+            }
+        }
+        return drafts;
+    }
+
+    /** Builds the specs and the index declarations. */
+    private static Resolved resolve(List<EntityDraft> drafts) {
         Map<String, FieldsealRuntime.EntityPlan> plans = new LinkedHashMap<>();
-        List<IndexDeclaration> declarations = new ArrayList<>();
+        // Two entities over one table may declare one index alike (SharedTables): one declaration.
+        Set<IndexDeclaration> declarations = new LinkedHashSet<>();
         Map<EncryptedType, ColumnSpec> types = new IdentityHashMap<>();
-        for (EntityDraft d : drafts.values()) {
+        for (EntityDraft d : drafts) {
             List<ColumnSpec> columns = new ArrayList<>();
             Set<String> columnUuids = new HashSet<>();
             for (Property p : d.encrypted) {
@@ -168,22 +216,8 @@ public final class FieldsealIntegrator implements Integrator {
                     new FieldsealRuntime.EntityPlan(d.pc.getEntityName(), columns, indexes));
         }
 
-        Fieldseal client = client(sessionFactory, declarations);
-        FieldsealRuntime runtime = new FieldsealRuntime(client, plans);
-        types.forEach((t, spec) -> t.bind(spec, client));
-        translator.bind(runtime);
-
-        SealingListener listener = new SealingListener(runtime);
-        EventListenerRegistry listeners =
-                sessionFactory.getServiceRegistry().requireService(EventListenerRegistry.class);
-        listeners.appendListeners(EventType.PRE_INSERT, listener);
-        listeners.appendListeners(EventType.PRE_UPDATE, listener);
-        listeners.appendListeners(EventType.PRE_UPSERT, listener);
+        return new Resolved(plans, List.copyOf(declarations), types);
     }
-
-    @Override
-    public void disintegrate(SessionFactoryImplementor sessionFactory,
-            SessionFactoryServiceRegistry serviceRegistry) {}
 
     // ---- scanning ----------------------------------------------------------------------------
 
@@ -210,7 +244,7 @@ public final class FieldsealIntegrator implements Integrator {
         for (Property p : pc.getPropertyClosure()) {
             Value v = p.getValue();
             String label = simple + "." + p.getName();
-            if (v instanceof Component || v instanceof Collection) {
+            if (v instanceof Component || v instanceof org.hibernate.mapping.Collection) {
                 if (touches(v, pc, p)) {
                     throw new FieldsealConfigurationException("FS-H008: " + label + " is an "
                             + "embeddable or a collection holding an encrypted or index "
@@ -295,7 +329,7 @@ public final class FieldsealIntegrator implements Integrator {
             }
             return false;
         }
-        if (v instanceof Collection c) {
+        if (v instanceof org.hibernate.mapping.Collection c) {
             return touches(c.getElement(), pc, owner);
         }
         return owner != null && annotation(owner, pc, BlindIndex.class) != null;
