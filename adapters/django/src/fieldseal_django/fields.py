@@ -28,9 +28,11 @@ from django.db.models.expressions import Case
 from django.db.models.fields import NOT_PROVIDED
 from django.db.models.functions import Cast
 from django.db.models.sql.compiler import SQLInsertCompiler, SQLUpdateCompiler
+from django.utils.functional import cached_property
 from fieldseal.errors import CommitmentInvalid, InvalidArgument, KeyUnavailable
 
 from . import codec, unindexable
+from .columnref import EncryptedCol
 from .context import build_context
 from .declarations import BlindIndex, parse_uuid
 from .errors import FieldsealConfigurationError, FieldsealNotSupported
@@ -945,6 +947,22 @@ class Encrypted(models.Field):
             f"sibling index column stores it (system check fieldseal.E001)"
         )
 
+    def get_col(self, alias: Any, output_field: Any = None) -> Any:
+        """A reference to the column that refuses to be computed on (#577).
+
+        As `Field.get_col`, with `EncryptedCol` in place of Django's `Col`:
+        every query that names the column gets its reference here, whatever
+        manager built it.
+        """
+        if alias == self.model._meta.db_table and (
+                output_field is None or output_field == self):
+            return self.cached_col
+        return EncryptedCol(alias, self, output_field)
+
+    @cached_property
+    def cached_col(self) -> Any:
+        return EncryptedCol(self.model._meta.db_table, self)
+
     def get_lookup(self, lookup_name: str) -> Any:
         if lookup_name in ("exact", "in"):
             if self.index is None and self.building:
@@ -1328,7 +1346,7 @@ class _IndexedLookup(models.Lookup):
         `.candidates()`, and the fields a `.candidates()` side of `&` or `|`
         filtered on, are a caller having opted out.
 
-        An `UPDATE` or `DELETE` has no rows to re-verify.
+        An `UPDATE` or `DELETE` has no rows to re-verify, whoever opted out.
         `FieldsealQuerySet` refuses both before this; a plain queryset that
         was given the query (`QuerySet(Model, query=qs.query)`) does not.
         """
@@ -1337,9 +1355,13 @@ class _IndexedLookup(models.Lookup):
             conjoined_lookups,
             index_lookups,
             is_verifying,
+            refuse_unchecked_write,
+            writes,
         )
 
         query = compiler.query
+        if writes(query) and not is_verifying(query):
+            refuse_unchecked_write("An UPDATE, DELETE or INSERT")
         if not query.fieldseal_verify:
             return
         field = self.lhs.output_field
@@ -1360,9 +1382,7 @@ class _IndexedLookup(models.Lookup):
                 "was reached through a queryset with no fieldseal layer that "
                 "was given another queryset's `query`, or as part of another "
                 "statement. Materialize the "
-                "verified rows first and act on their primary keys, or build "
-                "the query from .candidates() if bucket semantics are what "
-                "you want."
+                "verified rows first and act on their primary keys."
             )
         if field in getattr(query, "fieldseal_opted_out", ()):
             return

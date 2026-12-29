@@ -415,6 +415,12 @@ reindex APP.Model --target FIELD=INDEX_ID`
 Changing an index's declaration in place is refused by `migrate`, and the
 message names this route.
 
+A first index over a column that already holds rows takes the same route, and
+so does an index you removed and want back: rows written without it have no
+index value, so a lookup would miss them. `migrate` refuses to put either
+straight into `index=` when the column holds values. To bring an index back,
+drop its column too, so that it starts empty.
+
 ## Settings
 
 | Key | Required | Meaning |
@@ -522,15 +528,19 @@ The adapter cannot add the filter, because it does not know which column holds
 your tenant. It does not skip the row either, because a damaged row can fail
 the same way, and would then read as "not found".
 
-**`.candidates()` needs the filter even more.** It returns every row whose index
-value matches, and without the filter that includes other tenants' rows.
-Reading the encrypted column of such a row raises, but `update()`, `delete()`,
-`count()`, `exists()` and a query that does not read the column have nothing to
-decrypt, so on `.candidates()` they can change, delete or count another
-tenant's rows with no error. (A `delete()` that has to load the rows first, for a
-cascading relation or a delete signal, does read the column unless `only()` left
-it out, so it raises and deletes nothing.) With the filter they still act on this
-tenant's rows that only share the index value, so prefer the verified rows:
+**A read of `.candidates()` needs the filter even more.** It returns every row
+whose index value matches, and without the filter that includes other tenants'
+rows. Reading the encrypted column of such a row raises, but `count()`,
+`exists()` and a query that does not read the column have nothing to decrypt, so
+they include another tenant's rows with no error.
+
+**`.candidates()` does not write**, since 0.5.0. `update()`, `delete()`,
+`bulk_update()` and `update_or_create()` raise `FieldsealNotSupported` when a
+filter on an encrypted column under `.candidates()` picks the rows, also when
+that queryset is inside another one, as in
+`Visit.objects.filter(patient__in=qs.candidates()).delete()`. Up to 0.4.1 they
+ran, and changed or deleted rows that only share the index value, another
+tenant's among them. Read the checked rows and write by primary key:
 
 ```python
 with tenant_scope(tenant):
@@ -647,17 +657,40 @@ determinable for that column (`docs/12` §7).
 | `filter(field=None)`, `__isnull` | `exclude()`, `~Q` and `XOR` over the column |
 | Reading the column after filtering on another one | Slicing and pagination of a query filtered on the column |
 | `.candidates()`: the raw candidate rows, unchecked | `aggregate()`, `Min`, `Sum`, `distinct` and grouping on the column |
-| | `update()` and `delete()` on a query filtered on the column |
+| | `update()` and `delete()` on a query filtered on the column, with `.candidates()` too |
 | | Lookup expressions passed positionally, such as `filter(Exact(F("field"), v))`; use `filter(field=v)` |
 | | Filtering, ordering or grouping through an `annotate()` or `alias()` name for the column |
 | | `distinct("other_field")` on a query filtered on the column |
 | `qs & other`: both sides' filters are re-checked | `qs \| other` and `qs ^ other` when either side filters on the column |
 
+The database cannot compare, order or group encrypted values, so a query that
+asks it to raises, on every model that can reach the column and not only on its
+own: with a foreign key to `Patient`,
+`Referral.objects.annotate(e=Cast("patient__email", TextField())).exclude(e=v)`
+raises too, for reads, `update()` and `delete()`. Fetch the rows, compare the
+decrypted values in Python, and act on the primary keys. Returning the column
+from another model (`values("patient__email")`, `select_related("patient")`)
+works, and so does `distinct()` or a group that names the related row as well,
+`values("patient", "patient__email").distinct()`. One shape is not seen: a
+subquery built from `Model._base_manager`, or from a model with no encrypted
+column, that returns the column to an outer expression.
+
 Counts, `exists()` and `get()` answer for the verified rows, not the
 candidates. Slicing is refused because the database would apply `LIMIT` before
 the re-check; to paginate, fetch the verified rows and page through them in
 Python. If you need the unchecked candidates, `.candidates()` returns them and
-says so; it does not lift the refusals on negation or ordering.
+says so; it does not lift the refusals on negation, ordering, `update()` or
+`delete()`. With no filter on an encrypted column it changes nothing, so a write
+runs as usual. Primary keys you read from `.candidates()` are not checked
+either, so do not write by them.
+
+Two writes are not caught, both on a model that has no encrypted column. With
+django-cte, a `CTE()` over `.candidates()` joined to such a model, as in
+`with_cte(cte, select=cte.join(Note, patient_id=cte.col.pk)).delete()`: build
+that CTE from the verified primary keys. And a subquery of such a model that is
+sliced or grouped and ordered by a `Subquery` over `.candidates()`, as in
+`Note.objects.filter(pk__in=Note.objects.order_by(Subquery(...))
+.values("pk")[:1]).delete()`: order by the verified rows instead.
 
 `qs | other` is refused because a row may be there only for the other side, so
 the re-check cannot decide it. For several values of one column use
@@ -682,14 +715,25 @@ Clear caches that hold pickled querysets or queries when you upgrade from 0.4.0
 or roll back to it. A queryset cached by 0.4.0 keeps the rows it was cached
 with, so one built with `&`, `|` or `^` still returns unchecked or missing rows.
 It raises if it runs again, unless one side was `.candidates()`: then it stays
-unchecked, also for `update()` and `delete()`. And 0.4.0 cannot load a query on
-the column that a later version pickled: it raises `AttributeError` naming
+unchecked, and only `update()` and `delete()` raise. And 0.4.0 cannot load a
+query that a later version pickled: from 0.4.1 one that filters on the column,
+from 0.5.0 any query of the model. It raises `AttributeError` naming
 `_VerifiedQuery`. Rows cached without `prefetch_related()` are not affected.
+
+Clear them again when you upgrade from 0.4.1 to 0.5.0, or roll back to it. A
+plain Django `QuerySet` given a `.candidates()` query that 0.4.1 or earlier
+pickled still updates and deletes the unchecked rows. After a rollback, 0.4.1
+updates and deletes them again. It cannot load a plain `QuerySet`'s query that
+0.5.0 pickled with a `.candidates()` queryset inside: it raises `AttributeError`
+naming `_UncheckedQuery`.
 
 On a model with an encrypted column, `exclude(pk__in=...)`, `difference()` and
 `Exists()` refuse a queryset that holds `.candidates()` rows at any depth, not
-only directly. On any other model nothing refuses them, and the answer can miss
-rows. Use the verified primary keys in both.
+only directly. `^` does too. That includes a queryset that only sorts a slice,
+groups or joins (`FilteredRelation`) by them. On any other model nothing refuses
+them, and the answer can miss rows. The same goes for a condition in an
+annotation, such as `Case(When(pk__in=qs.candidates(), ...))`, on every model.
+Use the verified primary keys in all of these.
 
 Two more things do not go through the adapter:
 
@@ -699,9 +743,6 @@ Two more things do not go through the adapter:
 - **Raw SQL is not intercepted.** `.extra()`, `RawSQL()` and
   `cursor.execute()` write their parameters as given, which means plaintext
   in an encrypted column. Use the ORM, or encrypt with the core yourself.
-  The same holds for a positional lookup expression such as
-  `Exact(F("field"), v)` on `Model._base_manager` or a plain `QuerySet`,
-  where the adapter's queryset is not there to refuse it.
 
 The full list of query paths, each with the test that proves its behaviour, is
 in [`REFERENCE.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/adapters/django/REFERENCE.md).

@@ -58,7 +58,7 @@ env:
   # from it and checks it against the files `cross-produce` actually uploaded.
   # A matrix cannot read `env`, so `cross-produce`'s `impl` list is the one
   # other copy, and that check is what keeps the two from drifting.
-  CROSS_PRODUCERS: "python typescript java django prisma hibernate"
+  CROSS_PRODUCERS: "python typescript java django prisma hibernate sqlalchemy"
   # The Java core's JDK (docs/27 §1): floor 21, pinned to one patch on push
   # and PR. `java-core` floats to the latest 21 on the nightly (docs/14 §5).
   JAVA_VERSION: "21.0.12"
@@ -491,7 +491,23 @@ jobs:
           PGUSER: postgres
           PGPASSWORD: postgres
           PGDATABASE: fieldseal_test
-        run: python -m pytest tests -q
+        run: python -m pytest tests -q --junitxml=junit.xml
+
+      # Generated FROM the coverage matrix in REFERENCE.md, not
+      # written to match it (docs/31 §6, #561): every row is scored against
+      # this run's results; a row naming a test that did not run or did not
+      # pass, or claiming behaviour with none, fails the step.
+      - name: Conformance report (docs/14 §4)
+        working-directory: adapters/sqlalchemy
+        env:
+          FIELDSEAL_TEST_DB: ${{ matrix.db }}
+        run: python scripts/coverage_report.py junit.xml > conformance-sqlalchemy-adapter.json
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: conformance-sqlalchemy-adapter-${{ matrix.db }}
+          path: adapters/sqlalchemy/conformance-sqlalchemy-adapter.json
 
       # AD-1 (spec §11.3): zero cryptography in an adapter, asserted. The
       # same patterns as Django's (tools/conformance/ad1_grep.py, #477); no
@@ -504,8 +520,8 @@ jobs:
         if: matrix.db == 'sqlite'
         working-directory: adapters/sqlalchemy
         run: |
-          python -m ruff check src tests
-          python -m mypy --strict src/fieldseal_sqlalchemy
+          python -m ruff check src tests scripts
+          python -m mypy --strict src/fieldseal_sqlalchemy scripts/coverage_report.py
 
   prisma-adapter:
     name: Prisma adapter (L1 + L2 + L4) on ${{ matrix.db }}
@@ -1156,7 +1172,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        impl: [python, typescript, java, django, prisma, hibernate]
+        impl: [python, typescript, java, django, prisma, hibernate, sqlalchemy]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -1315,6 +1331,27 @@ jobs:
         working-directory: adapters/hibernate
         run: ./gradlew -q crossProduce --args="--out ../../cross-hibernate.json"
 
+      # The SQLAlchemy adapter as a producer (docs/31 §8): rows written
+      # through an installed engine and a Session, the columns read back past
+      # the types. Its corpus holds the matrix's one Argon2id index case
+      # (docs/08 §4.7). Produced from SQLite; the Postgres leg of
+      # sqlalchemy-adapter runs the same producer through
+      # tests/test_cross_produce.py. `[dev]` because the producer shares the
+      # test suite's conftest, which imports pytest.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        if: matrix.impl == 'sqlalchemy'
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install the SQLAlchemy adapter
+        if: matrix.impl == 'sqlalchemy'
+        run: |
+          python -m pip install --disable-pip-version-check -c core/python/constraints-ci.txt -e "./core/python[argon2]"
+          python -m pip install --disable-pip-version-check -c core/python/constraints-ci.txt -e "./adapters/sqlalchemy[dev]"
+      - name: Produce (sqlalchemy)
+        if: matrix.impl == 'sqlalchemy'
+        working-directory: adapters/sqlalchemy
+        run: PYTHONPATH=. python tests/cross_produce.py --out ../../cross-sqlalchemy.json
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cross-${{ matrix.impl }}
@@ -1451,7 +1488,7 @@ jobs:
         run: python -m mypy src
 
   # PRD §8: an experimental release must meet five conditions, and a release
-  # that misses one is a breach of Gate 0b. This builds the seven artifacts the
+  # that misses one is a breach of Gate 0b. This builds the eight packages the
   # way the release would (tools/release/build_dists.py), checks the
   # conditions against the artifacts themselves rather than the source, and
   # installs them into clean environments to show that they refuse to write
@@ -1506,7 +1543,7 @@ jobs:
           (cd core/typescript && npm ci --no-audit --no-fund)
           (cd adapters/prisma && npm ci --no-audit --no-fund)
 
-      - name: Build the seven release artifacts
+      - name: Build the eight release packages
         run: python tools/release/build_dists.py --out dist-release
 
       - name: Check the PRD §8 conditions against the artifacts
@@ -1514,8 +1551,9 @@ jobs:
 
       # The check above, broken on purpose: each adapter artifact is rewritten
       # with its dependency on the core removed, doubled, moved or widened,
-      # and the check must refuse every one (#483).
-      - name: The core-dependency check refuses broken adapter artifacts
+      # and the check must refuse every one (#483). So must it when an
+      # adapter's artifact is missing or at another version (#563).
+      - name: The release check refuses broken, missing and mis-versioned artifacts
         run: python tools/release/test_check_release_conditions.py dist-release
 
       - name: Install the artifacts and use them

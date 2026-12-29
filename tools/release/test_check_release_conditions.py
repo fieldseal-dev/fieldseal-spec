@@ -1,6 +1,7 @@
 """The adapter-to-core dependency check in check_release_conditions.py (#483),
-for the Django wheel, the Prisma tarball and the Hibernate POM in the Maven
-Central bundle.
+for the Django and SQLAlchemy wheels, the Prisma tarball and the Hibernate POM
+in the Maven Central bundle; and its check that the directory holds every
+published package once, all at one version (#563).
 
 Until #483 the check passed an adapter wheel with no requirement on the core
 at all (reproduced on the real Django wheel), and never read the version of
@@ -9,8 +10,9 @@ wheels together, so it cannot see either.
 
 Each case takes the real artifacts that `build_dists.py` made, breaks the
 adapter's dependency on the core one way, and asserts the check fails with a
-message naming it; the unbroken artifacts must pass first. The npm range
-reader is tested on its own as well.
+message naming it; the unbroken artifacts must pass first. A case about the set
+takes the whole directory, less one artifact or with one changed. The npm
+range reader is tested on its own as well.
 
     python tools/release/build_dists.py --out dist-release
     python tools/release/test_check_release_conditions.py dist-release
@@ -25,6 +27,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sys
 import tarfile
 import tempfile
@@ -82,8 +85,11 @@ def run(path: Path, check: Callable[[Path], None]) -> list[str]:
     return found
 
 
-def adapter_wheel(dist: Path) -> Path:
-    (path,) = sorted(dist.glob("fieldseal_django-*.whl"))
+ADAPTER_WHEELS = ("fieldseal_django", "fieldseal_sqlalchemy")
+
+
+def adapter_wheel(dist: Path, name: str = "fieldseal_django") -> Path:
+    (path,) = sorted(dist.glob(f"{name}-*.whl"))
     return path
 
 
@@ -154,14 +160,37 @@ def core_dependency(pom: str) -> str:
 
 
 def wheel_case(edit: Callable[[str], str], *fragments: str) -> None:
+    """The same edit to each adapter's wheel, and each must be refused."""
     assert DIST is not None
-    src = adapter_wheel(DIST)
+    for name in ADAPTER_WHEELS:
+        src = adapter_wheel(DIST, name)
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / src.name
+            rewrite_wheel(src, dst, edit)
+            found = run(dst, c.wheel)
+        for fragment in fragments:
+            assert any(fragment in f for f in found), f"{name}: no finding with {fragment!r} in {found}"
+
+
+def release_case(change: Callable[[Path], None], *wanted: str) -> None:
+    """The whole directory, changed one way: the findings are exactly `wanted`,
+    each given by how it starts."""
+    assert DIST is not None
     with tempfile.TemporaryDirectory() as tmp:
-        dst = Path(tmp) / src.name
-        rewrite_wheel(src, dst, edit)
-        found = run(dst, c.wheel)
-    for fragment in fragments:
-        assert any(fragment in f for f in found), f"no finding with {fragment!r} in {found}"
+        out = Path(tmp) / "dist"
+        shutil.copytree(DIST, out)
+        change(out)
+        found = run(out, c.release)
+    assert len(found) == len(wanted), found
+    for start in wanted:
+        assert any(f.startswith(start) for f in found), f"no finding starting {start!r} in {found}"
+
+
+def another_version(metadata: str) -> str:
+    """The wheel's own version changed within its minor, so that its range on
+    the core still passes and only the version differs."""
+    this, _, _ = minors()
+    return re.sub(r"^Version: .*$", f"Version: {this}.998", metadata, count=1, flags=re.MULTILINE)
 
 
 def tarball_case(edit: Callable[[dict[str, object]], None], *fragments: str) -> None:
@@ -200,22 +229,69 @@ def deps(manifest: dict[str, object], field: str = "dependencies") -> dict[str, 
 
 def plant_unbroken_artifacts_pass() -> None:
     assert DIST is not None
-    assert run(adapter_wheel(DIST), c.wheel) == []
-    assert run(adapter_tarball(DIST), c.tarball) == []
+    assert run(DIST, c.release) == []
     # And a copy that goes through the rewrite unchanged, so a case's failure
     # is its edit and not the rewriting.
     with tempfile.TemporaryDirectory() as tmp:
-        dst = Path(tmp) / adapter_wheel(DIST).name
-        rewrite_wheel(adapter_wheel(DIST), dst, lambda m: m)
-        assert run(dst, c.wheel) == []
+        for name in ADAPTER_WHEELS:
+            dst = Path(tmp) / adapter_wheel(DIST, name).name
+            rewrite_wheel(adapter_wheel(DIST, name), dst, lambda m: m)
+            assert run(dst, c.wheel) == []
         dst = Path(tmp) / adapter_tarball(DIST).name
         rewrite_tarball(adapter_tarball(DIST), dst, lambda m: None)
         assert run(dst, c.tarball) == []
-    assert run(java_bundle(DIST), c.bundle) == []
     with tempfile.TemporaryDirectory() as tmp:
         dst = Path(tmp) / java_bundle(DIST).name
         rewrite_bundle(java_bundle(DIST), dst, lambda p: p)
         assert run(dst, c.bundle) == []
+
+
+def plant_release_without_an_adapter_wheel() -> None:
+    for name in ADAPTER_WHEELS:
+        release_case(lambda out: adapter_wheel(out, name).unlink(),
+                     f"{name.replace('_', '-')}: there is no wheel")
+
+
+def plant_release_without_an_adapter_sdist() -> None:
+    for name in ADAPTER_WHEELS:
+        release_case(lambda out: next(out.glob(f"{name}-*.tar.gz")).unlink(),
+                     f"{name.replace('_', '-')}: there is no sdist")
+
+
+def plant_release_without_a_tarball_or_the_bundle() -> None:
+    release_case(lambda out: adapter_tarball(out).unlink(), "@fieldseal/prisma: there is no npm tarball")
+    release_case(lambda out: java_bundle(out).unlink(), "dist: holds 0 Maven Central bundles")
+
+
+def plant_release_with_an_adapter_wheel_at_another_version() -> None:
+    for name in ADAPTER_WHEELS:
+        def change(out: Path) -> None:
+            assert DIST is not None
+            rewrite_wheel(adapter_wheel(DIST, name), adapter_wheel(out, name), another_version)
+        # the range on the core is judged against the adapter's own version
+        release_case(change, f"{name.replace('_', '-')}: its wheel is at {minors()[0]}.998, and `fieldseal`")
+
+
+def plant_release_with_an_adapter_sdist_at_another_version() -> None:
+    for name in ADAPTER_WHEELS:
+        def change(out: Path) -> None:
+            path = next(out.glob(f"{name}-*.tar.gz"))
+            path.rename(out / f"{name}-{minors()[0]}.998.tar.gz")
+        release_case(change, f"{name.replace('_', '-')}: its sdist is at {minors()[0]}.998, and `fieldseal`")
+
+
+def plant_release_with_a_stale_wheel_beside_the_new_one() -> None:
+    def change(out: Path) -> None:
+        src = adapter_wheel(out, "fieldseal_sqlalchemy")
+        rewrite_wheel(src, out / "fieldseal_sqlalchemy-stale.whl", lambda m: m)
+    release_case(change, "fieldseal-sqlalchemy: has 2 wheels")
+
+
+def plant_release_with_a_package_nobody_releases() -> None:
+    def change(out: Path) -> None:
+        rewrite_wheel(adapter_wheel(out), out / "other.whl",
+                      lambda m: re.sub(r"^Name: .*$", "Name: fieldseal-other", m, count=1, flags=re.MULTILINE))
+    release_case(change, "fieldseal-other: has a wheel, and is not a package")
 
 
 def plant_pom_without_the_core() -> None:

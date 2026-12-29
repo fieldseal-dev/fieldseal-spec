@@ -25,6 +25,7 @@ from sqlalchemy.orm import (
     undefer,
     with_loader_criteria,
 )
+from sqlalchemy.schema import CreateView
 
 from fieldseal_sqlalchemy import FieldsealNotSupported
 
@@ -52,6 +53,15 @@ REFUSED: dict[str, Shape] = {
     "select distinct, another table's key": lambda P, V: sa.select(
         P.email, V.id).join(P.visits).distinct(),
     "distinct(E)": lambda P, V: sa.select(sa.distinct(P.email)),
+    # `SELECT DISTINCT x, E`, which is what these compile to (#575)
+    "distinct(x) first": lambda P, V: sa.select(
+        sa.distinct(P.plain), P.email),
+    "distinct(x) first, labelled": lambda P, V: sa.select(
+        sa.distinct(P.plain).label("p"), P.email),
+    "distinct(x) first, in an expression": lambda P, V: sa.select(
+        P.plain.distinct().op("||")("."), P.email),
+    "distinct(x) first, in a subquery": lambda P, V: sa.select(
+        sa.select(sa.distinct(P.plain), P.email).subquery()),
     "distinct on": lambda P, V: sa.select(P.id).ext(
         postgresql.distinct_on(P.email)),
     "count distinct": lambda P, V: sa.select(
@@ -223,6 +233,47 @@ REFUSED: dict[str, Shape] = {
     "insert a plain column from E": lambda P, V: sa.insert(V).from_select(
         ["id", "patient_id", "room"],
         sa.select(P.id + 10, P.id, P.email)),
+    # a subquery or a CTE an UPDATE or a DELETE reads its rows from (#577)
+    "delete by a subquery that reads E": lambda P, V: (
+        lambda q: sa.delete(V).where(V.patient_id == q.c.id))(
+            sa.select(P.id).where(
+                sa.cast(P.email, sa.String) != SECRET).subquery()),
+    "update by a subquery that reads E": lambda P, V: (
+        lambda q: sa.update(V).where(V.patient_id == q.c.id).values(
+            room="r"))(sa.select(P.id).where(
+                sa.literal(SECRET) == P.email).subquery()),
+    "update by a CTE ordered by E": lambda P, V: (
+        lambda q: sa.update(V).where(V.patient_id == q.c.id).values(
+            room="r"))(sa.select(P.id).order_by(P.email).limit(1).cte()),
+    "update from a CTE, in its values": lambda P, V: (
+        lambda q: sa.update(V).values(room=q.c.plain))(
+            sa.select(P.plain).order_by(P.email).limit(1).cte()),
+    "delete using a subquery that reads E": lambda P, V: sa.delete(V).using(
+        sa.select(P.id).order_by(P.email).limit(1).subquery()),
+    "update by a subquery inside another": lambda P, V: (
+        lambda q: sa.update(V).where(V.patient_id == q.c.id).values(
+            room="r"))(sa.select(sa.select(P.id).order_by(
+                P.email).limit(1).subquery()).subquery()),
+    "update inside a CTE, by one that reads E": lambda P, V: (
+        lambda q: sa.select(sa.update(V).where(
+            V.patient_id == q.c.id).values(room="r").returning(
+                V.id).cte().c.id))(
+                    sa.select(P.id).order_by(P.email).limit(1).cte()),
+    # a table or a view made from a select
+    "into(), ordered by E": lambda P, V: sa.select(P.id).order_by(
+        P.email).limit(2).into("fs_into"),
+    "into(), compared": lambda P, V: sa.select(P.id).where(
+        sa.cast(P.email, sa.String) == SECRET).into("fs_into"),
+    "a view over a comparison": lambda P, V: CreateView(
+        sa.select(P.id).where(P.plain == P.email), "fs_view"),
+    # a whole row as one value
+    "a whole row, compared": lambda P, V: sa.select(P.id).where(
+        sa.func.to_jsonb(
+            sa.inspect(P).selectable.table_valued()) == SECRET),
+    "a whole row, selected": lambda P, V: sa.select(
+        sa.inspect(P).selectable.table_valued()),
+    "a whole row, ordered by": lambda P, V: sa.select(P.id).order_by(
+        sa.inspect(P).selectable.table_valued()),
     # the index sibling, read as bytes
     "literal == I": lambda P, V: sa.select(P.id).where(
         sa.literal(b"\x00\x01", sa.LargeBinary) == P.email_bidx),
@@ -302,7 +353,281 @@ def test_a_parameter_typed_as_encrypted_is_refused(clinic: Clinic) -> None:
                     match="outside the values")
 
 
+@pytest.mark.parametrize("candidates", [False, True])
+def test_a_lookup_that_picks_the_rows_of_a_write_is_refused(
+        clinic: Clinic, candidates: bool) -> None:
+    """In a subquery or a CTE the write reads from, and in a new table: its
+    collisions would be written, and nothing could drop them. No option lifts
+    it, and the message names none."""
+    P, V = clinic.Patient, clinic.Visit
+    found = sa.select(P.id).where(P.email == SECRET)
+    for q in (found.subquery(), found.cte()):
+        for stmt in (sa.update(V).where(V.patient_id == q.c.id).values(
+                         room="r"),
+                     sa.delete(V).where(V.patient_id == q.c.id),
+                     found.into("fs_into")):
+            with clinic.engine.connect() as c:
+                e = refused(lambda stmt=stmt, c=c: c.execute(  # type: ignore[misc]
+                    stmt, execution_options={
+                        "fieldseal_candidates": candidates}))
+            assert "fieldseal_candidates" not in str(e)
+
+
+def test_a_write_hidden_in_another_writes_from_is_refused(
+        clinic: Clinic) -> None:
+    """An INSERT in a CTE that an UPDATE or DELETE reads from stored its
+    values as given, and an UPDATE there left the index as it was."""
+    t, V = clinic.Patient.__table__, clinic.Visit
+    stored = sa.insert(t).values(id=50, email=sa.literal(
+        b"PLAINTEXT", sa.LargeBinary)).returning(t.c.id).cte()
+    cleared = sa.update(t).where(t.c.id == 1).values(
+        email=None).returning(t.c.id).cte()
+    for q in (stored, cleared):
+        for stmt in (sa.update(V).where(V.patient_id == q.c.id).values(
+                         room="r"),
+                     sa.delete(V).where(V.patient_id == q.c.id)):
+            with clinic.engine.connect() as c:
+                refused(lambda stmt=stmt, c=c: c.execute(stmt),  # type: ignore[misc]
+                        match="inside another statement")
+
+
 # -- what stays served ------------------------------------------------------
+
+
+def test_a_write_by_a_subquery_that_reads_no_bytes_is_served(
+        clinic: Clinic) -> None:
+    P, V = clinic.Patient, clinic.Visit
+    q = sa.select(P.id, P.email).where(P.email.is_not(None),
+                                       P.plain == "bob@x.com").cte()
+    with clinic.engine.begin() as c:
+        c.execute(sa.update(V).where(V.patient_id == q.c.id).values(room="r"))
+        assert c.execute(sa.select(V.id).where(V.room == "r")).all() == [(3,)]
+        if DB == "postgres":  # SQLite has no DELETE ... USING
+            c.execute(sa.delete(V).where(V.patient_id == q.c.id))
+            assert c.execute(sa.select(V.id).order_by(V.id)).all() == [
+                (1,), (2,)]
+
+
+def test_a_table_made_from_a_select_holds_readable_envelopes(
+        clinic: Clinic) -> None:
+    P = clinic.Patient
+    made = sa.select(P.id, P.email).where(P.id < 3).into(
+        "fs_into", temporary=True)
+    view = CreateView(sa.select(P.id, P.email), "fs_view", temporary=True)
+    with clinic.engine.connect() as c:
+        for ddl, want in ((made, ALL[:2]), (view, ALL)):
+            c.execute(ddl)
+            got = c.execute(sa.select(ddl.table).order_by(
+                ddl.table.c.id)).all()
+            assert [r.email for r in got] == want
+        c.rollback()
+
+
+def test_an_outer_aggregate_in_a_scalar_subquery(clinic: Clinic) -> None:
+    """SQL computes an aggregate of the outer row alone over the outer rows,
+    here the whole bucket; one of the subquery's own rows is its own."""
+    P, V = clinic.Patient, clinic.Visit
+    outer = sa.select(sa.func.count(P.id)).select_from(V).where(
+        V.id == 1).correlate(P).scalar_subquery()
+    also = sa.select(sa.func.max(P.id) + V.id).where(
+        V.id == 1).scalar_subquery()
+    own = sa.select(sa.func.count(V.id)).where(
+        V.patient_id == P.id).scalar_subquery()
+    with Session(clinic.engine) as s:
+        for q in (outer, also):
+            refused(lambda q=q: s.execute(  # type: ignore[misc]
+                sa.select(P.email, q).where(P.email == "ann@x.com")),
+                match="over the outer rows")
+        assert s.execute(sa.select(P.id, P.email, own).where(
+            P.email == "ann@x.com").order_by(P.id)).all() == [
+                (2, "ann@x.com", 2), (3, "ann@x.com", 0)]
+
+
+@pytest.mark.parametrize("shape", [
+    "correlate_except", "correlate_except(None)", "wrapped",
+    "wrapped correlate_except", "in the WHERE"])
+def test_an_outer_aggregate_however_the_subquery_is_spelled(
+        clinic: Clinic, shape: str) -> None:
+    """Review of #611: the same count over the bucket, correlated another way
+    or one select deeper, was served, with two matching rows returned as one."""
+    P, V = clinic.Patient, clinic.Visit
+    count = sa.select(sa.func.count(P.id)).select_from(V).where(V.id == 1)
+    q = {
+        "correlate_except": lambda: count.correlate_except(V),
+        "correlate_except(None)": lambda: count.correlate_except(None),
+        "wrapped": lambda: sa.select(count.correlate(P).scalar_subquery()),
+        "wrapped correlate_except": lambda: sa.select(
+            count.correlate_except(V).scalar_subquery()),
+        "in the WHERE": lambda: sa.select(V.id).where(
+            V.id == sa.func.count(P.id)).correlate(P),
+    }[shape]().scalar_subquery()
+    with Session(clinic.engine) as s:
+        refused(lambda: s.execute(
+            sa.select(P.email, q).where(P.email == "ann@x.com")),
+            match="over the outer rows")
+
+
+def test_an_aggregate_of_a_subquery_s_own_rows_is_served(
+        clinic: Clinic) -> None:
+    P, V = clinic.Patient, clinic.Visit
+    own = sa.select(sa.func.count(V.id)).where(V.patient_id == P.id)
+    outer_count = sa.select(sa.func.count(P.id)).select_from(V).where(
+        V.id == 1).correlate(P).scalar_subquery()
+    shapes = {
+        "correlate_except": (own.correlate_except(V), [2, 0]),
+        # one select deeper nothing correlates by itself: every visit
+        "wrapped": (sa.select(own.scalar_subquery()), [3, 3]),
+        "every patient": (sa.select(sa.func.count(P.id)), [4, 4]),
+        # the select between reads fs_patient for itself: its one row
+        "a nearer fs_patient": (sa.select(outer_count).select_from(P).where(
+            P.id == 1).correlate(None), [1, 1]),
+    }
+    with Session(clinic.engine) as s:
+        for name, (q, want) in shapes.items():
+            got = s.execute(sa.select(P.email, q.scalar_subquery()).where(
+                P.email == "ann@x.com").order_by(P.id)).all()
+            assert got == [("ann@x.com", n) for n in want], name
+
+
+def _none() -> Any:
+    return sa.select(sa.literal(0)).where(sa.false())
+
+
+def _count_of_the_outer(P: Any, V: Any) -> dict[str, Any]:
+    """A count of the outer select's `P` for one visit, in every place that a
+    subquery can hold another select."""
+    count = sa.select(sa.func.count(P.id).label("n")).select_from(V).where(
+        V.id == 1)
+    c, z = count.correlate(P), _none()
+    sub, cte = c.subquery(), c.cte("counted")
+    return {
+        "union_all": sa.union_all(c, z),
+        "union_all, second branch": sa.union_all(z, c),
+        "union": sa.union(c, z),
+        "except": sa.except_(c, z),
+        "intersect": sa.intersect(c, c),
+        "union, correlated by itself": sa.union_all(count, z),
+        "union, correlate_except": sa.union_all(count.correlate_except(V), z),
+        "union in a union": sa.union_all(
+            sa.union_all(c, z).subquery().select(), z),
+        "union with LIMIT": sa.union_all(c, z).limit(1),
+        "wrapped union": sa.select(sa.union_all(c, z).scalar_subquery()),
+        "FROM": sa.select(sub.c.n),
+        "FROM, correlate_except": sa.select(
+            count.correlate_except(V).subquery().c.n),
+        "FROM, two deep": sa.select(sa.select(sub.c.n).subquery().c.n),
+        "FROM, a union": sa.select(sa.union_all(c, z).subquery().c.n),
+        "FROM, in a join": sa.select(sub.c.n).select_from(
+            V.__table__.join(sub, sa.true())).where(V.id == 1),
+        "FROM, in a join, not selected": sa.select(V.id).select_from(
+            V.__table__.join(sub, sa.true())).where(V.id == 1),
+        "FROM, beside its own fs_patient": sa.select(
+            sa.select(sa.select(sa.func.count(P.id)).correlate(P)
+                      .scalar_subquery().label("n")).select_from(V).where(
+                          V.id == 1).subquery().c.n).select_from(P).where(
+                              P.id == 1).correlate(None),
+        "CTE": sa.select(cte.c.n),
+        "CTE, nesting": sa.select(c.cte("counted", nesting=True).c.n),
+        "CTE, a union": sa.select(sa.union_all(c, z).cte("counted").c.n),
+        "in a function's subquery": sa.select(sa.func.coalesce(
+            sa.union_all(c, z).scalar_subquery(), 0)),
+    }
+
+
+def test_an_outer_aggregate_wherever_the_subquery_holds_it(
+        clinic: Clinic) -> None:
+    """The same count in a branch of a compound select, or in a FROM subquery
+    or CTE of the scalar subquery, was served: two matching rows came back as
+    one on SQLite, with the count of the bucket. Postgres refuses these
+    statements itself, so there only who refuses is different."""
+    P = clinic.Patient
+    served = {}
+    with Session(clinic.engine) as s:
+        for name, q in _count_of_the_outer(P, clinic.Visit).items():
+            stmt = sa.select(P.email, q.scalar_subquery()).where(
+                P.email == "ann@x.com")
+            try:
+                served[name] = s.execute(stmt).all()
+            except sa.exc.DBAPIError as e:
+                served[name] = [type(e.orig).__name__]
+                s.rollback()
+            except FieldsealNotSupported as e:
+                assert "over the outer rows" in str(e), name
+    assert served == {}
+
+
+@pytest.mark.parametrize("shape", ["EXISTS", "IN", "comparison", "LATERAL"])
+def test_an_outer_aggregate_in_a_nested_select_of_another_kind(
+        clinic: Clinic, shape: str) -> None:
+    P, V = clinic.Patient, clinic.Visit
+    c = sa.select(sa.func.count(P.id).label("n")).select_from(V).where(
+        V.id == 1).correlate(P)
+    union = sa.union_all(c, _none())
+    stmt = {
+        "EXISTS": lambda: sa.select(P.email, sa.exists(
+            sa.select(union.subquery().c.n))),
+        "IN": lambda: sa.select(P.email, sa.literal(2).in_(union)),
+        "comparison": lambda: sa.select(
+            P.email, sa.literal(2) == union.scalar_subquery()),
+        "LATERAL": lambda: sa.select(P.email, sa.select(
+            c.lateral().c.n).scalar_subquery()),
+    }[shape]().where(P.email == "ann@x.com")
+    with Session(clinic.engine) as s:
+        refused(lambda: s.execute(stmt), match="over the outer rows")
+
+
+def test_an_aggregate_of_own_rows_in_a_union_a_from_or_a_cte_is_served(
+        clinic: Clinic) -> None:
+    P, V = clinic.Patient, clinic.Visit
+    own = sa.select(sa.func.count(V.id).label("n")).where(
+        V.patient_id == P.id).correlate(P)
+    patients = sa.select(sa.func.count(P.id).label("n")).correlate(None)
+    one = sa.select(P.id).where(P.id == 1).correlate(None)
+    mine = one.subquery()
+    correlated = sa.select(sa.func.count(P.id).label("n")).select_from(
+        V).where(V.id == 1).correlate(P).subquery()
+    both = sa.select(sa.func.count(V.id + P.id - P.id)).where(
+        V.patient_id == P.id).correlate(P)
+    shapes = {
+        "union_all": (sa.union_all(own, _none()), [2, 0]),
+        "union_all, second branch": (sa.union_all(_none(), own), [2, 0]),
+        "except": (sa.except_(own, _none()), [2, 0]),
+        "of both": (sa.union_all(both, _none()), [2, 0]),
+        "FROM": (sa.select(patients.subquery().c.n), [4, 4]),
+        "FROM, a union": (sa.select(
+            sa.union_all(patients, _none()).subquery().c.n), [4, 4]),
+        # SQLAlchemy lets the one in FROM take nothing from beside it
+        "FROM, beside fs_patient": (sa.select(correlated.c.n).select_from(
+            P, correlated).where(P.id == 1).correlate(None), [4, 4]),
+        "CTE": (sa.select(patients.cte("counted").c.n), [4, 4]),
+        "over a FROM subquery": (
+            sa.select(sa.func.count(mine.c.id)), [1, 1]),
+        "beside an outer column": (sa.union_all(
+            sa.select(P.id).select_from(V).where(V.id == 1).correlate(P),
+            _none()), [2, 3]),
+    }
+    if DB == "sqlite":  # Postgres's FROM subquery cannot see the outer row
+        shapes["FROM, correlated"] = (sa.select(own.subquery().c.n), [2, 0])
+    with Session(clinic.engine) as s:
+        for name, (q, want) in shapes.items():
+            got = s.execute(sa.select(P.email, q.scalar_subquery()).where(
+                P.email == "ann@x.com").order_by(P.id)).all()
+            assert got == [("ann@x.com", n) for n in want], name
+
+
+def test_a_subquery_that_reads_the_outer_table_anew_is_served(
+        clinic: Clinic) -> None:
+    """Listing the tables of `q` compiled it outside its statement, where its
+    own subquery has nothing left to read, and SQLAlchemy raised that it
+    "returned no FROM clauses due to auto-correlation"."""
+    P, V = clinic.Patient, clinic.Visit
+    whose = sa.select(sa.func.max(P.id)).where(P.id == V.patient_id)
+    q = sa.select(P.id + V.id).where(
+        V.id == 3, whose.scalar_subquery() == 1).scalar_subquery()
+    with Session(clinic.engine) as s:
+        assert s.execute(sa.select(P.email, q).where(
+            P.email == "ann@x.com").order_by(P.id)).all() == [
+                ("ann@x.com", 5), ("ann@x.com", 6)]
 
 
 def test_a_column_of_no_table_that_reads_nothing_encrypted_is_served(
@@ -406,6 +731,24 @@ def test_distinct_beside_the_primary_key_is_served(clinic: Clinic) -> None:
             postgresql.distinct_on(P.plain)))) == 4
 
 
+@pytest.mark.filterwarnings("ignore:Column-expression-level unary distinct")
+def test_distinct_of_the_primary_key_itself_is_served(clinic: Clinic) -> None:
+    """`distinct(x)` first is a SELECT DISTINCT, so it is exact beside the
+    key, the `x` in it included; in a function or a subquery it is theirs,
+    and the select has no DISTINCT of its own (#575)."""
+    P, V = clinic.Patient, clinic.Visit
+    for key in (sa.distinct(P.id), sa.distinct(P.id).label("k")):
+        assert sorted(_rows(clinic, sa.select(key, P.email).join(
+            P.visits))) == [(1, "bob@x.com"), (2, "ann@x.com")]
+    assert sorted(_rows(clinic, sa.select(
+        sa.func.count(sa.distinct(V.room)), P.email).join(
+            P.visits).group_by(P.id))) == [(1, "bob@x.com"),
+                                           (2, "ann@x.com")]
+    room = sa.select(sa.distinct(V.room)).where(V.id == 2).scalar_subquery()
+    assert _rows(clinic, sa.select(room, P.email).where(
+        P.id.in_([2, 3]))) == [("b", "ann@x.com")] * 2
+
+
 def test_the_index_column_orders_groups_and_deduplicates(
         clinic: Clinic) -> None:
     """Spec §7.10's row for the sibling: it groups by index value."""
@@ -478,3 +821,50 @@ def test_statements_over_plain_columns_are_untouched(clinic: Clinic) -> None:
     assert len(_rows(clinic, q)) == 3
     assert len(_rows(clinic, sa.union(sa.select(V.room), sa.select(
         V.room)))) == 3
+
+
+# -- what connection.scalar() takes that is no SQL element (#575) ------------
+
+
+@pytest.mark.skipif(DB != "postgres", reason="SQLite has no sequences")
+def test_a_sequence_is_served(
+        clinic: Clinic, make_engine: Callable[..., Any]) -> None:
+    """Each raised AttributeError, the first on any engine of the process."""
+    V = clinic.Visit
+    seq = sa.Sequence("fs_reads_seq", start=100)
+    with clinic.engine.begin() as c:
+        seq.drop(c, checkfirst=True)
+        seq.create(c)
+        try:
+            assert c.scalar(seq) == 100
+            assert c.scalar(seq.next_value()) == 101
+            assert c.scalar(sa.select(seq.next_value())) == 102
+            c.execute(sa.insert(V).values(id=seq.next_value(), patient_id=1))
+            assert c.scalar(sa.select(sa.func.max(V.id))) == 103
+            with Session(c) as s:
+                assert s.scalar(seq) == 104
+        finally:
+            seq.drop(c)
+    with make_engine().begin() as c:  # one install() never saw
+        seq.create(c)
+        assert c.scalar(seq) == 100
+        seq.drop(c)
+
+
+def test_a_column_default_is_served_unless_it_reads_the_bytes(
+        clinic: Clinic, make_engine: Callable[..., Any]) -> None:
+    P = clinic.Patient
+    reads = sa.ColumnDefault(sa.select(sa.func.max(P.email)).scalar_subquery())
+    shows = sa.ColumnDefault(
+        sa.select(P.email).where(P.id == 1).scalar_subquery())
+    lookup = sa.ColumnDefault(
+        sa.select(P.id).where(P.email == SECRET).scalar_subquery())
+    with clinic.engine.connect() as c, Session(c) as s, \
+            make_engine().connect() as other:
+        for conn in (c, s, other):
+            assert conn.scalar(sa.ColumnDefault(5)) == 5
+            assert conn.scalar(sa.ColumnDefault(sa.literal(6) + 1)) == 7
+        for default in (reads, shows, lookup):
+            for conn in (c, s, other):
+                refused(lambda conn=conn, default=default:  # type: ignore[misc]
+                        conn.scalar(default))

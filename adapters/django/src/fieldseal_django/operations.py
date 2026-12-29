@@ -138,9 +138,22 @@ cannot go back that way as written: the unapply would cast `varchar` into
 text with `convert_to`. The Prisma adapter refuses the equivalent at
 `prisma generate` (#317).
 
+**What #579 adds.** An index that comes to serve rows written without it. While
+an index is undeclared no write derives it, so restoring it (the column kept,
+or dropped and added again) serves lookups that miss every row written in
+between, with no error; a first index declared in `index=` over a column that
+already holds rows is the same thing. The two states the plan starts and ends
+in are compared (`_unfilled_indexes`), and unlike the checks above the rows
+are looked at: an index that the start did not already keep up to date is
+refused when its source column holds a value. A building index is refused only
+over a kept index column that holds values, which a `reindex` run would take
+for its own (`tools/backfill/PROCEDURE.md` §13.2). An empty table, a table the
+plan creates and a fresh database pass. Same escape hatch.
+
 The walk starts for a plan with any `AlterField` in it, on every backend
 (since #319: one to a plain field may be leaving `Encrypted`, and only the
-state before it says so).
+state before it says so), or with an operation that can bring an index column
+back (#579).
 
 **Scope.** The refusal guards `migrate` only. A deployment that ships a new
 declaration without running `migrate`, or a declaration change with no
@@ -162,8 +175,14 @@ import uuid as _uuid
 from collections.abc import Callable, Iterator
 from typing import Any
 
-from django.db import connections
+from django.db import (
+    OperationalError,
+    ProgrammingError,
+    connections,
+    transaction,
+)
 from django.db.migrations.operations import (
+    AddField,
     AlterField,
     DeleteModel,
     RemoveField,
@@ -180,6 +199,7 @@ _ISSUE = "https://github.com/fieldseal-dev/fieldseal-spec/issues/252"
 _ISSUE_288 = "https://github.com/fieldseal-dev/fieldseal-spec/issues/288"
 _ISSUE_303 = "https://github.com/fieldseal-dev/fieldseal-spec/issues/303"
 _ISSUE_319 = "https://github.com/fieldseal-dev/fieldseal-spec/issues/319"
+_ISSUE_579 = "https://github.com/fieldseal-dev/fieldseal-spec/issues/579"
 
 #: The PostgreSQL column types `convert_to` reads as characters: what
 #: Django's `CharField` family (`varchar(n)`, or `varchar` with no length)
@@ -472,7 +492,9 @@ def refuse_unsafe_alter_fields(sender: Any, *, using: str = "default",
       (#252);
     - on any backend, an `AlterField` or `ConvertToEncrypted` in it takes
       the column out of `Encrypted` in the direction it runs: forwards to a
-      plain field, or unapplying a change into `Encrypted` (#319).
+      plain field, or unapplying a change into `Encrypted` (#319);
+    - on any backend, the plan leaves a blind index serving, or being built,
+      over stored values it was not kept up to date with (#579).
 
     Every problem in the plan is in the one refusal.
     """
@@ -481,7 +503,7 @@ def refuse_unsafe_alter_fields(sender: Any, *, using: str = "default",
         return
     _last_plan = plan
     connection = connections[using]
-    worth = _worth_a_walk(connection)
+    worth = _worth_a_walk(connection, bool(plan[0][1]))
     if not any(_has_operation(m.operations, worth) for m, _ in plan):
         return
     # Every problem in the plan, not only the first: fixing one and running
@@ -501,7 +523,8 @@ def refuse_unsafe_alter_fields(sender: Any, *, using: str = "default",
         raise FieldsealNotSupported("\n\n".join(problems))
 
 
-def _worth_a_walk(connection: Any) -> Callable[[Any], bool]:
+def _worth_a_walk(connection: Any, backwards: bool = False
+                  ) -> Callable[[Any], bool]:
     """Which operations make the plan worth walking, on this backend.
 
     Since #319 every `AlterField` is, on every backend (a
@@ -511,11 +534,17 @@ def _worth_a_walk(connection: Any) -> Callable[[Any], bool]:
     plain field was not walked off PostgreSQL. The walk itself is cheap (it
     renders a state only in `_allowed`, for an operation it is about to
     refuse). `connection` is kept for the day a backend decides again.
+
+    Since #579 so is an operation that can bring an index column back: an
+    `AddField` of one, or unapplying a `RemoveField`, which does not say what
+    it removed.
     """
     del connection
 
     def worth(op: Any) -> bool:
-        return isinstance(op, AlterField)
+        return (isinstance(op, AlterField)
+                or (isinstance(op, RemoveField) if backwards else
+                    isinstance(op, AddField) and _is_encrypted_index(op.field)))
 
     return worth
 
@@ -552,6 +581,9 @@ def _unsafe_alter_fields(plan: list[Any],
     applied = {loader.graph.nodes[key] for key in loader.applied_migrations
                if key in loader.graph.nodes}
     to_run = {m for m, _ in plan}
+    # The plan's migrations in the order they are applied, for #579.
+    ordered = [m for m, _ in full_plan if m in to_run]
+    told: set[tuple[str, str, str]] = set()
     state = ProjectState(real_apps=loader.unmigrated_apps)
     if backwards:
         # As `_migrate_all_backwards`: each migration is unapplied against
@@ -566,9 +598,19 @@ def _unsafe_alter_fields(plan: list[Any],
                 _advance(migration.app_label, migration.operations, state)
                 to_run.remove(migration)
                 yield from _scan_migration(migration, before, connection,
-                                           backwards)
+                                           backwards, told)
             elif migration in applied:
                 _advance(migration.app_label, migration.operations, state)
+        start = ProjectState(real_apps=loader.unmigrated_apps)
+        end = start.clone()
+        for migration, _ in full_plan:
+            if migration not in applied:
+                continue
+            _advance(migration.app_label, migration.operations, start)
+            if migration not in ordered:
+                _advance(migration.app_label, migration.operations, end)
+        yield from _unfilled_indexes(ordered, start, end, connection,
+                                     backwards, told)
         return
     # As `_create_project_state(with_applied_migrations=True)` and then
     # `_migrate_all_forwards`: every applied migration, then the plan's in
@@ -576,17 +618,21 @@ def _unsafe_alter_fields(plan: list[Any],
     for migration, _ in full_plan:
         if migration in applied:
             _advance(migration.app_label, migration.operations, state)
+    start = state.clone()
     for migration, _ in full_plan:
         if not to_run:
             break
         if migration in to_run:
             to_run.remove(migration)
             yield from _scan_migration(migration, state, connection,
-                                       backwards)
+                                       backwards, told)
+    yield from _unfilled_indexes(ordered, start, state, connection,
+                                 backwards, told)
 
 
 def _scan_migration(migration: Any, state: Any, connection: Any,
-                    backwards: bool) -> Iterator[str]:
+                    backwards: bool, told: set[tuple[str, str, str]]
+                    ) -> Iterator[str]:
     """`_scan` one migration from `state`, advancing it, then compare which
     index each `EncryptedIndex` of the migration's app stores before and
     after it (#327).
@@ -597,12 +643,13 @@ def _scan_migration(migration: Any, state: Any, connection: Any,
     `AlterField` (the switch) and the column's own (stating the id) as two
     operations, source first. Compared per operation, the switch would be
     refused in the very migration that also makes the column say which
-    index it keeps."""
+    index it keeps. What is refused is added to `told`, for #579's check."""
     app_label = migration.app_label
     before = _stored_indexes(state, app_label)
     refused: set[tuple[str, str]] = set()
     yield from _scan(migration, migration.operations, state, connection,
                      backwards, refused)
+    told |= {(app_label, *key) for key in refused}
     after = _stored_indexes(state, app_label)
     escaped = _state_only_names(migration.operations)
     # Follow each column through the migration's renames, so a column
@@ -627,8 +674,175 @@ def _scan_migration(migration: Any, state: Any, connection: Any,
         op = AlterField(model_name, name, field)
         if not _allowed(op, app_label, state, connection):
             continue
+        told |= {(app_label, *key), (app_label, *now)}
         yield _repoint_message(migration, model_name, name, new_source,
                                field, old_id, new_id, backwards)
+
+
+def _unfilled_indexes(migrations: list[Any], start: Any, end: Any,
+                      connection: Any, backwards: bool,
+                      told: set[tuple[str, str, str]]) -> Iterator[str]:
+    """Each blind index the plan leaves serving, or being built, over stored
+    values that were not all written with it (#579).
+
+    `migrations` are the plan's, in the order they are applied, and `start`
+    and `end` the states before and after the plan, in the direction it runs.
+    Nothing between the two serves a request, so only they are compared, and
+    `start` is what the database holds now: its names are the ones the rows
+    are looked up under. A column is followed between them through renames."""
+    index_columns = {
+        (app, *key): stored
+        for app in {m.app_label for m in migrations}
+        for key, stored in _stored_indexes(end, app).items()}
+    escaped = {(m.app_label, *key) for m in migrations
+               for key in _state_only_names(m.operations)}
+    for column, (index_id, source_name, _) in sorted(
+            index_columns.items(), key=lambda item: item[0]):
+        app_label, model_name, name = column
+        fields = end.models[app_label, model_name].fields
+        # A plan can end between two migrations that take a field and its
+        # index column away one at a time: no source left is no index served.
+        source = fields.get(source_name)
+        if index_id is None or source is None or not _is_encrypted(source):
+            continue
+        # A column that states an index its source no longer declares: no
+        # write derives it and no lookup reads it.
+        if all(d.index_id != index_id for d in _declared_indexes(source)):
+            continue
+        serving = source.index is not None and source.index.index_id == index_id
+        source_was = _in_start(migrations, start, app_label,
+                               (model_name, source_name), backwards)
+        # A column the plan adds holds no value, and one that is not
+        # encrypted yet gets its indexes from the backfill that encrypts it.
+        if source_was is None or not _is_encrypted(source_was[1]):
+            continue
+        column_was = _in_start(migrations, start, app_label,
+                               (model_name, name), backwards)
+        if column_was is not None and _kept_up(
+                column_was[1], source_was, source, index_id):
+            continue
+        involved = {column, (app_label, model_name, source_name),
+                    (app_label, *source_was[0])}
+        if column_was is not None:
+            involved.add((app_label, *column_was[0]))
+        if involved & (escaped | told):
+            continue
+        holds = source_was[0] if serving else (
+            None if column_was is None else column_was[0])
+        if holds is None or not _holds_a_value(
+                start, app_label, holds, connection):
+            continue
+        yield _unfilled_message(
+            app_label, end.models[app_label, model_name].name, name,
+            source_name, index_id, serving,
+            kept=column_was is not None and _holds_a_value(
+                start, app_label, column_was[0], connection),
+            backwards=backwards)
+
+
+def _in_start(migrations: list[Any], start: Any, app_label: str,
+              key: tuple[str, str], backwards: bool
+              ) -> tuple[tuple[str, str], Any] | None:
+    """The (model, field) that `key`, a column of the state the plan ends
+    in, is in the one it starts from, with its field there; None for a
+    column the plan adds."""
+    operations = [op for m in migrations if m.app_label == app_label
+                  for op in m.operations]
+    if backwards:
+        was = _follow(operations, {key})[key]
+        found = [] if was is None else [was]
+    else:
+        model_fields = {(model, field)
+                        for (app, model), state in start.models.items()
+                        if app == app_label for field in state.fields}
+        found = [k for k, now in _follow(operations, model_fields).items()
+                 if now == key]
+    for model, field in found:
+        model_state = start.models.get((app_label, model))
+        if model_state is not None and field in model_state.fields:
+            return (model, field), model_state.fields[field]
+    return None
+
+
+def _kept_up(column: Any, source: tuple[tuple[str, str], Any], now: Any,
+             index_id: str) -> bool:
+    """Whether every write under the starting state filled `column` with the
+    index `index_id` as `now` declares it."""
+    from .fields import resolved_index_id
+
+    (_, source_name), before = source
+    if not _is_encrypted_index(column) or column.source != source_name:
+        return False
+    was = {d.index_id: d for d in _declared_indexes(before)}.get(index_id)
+    if was is None or resolved_index_id(column, before) != index_id:
+        return False
+    declared = {d.index_id: d for d in _declared_indexes(now)}[index_id]
+    return not _declaration_changes(was, declared)
+
+
+def _holds_a_value(start: Any, app_label: str, key: tuple[str, str],
+                   connection: Any) -> bool:
+    """Whether any row of the database holds a value in this column of the
+    starting state. No table or no column is no value: `migrate --fake` and a
+    history that never ran here are not this check's to judge."""
+    model_name, name = key
+    model = start.clone().apps.get_model(app_label, model_name)
+    if not AlterField(model_name, name, model._meta.get_field(name)
+                      ).allow_migrate_model(connection.alias, model):
+        return False
+    table, column = model._meta.db_table, model._meta.get_field(name).column
+    quote = connection.ops.quote_name
+    # Qualified, because SQLite reads an unknown bare name in double quotes
+    # as a string.
+    where = f"{quote(table)}.{quote(column)}"
+    try:
+        with (transaction.atomic(using=connection.alias),
+              connection.cursor() as cursor):
+            cursor.execute(f"SELECT 1 FROM {quote(table)} "
+                           f"WHERE {where} IS NOT NULL LIMIT 1")
+            return cursor.fetchone() is not None
+    except (OperationalError, ProgrammingError):
+        return False
+
+
+def _unfilled_message(app_label: str, model: str, name: str, source: str,
+                      index_id: str, serving: bool, *, kept: bool,
+                      backwards: bool) -> str:
+    doing = "unapplying this plan" if backwards else "this plan"
+    if serving:
+        what = (
+            f"{app_label}.{model}: {doing} makes the blind index "
+            f"{index_id!r} serve lookups on {source} through {name}, over "
+            "rows written while it was not declared. No write derived it "
+            "then, so a row written in that time has no index value"
+            + (", or the one of its old value" if kept else "")
+            + ", and an equality lookup would miss it with no error: the "
+            "silent empty result spec §10.2 says the adapter MUST refuse. ")
+    else:
+        what = (
+            f"{app_label}.{model}: {doing} builds the blind index "
+            f"{index_id!r} of {source} in {name}, a column that already "
+            "holds values which were not kept up to date with it. A reindex "
+            "run fills an index value that is missing and never rewrites one "
+            "that is present (tools/backfill/PROCEDURE.md §13.2), so the "
+            "wrong ones would stay. ")
+    empty = (f"remove {name} in one migration and add it again in the same "
+             "or a later one, so it starts empty" if kept
+             else f"add {name} as a new, empty column")
+    route = (
+        f"To bring the index in: (1) {empty}; (2) declare the index in "
+        f"{source}'s building=[...], not in index=, with index_id="
+        f"{index_id!r} stated on {name}, and deploy, so every write derives "
+        "it; (3) run manage.py fieldseal_backfill reindex "
+        f"{app_label}.{model} --target {source}={index_id}; (4) once all "
+        "four conditions of tools/backfill/PROCEDURE.md §13.4 hold, move the "
+        "declaration into index=. ")
+    return (
+        f"{what}{route}If every row's index value was written by other "
+        "means, record the change in a SeparateDatabaseAndState whose "
+        "state_operations carry it, which is your statement that it was. "
+        "Nothing has run: migrate refused the plan before any DDL "
+        f"({_ISSUE_579}).")
 
 
 def _follow(operations: list[Any], keys: set[tuple[str, str]]

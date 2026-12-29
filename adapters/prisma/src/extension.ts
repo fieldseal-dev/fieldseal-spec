@@ -34,7 +34,8 @@
  * classification is `docs/13` §2.0.
  *
  * `candidateScope(fn)` is the documented opt-out: inside it nothing is
- * recorded, step 8 does not run, and the database answers over the §7.4 bucket.
+ * recorded, step 8 does not run, and the database answers a read over the §7.4
+ * bucket. A write whose rows a lookup picks stays refused (`visitor/reject.ts`).
  *
  * **Steps 4-5 and steps 7-8 are each atomic.** Every mutation the visitors make
  * is journalled (`journal.ts`) and a pass that throws is rolled back before the

@@ -13,8 +13,10 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import (
     DeclarativeBase,
     Mapped,
+    aliased,
     column_property,
     composite,
+    foreign,
     mapped_column,
     relationship,
 )
@@ -285,7 +287,8 @@ def test_s004_a_matching_prebuilt_client_installs(engine: Engine,
     assert install(engine, metadata=md, client=client) is client
 
 
-@pytest.mark.parametrize("case", ["missing", "extra", "differing"])
+@pytest.mark.parametrize("case", ["missing", "extra", "differing",
+                                  "another suite"])
 def test_s004_a_prebuilt_client_must_match_exactly(
         engine: Engine, md: sa.MetaData, case: str) -> None:
     patient_table(md)
@@ -294,6 +297,8 @@ def test_s004_a_prebuilt_client_must_match_exactly(
         decl = []
     elif case == "extra":
         decl.append(dataclasses.replace(decl[0], index_id="extra"))
+    elif case == "another suite":
+        decl = [dataclasses.replace(decl[0], suite_id=0xFF02)]
     else:
         decl = [dataclasses.replace(decl[0], truncate_bits=14)]
     client = Fieldseal(**client_kwargs(), indexes=decl)
@@ -398,6 +403,39 @@ def test_s012_relationship_joining_on_an_encrypted_column(
     findings = _findings(engine, Base.metadata)
     assert _ids(findings) == ["FS-S012"]
     assert "Owner.pets" in findings[0][1] and "Pet.name" in findings[0][1]
+
+
+def test_s012_relationship_to_a_subquery_that_reads_the_bytes(
+        engine: Engine, registries: list[Any]) -> None:
+    """`joinedload()` adds the subquery when the ORM compiles the statement,
+    as it does a join (#577)."""
+    Base = _base(registries)
+
+    class Owner(Base):
+        __tablename__ = "owner"
+        id: Mapped[int] = mapped_column(primary_key=True)
+
+    class Pet(Base):
+        __tablename__ = "pet"
+        __table_args__ = {"info": fieldseal_table(T_PATIENT)}
+        id: Mapped[int] = mapped_column(primary_key=True)
+        owner_id: Mapped[int] = mapped_column()
+        name: Mapped[str] = mapped_column(Encrypted(str, column=C_EMAIL))
+
+    for key, by in (("first", Pet.name), ("newest", Pet.id)):
+        ranked = sa.select(Pet, sa.func.row_number().over(
+            partition_by=Pet.owner_id, order_by=by).label("rn")).subquery()
+        one = aliased(Pet, ranked)
+        setattr(Owner, key, relationship(
+            one, primaryjoin=sa.and_(
+                Owner.id == foreign(one.owner_id), ranked.c.rn == 1),
+            viewonly=True, uselist=False))
+
+    findings = _findings(engine, Base.metadata)
+    assert _ids(findings) == ["FS-S012"]
+    assert "Owner.first loads its rows from a subquery" in findings[0][1]
+    assert "'name', an Encrypted column is read in a window's ORDER BY." \
+        in findings[0][1]
 
 
 def test_s008_inheritance(engine: Engine, registries: list[Any]) -> None:

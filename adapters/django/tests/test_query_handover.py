@@ -23,6 +23,7 @@ from django.db.models import (
     Count,
     Exists,
     F,
+    FilteredRelation,
     Func,
     Manager,
     Max,
@@ -385,7 +386,6 @@ def test_an_update_through_a_parent_table_is_refused():
     with pytest.raises(FieldsealNotSupported), transaction.atomic():
         QuerySet(LoyaltyAccount, query=lookup.query).update(points=5)
     assert not LoyaltyAccount.objects.filter(points=5).exists()
-    assert lookup.candidates().update(points=5) == 2
 
 
 def test_a_joined_delete_is_refused_where_mysql_nests_it(rows, monkeypatch):
@@ -656,6 +656,153 @@ def test_a_bucket_is_found_in_what_the_operand_returns(rows, operand):
                   lambda: objects.values("pk").difference(operand(rows))):
         with pytest.raises(FieldsealNotSupported, match="subtracts a queryset"):
             build()
+
+
+def _in_bucket(path="patient"):
+    return Exists(_bucket().filter(pk=OuterRef(path)))
+
+
+def _highest(visits, *order):
+    """The highest patient of each group, and nothing of what made them."""
+    return visits.annotate(p=Max("patient")).order_by(*order).values("p")
+
+
+def _visited(**kwargs):
+    """Patients with a visit, where the join itself asks for the bucket."""
+    return Patient._base_manager.annotate(seen=FilteredRelation(
+        "visit", condition=Q(_in_bucket("pk")))).filter(**kwargs)
+
+
+VISITS = Visit._base_manager
+#: What decides the groups is not in what the query returns (#570). Visits 1
+#: to 4 are one group and 5 and 6 the other; the right answer for `exclude()`
+#: is 1, 2, 4 and 5, and it was 1, 2, 3 and 5.
+GROUPED = {
+    "annotate().values()": lambda: _highest(
+        VISITS.annotate(q=_in_bucket()).values("q")),
+    "values(q=...)": lambda: _highest(VISITS.values(q=_in_bucket())),
+    "values_list()": lambda: _highest(
+        VISITS.annotate(q=_in_bucket()).values_list("q")),
+    "beside a column": lambda: _highest(
+        VISITS.annotate(q=_in_bucket()).values("reason_bidx", "q")),
+    "Case": lambda: _highest(VISITS.annotate(q=Case(
+        When(patient__in=_bucket(), then=1), default=0)).values("q")),
+    "through an alias": lambda: _highest(
+        VISITS.alias(z=_in_bucket()).annotate(q=F("z")).values("q")),
+    "in a union": lambda: Patient._base_manager.filter(pk=-1).values(
+        "pk").union(_highest(VISITS.annotate(q=_in_bucket()).values("q"))),
+    "one level down": lambda: Patient._base_manager.filter(pk__in=_highest(
+        VISITS.annotate(q=_in_bucket()).values("q"))).values("pk"),
+}
+#: The bucket is in the ON of a join. 2 and 4 were missing.
+JOINED = {
+    "the relation is there": lambda: _visited(
+        seen__isnull=False).values("pk"),
+    "of our own queryset": lambda: Patient.objects.annotate(
+        seen=FilteredRelation("visit", condition=Q(_in_bucket("pk")))
+        ).filter(seen__isnull=False).values("pk"),
+    "merged by |": lambda: (Patient.objects.filter(pk=-1) | (
+        Patient.objects.annotate(seen=FilteredRelation(
+            "visit", condition=Q(_in_bucket("pk"))))
+        .filter(seen__isnull=False))).values("pk"),
+    "counted": lambda: _visited().annotate(
+        n=Count("seen")).filter(n__gt=0).values("pk"),
+    "one level down": lambda: Patient._base_manager.filter(
+        pk__in=_visited(seen__isnull=False)).values("pk"),
+}
+
+
+@pytest.mark.parametrize("operand, served", [
+    *((build, {4, 6}) for build in GROUPED.values()),
+    *((build, {1, 2, 3, 4}) for build in JOINED.values()),
+], ids=[*(f"grouped, {name}" for name in GROUPED),
+        *(f"joined, {name}" for name in JOINED)])
+def test_a_bucket_is_found_in_the_groups_and_the_joins(rows, operand, served):
+    objects = Patient.objects
+    assert rows.numbers(objects.filter(pk__in=operand())) == served
+    for build in (lambda: objects.exclude(pk__in=operand()),
+                  lambda: objects.filter(~Q(pk__in=operand())),
+                  lambda: objects.values("pk").difference(operand())):
+        with pytest.raises(FieldsealNotSupported, match="subtracts a queryset"):
+            build()
+
+
+@pytest.mark.parametrize("operand", [
+    # Not resolved before it compiles, so the condition is still a `Q`.
+    lambda: Patient._base_manager.order_by(Case(
+        When(pk__in=_bucket(), then=0), default=1), "pk").values("pk")[:2],
+    # Only the ordering names the relation, so there is no join yet.
+    lambda: _visited().order_by("-seen__pk").values("pk")[:2],
+    # Django 5.2 adds the ordering to the groups.
+    lambda: _highest(VISITS.values("reason_bidx"), Case(
+        When(patient__in=_bucket(), then=1), default=0)),
+    lambda: Case(When(pk__in=_bucket(), then=F("pk")), default=0),
+    lambda: Subquery(GROUPED["annotate().values()"]()),
+], ids=["slice by a Case", "slice by a joined relation", "groups by an ordering",
+        "the operand is a Case", "the operand is a Subquery"])
+def test_a_bucket_is_found_before_django_resolves_it(rows, operand):
+    lookup = "pk" if isinstance(operand(), Case) else "pk__in"
+    for build in (lambda: Patient.objects.exclude(**{lookup: operand()}),
+                  lambda: Patient.objects.filter(~Q(**{lookup: operand()}))):
+        with pytest.raises(FieldsealNotSupported):
+            build()
+
+
+@pytest.mark.skipif(connection.vendor != "postgresql",
+                    reason="DISTINCT ON is PostgreSQL's")
+def test_a_bucket_is_found_in_what_distinct_on_keeps(rows):
+    operand = VISITS.order_by("reason_bidx", _in_bucket().asc()).distinct(
+        "reason_bidx").values("patient")
+    with pytest.raises(FieldsealNotSupported, match="subtracts a queryset"):
+        Patient.objects.exclude(pk__in=operand)
+
+
+@pytest.mark.parametrize("inner", [
+    lambda: VISITS.filter(patient=OuterRef("pk")).annotate(
+        p=_picked()).values("p")[:1],
+    lambda: GROUPED["annotate().values()"]().order_by("p")[:1],
+    lambda: Patient._base_manager.order_by(
+        _in_bucket("pk").desc(), "-pk").values("pk")[:1],
+    lambda: _visited(seen__isnull=False).order_by("-pk").values("pk")[:1],
+], ids=["returned", "grouped", "sliced", "joined"])
+def test_a_subquery_that_reads_a_bucket_is_refused_as_an_annotation(
+        rows, inner):
+    """As `Subquery(bucket)` itself is: `exclude(top=F("pk"))` comes next."""
+    for build in (lambda: Patient.objects.annotate(top=Subquery(inner())),
+                  lambda: Patient.objects.alias(top=Subquery(inner())),
+                  lambda: Patient.objects.filter(pk=Subquery(inner()))):
+        with pytest.raises(FieldsealNotSupported, match="embeds a queryset"):
+            build()
+
+
+def test_a_bucket_that_groups_nothing_is_not_read(rows):
+    """One group per row whatever the annotation says, and it is not
+    returned."""
+    noted = Patient._base_manager.annotate(
+        q=_in_bucket("pk"), n=Count("visit")).filter(pk=rows.pk(1), n=1)
+    assert rows.numbers(Patient.objects.exclude(
+        pk__in=noted.values("pk"))) == {2, 3, 4, 5, 6}
+    assert rows.numbers(noted ^ Patient.objects.all()) == {2, 3, 4, 5, 6}
+
+
+def test_a_bucket_over_a_joined_row_does_group(rows):
+    """5 has a visit on each side of 4's last one, so it is one group for the
+    right answer and two for the bucket: `n=2` did not find it."""
+    for number in (4, 5):
+        VISITS.create(patient_id=rows.pk(number), reason="x")
+    noted = Patient._base_manager.annotate(q=Exists(_bucket().filter(
+        visit__pk__gte=OuterRef("visit__pk"))), n=Count("visit")).filter(n=2)
+    with pytest.raises(FieldsealNotSupported, match=r"`\^` is not avail"):
+        noted ^ Patient.objects.all()
+
+
+def test_a_condition_in_an_expression_is_still_served(rows):
+    """`docs/12` §3.2: a bucket in a `Q` inside an expression is not read."""
+    noted = Patient.objects.annotate(
+        has=Case(When(pk__in=_bucket(), then=1), default=0))
+    assert rows.numbers(noted.filter(has=1)) == {1, 2, 3, 4}
+    one = Subquery(_bucket().order_by("pk").values("pk")[:1])
+    assert rows.numbers(Patient.objects.filter(Q(pk=one))) == {1}
 
 
 def test_a_column_that_is_not_returned_is_not_read(rows):

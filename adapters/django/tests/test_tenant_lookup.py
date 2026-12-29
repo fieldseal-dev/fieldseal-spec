@@ -17,7 +17,6 @@ import pytest
 from asgiref.sync import sync_to_async
 from django.db import connection
 from django.db.models import Q
-from django.db.models.signals import post_delete
 from django.test import override_settings
 from fieldseal.cache import CachePolicy
 from fieldseal.errors import CommitmentInvalid, KeyUnavailable
@@ -231,39 +230,16 @@ def test_a_queryset_pickled_before_the_flag_existed_still_works(value):
 # -- what `.candidates()` does without reading the row -----------------------
 
 
-UNREAD = {
-    "delete": lambda qs: qs.delete(),
-    "update": lambda qs: qs.update(tenant="changed"),
-}
-
-
-@pytest.mark.parametrize("act", UNREAD.values(), ids=UNREAD)
 @pytest.mark.parametrize("mine, reached", [({"tenant": "a"}, 0), ({}, 1)],
                          ids=["with the filter", "without it"])
-def test_an_unchecked_write_stays_in_the_tenant_only_with_the_filter(
-        value, act, mine, reached):
+def test_an_unchecked_read_stays_in_the_tenant_only_with_the_filter(
+        value, mine, reached):
     """Nothing is decrypted, so nothing raises: the filter is all that keeps
-    B's colliding row out, as the README says."""
+    B's colliding row out, as the README says. A write is refused either way
+    (`test_unchecked_writes.py`)."""
     bucket = Doc.objects.filter(secret=value, **mine).candidates()
     assert bucket.count() == 1 + reached
-    act(bucket)
-    assert Doc.objects.filter(tenant="a").count() == 1
-    assert Doc.objects.filter(tenant="b").count() == EACH - reached
-
-
-def test_a_delete_that_loads_the_rows_raises(value):
-    """With a signal connected Django reads them first, so B's row fails to
-    decrypt and nothing is deleted (review of #568)."""
-    def receiver(**kwargs):
-        pass
-
-    post_delete.connect(receiver, sender=Doc)
-    try:
-        with pytest.raises(CommitmentInvalid):
-            Doc.objects.filter(secret=value).candidates().delete()
-    finally:
-        post_delete.disconnect(receiver, sender=Doc)
-    assert Doc.objects.count() == 2 + EACH
+    assert sorted(bucket.values_list("tenant", flat=True)) == ["a", "b"][:1 + reached]
 
 
 def test_deleting_by_verified_primary_keys_stays_in_the_tenant(value):

@@ -523,6 +523,47 @@ class QueryRefusalTest {
                 .executeUpdate());
     }
 
+    /**
+     * #577: the select list of an insert was judged as a query's own, which decrypts what it
+     * returns. An insert returns nothing, so the plain column stored the envelope.
+     */
+    @ParameterizedTest(name = "{displayName}[{index}] {0}")
+    @ValueSource(strings = {
+        "insert into Plain (id, status) select p.id, p.email from Patient p",
+        "insert into Plain (id, bytes) select p.id, p.emailIndex from Patient p",
+        "insert into Plain (id, status) select distinct p.id, p.email from Patient p",
+        "insert into Plain (id, status) select p.id, p.email from Patient p "
+                + "union all select q.id, q.email from Patient q",
+        "insert into Plain (id, status) select p.id, "
+                + "(select q.email from Patient q where q.id = p.id) from Patient p",
+        "insert into Plain (id, status) with c as (select q.id as i, q.email as e from Patient q) "
+                + "select x.i, x.e from c x",
+        "insert into Plain (id, status) select p.id, p.email from Patient p "
+                + "on conflict (id) do nothing",
+    })
+    void anInsertThatCopiesAnEncryptedOrIndexAttributeIsRefused(String hql) {
+        long before = plainRows();
+        refused(s -> s.createMutationQuery(hql).executeUpdate());
+        assertEquals(before, plainRows());
+    }
+
+    private static long plainRows() {
+        return sf.fromTransaction(s -> s.createSelectionQuery(
+                "select count(p) from Plain p", Long.class).getSingleResult());
+    }
+
+    /** What reads no envelope is served, and stores what it says. */
+    @Test
+    void anInsertThatSelectsPlainValuesIsServed() {
+        sf.inTransaction(s -> {
+            assertEquals(3, s.createMutationQuery("insert into Plain (id, status) "
+                    + "select p.id, 'copied' from Patient p where p.email is null "
+                    + "or p.email is not null order by p.emailIndex").executeUpdate());
+            assertEquals(3, s.createMutationQuery("delete from Plain p where p.status = 'copied'")
+                    .executeUpdate());
+        });
+    }
+
     @Test
     void aMutationOnPlainColumnsIsServed() {
         sf.inTransaction(s -> s.createMutationQuery(

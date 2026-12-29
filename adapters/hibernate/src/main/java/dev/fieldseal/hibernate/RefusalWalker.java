@@ -42,7 +42,8 @@ import org.hibernate.query.sqm.tree.update.SqmAssignment;
  * <p><b>Default-deny.</b> An encrypted attribute {@code E} or an index attribute {@code I} is
  * refused wherever it appears, unless its <em>direct</em> parent is one of the few nodes that
  * allow it, and that parent checks the child itself instead of visiting it: a top-level,
- * non-distinct selection that no set operation but {@code union all} compares;
+ * non-distinct selection of a query that returns its rows, not of an {@code insert … select},
+ * that no set operation but {@code union all} compares;
  * {@code is [not] null}; a plain {@code count(x)}; {@code order by I};
  * and, inside the finder's scope only, {@code I = ?} and {@code I in (…)} outside any negation.
  * Every other route to a path reaches {@link #visitBasicValuedPath} and is refused there, so an
@@ -56,7 +57,8 @@ import org.hibernate.query.sqm.tree.update.SqmAssignment;
  */
 final class RefusalWalker extends BaseSemanticQueryWalker {
 
-    private enum Position { SELECT, NULLNESS, COUNT, ORDER, INDEX_MATCH, SET_OPERATION, OTHER }
+    private enum Position { SELECT, NULLNESS, COUNT, ORDER, INDEX_MATCH, SET_OPERATION, INSERT_SOURCE,
+        OTHER }
 
     private final FieldsealRuntime runtime;
     private final boolean finderScope;
@@ -73,6 +75,8 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
     private boolean comparingSetOperation;
     /** Whether the query part being visited is one {@link #comparingSetOperation} compares. */
     private boolean selectCompared;
+    /** True while visiting the query of an {@code insert … select}, whose rows go to a table. */
+    private boolean insertSource;
     /** The query parts being walked, innermost first: the owner of an order or group by. */
     private final Deque<SqmQueryPart<?>> parts = new ArrayDeque<>();
 
@@ -167,7 +171,10 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
         if (selectCompared) {
             return Position.SET_OPERATION;
         }
-        return depth == 0 && !distinctSelect ? Position.SELECT : Position.OTHER;
+        if (depth != 0 || distinctSelect) {
+            return Position.OTHER;
+        }
+        return insertSource ? Position.INSERT_SOURCE : Position.SELECT;
     }
 
     @Override
@@ -382,7 +389,13 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
     @Override
     public Object visitInsertSelectStatement(SqmInsertSelectStatement<?> statement) {
         statement.getInsertionTargetPaths().forEach(this::target);
-        return super.visitInsertSelectStatement(statement);
+        boolean outer = insertSource;
+        insertSource = true;
+        try {
+            return super.visitInsertSelectStatement(statement);
+        } finally {
+            insertSource = outer;
+        }
     }
 
     @Override
@@ -452,6 +465,7 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
                         + "envelope is randomized, so equal values never match: duplicates "
                         + "survive a union, an intersect drops them and an except keeps them. "
                         + "Only `union all` is served, since it compares nothing (spec §10.2)");
+                case INSERT_SOURCE -> throw refuse(e.label, copied("its envelope"));
                 default -> throw refuse(e.label, "is compared, computed on, grouped, selected "
                         + "distinct or selected in a subquery, all of which the database would "
                         + "do on envelope bytes. Every envelope is randomized, so a comparison "
@@ -481,6 +495,7 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
                         + "value is a bucket, which includes values that collide under spec "
                         + "§7.4's truncation, and nothing re-verifies a match the database makes "
                         + "(spec §7.5). Only `union all` is served, since it compares nothing");
+                case INSERT_SOURCE -> throw refuse(i.label, copied("its bytes"));
                 default -> {
                     if (negations > 0) {
                         throw refuse(i.label, "is under a negation. A blind index match set is "
@@ -496,6 +511,13 @@ final class RefusalWalker extends BaseSemanticQueryWalker {
                 }
             }
         }
+    }
+
+    private static String copied(String what) {
+        return "is selected by an insert … select. The rows go from one table to the other "
+                + "inside the database, so nothing decrypts them: the target column would "
+                + "store " + what + " as its value. Load the rows, and persist the new "
+                + "entities from them";
     }
 
     /** {@code {entityName, attribute}} for a path to an entity's basic attribute, or null. */

@@ -56,16 +56,19 @@ and `literal_column()`.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, IntEnum
-from typing import Any
+from typing import Any, NamedTuple
 
 from sqlalchemy import Table
 from sqlalchemy.dialects.postgresql.ext import DistinctOnClause
+from sqlalchemy.engine.default import StrCompileDialect
 from sqlalchemy.orm.context import FromStatement
 from sqlalchemy.sql import operators, visitors
+from sqlalchemy.sql.ddl import _TableViaSelect
 from sqlalchemy.sql.dml import Delete, Insert, Update
 from sqlalchemy.sql.elements import (
     BinaryExpression,
@@ -80,6 +83,7 @@ from sqlalchemy.sql.elements import (
     Label,
     Null,
     Over,
+    TableValuedColumn,
     TextClause,
     Tuple,
     TypeCoerce,
@@ -90,6 +94,7 @@ from sqlalchemy.sql.elements import (
 from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.sql.functions import count as _count
 from sqlalchemy.sql.lambdas import LambdaElement
+from sqlalchemy.sql.schema import DefaultGenerator
 from sqlalchemy.sql.selectable import (
     Alias,
     AliasedReturnsRows,
@@ -97,11 +102,13 @@ from sqlalchemy.sql.selectable import (
     Exists,
     FromClause,
     Join,
+    Lateral,
     ScalarSelect,
     Select,
     SelectStatementGrouping,
     TextualSelect,
     _CompoundSelectKeyword,
+    _MemoizedSelectEntities,
 )
 
 from .errors import FieldsealNotSupported
@@ -150,6 +157,16 @@ _COMPARING = {k for k in _CompoundSelectKeyword
               if k is not _CompoundSelectKeyword.UNION_ALL}
 
 
+def executed(clauseelement: Any) -> Any:
+    """The SQL an execution holds, or None. `connection.scalar()` also takes
+    a `Sequence` or a column default, which is no SQL element and cannot be
+    walked as one (#575); a default may hold an expression."""
+    if not isinstance(clauseelement, DefaultGenerator):
+        return clauseelement
+    held = getattr(clauseelement, "arg", None)
+    return held if isinstance(held, ClauseElement) else None
+
+
 def check_reads(stmt: Any) -> list[Term]:
     """Refuse the statement if any encrypted or index column in it stands in
     a position that is not served, or if a hand-typed encrypted parameter
@@ -167,6 +184,60 @@ def check_expression(expr: Any) -> list[Term]:
     return walk.terms
 
 
+def check_from(selectable: Any) -> list[Term]:
+    """The same rule for what a relationship loads its rows from, when that is
+    a subquery (FS-S012)."""
+    walk = _Walk()
+    walk._from(selectable)
+    return walk.terms
+
+
+def check_created(ddl: Any) -> list[Term]:
+    """The same rule for the SELECT of a `CREATE TABLE ... AS` (which is what
+    `select(...).into()` is) or a `CREATE VIEW` (#577). The new table keeps
+    the columns' types, so a copied envelope is decrypted when it is read
+    through that table; its rows are chosen here, where no check follows."""
+    if not isinstance(ddl, _TableViaSelect):
+        return []
+    walk = _Walk()
+    with walk._at(Bucket.NEVER, "in a CREATE TABLE ... AS or a CREATE VIEW, "
+                                "which would hold every row of the bucket"):
+        walk.visit(ddl.selectable, Read.RESULT, "the select list")
+    return walk.terms
+
+
+def written_froms(stmt: Any) -> list[Any]:
+    """What an UPDATE or a DELETE reads its rows from besides its own table.
+    SQLAlchemy works it out from the columns the statement names, at compile
+    time, so it is among no element's children (#577)."""
+    if not isinstance(stmt, (Update, Delete)):
+        return []
+    named = [*stmt._where_criteria, *stmt._returning,
+             *_values(getattr(stmt, "_values", None), [])]
+    out: dict[int, Any] = {}
+    for el in named:
+        for frm in getattr(el, "_from_objects", ()):
+            if frm is not stmt.table:
+                out[id(frm)] = frm
+    return list(out.values())
+
+
+def elements(stmt: Any) -> Iterator[Any]:
+    """Every element of a statement, as `visitors.iterate()`, and those in the
+    FROMs of an UPDATE or a DELETE, wherever it stands in the statement."""
+    if isinstance(stmt, _TableViaSelect):
+        stmt = stmt.selectable
+    todo, froms = deque([stmt]), set()
+    while todo:
+        el = todo.popleft()
+        yield el
+        todo.extend(el.get_children())
+        for frm in written_froms(el):
+            if id(frm) not in froms:
+                froms.add(id(frm))
+                todo.append(frm)
+
+
 #: Functions of one row. Any other name may be an aggregate, whose answer the
 #: database computes over the whole bucket.
 _SCALAR = frozenset((
@@ -178,9 +249,14 @@ _SCALAR = frozenset((
     "upper"))
 
 
-def computes(el: Any) -> str | None:
+_SELECTS = (Select, CompoundSelect, SelectStatementGrouping)
+
+
+def computes(el: Any, outer: Any = None) -> str | None:
     """The first function in an expression that may answer over several rows,
-    or a window. A subquery inside it answers over its own rows."""
+    or a window. A subquery inside it answers over its own rows, but for an
+    aggregate of the columns of `outer`, the select around it, alone: SQL
+    computes that one over the outer rows (#577)."""
     if isinstance(el, Over):
         return "a window function"
     raw = el.text if isinstance(el, TextClause) else (
@@ -192,14 +268,146 @@ def computes(el: Any) -> str | None:
         if name.lower() not in _SCALAR or tuple(
                 getattr(el, "packagenames", ())):
             return f"{name}()"
+    if isinstance(el, _SELECTS) and outer is not None:
+        return _outer_aggregate(el, outer)
     if isinstance(el, (Select, CompoundSelect, TextualSelect)) \
             or _is_from(el):
         return None
     for child in el.get_children():
-        hit = computes(child)
+        hit = computes(child, outer)
         if hit is not None:
             return hit
     return None
+
+
+def _outer_aggregate(inner: Any, outer: Any) -> str | None:
+    """An aggregate in the subquery `inner`, or in one nested in it wherever
+    it stands, over columns of `outer` alone, or None."""
+    rows = _read_by(_froms(outer))
+    return _aggregate_over(rows, rows, _Sight(rows, rows), inner, set())
+
+
+class _Sight(NamedTuple):
+    """What a subquery may take from the selects around it, by SQLAlchemy's
+    rules for correlating."""
+
+    #: the tables that `.correlate()` and `.correlate_except()` choose from
+    named: set[int]
+    #: those taken with neither, when the subquery reads another one beside
+    unasked: set[int]
+
+
+def _aggregate_over(rows: set[int], around: set[int], sight: _Sight, el: Any,
+                    seen: set[tuple[int, frozenset[int]]]) -> str | None:
+    """An aggregate in the subquery `el` over columns of `rows` alone: the
+    tables of the outer select that no select between it and `el` reads for
+    itself, where `el` can see that one's. `around` holds the tables of every
+    select around `el`."""
+    if isinstance(el, SelectStatementGrouping):
+        return _aggregate_over(rows, around, sight, el.element, seen)
+    mark = (id(el), frozenset(rows))
+    if not rows or mark in seen:  # a recursive CTE stands inside itself
+        return None
+    seen.add(mark)
+    todo: list[Any] = []
+    own: set[int] = set()
+    if isinstance(el, CompoundSelect):
+        # Each branch correlates as the compound would, standing in its place.
+        for branch in el.selects:
+            hit = _aggregate_over(rows, around, sight, branch, seen)
+            if hit is not None:
+                return hit
+        todo = [*el._order_by_clauses, *el._group_by_clauses]
+    elif isinstance(el, Select):
+        own = _own(el, sight)
+        todo = [*el.get_children(), *_froms(el)]
+    around = around | own
+    # An aggregate of the outer rows is one wherever it stands, the WHERE and
+    # the FROM included: the database computes it for the select the rows
+    # belong to.
+    while todo:
+        part: Any = todo.pop()
+        if isinstance(part, (ColumnClause, _MemoizedSelectEntities)) \
+                or _is_table(part):
+            continue
+        within = _Sight(around, own)
+        left = rows - own
+        if isinstance(part, AliasedReturnsRows) \
+                and isinstance(part.element, _SELECTS):
+            if not isinstance(part, Lateral):
+                # A subquery in FROM does not see the tables beside it, so
+                # the same name in there is still the outer select's.
+                within, left = _Sight(around - own, set()), rows
+            part = part.element
+        if isinstance(part, _SELECTS):
+            hit = _aggregate_over(left, around, within, part, seen)
+            if hit is not None:
+                return hit
+            continue
+        if isinstance(part, FunctionElement):
+            hit = computes(part)
+            if hit is not None:
+                tables = _named_in(part, within)
+                if tables and tables <= left:
+                    return f"{hit} over the outer rows"
+        todo.extend(part.get_children())
+    return None
+
+
+def _own(select: Any, sight: _Sight) -> set[int]:
+    """The tables a select reads for itself, and not from the selects around
+    it. A table inside a join is never taken from them."""
+    froms = _froms(select)
+    whole = {id(bare(f)) for f in froms if not isinstance(f, Join)}
+    read = _read_by(froms)
+    if select._correlate_except is not None:
+        taken = sight.named - {id(bare(f)) for f in select._correlate_except}
+    elif not select._auto_correlate:
+        taken = sight.named & {id(bare(f)) for f in select._correlate or ()}
+    elif read - sight.unasked:
+        taken = sight.unasked
+    else:
+        taken = set()
+    return read - (whole & taken)
+
+
+def _named_in(el: Any, sight: _Sight) -> set[int]:
+    """The tables whose columns an expression names, without those that a
+    subquery inside it reads for itself."""
+    if isinstance(el, ColumnClause):
+        return {id(bare(el.table))} if el.table is not None else set()
+    if not isinstance(el, Select):
+        return {t for part in el.get_children() for t in _named_in(part, sight)}
+    own = _own(el, sight)
+    out: set[int] = set()
+    todo: list[Any] = [*el.get_children(), *_froms(el)]
+    while todo:
+        part: Any = todo.pop()
+        if isinstance(part, _MemoizedSelectEntities) or _is_table(part):
+            continue
+        if isinstance(part, Join):
+            todo.extend(part.get_children())
+        elif _is_from(part):  # it does not see the tables beside it
+            out |= _named_in(part, _Sight(sight.named - own, set()))
+        else:
+            out |= _named_in(part, _Sight(sight.named | own, own)) - own
+    return out
+
+
+#: Compiles nothing: a statement's compile state asks for a compiler.
+_COMPILER = StrCompileDialect().statement_compiler(StrCompileDialect(), None)
+
+
+def _froms(select: Any) -> list[Any]:
+    """The FROMs of a select standing alone, a correlated one included.
+    `Select.get_final_froms()` compiles the whole statement first, which fails
+    where a subquery that correlates is taken out of the select around it."""
+    return list(select._compile_state_factory(
+        select, _COMPILER)._get_display_froms())
+
+
+def _read_by(froms: Iterable[Any]) -> set[int]:
+    return {id(bare(t)) for f in froms for t in _tables(f)}
 
 
 def cuts(select: Any, nested: bool = False) -> str | None:
@@ -210,13 +418,13 @@ def cuts(select: Any, nested: bool = False) -> str | None:
         return "LIMIT or OFFSET"
     if isinstance(select, Select):
         # inside a subquery, a plain DISTINCT drops only equal rows
-        if select._distinct and (not nested or select._distinct_on
+        if _is_distinct(select) and (not nested or select._distinct_on
                                  or select._pre_columns_clause is not None):
             return "DISTINCT"
         if select._group_by_clauses:
             return "GROUP BY"
         for el in (*select._raw_columns, *select._order_by_clauses):
-            hit = computes(el)
+            hit = computes(el, select)
             if hit is not None:
                 return hit
     return None
@@ -318,6 +526,8 @@ class _Walk:
             handled.append(clause)
             self._upsert(clause)
         self._rest(stmt, handled, f"a condition of the {kind}")
+        for frm in written_froms(stmt):
+            self._from(frm)
 
     def _upsert(self, clause: Any) -> None:
         """`hook._check_upsert` has already held every guarded target to a
@@ -342,6 +552,8 @@ class _Walk:
     def visit(self, el: Any, how: Read, where: str) -> None:
         if isinstance(el, ColumnClause):
             self._column(el, how, where)
+        elif isinstance(el, TableValuedColumn):
+            self._whole_row(el, how, where)
         elif isinstance(el, BindParameter):
             self._parameter(el)
         elif isinstance(el, (Insert, Update, Delete)):
@@ -405,8 +617,7 @@ class _Walk:
                 and el.modifier is not None:
             # desc(), asc(), nulls_last(): still the key itself
             self.visit(el.element, how, where)
-        elif isinstance(el, UnaryExpression) \
-                and el.operator is operators.distinct_op:
+        elif _is_distinct_op(el):
             self.visit(el.element, Read.KEY, "DISTINCT")
         elif isinstance(el, DistinctOnClause):
             for child in el.get_children():
@@ -457,6 +668,14 @@ class _Walk:
             return
         raise _refusal(el, f"is read in {where}")
 
+    def _whole_row(self, el: Any, how: Read, where: str) -> None:
+        """`table.table_valued()`, a row as one value: no type decrypts the
+        columns inside it, wherever it goes (#577)."""
+        for c in el.scalar_alias.c if how is not Read.UNREAD else ():
+            if guarded_type(c):
+                raise _refusal(c, "is part of a whole row, "
+                                  f"table_valued(), in {where}")
+
     def _parameter(self, el: Any) -> None:
         if isinstance(el.type, Lookup):
             raise FieldsealNotSupported(
@@ -475,7 +694,8 @@ class _Walk:
 
     def _function(self, el: Any, where: str) -> None:
         name = getattr(el, "name", type(el).__name__)
-        args = list(el.clauses)
+        # `Sequence.next_value()` is a function with no arguments to read
+        args = list(getattr(el, "clauses", ()))
         if isinstance(el, _count) and len(args) == 1 \
                 and isinstance(args[0], ColumnClause):
             return  # null-ness only: spec §10.2's carve-out
@@ -545,12 +765,21 @@ class _Walk:
             self._select_parts(el, how, where)
 
     def _select_parts(self, el: Any, how: Read, where: str) -> None:
+        # `with_only_columns()` after a join() keeps the old select list here
+        # for its joins alone; it reaches nothing.
+        memos = el._memoized_select_entities
+        # A FULL join makes the rows of every FROM and join before it
+        # optional too, whichever way they were added.
+        full = any(flags["full"] for part in (el, *memos)
+                   for *_, flags in part._setup_joins)
+        froms = Bucket.NEVER if full else self._bucket
         for col in el._raw_columns:
             if _is_from(col):
                 if how is Read.VALUE:
                     for c in col.c:
                         self.visit(c, how, where)
-                self._from(col)
+                with self._at(froms, _OUTER):
+                    self._from(col)
             else:
                 with self._at(Bucket.NEVER, "in the select list"):
                     self.visit(col, how, where)
@@ -559,29 +788,27 @@ class _Walk:
         ext = el._pre_columns_clause
         on = el._distinct_on or (ext is not None and any(
             isinstance(e, DistinctOnClause) for e in visitors.iterate(ext)))
-        if el._distinct and not on and how is Read.RESULT:
+        if _is_distinct(el) and not on and how is Read.RESULT:
             self._distinct(el)
         for cond in el._where_criteria:
             self.visit(cond, Read.VALUE, "WHERE")
         handled = [*el._raw_columns, *el._distinct_on, *el._where_criteria,
-                   *self._keys(el), *self._joins(el)]
-        # `with_only_columns()` after a join() keeps the old select list here
-        # for its joins alone; it reaches nothing.
-        for memo in el._memoized_select_entities:
-            handled += [memo, *self._joins(memo)]
+                   *self._keys(el), *self._joins(el, full)]
+        for memo in memos:
+            handled += [memo, *self._joins(memo, full)]
         for frm in el.get_children():
             if _is_from(frm) and not any(frm is h for h in handled):
                 handled.append(frm)
-                self._from(frm)
+                with self._at(froms, _OUTER):
+                    self._from(frm)
         self._rest(el, handled, "HAVING" if el._having_criteria
                    else "a clause of the statement")
 
-    def _joins(self, el: Any) -> list[Any]:
+    def _joins(self, el: Any, full: bool) -> list[Any]:
         """The joins `Select.join()` recorded, each an entity or a
         relationship, whose own condition the ORM has already spelled out.
-        A FULL join makes the rows of every join before it optional too."""
+        `full`: one join of the statement is a FULL join."""
         done = []
-        full = any(flags["full"] for *_, flags in el._setup_joins)
         for target, onclause, left, flags in el._setup_joins:
             outer = flags["isouter"] or full
             with self._at(Bucket.NEVER if outer else self._bucket, _OUTER):
@@ -604,7 +831,8 @@ class _Walk:
         on the key are one stored row, with one envelope (`docs/12` §3.2
         serves Django's full-row `distinct()` for the same reason)."""
         cols = list(_flat(el._raw_columns))
-        have = {(id(bare(c.table)), c.key) for c in cols
+        have = {(id(bare(c.table)), c.key)
+                for c in map(_undistinct, cols)
                 if isinstance(c, ColumnClause) and c.table is not None}
         for c in cols:
             inner = c.element if isinstance(c, Label) else c
@@ -739,6 +967,33 @@ def _null_test(el: Any) -> bool:
             and isinstance(el.left, ColumnClause))
 
 
+def _is_distinct(select: Any) -> bool:
+    """Whether a select compiles to `SELECT DISTINCT`: by `.distinct()`, or by
+    a `distinct(x)` that its select list begins with, which SQL reads as the
+    same thing (#575). It may be the left end of an expression,
+    `distinct(x).collate(...)`; inside a function it is the function's."""
+    if select._distinct:
+        return True
+    el = next(_flat(select._raw_columns), None)
+    while el is not None and not isinstance(
+            el, (FunctionElement, FromClause, ScalarSelect)):
+        if _is_distinct_op(el):
+            return True
+        el = next(iter(el.get_children()), None)
+    return False
+
+
+def _is_distinct_op(el: Any) -> bool:
+    return isinstance(el, UnaryExpression) \
+        and el.operator is operators.distinct_op
+
+
+def _undistinct(el: Any) -> Any:
+    """The column under a `distinct(x)`, labelled or not."""
+    inner = el.element if isinstance(el, Label) else el
+    return inner.element if _is_distinct_op(inner) else el
+
+
 def _is_from(el: Any) -> bool:
     """SQLAlchemy's functions are `FROM` elements too, for table-valued use;
     here one is an expression, whose arguments are read."""
@@ -782,7 +1037,7 @@ def _selected(stmt: Any, name: str) -> list[Any]:
 def _from_named(stmt: Any, name: str) -> list[Any]:
     """The columns called `name` in the tables a statement reads."""
     if isinstance(stmt, Select):
-        froms = list(stmt.get_final_froms())
+        froms = _froms(stmt)
     elif isinstance(stmt, (Insert, Update, Delete)):
         froms = [stmt.table, *(f for w in getattr(stmt, "_where_criteria", ())
                                for f in w._from_objects)]
