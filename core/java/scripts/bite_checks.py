@@ -783,6 +783,11 @@ MUTATIONS = [
     ("s7 consumer: the declared suite taken from a constant, not the document", T / "Cross.java",
      '                .suiteId(suite(text(d, "suite_id")))', "                .suiteId(0xFF01)",
      [VEC + "*CrossTest"], "red"),
+    # #582: the Argon2id cost is the document's, never this core's default.
+    ("s7 consumer: the stated argon2id cost read past", T / "Cross.java",
+     '                b.argon2(new Argon2Params(integer(params, "time_cost"),\n'
+     '                        integer(params, "memory_kib")));', "",
+     [VEC + "*CrossTest"], "red"),
     ("s7 consumer: plaintext not compared", T / "CrossConsume.java",
      '                if (!Arrays.equals(Cross.hex(c, "plaintext"), got)) {', "                if (false) {",
      [VEC + "*CrossTest"], "red"),

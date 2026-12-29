@@ -219,6 +219,42 @@ def render_float(x: float) -> bytes:
 
 # -- read ---------------------------------------------------------------------
 
+def stored(kind: str, value: Any) -> bytes | None:
+    """A stored value as the bytes the core is handed, or None where it has
+    no §3.6 rendering as `kind`.
+
+    The adapter writes only bytes, so any other value is legacy plaintext: on
+    SQLite a value keeps its storage class when its column's type changes
+    (#580). `bytes()` would turn the integer 3 into three zero bytes. Such a
+    value is rendered as a write would render it, with the same refusals:
+    nothing is coerced, so an integer in a `string` column and a float in a
+    `decimal` one, whose scale it does not carry, have no rendering. Two
+    values are not of their column's Python type and are still unambiguous.
+    Text is its UTF-8, which `parse` then holds to the canonical rendering,
+    and SQLite keeps a boolean as 0 or 1.
+    """
+    if isinstance(value, bytes | bytearray | memoryview):
+        return bytes(value)
+    if isinstance(value, str) and kind != "bytes":
+        kind = "string"
+    elif kind == "boolean" and type(value) is int and value in (0, 1):
+        value = bool(value)
+    try:
+        return render(kind, value)
+    except FieldsealNotSupported:
+        return None
+
+
+def not_stored_message(kind: str, value: Any, label: str) -> str:
+    return (
+        f"{label}: the stored value is not an envelope: the database returned "
+        f"{type(value).__name__}, not bytes, so it is legacy plaintext, which "
+        f"this column's spec §3.6 `{kind}` type does not read from that. "
+        "Nothing was decrypted. Either the column's declared type does not "
+        "match what the legacy column holds, or the row needs migrating "
+        "through a second column (docs/31 §2.2, §9).")
+
+
 def parse(kind: str, raw: bytes, *, label: str | None = None,
           decrypted: bool = True) -> Any:
     """Inverse of `render`: refuse anything but the canonical rendering.

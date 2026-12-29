@@ -89,6 +89,14 @@ def _other_tenant(case: Doc) -> None:
     case["context"]["tenant_id"] = b"tenant-0002".hex()
 
 
+def _default_time_cost(case: Doc) -> None:
+    case["declaration"]["idf_params"]["time_cost"] = Argon2Params().time_cost
+
+
+def _default_memory(case: Doc) -> None:
+    case["declaration"]["idf_params"]["memory_kib"] = Argon2Params().memory_kib
+
+
 def _no_tenant(case: Doc) -> None:
     case["context"]["tenant_id"] = None
 
@@ -100,6 +108,8 @@ def _other_column(case: Doc) -> None:
 @pytest.mark.parametrize("case_id, alter", [
     ("index/email-exact", _flip_index),
     ("index/argon2id", _flip_index),
+    ("index/argon2id-raised-cost", _default_time_cost),
+    ("index/argon2id-raised-cost", _default_memory),
     ("index/bucket-marker", _flip_index),
     ("index/tenant-bound", _no_tenant),
     ("index/email-exact", _other_column),
@@ -130,6 +140,7 @@ def test_contexts_are_the_declared_ones(produced: Doc) -> None:
         "index/email-non-ascii": "contact.email",
         "index/digits-only": "contact.phone",
         "index/argon2id": "contact.national_id",
+        "index/argon2id-raised-cost": "contact.passport_no",
         "index/identity-int": "contact.member_no",
         "index/suite-ff02": "contact.archive_ref",
         "index/legal-name": "contact.legal_name",
@@ -173,13 +184,18 @@ def test_it_covers_what_the_adapter_decides(produced: Doc) -> None:
         == ["row_id-present"]
 
 
-def test_the_argon2id_case_states_the_default_cost(produced: Doc) -> None:
-    """docs/08 §4.7: the Java consumer derives under `idf_params` and refuses
-    the case without both, the Python and TypeScript ones derive under the
-    default, so the three agree at the default cost only."""
+def test_each_argon2id_case_states_the_cost_it_was_derived_under(
+        produced: Doc) -> None:
+    """docs/08 §4.7: a consumer derives under `idf_params` (#582). One case at
+    the default cost and one with both parameters above it, so a consumer that
+    ignored either would derive other bytes."""
     default = Argon2Params()
     assert _case(produced, "index/argon2id")["declaration"]["idf_params"] == {
         "memory_kib": default.memory_kib, "time_cost": default.time_cost}
+    raised = _case(produced, "index/argon2id-raised-cost")
+    assert raised["declaration"]["idf_params"] == {
+        "memory_kib": 65536, "time_cost": 4}
+    assert default.memory_kib < 65536 and default.time_cost < 4
 
 
 def test_two_runs_share_no_envelope(produced: Doc, tmp_path: Path) -> None:

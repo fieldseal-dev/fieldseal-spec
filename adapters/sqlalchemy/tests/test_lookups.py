@@ -230,6 +230,48 @@ def test_loader_options_beside_a_lookup(clinic: Clinic) -> None:
         # subqueryload() repeats the lookup inside its own statement
         refused(lambda: s.scalars(q.options(subqueryload(P.visits))).all(),
                 match="subquery")
+        # and under a joinedload() only a join along a relationship names it
+        below = q.options(joinedload(P.visits).subqueryload(V.patient))
+        refused(lambda: s.scalars(below).unique().all(),
+                match="in a subquery or a CTE")
+    with Session(clinic.engine) as s:
+        got = s.scalars(below, execution_options=BUCKET).unique().all()
+        assert [p.id for p in got] == [2, 3]
+        assert [v.patient.id for v in got[0].visits] == [2, 2]
+
+
+def test_a_lookup_in_a_subquery_a_loader_option_names(clinic: Clinic) -> None:
+    """`joinedload()` joins it in outer, so no option lifts it; a loader with
+    a statement of its own reads it as any subquery (#643). A lookup of the
+    outer select is verified beside a subquery that holds none."""
+    P, V = clinic.Patient, clinic.Visit
+    A = aliased(P, sa.select(P).where(P.email == "bob@x.com").subquery())
+    to_it = V.patient.of_type(A)
+    for q in (sa.select(V).options(joinedload(to_it)),
+              sa.select(V).options(joinedload(to_it, innerjoin=True)),
+              sa.select(P).options(joinedload(P.visits).joinedload(to_it))):
+        for options in ({}, BUCKET):
+            with Session(clinic.engine) as s:
+                e = refused(lambda q=q, o=options: s.scalars(  # type: ignore[misc]
+                    q, execution_options=o).unique().all(),
+                    match="joinedload")
+                assert "fieldseal_candidates" not in str(e)
+    outer = sa.select(V).outerjoin(to_it).options(contains_eager(to_it))
+    with Session(clinic.engine) as s:
+        refused(lambda: s.scalars(outer, execution_options=BUCKET).all(),
+                match="outer join")
+    q = sa.select(V).options(selectinload(to_it)).order_by(V.id)
+    with Session(clinic.engine) as s:
+        refused(lambda: s.scalars(q).all(), match="in a subquery or a CTE")
+    with Session(clinic.engine) as s:
+        got = s.scalars(q, execution_options=BUCKET).all()
+        assert [v.patient and v.patient.id for v in got] == [None, None, 1]
+    B = aliased(P, sa.select(P).where(P.plain == "x").subquery())
+    q = sa.select(P).where(P.email == "ann@x.com").order_by(P.id).options(
+        joinedload(P.visits).joinedload(V.patient.of_type(B)))
+    with Session(clinic.engine) as s:
+        got = s.scalars(q).unique().all()
+        assert [[v.patient.id for v in p.visits] for p in got] == [[2, 2], []]
 
 
 def test_a_lookup_in_a_join_condition(clinic: Clinic) -> None:
