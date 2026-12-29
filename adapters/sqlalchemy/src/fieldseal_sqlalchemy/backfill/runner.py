@@ -218,7 +218,8 @@ class Runner:
         cost = hold / processed
         if cost <= 0:
             return cap
-        return max(1, min(cap, int(self.limits.batch_seconds / cost)))
+        # the cap first: the quotient can be infinite, which no int() takes
+        return max(1, int(min(cap, self.limits.batch_seconds / cost)))
 
     def _each(self, rows: list[Row], begun: float) -> Iterator[Row]:
         """§5.2 steps 5 to 7: the selected rows one at a time, in key order,

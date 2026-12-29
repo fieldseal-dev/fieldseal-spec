@@ -211,6 +211,10 @@ def test_what_the_setup_returns_is_checked(tool: Tool, tmp_path: Path) -> None:
     returned: list[Any] = [None]
     tool.module.setup = lambda job: returned[0]  # type: ignore[attr-defined]
     assert "returned a NoneType" in tool("init")[2]
+    returned[0] = sa.create_engine(database_url(tmp_path), execution_options={
+        "schema_translate_map": {None: "elsewhere"}})
+    code, _, err = tool("init")
+    assert code == 1 and "schema_translate_map" in err
     returned[0] = sa.create_engine(database_url(tmp_path))
     code, _, err = tool("init")
     assert code == 1 and "install() was never called" in err

@@ -244,6 +244,71 @@ def test_bf06_a_second_process_loses_the_claim(
     assert outcome.run.values_written == 20
 
 
+def test_a_process_whose_run_was_abandoned_loses_its_next_claim(
+        open_app: Callable[..., App], shape: Shape) -> None:
+    app = open_app()
+    shape.seed(app, emails(20))
+    p, run = app.begin(sources=shape.sources)
+
+    def abandoned(seq: int) -> None:
+        if seq == 2:
+            app.abandon(run.run_id)
+
+    with pytest.raises(runner.LostRun):
+        drive(p, run, hooks=runner.Hooks(between_batches=abandoned))
+    after = app.run(run.run_id)
+    assert (after.status, after.batch_seq, after.values_written) == (
+        "abandoned", 2, 3)
+    assert sum(v is not None for v in app.raw("email_bidx").values()) == 3
+
+
+@pytest.mark.skipif(SQLITE, reason="a batch locks the whole database")
+def test_rows_deleted_while_a_batch_waits_do_not_end_the_run(
+        open_app: Callable[..., App]) -> None:
+    """A short select means the end of the table. PostgreSQL locks before it
+    applies the limit, so a row gone meanwhile is made up for."""
+    app, other = open_app(), open_app()
+    app.seed("email_old", emails(30))
+    with other.engine.connect() as c, c.begin() as deletion:
+        c.execute(sa.text("DELETE FROM bf_person WHERE id IN (0, 9, 10)"))
+        thread, box = in_thread(
+            lambda: app.go(sources={"email": "email_old"}))
+        thread.join(0.5)
+        assert thread.is_alive()  # it waits for the deletion
+        deletion.commit()
+    thread.join(30)
+    run = box["value"].run
+    assert (run.status, run.rows_scanned, run.values_written) == (
+        "complete", 27, 27)
+
+
+@pytest.mark.skipif(SQLITE, reason="SQLite has no search_path")
+def test_one_schema_at_a_time_by_search_path(
+        open_app: Callable[..., App]) -> None:
+    app = open_app()
+    app.seed("email_old", emails(3))
+    app.sql("DROP SCHEMA IF EXISTS bf_other CASCADE")
+    app.sql("CREATE SCHEMA bf_other")
+    engine = sa.create_engine(
+        app.engine.url, hide_parameters=True,
+        connect_args={"options": "-c search_path=bf_other"})
+    try:
+        app.sql("CREATE TABLE bf_other.bf_person "
+                "(LIKE bf_person INCLUDING ALL)")
+        other = App(engine)
+        other.seed("email_old", emails(2, "other"))
+        with engine.begin() as c:
+            assert len(state.init(c)) == 3  # its own state tables
+        assert other.go(sources={"email": "email_old"}
+                        ).run.values_written == 2
+        assert app.runs() == []
+        assert set(app.raw("email").values()) == {None}
+        assert app.go(sources={"email": "email_old"}).run.values_written == 3
+    finally:
+        engine.dispose()
+        app.sql("DROP SCHEMA bf_other CASCADE")
+
+
 def test_bf07_an_application_write_to_a_selected_row_is_not_lost(
         open_app: Callable[..., App], shape: Shape) -> None:
     app, other = open_app(), open_app()
@@ -474,7 +539,8 @@ def test_bf65_an_envelope_in_another_column_keeps_its_bytes(
 class Versioned:
     """A mapped `bf_person` with a `version_id_col`."""
 
-    def __init__(self, engine: sa.Engine, server: bool = False) -> None:
+    def __init__(self, engine: sa.Engine, server: bool = False,
+                 generator: Any = None, version_type: Any = None) -> None:
         class Base(DeclarativeBase):
             pass
 
@@ -489,10 +555,12 @@ class Versioned:
                 IndexColumn(email_index()))
             email_old: Mapped[str | None]
             region: Mapped[str | None]
-            touched: Mapped[int] = mapped_column()
+            touched: Mapped[int] = mapped_column(version_type or sa.Integer)
             __mapper_args__ = {"version_id_col": touched,
                                **({"version_id_generator": False}
-                                  if server else {})}
+                                  if server else {}),
+                               **({"version_id_generator": generator}
+                                  if generator else {})}
 
         self.Person, self.md, self.engine = Person, Base.metadata, engine
         install(engine, metadata=self.md, client={
@@ -549,6 +617,45 @@ def test_a_version_the_database_makes_is_left_to_it(
     try:
         assert v.go().run.values_written == 1
         assert raw.raw("touched") == {0: 1}
+    finally:
+        v.registry.dispose()
+        v.engine.dispose()
+
+
+class Below100(sa.types.TypeDecorator[int]):
+    impl = sa.Integer
+    cache_ok = True
+
+    def process_bind_param(self, value: Any, dialect: Any) -> Any:
+        if value >= 100:
+            raise ValueError("out of range")
+        return value
+
+
+def _raises_at_99(current: int | None) -> int:
+    if current == 99:
+        raise ValueError("no next version")
+    return (current or 0) + 1
+
+
+@pytest.mark.parametrize("kw", [
+    {"generator": _raises_at_99}, {"version_type": Below100()}],
+    ids=["the generator raises", "its type refuses the value"])
+def test_a_version_that_cannot_advance_fails_its_own_row(
+        open_app: Callable[..., App], tmp_path: Path, kw: Any) -> None:
+    raw = open_app()
+    raw.seed("email_old", emails(3))
+    raw.sql("UPDATE bf_person SET touched = 1")
+    raw.sql("UPDATE bf_person SET touched = 99 WHERE id = 1")
+    v = Versioned(sa.create_engine(database_url(tmp_path),
+                                   hide_parameters=True), **kw)
+    try:
+        run = v.go().run
+        assert (run.status, run.values_written, run.values_failed) == (
+            "complete", 2, 1)
+        assert raw.failures() == [("1", U_EMAIL, "INTERNAL")]
+        assert raw.raw("email")[1] is None
+        assert raw.raw("touched") == {0: 2, 1: 99, 2: 2}
     finally:
         v.registry.dispose()
         v.engine.dispose()
