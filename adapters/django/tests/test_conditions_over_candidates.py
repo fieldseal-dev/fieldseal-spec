@@ -1,0 +1,227 @@
+"""A `.candidates()` queryset inside an expression (#585, `docs/12` §3.2).
+
+`filter()` and `exclude()` read the position of a bucket in their own `Q`. The
+same `Q` can stand in an expression: the condition of a `When`, of an
+aggregate, of a `FilteredRelation`, or an annotation by itself. A query that
+then keeps "the rest" lost the rows that only share the index value, with
+nothing raised. The rows are `test_combined_querysets.Rows`: 1 and 3 hold
+ada's address, 2 and 4 are collisions, so the rest is 2, 4, 5 and 6, and each
+query below gave 5 and 6.
+"""
+
+from __future__ import annotations
+
+import pytest
+from django.db import connection
+from django.db.models import (
+    BooleanField,
+    Case,
+    Count,
+    Exists,
+    ExpressionWrapper,
+    F,
+    FilteredRelation,
+    OuterRef,
+    Q,
+    Subquery,
+    Sum,
+    When,
+)
+from django.db.models.functions import Coalesce
+from django.db.models.lookups import In
+
+from fieldseal_django import FieldsealNotSupported
+
+from .models import Patient, Referral
+from .test_combined_querysets import Rows, ada
+
+pytestmark = pytest.mark.django_db
+
+objects = Patient.objects
+
+
+@pytest.fixture
+def rows():
+    return Rows()
+
+
+def bucket():
+    return ada().candidates()
+
+
+def picked():
+    return Exists(bucket().filter(pk=OuterRef("pk")))
+
+
+def member():
+    """A lookup built by hand, which holds the queryset as a plain value."""
+    return In(F("pk"), bucket().values("pk"))
+
+
+def flag(condition):
+    return Case(When(condition, then=1), default=0)
+
+
+def refused(act, *said):
+    with connection.execute_wrapper(_nothing_is_sent):
+        with pytest.raises(FieldsealNotSupported) as caught:
+            act()
+    message = str(caught.value)
+    for words in ("primary keys", *said):
+        assert words in message
+    assert ".candidates() does not lift this" in message or "embeds" in message
+
+
+def _nothing_is_sent(*args):
+    raise AssertionError("a statement was sent")
+
+
+#: The expression negates the bucket itself.
+NEGATED = {
+    "~Q": lambda: ~Q(pk__in=bucket()),
+    "~Q beside another term": lambda: Q(pk__gt=0) & ~Q(pk__in=bucket()),
+    "~Q under OR": lambda: Q(pk=0) | ~Q(pk__in=bucket()),
+    "a negated group": lambda: ~(Q(pk__gt=0) & Q(pk__in=bucket())),
+    "XOR": lambda: Q(pk__gt=0) ^ Q(pk__in=bucket()),
+    "~Q over values()": lambda: ~Q(pk__in=bucket().values("pk")),
+    "~Q over a queryset that holds one": lambda: ~Q(
+        pk__in=objects.filter(pk__in=bucket())),
+    "~Q over a list": lambda: ~Q(pk__in=[Subquery(
+        bucket().filter(pk=OuterRef("pk")).values("pk"))]),
+    "~Exists": lambda: ~picked(),
+    "~Q over Exists": lambda: ~Q(picked()),
+    "a negated lookup": lambda: ~member(),
+    "~Q over a lookup": lambda: ~Q(member()),
+}
+
+#: Where a condition can stand. Each keeps the rows the condition is true for.
+PLACES = {
+    "Case": lambda c: objects.annotate(rest=flag(c)).filter(rest=1),
+    "Case, alias()": lambda c: objects.alias(rest=flag(c)).filter(rest=1),
+    "Case, values()": lambda c: objects.values("pk", rest=flag(c)).filter(rest=1),
+    "Case in a function": lambda c: objects.annotate(
+        rest=Coalesce(flag(c), 0)).filter(rest=1),
+    "Case in a Case": lambda c: objects.annotate(
+        rest=flag(Q(Case(When(c, then=True), default=False,
+                         output_field=BooleanField())))).filter(rest=1),
+    "ExpressionWrapper": lambda c: objects.annotate(rest=ExpressionWrapper(
+        c, output_field=BooleanField())).filter(rest=True),
+    "an aggregate": lambda c: objects.annotate(
+        n=Count("visit", filter=c)).filter(n=1),
+    "filter(Case)": lambda c: objects.filter(Case(
+        When(c, then=True), default=False, output_field=BooleanField())),
+    "filter(col=Case)": lambda c: objects.filter(
+        pk=Case(When(c, then=F("pk")), default=0)),
+    "filter(Q(col=Case))": lambda c: objects.filter(
+        Q(pk=Case(When(c, then=F("pk")), default=0))),
+    "filter(Q(Case))": lambda c: objects.filter(Q(Case(
+        When(c, then=True), default=False, output_field=BooleanField()))),
+    "on .candidates()": lambda c: objects.candidates().annotate(
+        rest=flag(c)).filter(rest=1),
+}
+
+
+@pytest.mark.parametrize("place", PLACES.values(), ids=PLACES)
+@pytest.mark.parametrize("condition", NEGATED.values(), ids=NEGATED)
+def test_a_bucket_negated_in_an_expression_is_refused(rows, condition, place):
+    refused(lambda: list(place(condition())))
+
+
+@pytest.mark.parametrize("condition", NEGATED.values(), ids=NEGATED)
+def test_a_bare_annotation_and_an_aggregate_over_it(rows, condition):
+    refused(lambda: objects.annotate(rest=condition()))
+    refused(lambda: objects.aggregate(n=Count("pk", filter=condition())),
+            "`aggregate()` negates")
+    refused(lambda: objects.aggregate(n=Sum(flag(condition()))),
+            "`aggregate()` negates")
+
+
+@pytest.mark.parametrize("build", [
+    lambda: objects.annotate(has=flag(Q(picked()))).filter(has=0),
+    lambda: objects.annotate(has=flag(Q(pk=0) | Q(picked()))).filter(has=0),
+    lambda: objects.annotate(has=Q(picked())).filter(has=False),
+    lambda: objects.annotate(has=flag(Q(pk=Subquery(bucket().filter(
+        pk=OuterRef("pk")).values("pk"))))).filter(has=0),
+    lambda: objects.annotate(seen=FilteredRelation(
+        "visit", condition=Q(picked()))).filter(seen__isnull=True),
+    lambda: objects.annotate(seen=FilteredRelation("visit", condition=Q(
+        visit__pk__gt=0) & Q(picked()))).filter(seen__isnull=True),
+], ids=["Q(Exists)", "under OR", "annotate(Q(Exists))", "Q(col=Subquery)",
+        "FilteredRelation", "FilteredRelation beside a term"])
+def test_a_wrapped_exists_is_refused_as_a_bare_one(rows, build):
+    """`annotate(has=Exists(bucket))` is refused in every position, because the
+    name says nothing about where it is used. A `Q` around it hid it."""
+    refused(lambda: list(build()), "embeds a queryset")
+
+
+@pytest.mark.parametrize("build", [
+    lambda: objects.exclude(member()),
+    lambda: objects.filter(~member()),
+    lambda: objects.filter(~Q(member())),
+    lambda: objects.filter(Q(pk__gt=0) ^ Q(member())),
+    lambda: objects.exclude(Q(member())),
+], ids=["exclude", "~", "~Q", "XOR", "exclude(Q)"])
+def test_a_lookup_built_by_hand_is_read_too(rows, build):
+    """Its right side is not one of its source expressions before Django
+    resolves it, so `exclude(In(F("pk"), bucket))` went through."""
+    refused(lambda: list(build()))
+
+
+# -- what stays served ---------------------------------------------------------
+
+def test_a_positive_condition_keeps_the_bucket(rows):
+    found = {1, 2, 3, 4}
+    assert rows.numbers(objects.filter(member())) == found
+    assert rows.numbers(objects.filter(Q(pk=Subquery(bucket().filter(
+        pk=OuterRef("pk")).values("pk")[:1])))) == found
+    assert rows.numbers(objects.filter(Case(
+        When(pk__in=bucket(), then=True), default=False,
+        output_field=BooleanField()))) == found
+    assert rows.numbers(objects.annotate(
+        has=flag(Q(pk__in=bucket()))).filter(has=1)) == found
+    assert objects.aggregate(n=Count("pk", filter=Q(pk__in=bucket()))) == {"n": 4}
+    assert objects.aggregate(n=Count("pk", filter=picked())) == {"n": 4}
+
+
+def test_an_ordering_drops_no_row(rows):
+    for key in (flag(~Q(pk__in=bucket())), (~picked()).asc(), flag(Q(picked()))):
+        assert len(objects.order_by(key)) == 6
+
+
+def test_a_negation_with_no_bucket_is_served(rows):
+    """`.candidates()` with no filter on an encrypted column has none, and
+    neither have the verified primary keys the message asks for."""
+    for operand in (objects.candidates().filter(pk__in=rows.pks[:2]),
+                    rows.pks[:2], rows.plain(1, 2), rows.base(1, 2)):
+        rest = objects.annotate(r=flag(~Q(pk__in=operand))).filter(r=1)
+        assert rows.numbers(rest) == {3, 4, 5, 6}
+    checked = [row.pk for row in ada()]
+    assert rows.numbers(objects.annotate(
+        r=flag(~Q(pk__in=checked))).filter(r=1)) == {2, 4, 5, 6}
+    assert objects.aggregate(
+        n=Count("pk", filter=~Q(pk__in=checked))) == {"n": 4}
+
+
+# -- what is still not read ----------------------------------------------------
+
+@pytest.mark.parametrize("build", [
+    lambda: objects.annotate(has=flag(Q(pk__in=bucket()))).filter(has=0),
+    lambda: objects.annotate(has=Q(pk__in=bucket())).filter(has=False),
+    lambda: objects.annotate(
+        n=Count("visit", filter=Q(pk__in=bucket()))).filter(n=0),
+    lambda: objects.filter(Case(When(pk__in=bucket(), then=False), default=True,
+                                output_field=BooleanField())),
+], ids=["Case", "annotate(Q)", "an aggregate", "filter(Case)"])
+def test_a_condition_that_only_its_use_negates_is_a_residue(rows, build):
+    """Right with `has=1` and short with `has=0`: the position is in what the
+    caller does with the name. `docs/12` §3.2 and the README say so."""
+    assert rows.numbers(build()) == {5, 6}
+
+
+def test_a_model_with_no_encrypted_column_is_a_residue(rows):
+    """Django's own queryset builds it, and nobody reads the position."""
+    for pk in rows.pks:
+        Referral.objects.create(patient_id=pk)
+    rest = Referral.objects.annotate(
+        rest=flag(~Q(patient__in=bucket()))).filter(rest=1)
+    assert rows.numbers(r.patient_id for r in rest) == {5, 6}
