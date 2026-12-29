@@ -38,7 +38,7 @@ Specification = "https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/
 fieldseal-sqlalchemy = "fieldseal_sqlalchemy.cli:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "mypy>=1.8", "ruff>=0.5", "sqlalchemy[asyncio]>=2.1,<2.2", "aiosqlite>=0.20"]
+dev = ["pytest>=8", "mypy>=1.8", "ruff>=0.5", "sqlalchemy[asyncio]>=2.1,<2.2", "aiosqlite>=0.20", "alembic>=1.20"]
 
 [build-system]
 requires = ["hatchling"]
