@@ -460,8 +460,6 @@ OVERRIDE = Raw("fieldseal_django.Override(reason='r', approved_by='a', "
                "date='2026-11-25')")
 
 ALLOWED = [
-    ("index-added", enc(), enc(index())),
-    ("index-removed", OLD, enc()),
     ("projected-population", OLD, enc(index(projected_population=5000000))),
     ("skewed", OLD, enc(index(skewed=True))),
     ("cardinality-override", OLD,
@@ -492,6 +490,18 @@ def test_a_change_that_keeps_the_index_declaration_is_let_through(
     c.insert(STAND_IN)
     c.migrate("0002")
     assert c.values() == [STAND_IN]
+    c.migrate("0001")
+    assert c.applied() == {"0001_initial"}
+
+
+@pytest.mark.parametrize(("old", "new"), [(enc(), OLD), (OLD, enc())],
+                         ids=["index-added", "index-removed"])
+def test_adding_or_removing_an_index_is_no_change_of_one(case, old, new):
+    """Over a column with no value in it: with one, the direction that ends
+    with the index is #579's refusal (`test_restored_index.py`)."""
+    c = case(graph=graph_of(old, alter(new)))
+    c.migrate("0002")
+    c.insert(None)
     c.migrate("0001")
     assert c.applied() == {"0001_initial"}
 

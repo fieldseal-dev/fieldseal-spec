@@ -172,31 +172,52 @@ describe("a lookup that another tenant's row collides with (#556)", () => {
   it.each([
     { named: "with the filter", mine: { region: "a" }, reached: 0 },
     { named: "without it", mine: {}, reached: 1 },
-  ])("reaches another tenant's row in candidateScope unless filtered: $named", async ({ mine, reached }) => {
-    const left = (region: string) => base.textKeyed.count({ where: { region } });
+  ])("reads another tenant's row in candidateScope unless filtered: $named", async ({ mine, reached }) => {
     const scoped = (operation: string, args: object) =>
       tenantScope("a", () => candidateScope(() => db["textKeyed"]![operation]!(args)));
-
     const where = { body: await store(), ...mine };
     expect(await scoped("count", { where })).toBe(1 + reached);
     expect(await scoped("findMany", { where, select: { id: true } })).toHaveLength(1 + reached);
-    expect(await scoped("deleteMany", { where })).toEqual({ count: 1 + reached });
-    expect([await left("a"), await left("b")]).toEqual([1, B_ROWS - reached]);
-
-    await clear();
-    await store();
-    const updated = await scoped("updateMany", { where, data: { region: "changed" } });
-    expect(updated).toEqual({ count: 1 + reached });
-    expect([await left("a"), await left("b")]).toEqual([1, B_ROWS - reached]);
   });
 
-  it("updateManyAndReturn raises on that row after changing it, as the README says", async () => {
-    const where = { body: await store() };
-    const update = (args: object) => tenantScope("a", () => candidateScope(() =>
-      db["textKeyed"]!["updateManyAndReturn"]!({ where, data: { region: "changed" }, ...args })));
-    await expect(update({})).rejects.toMatchObject({ code: "COMMITMENT_INVALID" });
-    expect(await base.textKeyed.count({ where: { region: "changed" } })).toBe(2);
-    expect(await update({ select: { id: true } })).toHaveLength(2);
+  // Up to 0.4.1 these changed and deleted B's colliding row without the filter
+  // (GHSA-8j3g-9cp4-m55p, route A), and with it A's own collisions.
+  it.each([
+    { named: "with the filter", mine: { region: "a" } },
+    { named: "without it", mine: {} },
+  ])("writes to no row picked by a lookup in candidateScope: $named", async ({ mine }) => {
+    const where = { body: await store(), ...mine };
+    const stored = async () =>
+      JSON.stringify(await base.textKeyed.findMany({ orderBy: { id: "asc" } }));
+    const before = await stored();
+    const data = { region: "changed" };
+    for (const [operation, args] of [
+      ["deleteMany", { where }],
+      ["updateMany", { where, data }],
+      ["updateManyAndReturn", { where, data }],
+      ["updateManyAndReturn", { where, data, select: { id: true } }],
+    ] as const) {
+      const e = await failure(() =>
+        tenantScope("a", () => candidateScope(() => db["textKeyed"]![operation]!(args))),
+      );
+      expect(e.name).toBe("FieldsealNotSupported");
+      expect(e.message).toContain("`body` is tenant_bound");
+      expect(e.message).toContain("filter that findMany on your own plaintext tenant field");
+      expect(e.message).not.toContain("@example.com");
+      expect(await stored()).toBe(before);
+    }
+  });
+
+  it("the way out it names deletes the tenant's own row and no other", async () => {
+    const body = await store();
+    await tenantScope("a", async () => {
+      const rows = await db["textKeyed"]!["findMany"]!({ where: { body, region: "a" } });
+      const ids = rows.map((r: { id: string }) => r.id);
+      expect(ids).toEqual(["a0"]);
+      await db["textKeyed"]!["deleteMany"]!({ where: { id: { in: ids } } });
+    });
+    const left = (region: string) => base.textKeyed.count({ where: { region } });
+    expect([await left("a"), await left("b")]).toEqual([1, B_ROWS]);
   });
 
   it("names it for a relation filtered under include, and for a fluent read", async () => {

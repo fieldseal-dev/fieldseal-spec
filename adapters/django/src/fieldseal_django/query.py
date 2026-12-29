@@ -76,6 +76,7 @@ from django.db.models.sql import (
 )
 from django.db.models.sql.where import WhereNode
 
+from .columnref import refuse_ciphertext_use, returned_column
 from .errors import FieldsealNotSupported
 from .tenantlookup import naming_the_tenant_filter
 
@@ -339,8 +340,7 @@ def mark_unchecked(query: Any) -> None:
     if (getattr(query, "fieldseal_unchecked", False)
             and not isinstance(query, _UncheckedQuery)):
         return
-    if type(query) is Query or (type(query) is _VerifiedQuery
-                                and not is_verifying(query)):
+    if type(query) is Query:
         query.__class__ = _UncheckedQuery
     # Never on a class from elsewhere: `writes` reads the mark without the
     # class as a write.
@@ -400,7 +400,8 @@ class _UncheckedQuery(Query):  # type: ignore[misc]
 
 
 class _VerifiedQuery(_UncheckedQuery):
-    """A `Query` that only the queryset re-verifying its rows may execute.
+    """The `Query` of a queryset of ours. With a filter on an encrypted column,
+    only the queryset re-verifying its rows may execute it.
 
     `QuerySet(Model, query=lookup.query)`, and `.query = lookup.query` on a
     plain queryset, hand a filtered query to a class that never re-verifies.
@@ -434,6 +435,18 @@ class _VerifiedQuery(_UncheckedQuery):
                 compiler.as_sql = (_refuse_to_embed if using is None
                                    else _refuse_to_combine)
         return compiler
+
+
+    def as_sql(self, compiler: Any, connection: Any) -> Any:
+        """Compiled into another statement, whose compiler Django passes.
+
+        The one place where a subquery that returns an encrypted column can
+        see what is done with it (#577): `annotate(e=Cast(Subquery(
+        patients.values("email")), ...))` compares the envelopes.
+        """
+        if self.subquery and returned_column(self) is not None:
+            refuse_ciphertext_use(compiler)
+        return super().as_sql(compiler, connection)
 
 
 def _refuse_to_execute(*args: Any, **kwargs: Any) -> Any:
@@ -754,10 +767,10 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         query.fieldseal_obligations = self._fieldseal_obligations
         query.fieldseal_tenant_lookup = self._fieldseal_tenant_lookup
         query.fieldseal_opted_out = self._fieldseal_opted_out
-        if is_verifying(query):
-            if type(query) in (Query, _UncheckedQuery):
-                query.__class__ = _VerifiedQuery
-        elif ((not self._fieldseal_verify or self._fieldseal_opted_out)
+        if type(query) in (Query, _UncheckedQuery):
+            query.__class__ = _VerifiedQuery
+        if (not is_verifying(query)
+                and (not self._fieldseal_verify or self._fieldseal_opted_out)
                 and index_lookups(query)):
             mark_unchecked(query)
 

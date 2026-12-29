@@ -123,11 +123,13 @@ The deletion shows in review.
 
 What it does not catch:
 
-- **A column or table renamed in the database in the same edit as its UUID, type
-  or `tenant_bound`:** it reads as one removed and another added.
-- **A new index over a column that already has rows,** or an index column renamed
-  in the same edit as its declaration: a lookup finds none of the old rows, with
-  no error. Declare the index `building=True` first, and fill it.
+- **A column renamed in the database in the same edit as its UUID,** an index
+  column renamed in the same edit as its `index_id`, or a table renamed with
+  every UUID in it changed: each reads as one removed and another added. Any
+  other change made together with a rename is refused.
+- **A new index over a column that already has rows:** a lookup finds none of
+  the old rows, with no error. Declare the index `building=True` first, and fill
+  it.
 - **A lock written before every table was imported:** the command lists the
   entries it drops, so read that list. It refuses only when no encrypted column
   is left.
@@ -219,13 +221,13 @@ primary keys.
 | the same with `execution_options(fieldseal_candidates=True)` | ⚠️ the unverified bucket, by request |
 | a lookup on a Core `connection.execute()` | 🛑 refused without `fieldseal_candidates` |
 | a lookup under `OR`, in `EXISTS`, an `IN` subquery, a subquery or a CTE, a `UNION` or an `INTERSECT`; with `LIMIT`, `OFFSET`, `DISTINCT`, `GROUP BY`, an aggregate or a window; streamed; or in a select that does not return the encrypted column | 🛑 refused without `fieldseal_candidates` |
-| a lookup negated, in `EXCEPT`, an outer join's condition, `HAVING`, `CASE`, a scalar or a cut-off subquery, a loader option, or an `UPDATE` or `DELETE` | 🛑 refused whatever the options say |
+| a lookup negated, in `EXCEPT`, an outer join's condition, anything a `FULL` join follows, `HAVING`, `CASE`, a scalar or a cut-off subquery, a loader option, or an `UPDATE` or `DELETE` | 🛑 refused whatever the options say |
 | a building index in any lookup, or a source with no serving index | 🛑 refused |
 | a lookup for a value the index cannot take | 🛑 refused under `on_unindexable="refuse"`; ✅ verified by raw bytes under `"bucket"` |
 | any other operator on `E` or `I` (`E > value`, `E.like(...)`, `E.desc()`, …), or a lookup whose operand is a SQL expression | 🛑 refused when built |
 | `E == other_column` in SQL | 🛑 refused |
 | `E` read by the database: `order_by(E)`, `order_by("email")` or `order_by(column("email"))`, `group_by`, a function, a window, `literal(v) == E`, `plain == E`, `cast(E, …) == v`, `tuple_(…)`, `plain.in_(select(E))`, `union(select(E), …)`, and any other position than a column that reaches the result, `IS [NOT] NULL` or a plain `count(E)` | 🛑 refused |
-| `select(E).distinct()` | 🛑 refused, unless the table's primary key is selected with it (`select(P).distinct()` ✅) |
+| `select(E).distinct()`, or `select(distinct(x), E)`, which is the same SQL | 🛑 refused, unless the table's primary key is selected with it (`select(P).distinct()` ✅) |
 | `literal_binds` with an encrypted, index or lookup value | 🛑 refused |
 | a refusal's message | ✅ no row values: raised in the hook, and `hide_parameters=True` is required |
 | an engine whose logger is at DEBUG (`echo="debug"`), which logs result rows | 🛑 refused at `install()` and at every statement |
@@ -288,7 +290,11 @@ producer, and the coverage report (§6).
   under the second, as a plain assignment under it would be. Merge inside
   the tenant scope the object was built in.
 - **The identity map holds plaintext**, as does any result cache the
-  application adds (spec §10.2).
+  application adds (spec §10.2). A result cache keyed by the statement and its
+  values, as SQLAlchemy's dogpile example is, keeps lookups apart, but it is
+  hit only when the same statement object runs again: two lookups built for
+  one value have different keys, so set an expiry. The key does not hold the
+  tenant bound by `tenant_scope`; put it there yourself.
 
 ## Develop
 

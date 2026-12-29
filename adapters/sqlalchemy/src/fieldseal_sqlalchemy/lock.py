@@ -18,10 +18,12 @@ physical names, so renaming a mapped attribute or a `Column.key` keeps the
 entry. An index records its source's column UUID and `tenant_bound`, the parts
 of the source's context its key is derived under, and those are compared
 rather than the source's name: a renamed source is no change, and a changed
-source identity is refused on the index too.
+source identity is refused on the index too. An entry whose table or column is
+gone is looked for under another name by its UUIDs, so that a rename does not
+hide a change made in the same edit (#578).
 
-This module builds, parses, compares and renders, and reads one file. It
-imports nothing of the application and writes nothing.
+This module builds, parses, compares and renders, and reads and writes one
+file; only the command writes it. It imports nothing of the application.
 """
 
 from __future__ import annotations
@@ -29,9 +31,10 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import uuid as _uuid
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -183,6 +186,30 @@ def render(lock: Lock) -> str:
                             for c in sorted(tv.columns)}}
             for t, tv in sorted(lock.tables.items())},
     }, indent=2, ensure_ascii=False) + "\n"
+
+
+def write(path: Path, lock: Lock) -> None:
+    """Replace the lockfile in one step, so that a write that fails halfway
+    (a full disk) leaves the old one, which the next run compares with (#575).
+    The new text goes to a file beside it, which then takes its name."""
+    target = Path(os.path.realpath(path))  # a symbolic link stays one
+    held = target.exists()
+    if held:
+        with target.open("ab"):  # a read-only lockfile is still refused
+            pass
+    new = target.with_name(f"{target.name}.{_uuid.uuid4().hex}.tmp")
+    try:
+        with new.open("xb") as f:
+            # bytes, so that a checkout on Windows gets the same file
+            f.write(render(lock).encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        if held:
+            shutil.copymode(target, new)
+        new.replace(target)
+    except BaseException:
+        new.unlink(missing_ok=True)
+        raise
 
 
 # -- parsing: fail closed. A lock that cannot be read is never "missing" ----
@@ -398,6 +425,9 @@ class Change:
     #: stays the old source's own (#342).
     repoint: bool = False
     moved_source: bool = False
+    #: Where the entry is declared now, when the same edit renamed its table
+    #: or column (#578).
+    renamed_to: str | None = None
 
     @property
     def path(self) -> str:
@@ -407,7 +437,9 @@ class Change:
     def text(self, lockfile: Any) -> str:
         physical = (f"table {self.table}" if self.column is None
                     else f"{self.table}.{self.column}")
-        where = (physical if self.label == physical
+        if self.renamed_to is not None:
+            physical += f", now {self.renamed_to}"
+        where = (physical if self.label in ("", physical)
                  else f"{self.label} ({physical})")
         return (f"{where}: {self.attribute} changed from {self.before} to "
                 f"{self.after}. {self.why[0].upper()}{self.why[1:]}. To "
@@ -438,30 +470,91 @@ class Comparison:
     unheld: list[str] = field(default_factory=list)
 
 
+def _encrypted_uuids(t: TableEntry) -> set[str]:
+    return {c.column_uuid for c in t.columns.values()
+            if isinstance(c, EncryptedEntry)}
+
+
+def _table_now(table: str, ot: TableEntry, old: Lock, now: Declared) -> str:
+    """The name `table`'s entry is declared under now (#578): its own while
+    the metadata still has such a table, else that of a table the lock did not
+    hold with the same UUID, or with an encrypted column of the same UUID."""
+    if any(t == table for t, _ in now.labels):
+        return table
+    added = [(t, nt) for t, nt in sorted(now.tables.items())
+             if t not in old.tables]
+    for t, nt in added:
+        if ot.table_uuid is not None and nt.table_uuid == ot.table_uuid:
+            return t
+    for t, nt in added:
+        if _encrypted_uuids(ot) & _encrypted_uuids(nt):
+            return t
+    return table
+
+
+def _column_now(column: str, oc: Entry, ot: TableEntry, table: str,
+                nt: TableEntry | None, now: Declared) -> str:
+    """The name `column`'s entry is declared under now, in `table`, the name
+    its own table has now: its own while the table still has such a column,
+    else that of a column the lock did not hold with the same UUID, or for an
+    index over the same source with the same `index_id` (#578)."""
+    if nt is None or (table, column) in now.labels:
+        return column
+    for c, nc in sorted(nt.columns.items()):
+        if c in ot.columns:
+            continue
+        if isinstance(oc, EncryptedEntry):
+            same = (isinstance(nc, EncryptedEntry)
+                    and nc.column_uuid == oc.column_uuid)
+        else:
+            same = (isinstance(nc, IndexEntry)
+                    and nc.source_column_uuid == oc.source_column_uuid
+                    and nc.index_id == oc.index_id)
+        if same:
+            return c
+    return column
+
+
 def compare(old: Lock, now: Declared) -> Comparison:
     out = Comparison()
     for table, ot in sorted(old.tables.items()):
-        nt = now.tables.get(table)
+        table_is = _table_now(table, ot, old, now)
+        nt = now.tables.get(table_is)
         if nt is not None and ot.table_uuid is not None \
                 and nt.table_uuid is not None \
                 and ot.table_uuid != nt.table_uuid:
             out.changes.append(Change(
                 table, None, f"table {table}", "the table UUID",
-                ot.table_uuid, nt.table_uuid, _WHY["table"]))
+                ot.table_uuid, nt.table_uuid, _WHY["table"],
+                renamed_to=None if table_is == table else table_is))
         for column, oc in sorted(ot.columns.items()):
-            nc = nt.columns.get(column) if nt is not None else None
-            label = now.labels.get((table, column))
+            column_is = _column_now(column, oc, ot, table_is, nt, now)
+            renamed_to = None if (table_is, column_is) == (table, column) \
+                else f"{table_is}.{column_is}"
+            nc = nt.columns.get(column_is) if nt is not None else None
+            label = now.labels.get((table_is, column_is))
             if nc is None:
                 # A column or an index declaration that is gone passes. An
                 # encrypted column still in the table, undeclared, does not.
                 if label is not None and isinstance(oc, EncryptedEntry) \
-                        and (table, column) not in now.refused:
+                        and (table_is, column_is) not in now.refused:
                     out.changes.append(Change(
-                        table, column, label, "its declaration", "Encrypted",
-                        "a column without one", _WHY["undeclared"]))
+                        table, column, _label(label, table_is, column_is),
+                        "its declaration", "Encrypted",
+                        "a column without one", _WHY["undeclared"],
+                        renamed_to=renamed_to))
                 continue
-            out.changes.extend(_entry_changes(
-                table, column, label or f"{table}.{column}", oc, nc, ot))
+            if isinstance(oc, IndexEntry):
+                # A source renamed in the edit is still the same source.
+                source = ot.columns.get(oc.source)
+                source_is = oc.source if source is None else _column_now(
+                    oc.source, source, ot, table_is, nt, now)
+            else:
+                source_is = ""
+            out.changes.extend(
+                replace(c, renamed_to=renamed_to) for c in _entry_changes(
+                    table, column, _label(label, table_is, column_is), oc, nc,
+                    ot, source_is))
     for table, nt in sorted(now.tables.items()):
         held = old.tables.get(table)
         if held is not None and held.table_uuid is None \
@@ -476,8 +569,13 @@ def compare(old: Lock, now: Declared) -> Comparison:
     return out
 
 
+def _label(label: str | None, table: str, column: str) -> str:
+    """The mapped class and attribute, or "" where there is none."""
+    return "" if label in (None, f"{table}.{column}") else str(label)
+
+
 def _entry_changes(table: str, column: str, label: str, oc: Entry, nc: Entry,
-                   ot: TableEntry) -> Iterator[Change]:
+                   ot: TableEntry, source_is: str) -> Iterator[Change]:
     if isinstance(oc, EncryptedEntry) and isinstance(nc, EncryptedEntry):
         for attribute, before, after, why in (
                 ("the column UUID", oc.column_uuid, nc.column_uuid, "column"),
@@ -491,7 +589,8 @@ def _entry_changes(table: str, column: str, label: str, oc: Entry, nc: Entry,
                              str(after), _WHY[why])
         return
     if isinstance(oc, IndexEntry) and isinstance(nc, IndexEntry):
-        yield from _index_changes(table, column, label, oc, nc, ot)
+        yield from _index_changes(table, column, label, oc, nc, ot,
+                                  source_is)
         return
     kinds = {EncryptedEntry: "an Encrypted column",
              IndexEntry: "an IndexColumn"}
@@ -500,8 +599,9 @@ def _entry_changes(table: str, column: str, label: str, oc: Entry, nc: Entry,
 
 
 def _index_changes(table: str, column: str, label: str, oc: IndexEntry,
-                   nc: IndexEntry, ot: TableEntry) -> Iterator[Change]:
-    tags = _source_tags(oc, nc, ot)
+                   nc: IndexEntry, ot: TableEntry,
+                   source_is: str) -> Iterator[Change]:
+    tags = _source_tags(source_is, nc, ot)
     if oc.source_column_uuid != nc.source_column_uuid:
         yield Change(table, column, label, "its source's column UUID",
                      f"{oc.source_column_uuid} ({oc.source})",
@@ -529,15 +629,16 @@ def _index_changes(table: str, column: str, label: str, oc: IndexEntry,
                          str(after), _WHY[why], index=True)
 
 
-def _source_tags(oc: IndexEntry, nc: IndexEntry,
-                 ot: TableEntry) -> dict[str, bool]:
+def _source_tags(source_is: str, nc: IndexEntry,
+                 ot: TableEntry) -> dict[str, Any]:
     """How to read a changed source identity (#342): a repoint, which the
     route for a changed index serves, only when the lock already held the new
     source under the identity the index now records, so that its values were
     written under it. Anything else is an index stale with its source: a
-    source renamed physically in the same edit as an identity change reads
-    this way, since the lock cannot tell it from a new column."""
-    if oc.source == nc.source:
+    source renamed physically in the same edit as its UUID reads this way,
+    since the lock cannot tell it from a new column. `source_is` is the name
+    the old source has now (#578)."""
+    if source_is == nc.source:
         return {"source_identity": True}
     was = ot.columns.get(nc.source)
     if isinstance(was, EncryptedEntry) \
