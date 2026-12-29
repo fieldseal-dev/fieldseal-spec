@@ -378,7 +378,12 @@ Published in the package README, each row citing the tests that prove it; `scrip
 
 ## 7. Warm-up, async and L4
 
-The types and the hook call the core synchronously, inside the statement's execution, while a connection is checked out. Under an envelope provider nothing in that path may block on the KMS (spec §11.2), so the cache is warmed first: `fieldseal_sqlalchemy.contexts(metadata, tenants=...)` builds the context for every declared column and index, and the application awaits `client.warm(contexts)` in an async application or calls `client.warm_blocking(contexts)` in a sync one. As in `docs/12` §7, a tenant-bound column needs its tenants named, and a call that omits them names the columns it skipped.
+The types and the hook call the core synchronously, inside the statement's execution, while a connection is checked out. Under an envelope provider nothing in that path may block on the KMS (spec §11.2), so the cache is warmed first. `fieldseal_sqlalchemy.contexts(metadata, tenants=...)` returns `(contexts, skipped)`, as `docs/12` §7's function does: the application unpacks it, then awaits `client.warm(contexts)` in an async application or calls `client.warm_blocking(contexts)` in a sync one. **Built 2026-12-28** ([#559](https://github.com/fieldseal-dev/fieldseal-spec/issues/559)), `warm.py`:
+
+- **`contexts` holds one context per encrypted column and one per declared index,** building indexes included, since every write derives them (§2.3). An index key is a sibling of the data key (spec §5.2), so it is listed on its own. The core's `EnvelopeKeyProvider` loads a scope's data and index keys together, whichever of its contexts it is given; the list does not rely on that, since another provider may load only what is named.
+- **A tenant-bound column needs its tenants named,** and gets its contexts once for each. With none named it is left out and `skipped` holds its label. The tenant bound by `tenant_scope` at the call does not count as named, so what is warmed does not depend on where the call is made.
+- **Refused with `FieldsealConfigurationError`,** because each would return less than was asked for and look complete: a `metadata` that was never installed; an empty tenant (§4, #484) or `None` among the tenants, even where no column is tenant-bound; and `tenants` given as a single `str` or `bytes`, which iterates into one tenant per character.
+- **Nothing warms by itself.** `install()` does not call it, and there is no command: a key service that is down would then stop a process that touches no encrypted row (`docs/12` §7's reason). Keys leave the cache by its policy (spec §5.5), so an application warms again before `max_age`.
 
 **L4 stays ❌, for a reason that holds under both sessions** ([#400](https://github.com/fieldseal-dev/fieldseal-spec/issues/400)). Under a sync `Session`, awaiting inside a type processor raises `MissingGreenlet`. Under `AsyncSession`, §1 measured that it works, but the await runs while the statement executes, with a pooled connection checked out inside an open transaction. A KMS round trip there is exactly the pool exhaustion spec §11.1's justification describes; the greenlet only stops it from blocking the event loop. Spec §11.1 also forbids network I/O in the value-path operations, and the Python core's only coroutine is `warm` (`docs/10`, by design). That this adapter serves sync sessions too is its own design choice, not a reason for the level: an adapter that supported only `AsyncSession` would meet the same hazard.
 
@@ -393,7 +398,7 @@ The types and the hook call the core synchronously, inside the statement's execu
 - **Re-verification:** two plaintexts that collide at the declared `b`, found by search; the default drops the collision, `fieldseal_candidates` returns it, and the Core path refuses. Separately, two values the normalizer refuses on an `on_unindexable="bucket"` column, which take §7.5's other comparison; and a row changed by another transaction after its object was loaded.
 - **The shapes §3.2 marks *not lifted*,** each on a `Session` and on a Core connection, with and without `fieldseal_candidates`, and each message checked not to name it.
 - **Codec:** the whole `codec/` family through the adapter's codec, hash- and status-checked, with the skip count asserted.
-- **Cross-language:** a producer that writes rows through the real session path and emits a `fieldseal-vectors/cross/v3` document; CI adds `sqlalchemy` to `CROSS_PRODUCERS`.
+- **Cross-language:** a producer that writes rows through the real session path and emits a `fieldseal-vectors/cross/v3` document; CI adds `sqlalchemy` to `CROSS_PRODUCERS`. *Built 2026-12-28 ([#560](https://github.com/fieldseal-dev/fieldseal-spec/issues/560)):* `tests/cross_produce.py`, read by the Python, TypeScript and Java consumers unchanged. It has a case for each logical type, a tenant-bound column and its index, each normalizer, an index declared under `0xFF02`, the §7.2 marker, and one `argon2id` index. Contexts are read from the bindings and declarations from the client's validated registry. CI produces from SQLite; `tests/test_cross_produce.py` runs the producer on both databases, and alters one value at a time to show that the Python consumer fails.
 - **Lockfile (#317's cases):** every compared attribute changed alone, refused at `install()` and by the command, each naming its path; the let-through cases accepted; an unrecorded column refused at `install()` and added by the command; the escape hatch; a relative `lockfile=` path; a lock naming another `metadata`, refused by the command, and at `install()` as unheld columns; an unchanged metadata rewriting the lock byte-identical. The Prisma adapter's lockfile tests are the list to port. Also, on both databases, a row stored under the old declaration and read and looked up under the new one, for each attribute whose change is refused (the value does not decrypt, or the lookup returns nothing) and each that is let through (both still work).
 - **Coverage report and bite checks**, as `docs/29` §8.
 
@@ -407,6 +412,7 @@ No L3-row binding (§4); no `OR`, negation or pagination over an index term; no 
 - **It keeps no record of progress.** A filter (`E.is_(None)`, or the building index's `is_(None)`) makes a second run do what is left; after a key change the adapter serves nothing in SQL that tells the rows already done.
 - **One value that does not decrypt, or that an index refuses, stops it,** with that batch rolled back.
 - **A `tenant_bound` column needs `tenant_scope` and the application's own tenant filter,** one tenant at a time.
+- **An envelope provider's keys are warmed first,** with `contexts()` (§7), and again when they age out or use up their budget. Without that the first write stops with `KEY_UNAVAILABLE` (measured on both).
 - **`onupdate` columns fire, and a mapper's `version_id_col` does not advance** (§12.1, §12.4).
 - **It proves nothing about what is left.** There is no census, so it is no ground for destroying a key, and it cannot do `clear`: an index set without its source is refused (§2.1).
 
@@ -437,7 +443,7 @@ Decided on PR #399:
 
 The frontend would be the fourth over `PROCEDURE.md`, after Django's (`docs/12` §7), Prisma's (`docs/13` §10) and Hibernate's (`docs/29` §11). The procedure is its specification, and nothing it requires changes for this adapter; decision 3 needs one sentence of it clarified (§12.4). This section states only what SQLAlchemy makes particular. Where it is silent, `PROCEDURE.md` and Django's spelling of it apply.
 
-**Measured** in this section means run on 2026-12-28 against `dev` at `218439a`: SQLAlchemy 2.1.10, Python 3.13.18, SQLite 3.45.1 (`sqlite3`) and Postgres 16.16 (psycopg 3.3.11), Alembic 1.20.1, on both databases unless one is named. The scripts are kept with the task notes, as §1's are. The rest is *design*, to be pinned by tests.
+**Measured** in this section means run on 2026-12-28 against `dev` at `218439a`, with §12.4's writes and §9's loop run again at `198c1c2`: SQLAlchemy 2.1.10, Python 3.13.18, SQLite 3.45.1 (`sqlite3`) and Postgres 16.16 (psycopg 3.3.11), Alembic 1.20.1, on both databases unless one is named. The scripts are kept with the task notes, as §1's are. The rest is *design*, to be pinned by tests.
 
 ### 12.1 What SQLAlchemy makes particular
 
@@ -485,7 +491,7 @@ def setup(job: str):
 ```
 
 - **It is a function of the job** because the read mode has to be (`PROCEDURE.md` §2 item 4) and a process gets one client (§12.1). `job` is the subcommand's name. `resume` is its own value, since the run's job is in the database and the engine is needed to read it; `permissive` suits every job that can be resumed.
-- **`install()` runs in full**, the lockfile comparison included, so a backfill never writes under a declaration the lock does not hold.
+- **`install()` runs in full**, the lockfile comparison included, so a backfill never writes under a declaration the lock does not hold. It also refuses while the lock still lists an index the metadata no longer declares (§2.4, #579), so the `lock` command runs before a backfill that follows a removal.
 - **The frontend sets nothing on the client.** It reads the mode, the write suite and the validated index registry from it, and refuses a mode that does not fit the job.
 - **It refuses** an engine that was never installed, a dialect other than SQLite and PostgreSQL (`PROCEDURE.md` §3), and an async one (`engine.dialect.is_async`), saying to build a synchronous engine on the same database for this process.
 
@@ -573,11 +579,11 @@ So the select returns a `Boolean`, `Numeric` or `Float` legacy column twice, thr
 
 So every in-place column on Postgres needs `--acknowledge-in-place-conversion` (`PROCEDURE.md` §6.1, §9 item 6), and none on SQLite, where a text column's value is kept or the failure is loud. (A number cast to `BLOB` can lose digits. It is a number's column, so it is migrated in two columns.) A stored value that is not a BLOB is `RENDERING_REFUSED`, decided from its storage class before the adapter reads it: today the adapter reads a stored integer as that many zero bytes ([#580](https://github.com/fieldseal-dev/fieldseal-spec/issues/580)).
 
-**`rotate`, `reindex`, `clear`** are §12.4's table and the procedure's sections. The write-key probe is `client.encrypt(b"", context)`, once per batch for each column and tenant. `reindex` refuses a target not declared `building=True`. `clear` with a tenant adds an equality on the tenant column to its select, bound through the column's type, and then compares each row byte for byte.
+**`rotate`, `reindex`, `clear`** are §12.4's table and the procedure's sections. The write-key probe is `client.encrypt(b"", context)`, once per batch for each column and tenant. `reindex` refuses a target not declared `building=True`. It is also the step that fills an index removed and declared again (§2.4, #579), once the operator has emptied its column: `reindex` fills only values that are missing, and `clear` covers declared indexes only (`PROCEDURE.md` §13.2, §14.1). `clear` with a tenant adds an equality on the tenant column to its select, bound through the column's type, and then compares each row byte for byte.
 
 **`verify`** needs a `readonly` client. Its census is `encrypt`'s classification. Its sample reads each sampled row again by key in one select, legacy value included, decrypts those bytes, and compares the two renderings. `reindex --check` compares the pair its own pass read, as Django's and Hibernate's do, so no row is ever gone.
 
-**A missing key.** A cached key ages out or uses up its budget during a long run. On `KEY_UNAVAILABLE` the frontend calls `client.warm_blocking` for that value's contexts and tries once more, as Hibernate's and Prisma's do. Measured on SQLite with an envelope provider allowing 20 uses: 60 values sealed, each miss cured by one warm.
+**A missing key.** A cached key ages out or uses up its budget during a long run. On `KEY_UNAVAILABLE` the frontend calls `client.warm_blocking` for that value's contexts and tries once more, as Hibernate's and Prisma's do. Measured on SQLite with an envelope provider allowing 20 uses: 60 values sealed, each miss cured by one warm. The frontend builds those contexts from the column's binding, as `contexts()` (§7) does, and not with that function: it lists every encrypted column of the `MetaData` and needs the tenants named, and a run covers one table's columns and reads each tenant from its row.
 
 **State tables.** `init` creates them with a `MetaData` of the package's own. **Alembic then proposes to drop them:** `--autogenerate` with the application's `MetaData` alone wrote `op.drop_table('fieldseal_backfill_runs')` (measured). So the package exports that `MetaData`, and the README says to add it to `target_metadata`, which takes a list. With both listed, autogenerate proposed nothing once the tables existed, and before that proposed to create them, which replaces `init`.
 
@@ -611,6 +617,6 @@ One PR into `dev` for each, in Hibernate's order (`docs/29` §11.9). Issues are 
 
 1. **Groundwork:** the approved statement in the hook, the AD-1 exclusion, and `rotate` and `read_header` in the preamble's list of core calls. [#580](https://github.com/fieldseal-dev/fieldseal-spec/issues/580) lands before it or with it. No change to what the adapter does for an application.
 2. **The machinery and `encrypt`:** `backfill`, `--setup`, `init`, `resume`, `abandon`, the state tables, `config`, the cursor, sizing, the report, both shapes.
-3. **`reindex`** and its check. The lockfile's refusal, which sends the operator to another adapter's frontend for this job, names this one from here on.
+3. **`reindex`** and its check. The lockfile's refusals of a changed index and of one declared again (§2.4), which send the operator to another adapter's frontend for this job, name this one from here on.
 4. **`verify`.**
 5. **`rotate` and `clear`** with its check. `docs/26` §5 item 4's part of WS-M's definition of done is met here.
