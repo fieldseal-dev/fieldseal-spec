@@ -318,6 +318,47 @@ def test_the_same_through_an_alias_and_a_core_table(
             refused(lambda stmt=stmt: s.execute(stmt))  # type: ignore[misc]
 
 
+#: A join along a relationship of an alias, which alone names the subquery
+#: the alias stands for: (V, A) -> statement.
+NAMED_BY_A_JOIN: dict[str, Shape] = {
+    "target": lambda V, A: sa.select(V.id).join(A.visits),
+    "onclause": lambda V, A: sa.select(V.id).join(V, A.visits),
+    "of_type": lambda V, A: sa.select(V.id).join(A.visits.of_type(V)),
+    "with criteria": lambda V, A: sa.select(V.id).join(
+        A.visits.and_(V.id > 0)),
+    "outer": lambda V, A: sa.select(V.id).outerjoin(A.visits),
+    "before with_only_columns": lambda V, A: sa.select(V.room).join(
+        A.visits).with_only_columns(V.id),
+    "in a subquery": lambda V, A: sa.select(
+        sa.select(V.id).join(A.visits).subquery().c.id),
+}
+
+
+@pytest.mark.parametrize("name", NAMED_BY_A_JOIN)
+def test_a_subquery_that_only_a_join_names_is_read(
+        clinic: Clinic, name: str) -> None:
+    """`Select.join(A.visits)` keeps the attribute, and `A`'s subquery is
+    among no element's children. Each of these ran, over envelope bytes."""
+    P, V = clinic.Patient, clinic.Visit
+    build = NAMED_BY_A_JOIN[name]
+    for inner, what in (
+            (sa.select(P).order_by(P.email).limit(1), "ORDER BY"),
+            (sa.select(P).where(sa.func.length(P.email) < 9), "length"),
+            (sa.select(P).where(P.plain == P.email), "comparison")):
+        stmt = build(V, aliased(P, inner.subquery()))
+        with Session(clinic.engine) as s:
+            refused(lambda stmt=stmt: s.execute(stmt),  # type: ignore[misc]
+                    match=what)
+    plain = sa.select(P).where(P.plain == "x").subquery()
+    with Session(clinic.engine) as s:
+        assert sorted(s.scalars(build(V, aliased(P, plain)))) == [1, 2]
+        lookup = sa.select(P).where(P.email == "bob@x.com").subquery()
+        stmt = build(V, aliased(P, lookup))
+        refused(lambda: s.execute(stmt), match="in a subquery or a CTE")
+        assert s.scalars(stmt, execution_options={
+            "fieldseal_candidates": True}).all() == [3]
+
+
 def test_a_lambda_statement_is_walked(clinic: Clinic) -> None:
     P = clinic.Patient
     with clinic.engine.connect() as c:

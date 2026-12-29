@@ -222,9 +222,28 @@ def written_froms(stmt: Any) -> list[Any]:
     return list(out.values())
 
 
+def joined_from(select: Any) -> list[Any]:
+    """What a select reads because it joins along a relationship of it:
+    `join(A.visits)` reads `A`, which is a subquery where `A` is an alias of
+    one, and only the attribute names it (`docs/31` §3.3). `subqueryload()`
+    under a `joinedload()` is written that way."""
+    if not isinstance(select, Select):
+        return []
+    out = []
+    for part in (select, *select._memoized_select_entities):
+        for target, onclause, *_ in part._setup_joins:
+            for named in (target, onclause):
+                parent = getattr(named, "parent", None)
+                frm = getattr(parent, "selectable", None)
+                if frm is not None and not _is_table(frm):
+                    out.append(frm)
+    return out
+
+
 def elements(stmt: Any) -> Iterator[Any]:
     """Every element of a statement, as `visitors.iterate()`, and those in the
-    FROMs of an UPDATE or a DELETE, wherever it stands in the statement."""
+    FROMs of an UPDATE or a DELETE, or that only a join names, wherever it
+    stands in the statement."""
     if isinstance(stmt, _TableViaSelect):
         stmt = stmt.selectable
     todo, froms = deque([stmt]), set()
@@ -232,7 +251,7 @@ def elements(stmt: Any) -> Iterator[Any]:
         el = todo.popleft()
         yield el
         todo.extend(el.get_children())
-        for frm in written_froms(el):
+        for frm in (*written_froms(el), *joined_from(el)):
             if id(frm) not in froms:
                 froms.add(id(frm))
                 todo.append(frm)
@@ -796,7 +815,7 @@ class _Walk:
                    *self._keys(el), *self._joins(el, full)]
         for memo in memos:
             handled += [memo, *self._joins(memo, full)]
-        for frm in el.get_children():
+        for frm in (*el.get_children(), *joined_from(el)):
             if _is_from(frm) and not any(frm is h for h in handled):
                 handled.append(frm)
                 with self._at(froms, _OUTER):

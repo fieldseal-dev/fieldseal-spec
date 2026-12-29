@@ -31,6 +31,7 @@ from .conftest import (
     C_EMAIL,
     DB,
     T_PATIENT,
+    Clinic,
     client_kwargs,
     email_index,
     install,
@@ -320,6 +321,22 @@ def test_a_data_modifying_cte_on_an_installed_table_is_refused(
     _refused(engine, stmt, match="inside another statement")
     raw = _raw(engine, 1)
     assert raw.email_bidx == _expected_index(client, "old@x.com")
+
+
+def test_a_data_modifying_cte_that_only_a_join_names_is_refused(
+        clinic: Clinic) -> None:
+    """`join(A.visits)` keeps the attribute, and no element of the statement
+    holds the CTE that `A` stands for."""
+    P, V = clinic.Patient, clinic.Visit
+    t = P.__table__
+    cte = sa.update(t).where(t.c.id == 1).values(email=None).returning(t).cte()
+    stmt = sa.select(V.id).join(aliased(P, cte).visits)
+    with Session(clinic.engine) as s, pytest.raises(
+            FieldsealNotSupported, match="inside another statement"):
+        s.execute(stmt)
+    with clinic.engine.connect() as c:
+        assert c.execute(sa.select(t.c.email).where(
+            t.c.id == 1)).scalar_one() == "bob@x.com"
 
 
 def test_a_read_only_cte_over_an_installed_table_is_served(

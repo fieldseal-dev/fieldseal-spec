@@ -230,6 +230,14 @@ def test_loader_options_beside_a_lookup(clinic: Clinic) -> None:
         # subqueryload() repeats the lookup inside its own statement
         refused(lambda: s.scalars(q.options(subqueryload(P.visits))).all(),
                 match="subquery")
+        # and under a joinedload() only a join along a relationship names it
+        below = q.options(joinedload(P.visits).subqueryload(V.patient))
+        refused(lambda: s.scalars(below).unique().all(),
+                match="in a subquery or a CTE")
+    with Session(clinic.engine) as s:
+        got = s.scalars(below, execution_options=BUCKET).unique().all()
+        assert [p.id for p in got] == [2, 3]
+        assert [v.patient.id for v in got[0].visits] == [2, 2]
 
 
 def test_a_lookup_in_a_join_condition(clinic: Clinic) -> None:
