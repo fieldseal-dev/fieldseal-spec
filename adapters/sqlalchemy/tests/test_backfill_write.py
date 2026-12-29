@@ -155,6 +155,24 @@ def test_the_types_guard_an_approved_statement(site: Site, case: str) -> None:
     assert site.raw() == before
 
 
+@pytest.mark.parametrize("on", ["connection", "statement"])
+def test_a_translated_schema_is_refused(site: Site, on: str) -> None:
+    """The map moves the `Table` and not the stand-in, so the write would
+    reach a table that the application does not use."""
+    before = site.raw()
+    option = {"schema_translate_map": {None: "elsewhere"}}
+    w = ColumnWrite(site.t, ["id"], ["email_bidx"])
+    stmt = w.statement()
+    with site.engine.connect() as c, site.inst.private_write(stmt), \
+            pytest.raises(FieldsealNotSupported, match="schema_translate_map"):
+        if on == "connection":
+            c = c.execution_options(**option)
+            option = {}
+        c.execute(stmt, [w.row([1], {"email_bidx": None})],
+                  execution_options=option)
+    assert site.raw() == before
+
+
 def test_a_statement_that_was_not_approved_is_refused(site: Site) -> None:
     before = site.raw()
     w = ColumnWrite(site.t, ["id"], ["email_bidx"])

@@ -89,3 +89,12 @@ def check_engine(engine: Any) -> None:
             f"the engine's driver, {dialect.driver}, is not Python's sqlite3, "
             "which is the one this frontend begins a batch's transaction on "
             "(docs/31 §12.5). Build the engine from a sqlite:/// URL.")
+    if engine.get_execution_options().get("schema_translate_map"):
+        raise BackfillError(
+            "the engine has a schema_translate_map. The job reads and writes "
+            "the table under the schema it declares, which is not the one "
+            "your application uses through that map. In the setup function, "
+            "build an engine without it. For a table that declares no "
+            "schema, on PostgreSQL, put the one schema to convert first in "
+            "that engine's search_path, and run the job once for each "
+            "(docs/31 §12.3).")

@@ -132,6 +132,31 @@ def test_bf64_a_batch_cut_off_is_not_the_last(
     assert (out.run.status, out.run.values_written) == ("complete", 3)
 
 
+def test_bf64_a_batch_takes_a_row_however_long_it_waited(
+        open_app: Open, monkeypatch: Any) -> None:
+    """The time a batch waits for its locks counts. One that waited longer
+    than `batch_seconds` still moves on."""
+    app = open_app()
+    app.seed("email_old", emails(3))
+    paced = Paced(monkeypatch, app, lambda row: 0.0, batch_seconds=1.0)
+
+    def waited(rows: Any) -> None:
+        paced.clock.now += 5.0
+        assert len(paced.asked) < 10
+
+    out = paced.go(runner.Hooks(after_select=waited))
+    assert paced.sizes == [1, 1, 1, 0]
+    assert (out.run.status, out.run.values_written) == ("complete", 3)
+
+
+def test_the_largest_batch_seconds_is_no_error(open_app: Open) -> None:
+    app = open_app()
+    app.seed("email_old", emails(30))
+    out = app.go(**TWO, limits=Limits(
+        batch_size=10, rows_per_second=1e6, batch_seconds=1e308))
+    assert (out.run.values_written, out.batch_rows_max) == (30, 10)
+
+
 def test_bf64_a_batch_rolled_back_is_retried_at_half_the_size(
         open_app: Open, monkeypatch: Any) -> None:
     app = open_app()
