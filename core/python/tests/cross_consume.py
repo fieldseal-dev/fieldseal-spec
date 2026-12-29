@@ -24,6 +24,7 @@ VECTORS = REPO / "vectors"
 sys.path.insert(0, str(REPO / "core" / "python" / "src"))
 
 from fieldseal import (  # noqa: E402
+    Argon2Params,
     CardinalityOverride,
     FieldContext,
     Fieldseal,
@@ -84,6 +85,28 @@ def _value_of(case: dict) -> str | bytes:
         "(docs/08 §4.7)")
 
 
+def _argon2_of(case: dict) -> Argon2Params | None:
+    """The Argon2id cost the case states, from `idf_params` and nowhere else.
+
+    The cost changes the derived bytes (spec §7.3), so a case that does not
+    state it is refused, never derived under this core's default (docs/08
+    §4.7, #582). The values themselves are checked where the core validates
+    the declaration, as for every other member.
+    """
+    d = case["declaration"]
+    params = d.get("idf_params")
+    if not isinstance(params, dict):
+        raise ValueError(
+            f"{case['id']}: declaration.idf_params is not an object "
+            "(docs/08 §4.7)")
+    want = {"memory_kib", "time_cost"} if d["idf"] == "argon2id" else set()
+    if set(params) != want:
+        raise ValueError(
+            f"{case['id']}: {d['idf']} takes idf_params {sorted(want)}, "
+            f"not {sorted(params)} (docs/08 §4.7)")
+    return Argon2Params(**params) if want else None
+
+
 def decl_of(case: dict) -> IndexDeclaration:
     """The producer's declaration block, as this core's registry wants it."""
     d, ctx = case["declaration"], case["context"]
@@ -101,6 +124,7 @@ def decl_of(case: dict) -> IndexDeclaration:
         suite_id=int(d["suite_id"], 16),
         index_id=d["index_id"],
         idf=d["idf"],
+        argon2=_argon2_of(case),
         normalize=d["normalize"],
         truncate_bits=d["truncate_bits"],
         projected_population=d["projected_population"],

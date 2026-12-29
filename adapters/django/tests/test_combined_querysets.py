@@ -98,6 +98,11 @@ def neo():
     return Patient.objects.filter(nickname="neo")
 
 
+def given(queryset, query):
+    queryset.query = query
+    return queryset
+
+
 def joined_bucket():
     """A bucket reached through a relation back onto the model itself."""
     return Patient.objects.candidates().filter(visit__patient__email=ADA)
@@ -328,8 +333,10 @@ CHOSEN = {
     "rest of a slice": lambda m: m.order_by(picked().desc(), "pk")[2:],
     "slice by a Case": lambda m: m.order_by(Case(
         When(pk__in=ada().candidates(), then=0), default=1), "pk")[:2],
-    "filtered relation": lambda m: m.annotate(seen=FilteredRelation(
-        "visit", condition=Q(picked()))).filter(seen__isnull=False),
+    # Always built by Django's own: ours refuses the condition (#585).
+    "filtered relation": lambda m: given(m.all(), Patient._base_manager.annotate(
+        seen=FilteredRelation("visit", condition=Q(picked()))).filter(
+            seen__isnull=False).query),
     "groups below": lambda m: m.filter(pk__in=Visit._base_manager.annotate(
         q=picked("patient")).values("q").annotate(
             p=Max("patient")).values("p")),
