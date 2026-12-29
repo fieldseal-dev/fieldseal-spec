@@ -48,6 +48,19 @@ class EncryptedCol(Col):  # type: ignore[misc]
         # an earlier version can read a cached query: it gets Django's `Col`.
         return self.target.get_col, (self.alias, self.output_field)
 
+    def __copy__(self) -> Any:
+        # Not through `__reduce__`, which gives back the field's one
+        # `cached_col`: Django copies an expression to set `is_summary` on the
+        # copy, and set on that object it made every later aggregate over the
+        # field raise (review of #591). This is the copy Django's `Col` gets.
+        new = type(self).__new__(type(self))
+        state: Any = self.__getstate__()
+        new.__dict__.update(state)
+        return new
+
+    def __deepcopy__(self, memo: Any) -> Any:
+        return self.__copy__()
+
     def as_sql(self, compiler: Any, connection: Any) -> tuple[str, Any]:
         refuse_ciphertext_use(compiler)
         sql, params = super().as_sql(compiler, connection)

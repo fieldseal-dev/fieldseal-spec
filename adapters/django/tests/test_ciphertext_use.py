@@ -339,3 +339,42 @@ class TestTheReference:
             with pytest.raises(FieldsealNotSupported):
                 list(again.distinct())
 
+    def test_an_aggregate_given_the_column_leaves_the_fields_own_alone(
+            self, rows):
+        """Django marks a copy of the column as part of an aggregate. The copy
+        was the object every query of the field shares, so each later count
+        raised `FieldError: 'e' is an aggregate` until the process ended."""
+        field = Patient._meta.get_field("email")
+        col = field.get_col(Patient._meta.db_table)
+        assert Patient.objects.aggregate(n=Count(col)) == {"n": 3}
+        assert not field.cached_col.is_summary
+        assert Patient.objects.annotate(e=F("email")).aggregate(
+            n=Count("e")) == {"n": 3}
+
+    @pytest.mark.parametrize("alias", [None, "T3"])
+    @pytest.mark.parametrize("copied", [copy.copy, copy.deepcopy])
+    def test_a_copy_is_an_object_of_its_own(self, copied, alias):
+        field = Patient._meta.get_field("email")
+        col = field.get_col(alias or Patient._meta.db_table)
+        new = copied(col)
+        assert new is not col and type(new) is EncryptedCol
+        assert new == col and hash(new) == hash(col)
+        assert (new.alias, new.target, new.output_field) == (
+            col.alias, field, field)
+        new.is_summary = True
+        assert not col.is_summary and not field.cached_col.is_summary
+
+    @pytest.mark.parametrize("alias", [None, "T3"])
+    def test_a_copy_is_pickled_as_the_column_is(self, alias):
+        """As the call to `Field.get_col`, which every version has."""
+        col = Patient._meta.get_field("email").get_col(
+            alias or Patient._meta.db_table)
+        new = copy.copy(col)
+        assert new.__reduce__() == col.__reduce__()
+        raw = pickle.dumps(new)
+        assert b"EncryptedCol" not in raw and b"columnref" not in raw
+        again = pickle.loads(raw)
+        assert type(again) is EncryptedCol
+        assert (again.alias, again.target, again.output_field) == (
+            col.alias, col.target, col.output_field)
+
