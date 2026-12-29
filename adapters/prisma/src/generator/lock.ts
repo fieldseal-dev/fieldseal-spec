@@ -16,7 +16,9 @@
  * without spawning a generator. `bin.ts` does the file IO.
  *
  * Entries are keyed by PHYSICAL names (`@@schema`.`@@map` / `@map`, else the
- * Prisma name), so a Prisma-only rename keeps its entry. An index records its
+ * Prisma name), so a Prisma-only rename keeps its entry. A physical rename is
+ * followed by the UUIDs the entries hold (`tableNow`, `columnNow`, #578), so
+ * that a change made in the same edit is still compared. An index records its
  * source column's `column_uuid` and `tenant_bound`, the parts of the source's
  * context its key is derived under (`indexContext` in `context.ts`), and those
  * are compared rather than the source's name: a renamed source is no change,
@@ -326,9 +328,12 @@ function isObject(x: unknown): x is Record<string, unknown> {
 // ---------------------------------------------------------------------------
 
 export interface Refusal {
+  /** The names the lock holds the entry under, which is where to delete it. */
   readonly table: string;
   /** Absent for a table-level change (`table_uuid`). */
   readonly column?: string;
+  /** The physical name now, when the edit renamed the table or the column. */
+  readonly renamedTo?: string;
   readonly model: string;
   readonly field?: string;
   /** The attribute as written in the `///` annotation. */
@@ -414,17 +419,16 @@ type SourceTags = Pick<Refusal, "sourceIdentity" | "repoint" | "movedSource">;
  * lock already held that source, as an encrypted column, under the identity
  * the index now records: its stored values were written under that identity,
  * so a reindex run reads them. Otherwise the index is stale with its source.
- * That covers the same source under a new identity, and an index moved to a
- * source the old lock did not hold so: a source renamed physically in the
- * same edit as its `column_uuid` or `tenant_bound` reads this way, since the
- * lock is keyed by physical name and cannot tell a renamed column from a new
- * one (docs/13 §1). The safe reading is the stale one: a reindex run over a
+ * That covers the same source under a new identity (`sourceIs` is its name
+ * now, renamed or not), and an index moved to a source the old lock did not
+ * hold so: a source renamed physically in the same edit as its `column_uuid`
+ * reads this way, since nothing is left to tell it from a new one (docs/13 §1). The safe reading is the stale one: a reindex run over a
  * renamed source would read the old values under the new identity and fail
  * (tools/backfill/PROCEDURE.md §13.3), and never rewrites an index value that
  * is present (§13.2).
  */
-function sourceTags(oc: IndexLockEntry, nc: IndexLockEntry, ot: TableLock): SourceTags {
-  if (oc.source === nc.source) return { sourceIdentity: true };
+function sourceTags(sourceIs: string, nc: IndexLockEntry, ot: TableLock): SourceTags {
+  if (sourceIs === nc.source) return { sourceIdentity: true };
   const was = own(ot.columns, nc.source);
   const recorded =
     was?.kind === "encrypted" &&
@@ -433,11 +437,64 @@ function sourceTags(oc: IndexLockEntry, nc: IndexLockEntry, ot: TableLock): Sour
   return recorded ? { repoint: true } : { sourceIdentity: true, movedSource: true };
 }
 
+/**
+ * The physical name the table of an old entry has now: its own, unless the
+ * schema has no such table any more and one the old lock did not hold has its
+ * identity (#578): its `table_uuid`, or else the `column_uuid` of one of its
+ * encrypted columns. Both name one table or column for the life of its data
+ * (spec §6.1). Without this, a table renamed in the
+ * same edit as a change to an index reads as one table removed and another
+ * added, and the change passes.
+ */
+function tableNow(table: string, ot: TableLock, old: Lock, next: Lock, origins: Origins): string {
+  if (own(origins, table) !== undefined) return table;
+  const added = Object.entries(next.tables).filter(([t]) => own(old.tables, t) === undefined);
+  const byUuid = added.find(([, nt]) => ot.tableUuid !== null && nt.tableUuid === ot.tableUuid);
+  if (byUuid !== undefined) return byUuid[0];
+  const uuids = encryptedUuids(ot);
+  const byColumn = added.find(([, nt]) => [...encryptedUuids(nt)].some((u) => uuids.has(u)));
+  return byColumn === undefined ? table : byColumn[0];
+}
+
+function encryptedUuids(t: TableLock): Set<string> {
+  return new Set(
+    Object.values(t.columns).flatMap((c) => (c.kind === "encrypted" ? [c.columnUuid] : [])),
+  );
+}
+
+/**
+ * The same for a column of a table: `exists` says whether the schema still has
+ * a column of the old name. An encrypted column is known by its `column_uuid`,
+ * and an index by its source's `column_uuid` and its `index_id`, which names one
+ * declaration (spec §7.8). An index renamed in the same edit as a change of its
+ * `index_id` is one removed and another added, and nothing can tell otherwise.
+ */
+function columnNow(
+  column: string,
+  oc: ColumnLockEntry,
+  ot: TableLock,
+  nt: TableLock | undefined,
+  exists: boolean,
+): string {
+  if (exists || nt === undefined) return column;
+  const now = Object.entries(nt.columns).find(
+    ([c, nc]) =>
+      own(ot.columns, c) === undefined &&
+      (oc.kind === "encrypted"
+        ? nc.kind === "encrypted" && nc.columnUuid === oc.columnUuid
+        : nc.kind === "index" &&
+          nc.sourceColumnUuid === oc.sourceColumnUuid &&
+          nc.indexId === oc.indexId),
+  );
+  return now === undefined ? column : now[0];
+}
+
 export function compareLocks(old: Lock, next: Lock, origins: Origins): Refusal[] {
   const out: Refusal[] = [];
   for (const [table, ot] of Object.entries(old.tables)) {
-    const nt = own(next.tables, table);
-    const origin = own(origins, table);
+    const tableIs = tableNow(table, ot, old, next, origins);
+    const nt = own(next.tables, tableIs);
+    const origin = own(origins, tableIs);
     const model = origin?.model ?? table;
     if (nt !== undefined && ot.tableUuid !== null && nt.tableUuid !== null && ot.tableUuid !== nt.tableUuid) {
       out.push({
@@ -446,7 +503,10 @@ export function compareLocks(old: Lock, next: Lock, origins: Origins): Refusal[]
       });
     }
     for (const [column, oc] of Object.entries(ot.columns)) {
-      const field = own(origin?.columns, column);
+      const columnIs = columnNow(column, oc, ot, nt, own(origin?.columns, column) !== undefined);
+      const field = own(origin?.columns, columnIs);
+      const renamed =
+        tableIs === table && columnIs === column ? {} : { renamedTo: `${tableIs}.${columnIs}` };
       const add = (
         attribute: string,
         before: string,
@@ -456,9 +516,10 @@ export function compareLocks(old: Lock, next: Lock, origins: Origins): Refusal[]
         tags: SourceTags = {},
       ) =>
         out.push({
-          table, column, model, field: field ?? column, attribute, before, after, why, index, ...tags,
+          table, column, model, field: field ?? column, attribute, before, after, why, index,
+          ...renamed, ...tags,
         });
-      const nc = own(nt?.columns, column);
+      const nc = own(nt?.columns, columnIs);
       if (nc === undefined) {
         // Gone from the lock. A removed column, or a removed index, passes;
         // an encrypted column still in the schema without its declaration
@@ -478,7 +539,12 @@ export function compareLocks(old: Lock, next: Lock, origins: Origins): Refusal[]
           add("tenant_bound", String(oc.tenantBound), String(nc.tenantBound), WHY.tenant_bound, false);
         }
       } else if (oc.kind === "index" && nc.kind === "index") {
-        const tags = sourceTags(oc, nc, ot);
+        const source = own(ot.columns, oc.source);
+        const sourceIs =
+          source === undefined
+            ? oc.source
+            : columnNow(oc.source, source, ot, nt, own(origin?.columns, oc.source) !== undefined);
+        const tags = sourceTags(sourceIs, nc, ot);
         if (oc.sourceColumnUuid !== nc.sourceColumnUuid) {
           add(
             "index (the source's column_uuid)",
@@ -527,7 +593,8 @@ export function renderRefusals(refusals: readonly Refusal[], lockfile: string): 
     const where =
       r.column === undefined
         ? `${r.model} (table ${r.table})`
-        : `${r.model}.${r.field ?? r.column} (${r.table}.${r.column})`;
+        : `${r.model}.${r.field ?? r.column} (${r.table}.${r.column}` +
+          `${r.renamedTo === undefined ? "" : `, now ${r.renamedTo}`})`;
     return (
       `${where}: ${r.attribute} changed ${r.before} → ${r.after}\n` +
       `  Why: ${r.why}.\n` +

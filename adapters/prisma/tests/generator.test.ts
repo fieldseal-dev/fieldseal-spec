@@ -194,6 +194,27 @@ describe("prisma generate", () => {
       expect(readFileSync(t.map, "utf8")).toBe(mapBefore);
     });
 
+    it("refuses a changed index when the same edit renames the table (#578)", () => {
+      const t = setup();
+      t.schema();
+      runGenerateFull(t.dir);
+      const lockBefore = readFileSync(t.lock, "utf8");
+      const renamed = (s: string) => s.replace("model Patient {", "model Client {");
+
+      t.schema((s) => renamed(s).replace("truncate_bits: 15", "truncate_bits: 14"));
+      const r = runGenerateFull(t.dir);
+      expect(r.ok).toBe(false);
+      expect(r.stdout + r.stderr).toContain(
+        "Client.emailBidx (Patient.emailBidx, now Client.emailBidx): truncate_bits changed 15",
+      );
+      expect(readFileSync(t.lock, "utf8")).toBe(lockBefore);
+
+      // The rename alone goes through, and the lock follows it.
+      t.schema(renamed);
+      expect(runGenerateFull(t.dir).ok).toBe(true);
+      expect(Object.keys(JSON.parse(readFileSync(t.lock, "utf8")).tables)).toEqual(["Client"]);
+    });
+
     it("lets a projected_population change through and leaves the lock unchanged", () => {
       const t = setup();
       t.schema();

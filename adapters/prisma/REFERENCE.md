@@ -285,15 +285,26 @@ const approx = await candidateScope(() =>
 );
 ```
 
-Inside the callback, §7.5 re-verification is **off** and every shape above is
+Inside the callback, §7.5 re-verification is **off** and every *read* above is
 served. What comes back is the raw candidate set: a superset of the answer, and
-decrypt-and-compare becomes yours. `count` returns the bucket size; a
-`take`-limited page can hold rows that do not match and miss ones that do; and
-**`deleteMany` deletes the whole bucket, which is not recoverable** — the test
-suite measures each of these rather than describing them. It mirrors the Django
-adapter's `.candidates()`, which lifts the same family.
+decrypt-and-compare becomes yours. `count` returns the bucket size, and a
+`take`-limited page can hold rows that do not match and miss ones that do — the
+test suite measures each of these rather than describing them. It mirrors the
+Django adapter's `.candidates()`.
 
-Three caveats:
+Four caveats:
+
+- **It does not lift a write (since 0.5.0).** Where a lookup picks or guards
+  the rows a statement changes, the scope refuses it as the plain client does:
+  the `where` of `updateMany`, `updateManyAndReturn`, `deleteMany`, `update`,
+  `delete` and `upsert`; the filters and unique inputs of nested writes,
+  `connect` and `connectOrCreate` in a `create` included; and a relation filter
+  inside any of them. A read hands you a superset you can check. A write has
+  changed the rows that do not match before you hold anything, and on a
+  `tenant_bound` field another tenant's rows with them. Read the matches with
+  `findMany`, with your tenant filter, and write by primary key. A write whose
+  filter names no encrypted column, an exact `null` filter, and a lookup in the
+  `include` or `select` of a write are served.
 
 - **The scope is the callback, not the next call.** Everything awaited inside
   it is unverified. The idiom is one operation per scope.
@@ -313,7 +324,8 @@ Three caveats:
   the scope hands you §7.5, and §7.5 is a *filter* obligation. A superset can be
   narrowed to the answer; an exclusion cannot be widened back to it, because the
   rows the database dropped are not in what you were handed. `OR`, `some`,
-  `every` and `is` all widen when the bucket widens, so those stay lifted.
+  `every` and `is` all widen when the bucket widens, so those stay lifted in a
+  read.
   Equality on a column with no declared index and `findUnique` on an encrypted
   column stay refused too.
 
@@ -372,7 +384,7 @@ the target matrix in `docs/13` §6.
 | **`updateMany` / `updateManyAndReturn` writing a declared encrypted column**, and a nested `updateMany` under any operation | 🛑 refused by default (#250) — one payload, so one envelope byte for byte on every matched row, and on a column with no blind index the rows become visibly equal. `sharedEnvelopeScope(fn)` lifts the refusal and nothing else; the payload is still encrypted once and index siblings still derived. `null`, a payload touching no encrypted column, and `createMany` (one payload per row) are served without it | `refuses updateMany that would write an indexed encrypted column`, `refuses updateMany on a column with no blind index`, `refuses updateManyAndReturn`, `refuses a nested updateMany`, `refuses inside an interactive transaction and writes nothing`, `refuses a payload before it fetches a key for it (#250)`, `allows a payload that touches no encrypted column`, `allows null, which duplicates no envelope`, `allows createMany, which gives every row its own payload`, `stores one envelope on every matched row…`, `does not leak out of the callback`, `does NOT cover a statement constructed inside but awaited after the callback` |
 | `updateMany` / `updateManyAndReturn` / nested `updateMany` whose `where` pins every column of one unique key | ✅ served without the scope — at most one row matches, so the one draw is that row's own. An equality under `OR` or `NOT`, `in`, `not` and `mode: "insensitive"` do not pin, and a map generated before `uniqueKeys` existed pins nothing | `serves updateMany pinned by…`, `serves updateManyAndReturn pinned by its primary key`, `serves a nested updateMany pinned by the target's primary key`, `still refuses a where that only looks pinned…`, `still refuses on a map generated before unique keys were emitted`, `needs every column of a compound key`, `serves the remedy it names…` |
 | Nested relation writes (`create`, `connectOrCreate`, `upsert`, nested `update`) | ✅ reached through the relation graph, not path patterns | `encrypts a nested relation write…` |
-| **Filters inside nested writes** (`updateMany.where`, `deleteMany`, `upsert.where`, unique inputs) | 🛑 refused when they name an encrypted column — same walk as the top-level `where` | `refuses a nested updateMany.where…`, `refuses a nested deleteMany…` |
+| **Filters inside nested writes** (`updateMany.where`, `deleteMany`, `upsert.where`, unique inputs) | 🛑 refused when they name an encrypted column, in `candidateScope` too — same walk as the top-level `where` | `refuses a nested updateMany.where…`, `refuses a nested deleteMany…`, `refuses a nested connect, and writes nothing` and its siblings |
 | Nested `deleteMany`/`connect`/`disconnect`/`delete`/`set` off encrypted columns | ✅ served — they write no ciphertext | `serves a nested deleteMany over plaintext columns…` |
 | A nested to-one `update` on a target with a field named `data` or `where` (#463) | ✅ encrypts, told apart from the `{ where, data }` wrapper by the target's fields: a key other than `where` and `data`, or a `data` that is not a plain object, is the bare payload; a key the target has no field for is the wrapper; a key of `data` the target has no field for is the bare payload. The same split decides which filters the reject pass walks. 🛑 refused when it still reads both ways (`{ data: { data: v } }` on a target with a `data` field, which stored an envelope before), naming the explicit spellings. The to-many side takes only the wrapper | `#463: a nested to-one update on a target with a field named…` |
 | `undefined` in a payload | ✅ touches nothing — not the value, not the sibling (Prisma's "do not touch" contract) | `touches nothing: not the value, and not the sibling` |
@@ -413,7 +425,7 @@ the target matrix in `docs/13` §6.
 | Bucketed unindexable values sharing one index value | ✅ separated by §7.5's raw-bytes fallback | `returns only the queried value, though both share one index value` |
 | **`findFirst`/`findFirstOrThrow`** on a rewritten filter | 🛑 refused — the `LIMIT 1` is applied below the extension and cannot be widened (`take` must be 1 or -1) | `names findFirst's invisible LIMIT…`, `measures why findFirst is refused…` |
 | **`count`, `aggregate`, `groupBy`** on a rewritten filter | 🛑 refused — the database answers over the §7.4 bucket; measured overcount 2 vs 1 | `measures why count is refused: it counts the bucket` |
-| **`updateMany`, `deleteMany`, `update`, `delete`, `upsert`** on a rewritten filter | 🛑 refused — would write to or delete rows that do not match; measured `deleteMany` = 2 of 2 | `measures why deleteMany is refused…` |
+| **`updateMany`, `updateManyAndReturn`, `deleteMany`, `update`, `delete`, `upsert`** on a rewritten filter | 🛑 refused, in `candidateScope` too — would write to or delete rows that do not match; measured `deleteMany` = 2 of 2 | `measures why deleteMany is refused…`, `refuses deleteMany, and writes nothing` and the other cases of `candidateScope does NOT lift a write…` |
 | `take`, `skip`, `cursor`, `distinct` beside a rewritten filter | 🛑 refused — applied to the candidate set before §7.5 shrinks it; the page holds the collision and misses the match | `measures why \`take\` is refused…`, `refuses \`distinct\` even on a plaintext column` |
 | A `take` on the **parent** of a nested obligation | ✅ served — dropping child rows cannot change which parents matched | `a \`take\` on the *parent* is fine…` |
 | An encrypted term under `OR` | 🛑 refused — a returned row may be there for the other branch, so §7.5 cannot attribute it; `candidateScope` lifts it | `refuses \`OR\`…` |
@@ -421,7 +433,7 @@ the target matrix in `docs/13` §6.
 | Relation filters (`some`/`every`/`none`/`is`, unwrapped to-one) naming an encrypted column | 🛑 refused — the rewrite lands in a join the database answers (spec §10.2: a path the surface does not reach) | `refuses the \`some\` form` (5-way sweep) |
 | `_count` whose relation filter names an encrypted column | 🛑 refused — computed in the database | `refuses a \`_count\` whose relation filter…` |
 | A projection that drops the column being verified (`select`, query `omit`, **client-level `omit`**) | 🛑 refused on the result — the client-level form never appears in `args` at all | `refuses a *client-level* omit…` |
-| `candidateScope(fn)` | ⚠️ serves the rows above at **bucket semantics**, negation excepted; §7.5 becomes the caller's | `candidateScope: what it hands over, and what it does not` (18 tests) |
+| `candidateScope(fn)` | ⚠️ serves the reads above at **bucket semantics**, negation excepted; §7.5 becomes the caller's. Not the writes | `candidateScope: what it hands over, and what it does not` (18 tests), `candidateScope does NOT lift a write that a lookup picks the rows of` |
 | `candidateScope` over G20 shapes, **any negated position** (`not`, `notIn`, `NOT`, `none`, `isNot`), an unindexed column, `findUnique` | 🛑 still refused | `does NOT lift the G20 family…`, `does NOT lift \`notIn\` or \`not\`…`, `does NOT lift NOT…` |
 | `contains`, `startsWith`, `endsWith`, `lt`/`gte`, `search` | 🛑 refused (spec §7.1, §4.7) | `refuses \`contains\`…` (8-way sweep) |
 | `mode: "insensitive"` | 🛑 refused — the column has exactly one equality (G19) | `refuses \`mode: insensitive\`…` |
@@ -435,6 +447,7 @@ the target matrix in `docs/13` §6.
 | `_min`/`_max`/`_sum`/`_avg` over one | 🛑 refused (G20) — computes on bytes | `refuses aggregates…` |
 | `_count` over an encrypted field | ✅ served — counts non-NULL rows, reads no bytes, exact under spec §10.2's NULL-preservation invariant (G23 [#89](https://github.com/fieldseal-dev/fieldseal-spec/issues/89), closed) | `serves _count over an encrypted field…` |
 | `cursor` on an encrypted column | 🛑 refused — ciphertext has no stable total order | `refuses cursor pagination…` |
+| A field reference that compares a plain column with an encrypted or index column, or an encrypted column with any other | 🛑 refused, `candidateScope` included ([#577](https://github.com/fieldseal-dev/fieldseal-spec/issues/577)) — the database would compare with an envelope: `equals` finds nothing, and `NOT` around it finds, or deletes, every row. Between two plain columns it is served | `refuses equals in deleteMany, on the model and through a relation`, `refuses NOT equals in deleteMany, on the model and through a relation`, `refuses it in the filters of nested writes, includes and having`, `refuses a reference to a binary column and to an index column`, `names both columns when the encrypted one is on the left`, `a reference between two plain columns` |
 | Plaintext columns of the same model | ✅ untouched — filter, sort and group normally | `leaves filters on plaintext columns…`, `leaves orderBy and groupBy…` |
 | `count()` over rows | ✅ counts rows, reads no bytes | `allows _count over rows…` |
 | Raw SQL (`$queryRaw`, `$executeRaw`) | ⚠️ passthrough + hook (default) / 🛑 `strictRaw` | `passes through with a hook…`, `throws under strictRaw` |
