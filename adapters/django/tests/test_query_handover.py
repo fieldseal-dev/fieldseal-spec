@@ -452,12 +452,45 @@ def test_a_lookup_ored_or_negated_on_its_query_is_refused(rows, change):
     assert rows.numbers(alone) == {1, 3}
 
 
+def _sliced(order, *limits):
+    """A lookup's query, sliced by a queryset that refuses nothing."""
+    plain = given(Patient._base_manager.all(), ada().query).order_by(order)
+    return plain[slice(*limits)].query
+
+
+@pytest.mark.parametrize("to", TO.values(), ids=TO)
+@pytest.mark.parametrize("read", [
+    list, len, lambda qs: qs.count(), lambda qs: qs.exists(),
+    lambda qs: list(qs.iterator()), lambda qs: qs.explain(),
+], ids=["list", "len", "count", "exists", "iterator", "explain"])
+def test_a_query_sliced_before_the_handover_is_refused(rows, read, to):
+    """The last row is a collision: it took the only place, was dropped, and
+    the answer was empty beside two matches."""
+    for query in (_sliced("-pk", 1), _sliced("pk", 1, 3), _sliced("pk", 2),
+                  pickle.loads(pickle.dumps(_sliced("-pk", 1)))):
+        with pytest.raises(FieldsealNotSupported, match="sliced before"):
+            read(to(query))
+
+
+def test_a_slice_that_no_lookup_is_behind_is_served(rows):
+    plain = Patient._base_manager.order_by("pk")[:2].query
+    assert rows.numbers(given(Patient.objects.all(), plain)) == {1, 2}
+    bucket = given(Patient.objects.all(), ada().candidates().query)
+    assert rows.numbers(bucket.order_by("-pk")[:1]) == {4}
+    unsliced = given(Patient.objects.all(), ada().order_by("-pk").query)
+    assert rows.numbers(list(unsliced)[:1]) == {3}
+
+
 def test_a_filter_on_a_window_keeps_its_own_refusal(rows):
-    """Django compiles its inner query as it does one side of a `union()`."""
-    first = ada().annotate(n=Window(Count("pk"))).filter(n=1)
-    for ask in (list, lambda qs: str(qs.query)):
-        with pytest.raises(FieldsealNotSupported, match="inside a subquery"):
-            ask(first)
+    """Django compiles its inner query as it does one side of a `union()`.
+    `annotate()` refuses the window itself (#632), so it is put on the query."""
+    first = ada()
+    first.query.add_annotation(Window(Count("pk")), "n")
+    first = first.filter(n=1)
+    with pytest.raises(FieldsealNotSupported, match="window function"):
+        list(first)
+    with pytest.raises(FieldsealNotSupported, match="inside a subquery"):
+        str(first.query)
 
 
 # -- a statement another package builds around the query ------------------------

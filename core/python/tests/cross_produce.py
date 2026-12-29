@@ -33,6 +33,7 @@ sys.path.insert(0, str(REPO / "core" / "python" / "src"))
 
 import fieldseal  # noqa: E402
 from fieldseal import (  # noqa: E402
+    Argon2Params,
     CardinalityOverride,
     FieldContext,
     Fieldseal,
@@ -75,6 +76,27 @@ def _value_of(case: dict) -> str | bytes:
         "(docs/08 §4.7)")
 
 
+def _argon2_of(case: dict) -> Argon2Params | None:
+    """The Argon2id cost the case states, from `idf_params` and nowhere else.
+
+    The declaration is emitted as the corpus gives it, so a cost read past
+    here would leave the document stating one cost and carrying an index
+    derived under another (docs/08 §4.7, #582). Mirrors `cross_consume.py`.
+    """
+    d = case["declaration"]
+    params = d.get("idf_params")
+    if not isinstance(params, dict):
+        raise ValueError(
+            f"{case['case']}: declaration.idf_params is not an object "
+            "(docs/08 §4.7)")
+    want = {"memory_kib", "time_cost"} if d["idf"] == "argon2id" else set()
+    if set(params) != want:
+        raise ValueError(
+            f"{case['case']}: {d['idf']} takes idf_params {sorted(want)}, "
+            f"not {sorted(params)} (docs/08 §4.7)")
+    return Argon2Params(**params) if want else None
+
+
 def decl_of(case: dict) -> IndexDeclaration:
     """The corpus's declaration block, as the core's registry wants it.
 
@@ -101,6 +123,7 @@ def decl_of(case: dict) -> IndexDeclaration:
         suite_id=int(d["suite_id"], 16),
         index_id=d["index_id"],
         idf=d["idf"],
+        argon2=_argon2_of(case),
         normalize=d["normalize"],
         truncate_bits=d["truncate_bits"],
         projected_population=d["projected_population"],

@@ -7,7 +7,10 @@
  * vectors/keys/test-keys.json. The output differs on every run and is a CI
  * artifact, never committed.
  *
- * Usage: node tests/cross/produce.ts --out <file>
+ * Usage: node tests/cross/produce.ts --out <file> [--corpus <file>]
+ *
+ * `--corpus` is for `tests/cross.test.ts`, which gives it a case the shared corpus
+ * does not hold. CI passes none.
  */
 
 import { execFileSync } from "node:child_process";
@@ -18,6 +21,7 @@ import { Fieldseal } from "../../src/api.ts";
 import type { IndexDeclaration } from "../../src/blindindex.ts";
 import type { FieldContext } from "../../src/context.ts";
 import { StaticKeyProvider } from "../../src/keyprovider.ts";
+import { argon2Of } from "./idf-params.ts";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "../../../..");
 const VECTORS = join(REPO, "vectors");
@@ -51,7 +55,8 @@ interface IndexCase {
     /** The index's declared suite, string form (docs/08 §3). Required since cross/v3 (spec §7.2, #213). */
     suite_id: string;
     idf: string;
-    idf_params: Record<string, number | string>;
+    /** `time_cost` and `memory_kib` under `argon2id`, empty under `hmac-sha512` (docs/08 §4.7). */
+    idf_params: Record<string, unknown>;
     normalize: string;
     truncate_bits: number;
     projected_population: number;
@@ -99,12 +104,14 @@ function declaredSuiteOf(c: IndexCase): number {
 /** The corpus's declaration, as the core's registry wants it. */
 function declOf(c: IndexCase): IndexDeclaration {
   const d = c.declaration;
+  const argon2 = argon2Of(c.case, d);
   return {
     tableUuid: hex(c.context.table_uuid!),
     columnUuid: hex(c.context.column_uuid!),
     indexId: d.index_id,
     suiteId: declaredSuiteOf(c),
     idf: d.idf as IndexDeclaration["idf"],
+    ...(argon2 !== undefined ? { argon2 } : {}),
     normalize: d.normalize as IndexDeclaration["normalize"],
     truncateBits: d.truncate_bits,
     projectedPopulation: d.projected_population,
@@ -157,12 +164,14 @@ function commit(): string {
 
 const outFlag = process.argv.indexOf("--out");
 if (outFlag === -1 || process.argv[outFlag + 1] === undefined) {
-  console.error("usage: produce.ts --out <file>");
+  console.error("usage: produce.ts --out <file> [--corpus <file>]");
   process.exit(2);
 }
 const outPath = process.argv[outFlag + 1]!;
+const corpusFlag = process.argv.indexOf("--corpus");
+const corpusPath = corpusFlag === -1 ? join(VECTORS, "cross", "corpus.json") : process.argv[corpusFlag + 1]!;
 
-const corpus = JSON.parse(readFileSync(join(VECTORS, "cross", "corpus.json"), "utf-8")) as {
+const corpus = JSON.parse(readFileSync(corpusPath, "utf-8")) as {
   suite_id: string;
   cases: { case: string; key_ref: string; context: Record<string, string | null>; plaintext: string }[];
   index_cases?: IndexCase[];

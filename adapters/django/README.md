@@ -661,6 +661,7 @@ determinable for that column (`docs/12` §7).
 | | Lookup expressions passed positionally, such as `filter(Exact(F("field"), v))`; use `filter(field=v)` |
 | | Filtering, ordering or grouping through an `annotate()` or `alias()` name for the column |
 | | `distinct("other_field")` on a query filtered on the column |
+| | `Window(...)` on a query filtered on the column, in `annotate()`, `alias()` or `order_by()` |
 | `qs & other`: both sides' filters are re-checked | `qs \| other` and `qs ^ other` when either side filters on the column |
 
 The database cannot compare, order or group encrypted values, so a query that
