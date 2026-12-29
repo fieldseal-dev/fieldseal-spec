@@ -402,7 +402,8 @@ def setup(job):
 The engine is a synchronous one, also where your application uses an
 `AsyncEngine`, and has no `schema_translate_map`. With one schema for each
 tenant, run the job once for each, on an engine whose `search_path` starts with
-that schema.
+that schema. Tables that declare a schema the map replaces cannot be converted
+yet ([#641](https://github.com/fieldseal-dev/fieldseal-spec/issues/641)).
 
 **3. Create its three state tables, once, and run it:**
 
