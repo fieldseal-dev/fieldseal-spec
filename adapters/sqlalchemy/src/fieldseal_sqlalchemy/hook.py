@@ -53,7 +53,7 @@ from sqlalchemy.sql.util import find_tables
 from .binding import ColumnBinding, IndexBinding
 from .errors import FieldsealNotSupported
 from .lookups import approve
-from .reads import check_reads
+from .reads import check_expression, check_reads, executed
 from .types import IndexValue, Sealed
 
 _MISSING: Any = object()
@@ -270,6 +270,12 @@ class Installation:
                        execution_options: Any) -> tuple[Any, Any, Any]:
         if logs_rows(conn.engine):
             raise FieldsealNotSupported(ROW_LOGGING)
+        held = executed(clauseelement)
+        if held is not clauseelement:  # a Sequence or a column default
+            if held is not None:  # no type decrypts what it returns
+                self._check_nested(held)
+                approve(check_expression(held), execution_options)
+            return clauseelement, multiparams, params
         self._check_nested(clauseelement)
         state = None
         is_insert = isinstance(clauseelement, Insert)

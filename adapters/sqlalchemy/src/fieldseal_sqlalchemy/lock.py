@@ -20,8 +20,8 @@ of the source's context its key is derived under, and those are compared
 rather than the source's name: a renamed source is no change, and a changed
 source identity is refused on the index too.
 
-This module builds, parses, compares and renders, and reads one file. It
-imports nothing of the application and writes nothing.
+This module builds, parses, compares and renders, and reads and writes one
+file; only the command writes it. It imports nothing of the application.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import uuid as _uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
@@ -183,6 +184,30 @@ def render(lock: Lock) -> str:
                             for c in sorted(tv.columns)}}
             for t, tv in sorted(lock.tables.items())},
     }, indent=2, ensure_ascii=False) + "\n"
+
+
+def write(path: Path, lock: Lock) -> None:
+    """Replace the lockfile in one step, so that a write that fails halfway
+    (a full disk) leaves the old one, which the next run compares with (#575).
+    The new text goes to a file beside it, which then takes its name."""
+    target = Path(os.path.realpath(path))  # a symbolic link stays one
+    held = target.exists()
+    if held:
+        with target.open("ab"):  # a read-only lockfile is still refused
+            pass
+    new = target.with_name(f"{target.name}.{_uuid.uuid4().hex}.tmp")
+    try:
+        with new.open("xb") as f:
+            # bytes, so that a checkout on Windows gets the same file
+            f.write(render(lock).encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        if held:
+            shutil.copymode(target, new)
+        new.replace(target)
+    except BaseException:
+        new.unlink(missing_ok=True)
+        raise
 
 
 # -- parsing: fail closed. A lock that cannot be read is never "missing" ----

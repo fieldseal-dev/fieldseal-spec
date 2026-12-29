@@ -50,7 +50,7 @@ from .hook import (
     raw_name,
 )
 from .lookups import verify
-from .reads import check_expression
+from .reads import check_expression, executed
 from .types import TABLE_INFO_KEY, UNBOUND, BlindIndex, Encrypted, IndexColumn
 
 #: The `MetaData` objects already installed, with the client they were bound
@@ -356,7 +356,8 @@ def _engine_guard(conn: Any, clauseelement: Any, multiparams: Any,
     if not others and not unbound:
         return
     refusal = NOT_INSTALLED if own is None else OTHER_METADATA
-    for el in visitors.iterate(clauseelement):
+    held = executed(clauseelement)
+    for el in visitors.iterate(held) if held is not None else ():
         # a FROM's columns are not children of it in the traversal, and
         # `select(t)` names only the table
         cols = el.c if isinstance(el, FromClause) else (el,)
