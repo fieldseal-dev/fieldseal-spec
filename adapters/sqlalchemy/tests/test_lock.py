@@ -370,6 +370,210 @@ def registries() -> Iterator[list[Any]]:
         r.dispose()
 
 
+# -- a rename in the same edit (#578) ---------------------------------------------
+
+#: What a rename changes, and where `patient.email_bidx` is declared after it.
+RENAMES: dict[str, tuple[dict[str, Any], str]] = {
+    "the table": ({"name": "client"}, "client.email_bidx"),
+    "the schema": ({"schema": "app"}, "app.patient.email_bidx"),
+    "the table and its columns": (
+        {"name": "client", "email": "mail", "bidx": "mail_bidx"},
+        "client.mail_bidx"),
+    "the index column": ({"bidx": "mail_bidx"}, "patient.mail_bidx"),
+}
+#: Index options an edit can change without a rename being told apart by them.
+OPTIONS: dict[str, dict[str, Any]] = {
+    "suite_id": {"suite_id": 0xFF02}, "idf": {"idf": "argon2id"},
+    "normalize": {"normalize": "identity"},
+    "truncate_bits": {"truncate_bits": 14},
+    "index_key_version": {"index_key_version": 2},
+}
+
+
+@pytest.mark.parametrize("what", RENAMES)
+def test_a_rename_does_not_hide_a_changed_index(
+        what: str, run: Any, path: Path, engine: Engine) -> None:
+    rename, now = RENAMES[what]
+    run(patients())
+    recorded = path.read_bytes()
+    for attribute, change in OPTIONS.items():
+        md = patients(**rename, **change)
+        found = lock.compare(lock_of(patients()), _declared(md)).changes
+        assert [c.attribute for c in found] == [attribute]
+        code, err = run(md)
+        assert code == 1
+        assert f"patient.email_bidx, now {now}: {attribute} changed" in err
+        assert 'delete tables["patient"].columns["email_bidx"] from' in err
+    assert path.read_bytes() == recorded
+    findings = _refused(engine, patients(**rename, truncate_bits=14), path)
+    assert f"patient.email_bidx, now {now}: truncate_bits" in findings[0]
+
+
+@pytest.mark.parametrize("what", RENAMES)
+def test_a_rename_alone_is_recorded(what: str, run: Any, path: Path,
+                                    engine: Engine) -> None:
+    rename, _ = RENAMES[what]
+    run(patients())
+    assert run(patients(**rename))[0] == 0
+    held = lock.read(path)
+    assert held is not None
+    assert held.tables == lock_of(patients(**rename)).tables
+    _install(engine, patients(**rename), path)
+
+
+def test_a_rename_does_not_hide_a_changed_identity() -> None:
+    def changes(before: sa.MetaData, after: sa.MetaData) -> list[Any]:
+        return [(c.column, c.attribute) for c in
+                lock.compare(lock_of(before), _declared(after)).changes]
+
+    client: dict[str, Any] = {"name": "client"}
+    assert changes(patients(), patients(**client, table_uuid=OTHER)) == [
+        (None, "the table UUID")]
+    assert changes(patients(), patients(**client, column=OTHER)) == [
+        ("email", "the column UUID"),
+        ("email_bidx", "its source's column UUID")]
+    assert changes(patients(), patients(**client, index_id="other")) == [
+        ("email_bidx", "index_id")]
+    mail: dict[str, Any] = {"email": "mail"}
+    for before in (client, mail, {**client, **mail}):
+        assert changes(patients(), patients(**before, tenant_bound=True)) == [
+            ("email", "tenant_bound"),
+            ("email_bidx", "its source's tenant_bound")]
+    assert changes(patients(indexed=False),
+                   patients(indexed=False, email="mail", value_type=int)) == [
+        ("email", "the value type")]
+
+
+def test_a_new_table_beside_the_old_one_is_not_a_rename() -> None:
+    """The recorded table is still there, so the other is another table."""
+    md = patients()
+    sa.Table("client", md, sa.Column("id", sa.Integer, primary_key=True),
+             sa.Column("email", Encrypted(str, column=C_EMAIL)),
+             sa.Column("email_bidx", IndexColumn(
+                 email_index(truncate_bits=14))),
+             info=fieldseal_table(OTHER))
+    assert lock.compare(lock_of(patients()), _declared(md)).changes == []
+
+
+def test_a_table_renamed_and_left_undeclared(run: Any, path: Path) -> None:
+    """The table's UUID follows it, and the column lost its declaration."""
+    run(patients(extra=(phone(),)))
+    md = sa.MetaData()
+    sa.Table("client", md, sa.Column("id", sa.Integer, primary_key=True),
+             sa.Column("email", sa.LargeBinary),
+             sa.Column("phone", Encrypted(str, column=C_SSN)),
+             info=fieldseal_table(T_PATIENT))
+    code, err = run(md)
+    assert code == 1
+    assert "patient.email, now client.email: its declaration changed" in err
+
+
+# -- an index removed and declared again (#579) ------------------------------------
+
+
+def _retired(path: Path) -> dict[str, list[str]]:
+    held = lock.read(path)
+    assert held is not None
+    return {t: list(tv.retired) for t, tv in held.tables.items()}
+
+
+@pytest.mark.parametrize("change", [
+    {}, {"index_id": "other"}, {"truncate_bits": 14}, {"building": True},
+    {"bidx": "email_bidx_2"}, {"name": "client"}, {"email": "mail"},
+], ids=["as it was", "another index_id", "another option", "building",
+        "another column", "table renamed", "source renamed"])
+def test_a_removed_index_declared_again_is_refused(
+        change: dict[str, Any], run: Any, path: Path, engine: Engine) -> None:
+    run(patients())
+    code, err = run(patients(indexed=False))
+    assert code == 0
+    assert 'added: tables["patient"].retired["email_bidx"]' in err
+    recorded = path.read_bytes()
+
+    md = patients(**change)
+    code, err = run(md)
+    assert code == 1
+    assert "the index changed from exact, removed earlier, to declared " \
+        "again" in err
+    assert 'delete tables["patient"].retired["email_bidx"] from' in err
+    assert "set it to NULL in every row" in err
+    assert "never the route" not in err  # there is no old index to sit beside
+    assert path.read_bytes() == recorded
+    assert any("no write derived the index while it was gone".capitalize()
+               in f for f in _refused(engine, md, path))
+
+
+def test_it_is_accepted_once_its_record_is_deleted(run: Any, path: Path,
+                                                   engine: Engine) -> None:
+    run(patients())
+    run(patients(indexed=False))
+    held = json.loads(path.read_text())
+    del held["tables"]["patient"]["retired"]
+    path.write_text(json.dumps(held))
+    assert run(patients(building=True))[0] == 0
+    assert "retired" not in path.read_text()
+    _install(engine, patients(building=True), path)
+
+
+def test_a_new_index_in_a_new_column_leaves_the_record(
+        run: Any, path: Path, engine: Engine) -> None:
+    run(patients())
+    run(patients(indexed=False))
+    fresh: dict[str, Any] = {"index_id": "v2", "bidx": "email_v2"}
+    assert run(patients(**fresh))[0] == 0
+    assert _retired(path) == {"patient": ["email_bidx"]}
+    _install(engine, patients(**fresh), path)
+    assert run(patients(**fresh), "--check")[0] == 0
+
+
+def test_the_record_follows_a_renamed_table(run: Any, path: Path) -> None:
+    run(patients())
+    run(patients(indexed=False, name="client"))  # both in one edit
+    assert _retired(path) == {"client": ["email_bidx"]}
+    run(patients(indexed=False, name="person"))
+    assert _retired(path) == {"person": ["email_bidx"]}
+    assert run(patients(name="person"))[0] == 1
+
+
+def test_the_record_goes_with_its_source(run: Any, path: Path) -> None:
+    run(patients(extra=(phone(),)))
+    run(patients(indexed=False, extra=(phone(),)))
+    md = sa.MetaData()
+    sa.Table("patient", md, sa.Column("id", sa.Integer, primary_key=True),
+             phone(), info=fieldseal_table(T_PATIENT))
+    assert run(md)[0] == 0
+    assert _retired(path) == {"patient": []}
+
+
+def test_a_renamed_index_column_is_not_a_removed_one(run: Any,
+                                                     path: Path) -> None:
+    run(patients())
+    run(patients(bidx="mail_bidx"))
+    assert _retired(path) == {"patient": []}
+
+
+def test_install_refuses_a_removal_the_lock_does_not_record(
+        run: Any, path: Path, engine: Engine) -> None:
+    """Otherwise the removal could ship, and the same index come back, with a
+    lock that never changed."""
+    run(patients())
+    findings = _refused(engine, patients(indexed=False), path)
+    assert "still holds the index patient.email_bidx" in findings[0]
+    assert "commit the result" in findings[0]
+    assert run(patients(indexed=False), "--check")[0] == 1
+    run(patients(indexed=False))
+    _install(engine, patients(indexed=False), path)
+
+
+def test_what_a_restored_index_would_have_missed(make_engine: Any) -> None:
+    """A row written while the index is gone, and one it had before: the
+    value reads, and the lookup returns nothing."""
+    assert _read_back(
+        make_engine, patients(indexed=False), patients(),
+        "ALTER TABLE patient ADD COLUMN email_bidx "
+        + ("BYTEA" if DB == "postgres" else "BLOB")) == ("Ann@x.com", [])
+
+
 # -- let through ---------------------------------------------------------------
 
 NAMED: dict[str, Any] = {"email": "email_enc", "email_key": "email"}
@@ -411,7 +615,11 @@ def test_a_removed_index_column_or_table(run: Any, path: Path,
     run(md)
     left = patients(indexed=False,
                     extra=(sa.Column("email_bidx", sa.LargeBinary),))
-    _install(engine, left, path)  # a stale entry is no reason to refuse
+    # a stale entry is no reason to refuse, except an index's over a source
+    # that is still there (#579)
+    *findings, _ = _refused(engine, left, path)
+    assert len(findings) == 1
+    assert "still holds the index patient.email_bidx" in findings[0]
     code, err = run(left, "--check")
     assert code == 1 and "out of date" in err
     code, err = run(left)
@@ -421,6 +629,7 @@ def test_a_removed_index_column_or_table(run: Any, path: Path,
                  'tables["patient"].columns["phone"]'):
         assert f"  dropped: {gone}\n" in err + "\n"
     assert list(json.loads(path.read_text())["tables"]) == ["patient"]
+    _install(engine, left, path)
 
 
 def test_a_renamed_source_is_no_change_to_its_index(
@@ -585,7 +794,6 @@ def test_a_repoint_keeps_the_old_index_on_its_old_source() -> None:
 @pytest.mark.parametrize("before,after", [
     # renamed in the same edit as its identity
     (patients, lambda: patients(email="mail", column=OTHER)),
-    (patients, lambda: patients(email="mail", tenant_bound=True)),
     # the new source's own identity changed, or it was renamed
     (lambda: patients(extra=(phone(C_NOTE),)),
      lambda: patients(extra=(phone(),), source="phone")),
@@ -593,7 +801,7 @@ def test_a_repoint_keeps_the_old_index_on_its_old_source() -> None:
      lambda: patients(extra=(phone(),), source="phone")),
     (lambda: patients(extra=(phone(name="phone_old"),)),
      lambda: patients(extra=(phone(),), source="phone")),
-], ids=["uuid", "tenant_bound", "new source changed",
+], ids=["uuid", "new source changed",
         "new source's tenant_bound changed", "new source renamed"])
 def test_an_index_moved_to_a_source_the_lock_did_not_hold_so(
         before: Any, after: Any) -> None:
@@ -601,6 +809,14 @@ def test_an_index_moved_to_a_source_the_lock_did_not_hold_so(
     assert ROUTE not in text and STALE in text
     assert "An index moved to a source the lock did not record" in text
     assert "so there is no entry to delete" in text
+
+
+def test_a_source_renamed_with_another_tenant_binding_is_the_same_source(
+        ) -> None:
+    """Its UUID says so since #578, so its own change is reported too."""
+    text = _routes(patients(), patients(email="mail", tenant_bound=True))
+    assert IDENTITY in text and STALE in text and ROUTE not in text
+    assert "An index moved to a source" not in text
 
 
 # -- a lock that cannot be read is never missing --------------------------------
@@ -661,6 +877,13 @@ MALFORMED: dict[str, tuple[Callable[[str], str | bytes], str]] = {
                           "idf is not argon2id"),
     "no cost under argon2id": (_edit(*I, "idf", to="argon2id"),
                                "argon2 is not an object"),
+    "retired": (_edit("tables", "patient", "retired", to=[]),
+                "retired is not an object"),
+    "a retired column": (
+        _edit("tables", "patient", "retired", to={"email": {
+            "kind": "encrypted", "columnUuid": C_EMAIL, "valueType": "string",
+            "storage": "binary", "tenantBound": False}}),
+        '.retired["email"].kind is not "index"'),
     # json keeps the last of two: a merge that left both would drop one
     "a column twice": (lambda t: t.replace(
         '"columns": {', '"columns": {"email": {"kind": "encrypted"},'),
@@ -795,6 +1018,50 @@ def test_a_metadata_nothing_was_imported_into_does_not_erase_the_lock(
     code, err = run(sa.MetaData())
     assert code == 1 and "was not imported" in err
     assert path.read_bytes() == recorded
+
+
+def test_a_failed_write_leaves_the_lock_as_it_was(run: Any,
+                                                  path: Path) -> None:
+    """It was cut short, and the next run refused it as malformed (#575)."""
+    resource = pytest.importorskip("resource")
+    run(patients())
+    before = path.read_bytes()
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (100, hard))  # a full disk
+    try:
+        code, err = run(patients(extra=(phone(),)))
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    assert code == 1 and "cannot be written: File too large" in err
+    assert path.read_bytes() == before
+    assert list(path.parent.iterdir()) == [path]
+    assert run(patients(extra=(phone(),)))[0] == 0
+
+
+def test_a_rewritten_lock_keeps_its_link_and_mode(run: Any,
+                                                  path: Path) -> None:
+    held = path.with_name("held.json")
+    path.symlink_to(held)
+    plain = path.with_name("plain")
+    plain.touch()
+    assert run(patients())[0] == 0
+    assert path.is_symlink()
+    assert held.stat().st_mode == plain.stat().st_mode
+    held.chmod(0o640)
+    assert run(patients(extra=(phone(),)))[0] == 0
+    assert path.is_symlink() and held.stat().st_mode & 0o777 == 0o640
+    assert run(patients(extra=(phone(),)), "--check")[0] == 0
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="root writes a read-only file")
+def test_a_read_only_lock_is_not_replaced(run: Any, path: Path) -> None:
+    run(patients())
+    before = path.read_bytes()
+    path.chmod(0o444)
+    code, err = run(patients(extra=(phone(),)))
+    assert code == 1 and "cannot be written: Permission denied" in err
+    assert path.read_bytes() == before
 
 
 def test_the_command_does_not_make_a_directory(run: Any, path: Path) -> None:
@@ -962,10 +1229,9 @@ def test_what_the_lock_does_not_catch(make_engine: Any, run: Any,
             patients,
             ("ALTER TABLE patient ADD COLUMN email_bidx "
              + ("BYTEA" if DB == "postgres" else "BLOB"),)),
-        "an index renamed with its declaration": (
+        "an index renamed with its index_id": (
             patients,
-            lambda: patients(bidx="renamed", normalize="identity",
-                             truncate_bits=14),
+            lambda: patients(bidx="renamed", index_id="other"),
             ("ALTER TABLE patient RENAME COLUMN email_bidx TO renamed",)),
         "a switch to an index nothing filled": (
             lambda: patients(extra=(sa.Column("v2", sa.LargeBinary),)),

@@ -121,16 +121,21 @@ class LookupValue:
     """One plaintext a query looks for, and the index it is looked up in.
 
     Compared and hashed by identity: the hook approves this very object for
-    one execution. Its `repr` does not show the value."""
+    one execution. Its `repr` does not show the value, and is this object's
+    alone: a result cache keyed by SQLAlchemy's `to_offline_string()`, as its
+    dogpile example is, tells two lookups apart by nothing else (#575). It is
+    a UUID and not a counter, which another process sharing the cache would
+    count through as well."""
 
-    __slots__ = ("value", "slot")
+    __slots__ = ("value", "slot", "_id")
 
     def __init__(self, value: Any, slot: _Slot[IndexBinding]) -> None:
         self.value = value
         self.slot = slot
+        self._id = _uuid.uuid4()
 
     def __repr__(self) -> str:
-        return "<fieldseal lookup value>"
+        return f"<fieldseal lookup value {self._id}>"
 
 
 #: What the hook derived for the statement now executing, by lookup value.

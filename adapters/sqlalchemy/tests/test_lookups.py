@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from itertools import count
 from typing import Any
@@ -50,6 +52,7 @@ from fieldseal_sqlalchemy import (
     fieldseal_table,
     tenant_scope,
 )
+from fieldseal_sqlalchemy.lookups import verify
 
 from .conftest import (
     C_EMAIL,
@@ -363,6 +366,8 @@ BY_REQUEST: dict[str, Shape] = {
     "fetch": lambda P, V: sa.select(P).where(
         P.email == V1).order_by(P.id).limit(3),
     "distinct": lambda P, V: sa.select(P).where(P.email == V1).distinct(),
+    "distinct(x)": lambda P, V: sa.select(
+        sa.distinct(P.id), P.email).where(P.email == V1),
     "count(*)": lambda P, V: sa.select(sa.func.count()).select_from(
         P).where(P.email == V1),
     "count(E)": lambda P, V: sa.select(sa.func.count(P.email)).where(
@@ -415,6 +420,20 @@ NEVER: dict[str, Shape] = {
     "a full join after it": lambda P, V: sa.select(V.id, P.email).join(
         P, sa.and_(P.id == V.patient_id, P.email == V1)).join(
             aliased(V), sa.true(), full=True),
+    "a full join after select_from(join)": lambda P, V: sa.select(
+        V.id, P.email).select_from(sa.join(V, P, sa.and_(
+            P.id == V.patient_id, P.email == V1))).join(
+                aliased(V), sa.true(), full=True),
+    "a full join after a subquery": lambda P, V: (lambda q: sa.select(
+        q.c.id, V.id).select_from(q).join(
+            V, V.patient_id == q.c.id, full=True))(
+                sa.select(P.id).where(P.email == V1).subquery()),
+    "a full join after a selected subquery": lambda P, V: (
+        lambda A: sa.select(A).join(V, V.patient_id == A.id, full=True))(
+            aliased(P, sa.select(P).where(P.email == V1).subquery())),
+    "a full join after with_only_columns": lambda P, V: sa.select(V).join(
+        P, sa.and_(P.id == V.patient_id, P.email == V1)).with_only_columns(
+            V.id, P.email).join(aliased(V), sa.true(), full=True),
     "outer join, from_": lambda P, V: sa.select(V.id).select_from(
         sa.outerjoin(V, P, sa.and_(P.id == V.patient_id, P.email == V1))),
     "outer join of a subquery": lambda P, V: (lambda q: sa.select(
@@ -447,6 +466,7 @@ NEVER: dict[str, Shape] = {
 }
 
 
+@pytest.mark.filterwarnings("ignore:Column-expression-level unary distinct")
 @pytest.mark.parametrize("name", BY_REQUEST)
 def test_a_shape_whose_rows_cannot_be_checked(
         clinic: Clinic, name: str) -> None:
@@ -1047,3 +1067,68 @@ def test_literal_binds_never_render_a_lookup(clinic: Clinic) -> None:
         q.compile(clinic.engine, compile_kwargs={"literal_binds": True})
     assert "SECRET" not in str(e.value)
     assert "SECRET" not in str(q)
+
+
+# -- a result cache the application adds -------------------------------------
+
+
+@pytest.fixture
+def result_cache() -> Iterator[list[str]]:
+    """SQLAlchemy's dogpile example (`examples/dogpile_caching`), with a dict:
+    results kept under `to_offline_string()`, which is built from the `repr`
+    of each value. Yields the keys that were hit."""
+    kept: dict[str, Any] = {}
+    names: dict[str, str] = {}
+    hits: list[str] = []
+
+    def listener(state: Any) -> Any:
+        key = state.statement._generate_cache_key().to_offline_string(
+            names, state.statement, state.parameters or {})
+        if key in kept:
+            hits.append(key)
+        else:
+            kept[key] = state.invoke_statement().freeze()
+        return kept[key]()
+
+    event.listen(Session, "do_orm_execute", listener)
+    yield hits
+    event.remove(Session, "do_orm_execute", listener)
+
+
+@pytest.mark.parametrize("registered", ["before install()", "after it"])
+def test_a_result_cache_tells_lookups_apart(
+        request: pytest.FixtureRequest, registered: str) -> None:
+    """Every lookup had one `repr`, so the second lookup on a column returned
+    the first one's rows, or none where the cache ran below the
+    re-verification (#575)."""
+    # install() registers its listener once in a process, so the order is
+    # set by taking it out and putting it back
+    clinic: Clinic = request.getfixturevalue("clinic")
+    if registered == "before install()":
+        event.remove(Session, "do_orm_execute", verify)
+    hits = request.getfixturevalue("result_cache")
+    if registered == "before install()":
+        event.listen(Session, "do_orm_execute", verify)
+    P = clinic.Patient
+    assert ids(clinic, sa.select(P).where(P.email == "bob@x.com")) == [1]
+    assert ids(clinic, sa.select(P).where(P.email == "ann@x.com")) == [2, 3]
+    assert ids(clinic, sa.select(P).where(P.email == "zoe@x.com")) == []
+    assert ids(clinic, sa.select(P).where(P.email.in_(["bob@x.com"]))) == [1]
+    assert ids(clinic, sa.select(P).where(P.email.in_(["ann@x.com"]))) \
+        == [2, 3]
+    assert hits == []
+    again = sa.select(P).where(P.email == "ann@x.com")
+    assert ids(clinic, again) == ids(clinic, again) == [2, 3]
+    assert len(hits) == 1
+
+
+def test_a_lookups_repr_is_never_reused() -> None:
+    """Nor by another process, which may share the cache: a counter would
+    start again there."""
+    code = ("from fieldseal_sqlalchemy.types import LookupValue; "
+            f"print(repr(LookupValue({SECRET!r}, None)))")
+    procs = [subprocess.Popen([sys.executable, "-c", code], text=True,
+                              stdout=subprocess.PIPE) for _ in range(2)]
+    seen = [p.communicate()[0].strip() for p in procs]
+    assert all(s.startswith("<fieldseal lookup value ") for s in seen)
+    assert seen[0] != seen[1] and SECRET not in "".join(seen)
