@@ -473,7 +473,7 @@ def setup(job: str):
 
 1. The frontend builds `sa.table(name, …, schema=…)` with the key columns, the target columns and their index columns. Each encrypted or index column is given **the type object of the installed column**, so it binds through the same guard.
 2. It wraps what it writes as the hook does: `Sealed(envelope, binding)`, `IndexValue(value, binding)` or `None`.
-3. It registers the `Update` object with the installation, and the hook skips its checks for that object once. This is the shape `lookups.approve` already has: by identity, for one execution. A statement another listener replaces is a different object, and is refused.
+3. It registers the `Update` object with the installation, and the hook skips its checks for that object once. This is the shape `lookups.approve` already has: by identity, for one execution. A statement another listener replaces is a different object, and is refused. So is one executed under a `schema_translate_map`: SQLAlchemy applies the map to a `Table` and not to a stand-in, so the write would reach the untranslated table.
 
 Measured with a prototype of item 3: envelopes with their index, an index alone, an index to NULL and the output of `rotate` were each written, alone or as a list of rows; **no `onupdate` fired**; `rowcount` counted the rows of a list, so a missing row shows. The guards still refused a plaintext, bare envelope bytes, and an index value made for another index. A second execution of a spent statement was refused.
 
