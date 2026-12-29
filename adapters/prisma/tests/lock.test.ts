@@ -120,6 +120,26 @@ function withPhone(
   };
 }
 
+/** `lock` with a second encrypted column in `table`. */
+function withPhoneIn(lock: Lock, table: string): Lock {
+  const t = lock.tables[table]!;
+  return {
+    ...lock,
+    tables: {
+      [table]: {
+        ...t,
+        columns: {
+          ...t.columns,
+          phone: {
+            kind: "encrypted", columnUuid: COL2, valueType: "string",
+            storage: "binary", tenantBound: false,
+          },
+        },
+      },
+    },
+  };
+}
+
 /** Refusal attributes of old -> new. */
 function refused(a: Opts, b: Opts): string[] {
   const { lock: old } = lockOf(a);
@@ -575,8 +595,12 @@ describe("renderRefusals: the route (#329)", () => {
     const old = lockOf();
     const next = lockOf({ emailMap: "email_address", tenantBound: true });
     const r = compareLocks(old.lock, next.lock, next.origins);
-    expect(r.map((x) => x.attribute)).toEqual(["index (the source's tenant_bound)"]);
-    expect(r[0]).toMatchObject({ sourceIdentity: true, movedSource: true });
+    // The column_uuid says it is the same column, so its own change is refused
+    // too, and the index's source has not moved (#578).
+    expect(r.map((x) => x.attribute)).toEqual(["tenant_bound", "index (the source's tenant_bound)"]);
+    expect(r[0]).toMatchObject({ column: "email", renamedTo: "Patient.email_address" });
+    expect(r[1]).toMatchObject({ sourceIdentity: true });
+    expect(r[1]!.movedSource).toBeUndefined();
     expect(renderRefusals(r, "fieldseal.lock.json")).not.toContain("never the route");
   });
 
@@ -600,6 +624,112 @@ describe("renderRefusals: the route (#329)", () => {
     expect(msg).toContain("re-encrypted by other means, or the data moved");
     expect(msg).not.toContain("§13.4");
     expect(msg).not.toContain("never the route");
+  });
+});
+
+describe("compareLocks: a rename in the same edit (#578)", () => {
+  // Before #578 a renamed table read as one removed and another added, and
+  // every one of these passed.
+  const from: Opts = { tableMap: "patients", emailMap: "email_enc", bidxMap: "email_bidx" };
+  const RENAMES: Record<string, Opts> = {
+    "the table": { ...from, tableMap: "clients" },
+    "the table, through the model's name": { ...from, tableMap: null, modelName: "Client" },
+    "the table and its columns": { tableMap: "clients", emailMap: "mail", bidxMap: "mail_bidx" },
+    "the index column": { ...from, bidxMap: "mail_bidx" },
+  };
+  const DERIVATION: [string, Opts][] = [
+    ["truncate_bits", { truncateBits: 14 }],
+    ["normalize", { normalize: "identity" }],
+    ["suite_id", { suiteId: "0xFF02" }],
+    ["idf", { idf: "argon2id" }],
+  ];
+
+  for (const [what, to] of Object.entries(RENAMES)) {
+    it.each(DERIVATION)(`refuses %s with ${what} renamed`, (attribute, change) => {
+      expect(refused(from, { ...to, ...change })).toEqual([attribute]);
+    });
+
+    it(`lets ${what} renamed alone through`, () => {
+      expect(refused(from, to)).toEqual([]);
+      const old = lockOf(from).lock;
+      const next = lockOf(to);
+      const r = reconcileLock(renderLock(old), next.lock, next.origins, "x");
+      expect(r.text).toBe(renderLock(next.lock));
+    });
+  }
+
+  it("refuses an index_id or an identity changed with the table renamed", () => {
+    const to = RENAMES["the table"]!;
+    expect(refused(from, { ...to, indexId: "x2" })).toEqual(["index_id"]);
+    expect(refused(from, { ...to, as: "bytes" })).toEqual(["as"]);
+    expect(refused(from, { ...to, tableUuid: "018f3c2e-0000-7000-8000-0000000000ab" })).toEqual(["table_uuid"]);
+    expect(refused(from, { ...to, tenantBound: true }).sort()).toEqual([
+      "index (the source's tenant_bound)", "tenant_bound",
+    ]);
+    expect(refused(from, { ...to, columnUuid: COL2 }).sort()).toEqual([
+      "column_uuid", "index (the source's column_uuid)",
+    ]);
+  });
+
+  it("refuses an identity changed with the encrypted column renamed, index or not", () => {
+    const to: Opts = { ...from, emailMap: "mail" };
+    expect(refused({ ...from, noIndex: true }, { ...to, noIndex: true, as: "bytes" })).toEqual(["as"]);
+    expect(refused(from, { ...to, tenantBound: true })).toContain("tenant_bound");
+  });
+
+  it("refuses a declaration removed with the table renamed", () => {
+    // The model needs another declared column, or it leaves the lock.
+    const old = lockOf(from);
+    const was = withPhoneIn(old.lock, "patients");
+    const next = lockOf({ ...RENAMES["the table"], noIndex: true });
+    const now = withPhoneIn(next.lock, "clients");
+    delete (now.tables["clients"]!.columns as Record<string, unknown>)["email_enc"];
+    expect(compareLocks(was, now, next.origins).map((r) => [r.attribute, r.renamedTo])).toEqual([
+      ["encrypted", "clients.email_enc"],
+    ]);
+  });
+
+  it("matches by column_uuid where a table_uuid is not declared on both sides", () => {
+    const old = lockOf(from).lock;
+    const none: Lock = {
+      ...old,
+      tables: { patients: { ...old.tables["patients"]!, tableUuid: null } },
+    };
+    const next = lockOf({ ...RENAMES["the table"], truncateBits: 14 });
+    expect(compareLocks(none, next.lock, next.origins).map((r) => r.attribute)).toEqual(["truncate_bits"]);
+  });
+
+  it("names both places, and the entry to delete accepts it", () => {
+    const old = lockOf(from).lock;
+    const next = lockOf({ ...RENAMES["the table"], truncateBits: 14 });
+    const r = compareLocks(old, next.lock, next.origins);
+    const msg = renderRefusals(r, "fieldseal.lock.json");
+    expect(msg).toContain(
+      "Patient.emailBidx (patients.email_bidx, now clients.email_bidx): truncate_bits changed 15 → 14",
+    );
+    expect(msg).toContain('delete tables["patients"].columns["email_bidx"]');
+    delete (old.tables["patients"]!.columns as Record<string, unknown>)["email_bidx"];
+    expect(compareLocks(old, next.lock, next.origins)).toEqual([]);
+  });
+
+  it("does not take a new table for a renamed one", () => {
+    // The old table is still in the schema.
+    const a = model(from);
+    const b = model({
+      ...from, modelName: "Client", tableMap: "clients", columnUuid: COL2,
+      tableUuid: "018f3c2e-0000-7000-8000-0000000000ab", truncateBits: 14,
+    });
+    const both = buildLock({ models: [a, b] }, buildFieldMap({ models: [a, b] }, "t"), SCHEMA);
+    expect(compareLocks(lockOf(from).lock, both.lock, both.origins)).toEqual([]);
+    // The old table is gone, and the new one shares no identity with it.
+    const only = buildLock({ models: [b] }, buildFieldMap({ models: [b] }, "t"), SCHEMA);
+    expect(compareLocks(lockOf(from).lock, only.lock, only.origins)).toEqual([]);
+  });
+
+  it("does not take a new index beside a removed one for a renamed one", () => {
+    // PROCEDURE §13.4's switch: the old sibling and its column go, the new one,
+    // under its own index_id, stays.
+    expect(refused(from, { ...from, bidxMap: "email_bidx_v2", indexId: "exact-v2", truncateBits: 14 })).toEqual([]);
   });
 });
 
