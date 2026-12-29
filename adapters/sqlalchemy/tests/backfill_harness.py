@@ -23,7 +23,14 @@ from fieldseal_sqlalchemy import (
     fieldseal_table,
     tenant_scope,
 )
-from fieldseal_sqlalchemy.backfill import earlier, plan, runner, sample, state
+from fieldseal_sqlalchemy.backfill import (
+    earlier,
+    plan,
+    runner,
+    sample,
+    state,
+    verify,
+)
 from fieldseal_sqlalchemy.backfill.plan import Limits
 
 from .conftest import client_kwargs, email_index, install, url
@@ -177,6 +184,15 @@ class App:
                               targets or [("email", "v2")], tenant,
                               check=True)
         return sample.run(p, n, FAST, **kw)
+
+    def verify(self, columns: Iterable[str] | None = ("email",),
+               sources: dict[str, str] | None = None,
+               tenant: str | None = None, in_place: Iterable[str] = (),
+               n: int = sample.DEFAULT_N, **kw: Any) -> verify.VerifyResult:
+        return verify.run(verify.plan(
+            self.site, self.t.fullname,
+            None if columns is None else list(columns), sources, tenant,
+            list(in_place)), n, FAST, **kw)
 
     def resume(self, run_id: str, *, limits: Limits = FAST,
                hooks: runner.Hooks | None = None) -> runner.Outcome:

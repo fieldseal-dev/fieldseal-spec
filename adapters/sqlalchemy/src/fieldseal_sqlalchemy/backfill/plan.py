@@ -213,6 +213,21 @@ def reindex_plan(at: Site, table: str, targets: Sequence[tuple[str, str]],
                  fill=fill, check=check)
 
 
+def verify_plan(at: Site, table: str, columns: Sequence[str] | None = None,
+                sources: Mapping[str, str] | None = None,
+                tenant: str | None = None) -> Plan:
+    """Resolve and check what `verify` reads of `table` (PROCEDURE §8), with
+    `encrypt_plan`'s arguments."""
+    mode = at.client.read_mode
+    if mode != "readonly":
+        raise BackfillError(
+            f"the client is `{mode}`, and verify runs under a `readonly` one, "
+            "which cannot write (PROCEDURE §2 item 4). In the setup "
+            "function, build it with read_mode='readonly' for this job.")
+    return _plan("verify", at, at.table(table), columns, tenant,
+                 sources=sources, check=True)
+
+
 def _plan(job: str, at: Site, installed: TableState,
           columns: Sequence[str] | None, tenant: str | None, *,
           sources: Mapping[str, str] | None = None,

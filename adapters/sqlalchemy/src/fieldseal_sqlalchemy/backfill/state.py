@@ -131,6 +131,12 @@ def missing_tables(conn: Connection) -> list[sa.Table]:
     return [t for t in _TABLES if not inspector.has_table(t.name)]
 
 
+def none_exists(conn: Connection) -> bool:
+    """Whether the database has none of the state tables, so that no run was
+    ever recorded in it. With some of them, `require_tables` refuses."""
+    return len(missing_tables(conn)) == len(_TABLES)
+
+
 def init(conn: Connection) -> list[str]:
     """Create whichever state table is missing. Returns the names created.
     Never alters a table that exists (§3)."""
@@ -223,6 +229,12 @@ def completed_reindex_runs(conn: Connection, table_uuid: str) -> list[Run]:
     that found every value `current` filled the index all the same (§4)."""
     return _runs(conn, RUNS.c.table_uuid == table_uuid,
                  RUNS.c.job == "reindex", RUNS.c.status == "complete")
+
+
+def encrypt_runs(conn: Connection, table_uuid: str) -> list[Run]:
+    """Every `encrypt` run on the table, in any status, oldest first (§8)."""
+    return _runs(conn, RUNS.c.table_uuid == table_uuid,
+                 RUNS.c.job == "encrypt")
 
 
 def ended_at(run: Run) -> str:

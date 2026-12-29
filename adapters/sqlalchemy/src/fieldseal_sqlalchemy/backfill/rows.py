@@ -17,6 +17,7 @@ differ. A NULL read where the column holds a value is refused too.
 from __future__ import annotations
 
 import decimal
+import enum
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -87,6 +88,18 @@ def conversion_code(e: Exception, column: sa.Column[Any]) -> str:
     return "INTERNAL"
 
 
+class _Read(enum.Enum):
+    """What a select reads of each row."""
+
+    #: every value, in one statement
+    WHOLE = enum.auto()
+    #: the tenant, version and legacy values one at a time, by key, so that
+    #: one the client cannot convert is found alone
+    ONE_BY_ONE = enum.auto()
+    #: only what tells a value's class
+    CLASSES = enum.auto()
+
+
 class Reader:
     """Selects one run's rows."""
 
@@ -114,15 +127,28 @@ class Reader:
     # -- the select ---------------------------------------------------------
 
     def select(self, conn: Connection, *, after: tuple[Any, ...] | None,
-               limit: int, lock: bool) -> list[Row]:
+               limit: int, lock: bool, classes: bool = False) -> list[Row]:
         """Up to `limit` rows with key greater than `after`, in key order.
 
         With `lock`, locked against concurrent writers until commit: `FOR
         UPDATE` on Postgres, which waits for a locked row and never skips
-        it, and on SQLite the transaction's own lock.
+        it, and on SQLite the transaction's own lock. With `classes`, only
+        what tells a value's class: no legacy value, tenant or version.
         """
+        where = None if after is None else self._where(after, ">")
+        if classes:
+            return self._select(conn, where, limit, lock, _Read.CLASSES)
+        return self._whole(conn, where, limit, lock)
+
+    def again(self, conn: Connection, key: tuple[Any, ...]) -> Row | None:
+        """One row by its key, read in one statement, or None if it is gone."""
+        rows = self._whole(conn, self._where(key, "="), 1, False)
+        return rows[0] if rows else None
+
+    def _whole(self, conn: Connection, where: Any, limit: int,
+               lock: bool) -> list[Row]:
         try:
-            return self._select(conn, after, limit, lock, whole=True)
+            return self._select(conn, where, limit, lock, _Read.WHOLE)
         except DBAPIError as e:
             if not client_side(e):
                 raise
@@ -131,7 +157,7 @@ class Reader:
         except Exception:  # noqa: BLE001, S110 - found again value by value
             pass
         try:
-            return self._select(conn, after, limit, lock, whole=False)
+            return self._select(conn, where, limit, lock, _Read.ONE_BY_ONE)
         except DBAPIError as e:
             if not client_side(e):
                 raise
@@ -159,18 +185,15 @@ class Reader:
             return cols[0] > binds[0]
         return sa.tuple_(*cols) > sa.tuple_(*binds)
 
-    def _select(self, conn: Connection, after: tuple[Any, ...] | None,
-                limit: int, lock: bool, *, whole: bool) -> list[Row]:
-        """The batch's rows. Without `whole`, the tenant, version and legacy
-        values are read again one at a time, by key, so that one the client
-        cannot convert is found alone."""
+    def _select(self, conn: Connection, where: Any, limit: int, lock: bool,
+                read: _Read) -> list[Row]:
         out = [self._raw(k.column) for k in self._key]
         for target, source in self._targets:
             out.append(self._stored(target))
             if source is not None:
                 out.append(self._raw(source).is_(None))
         out += [self._stored(c) for c in self._indexes]
-        if whole:
+        if read is _Read.WHOLE:
             if self._tenant is not None:
                 out.append(self._raw(self._tenant))
             out += [self._typed(c) for c in self._versions]
@@ -179,13 +202,13 @@ class Reader:
                     out += self._legacy_terms(source, conn)
         stmt = sa.select(*(c.label(f"fieldseal_{i}")
                            for i, c in enumerate(out)))
-        if after is not None:
-            stmt = stmt.where(self._where(after, ">"))
+        if where is not None:
+            stmt = stmt.where(where)
         stmt = stmt.order_by(
             *(self._raw(k.column) for k in self._key)).limit(limit)
         if lock and not self._sqlite:
             stmt = stmt.with_for_update()
-        return [self._row(conn, iter(r), whole)
+        return [self._row(conn, iter(r), read)
                 for r in conn.execute(stmt).all()]
 
     def _stored(self, target: sa.Column[Any]) -> Any:
@@ -198,7 +221,7 @@ class Reader:
         return sa.case((col.is_(None), sa.null()),
                        (sa.func.typeof(col) == "blob", col), else_=1)
 
-    def _row(self, conn: Connection, values: Any, whole: bool) -> Row:
+    def _row(self, conn: Connection, values: Any, read: _Read) -> Row:
         key = tuple(k.read(next(values)) for k in self._key)
         stored: list[bytes | Unreadable | None] = []
         nulls: list[bool | None] = []
@@ -207,7 +230,10 @@ class Reader:
             stored.append(_bytes(v))
             nulls.append(None if source is None else bool(next(values)))
         indexes = tuple(_bytes(next(values)) for _ in self._indexes)
-        if whole:
+        if read is _Read.CLASSES:
+            return Row(key, encode_key(self._key, key), tuple(stored),
+                       tuple(nulls), (), None, (), indexes)
+        if read is _Read.WHOLE:
             tenant = None if self._tenant is None else next(values)
             versions = tuple(next(values) for _ in self._versions)
             legacy = tuple(
