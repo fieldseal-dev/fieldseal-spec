@@ -785,6 +785,18 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         if not self._verifying:
             return self
         query = self.query.clone()
+        if query.is_sliced:
+            raise FieldsealNotSupported(
+                "This query filters by an encrypted column and was sliced "
+                "before this queryset received it. The database applies the "
+                "LIMIT to the rows whose index value matches, before spec "
+                "§7.5 re-verification drops the collisions spec §7.4 "
+                "mandates, so a collision can take the place of a match and "
+                "the match is missing from the answer. Hand over the query "
+                "unsliced and slice the verified rows in Python "
+                "(`list(qs)[:n]`), or slice the `.candidates()` queryset and "
+                "re-check its rows yourself."
+            )
         query.fieldseal_reading = True
         reader = self.__class__.__new__(self.__class__)
         reader.__dict__.update(self.__dict__)
