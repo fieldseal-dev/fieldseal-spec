@@ -50,7 +50,7 @@ from .hook import (
     raw_name,
 )
 from .lookups import verify
-from .reads import check_expression, executed
+from .reads import check_expression, check_from, elements, executed
 from .types import TABLE_INFO_KEY, UNBOUND, BlindIndex, Encrypted, IndexColumn
 
 #: The `MetaData` objects already installed, with the client they were bound
@@ -254,6 +254,15 @@ def _check_lock(lockfile: Any, metadata: MetaData, plan: list[_TablePlan],
             f"{held.metadata}), run "
             f"`{lockfile_.command(path, held.metadata)}` and commit the "
             "result; otherwise give this MetaData a lockfile of its own."))
+    if found.unrecorded:
+        findings.add("FS-S010", (
+            f"the lockfile {path} still holds the index "
+            f"{', '.join(found.unrecorded)}, which is no longer declared over "
+            "a column that still is. No write derives it from now on, and the "
+            "lock has to say so, or declaring it again later would pass and "
+            "lookups would miss the rows written in between. Run "
+            f"`{lockfile_.command(path, held.metadata)}` and commit the "
+            "result."))
 
 
 _S011 = (
@@ -351,13 +360,14 @@ def _engine_guard(conn: Any, clauseelement: Any, multiparams: Any,
               if inst is not own]
     # DDL is served: creating or dropping a table writes no value, and a
     # MetaData is created before install() binds it
-    unbound = bool(UNBOUND) and not isinstance(clauseelement,
-                                                ExecutableDDLElement)
+    ddl = isinstance(clauseelement, ExecutableDDLElement)
+    unbound = bool(UNBOUND) and not ddl
     if not others and not unbound:
         return
     refusal = NOT_INSTALLED if own is None else OTHER_METADATA
     held = executed(clauseelement)
-    for el in visitors.iterate(held) if held is not None else ():
+    walk = visitors.iterate if ddl else elements
+    for el in walk(held) if held is not None else ():
         # a FROM's columns are not children of it in the traversal, and
         # `select(t)` names only the table
         cols = el.c if isinstance(el, FromClause) else (el,)
@@ -731,6 +741,13 @@ def _check_mapper(mapper: Any, orm: _OrmView, findings: _Findings) -> None:
                     "fresh, so the join matches nothing with no error, and "
                     "the ORM adds it to a statement after the adapter has "
                     "checked it (docs/31 §3.3). Join on a plaintext key."))
+        read = _rows_read_bytes(rel.entity.selectable)
+        if read is not None:
+            findings.add("FS-S012", (
+                f"{name}.{rel.key} loads its rows from a subquery that "
+                f"cannot be served: {read}. joinedload() adds that subquery "
+                "to a statement after the adapter has checked it (docs/31 "
+                "§3.3)."))
         for expr in rel.order_by or ():
             for c in _reads(expr):
                 findings.add("FS-S007", (
@@ -745,6 +762,16 @@ def _join_reads_bytes(join: Any) -> bool:
         return bool(check_expression(join))
     except FieldsealNotSupported:
         return True
+
+
+def _rows_read_bytes(selectable: Any) -> str | None:
+    """Why the subquery a relationship is mapped to is refused, or None."""
+    try:
+        terms = check_from(selectable)
+    except FieldsealNotSupported as e:
+        return str(e.args[0]).split(". ")[0]
+    return "it holds a lookup, whose rows nothing would check" if terms \
+        else None
 
 
 def _check_client_registry(client: Fieldseal, declared: Mapping[Any, Any],

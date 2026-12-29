@@ -25,6 +25,7 @@ from sqlalchemy.orm import (
     undefer,
     with_loader_criteria,
 )
+from sqlalchemy.schema import CreateView
 
 from fieldseal_sqlalchemy import FieldsealNotSupported
 
@@ -232,6 +233,47 @@ REFUSED: dict[str, Shape] = {
     "insert a plain column from E": lambda P, V: sa.insert(V).from_select(
         ["id", "patient_id", "room"],
         sa.select(P.id + 10, P.id, P.email)),
+    # a subquery or a CTE an UPDATE or a DELETE reads its rows from (#577)
+    "delete by a subquery that reads E": lambda P, V: (
+        lambda q: sa.delete(V).where(V.patient_id == q.c.id))(
+            sa.select(P.id).where(
+                sa.cast(P.email, sa.String) != SECRET).subquery()),
+    "update by a subquery that reads E": lambda P, V: (
+        lambda q: sa.update(V).where(V.patient_id == q.c.id).values(
+            room="r"))(sa.select(P.id).where(
+                sa.literal(SECRET) == P.email).subquery()),
+    "update by a CTE ordered by E": lambda P, V: (
+        lambda q: sa.update(V).where(V.patient_id == q.c.id).values(
+            room="r"))(sa.select(P.id).order_by(P.email).limit(1).cte()),
+    "update from a CTE, in its values": lambda P, V: (
+        lambda q: sa.update(V).values(room=q.c.plain))(
+            sa.select(P.plain).order_by(P.email).limit(1).cte()),
+    "delete using a subquery that reads E": lambda P, V: sa.delete(V).using(
+        sa.select(P.id).order_by(P.email).limit(1).subquery()),
+    "update by a subquery inside another": lambda P, V: (
+        lambda q: sa.update(V).where(V.patient_id == q.c.id).values(
+            room="r"))(sa.select(sa.select(P.id).order_by(
+                P.email).limit(1).subquery()).subquery()),
+    "update inside a CTE, by one that reads E": lambda P, V: (
+        lambda q: sa.select(sa.update(V).where(
+            V.patient_id == q.c.id).values(room="r").returning(
+                V.id).cte().c.id))(
+                    sa.select(P.id).order_by(P.email).limit(1).cte()),
+    # a table or a view made from a select
+    "into(), ordered by E": lambda P, V: sa.select(P.id).order_by(
+        P.email).limit(2).into("fs_into"),
+    "into(), compared": lambda P, V: sa.select(P.id).where(
+        sa.cast(P.email, sa.String) == SECRET).into("fs_into"),
+    "a view over a comparison": lambda P, V: CreateView(
+        sa.select(P.id).where(P.plain == P.email), "fs_view"),
+    # a whole row as one value
+    "a whole row, compared": lambda P, V: sa.select(P.id).where(
+        sa.func.to_jsonb(
+            sa.inspect(P).selectable.table_valued()) == SECRET),
+    "a whole row, selected": lambda P, V: sa.select(
+        sa.inspect(P).selectable.table_valued()),
+    "a whole row, ordered by": lambda P, V: sa.select(P.id).order_by(
+        sa.inspect(P).selectable.table_valued()),
     # the index sibling, read as bytes
     "literal == I": lambda P, V: sa.select(P.id).where(
         sa.literal(b"\x00\x01", sa.LargeBinary) == P.email_bidx),
@@ -311,7 +353,94 @@ def test_a_parameter_typed_as_encrypted_is_refused(clinic: Clinic) -> None:
                     match="outside the values")
 
 
+@pytest.mark.parametrize("candidates", [False, True])
+def test_a_lookup_that_picks_the_rows_of_a_write_is_refused(
+        clinic: Clinic, candidates: bool) -> None:
+    """In a subquery or a CTE the write reads from, and in a new table: its
+    collisions would be written, and nothing could drop them. No option lifts
+    it, and the message names none."""
+    P, V = clinic.Patient, clinic.Visit
+    found = sa.select(P.id).where(P.email == SECRET)
+    for q in (found.subquery(), found.cte()):
+        for stmt in (sa.update(V).where(V.patient_id == q.c.id).values(
+                         room="r"),
+                     sa.delete(V).where(V.patient_id == q.c.id),
+                     found.into("fs_into")):
+            with clinic.engine.connect() as c:
+                e = refused(lambda stmt=stmt, c=c: c.execute(  # type: ignore[misc]
+                    stmt, execution_options={
+                        "fieldseal_candidates": candidates}))
+            assert "fieldseal_candidates" not in str(e)
+
+
+def test_a_write_hidden_in_another_writes_from_is_refused(
+        clinic: Clinic) -> None:
+    """An INSERT in a CTE that an UPDATE or DELETE reads from stored its
+    values as given, and an UPDATE there left the index as it was."""
+    t, V = clinic.Patient.__table__, clinic.Visit
+    stored = sa.insert(t).values(id=50, email=sa.literal(
+        b"PLAINTEXT", sa.LargeBinary)).returning(t.c.id).cte()
+    cleared = sa.update(t).where(t.c.id == 1).values(
+        email=None).returning(t.c.id).cte()
+    for q in (stored, cleared):
+        for stmt in (sa.update(V).where(V.patient_id == q.c.id).values(
+                         room="r"),
+                     sa.delete(V).where(V.patient_id == q.c.id)):
+            with clinic.engine.connect() as c:
+                refused(lambda stmt=stmt, c=c: c.execute(stmt),  # type: ignore[misc]
+                        match="inside another statement")
+
+
 # -- what stays served ------------------------------------------------------
+
+
+def test_a_write_by_a_subquery_that_reads_no_bytes_is_served(
+        clinic: Clinic) -> None:
+    P, V = clinic.Patient, clinic.Visit
+    q = sa.select(P.id, P.email).where(P.email.is_not(None),
+                                       P.plain == "bob@x.com").cte()
+    with clinic.engine.begin() as c:
+        c.execute(sa.update(V).where(V.patient_id == q.c.id).values(room="r"))
+        assert c.execute(sa.select(V.id).where(V.room == "r")).all() == [(3,)]
+        if DB == "postgres":  # SQLite has no DELETE ... USING
+            c.execute(sa.delete(V).where(V.patient_id == q.c.id))
+            assert c.execute(sa.select(V.id).order_by(V.id)).all() == [
+                (1,), (2,)]
+
+
+def test_a_table_made_from_a_select_holds_readable_envelopes(
+        clinic: Clinic) -> None:
+    P = clinic.Patient
+    made = sa.select(P.id, P.email).where(P.id < 3).into(
+        "fs_into", temporary=True)
+    view = CreateView(sa.select(P.id, P.email), "fs_view", temporary=True)
+    with clinic.engine.connect() as c:
+        for ddl, want in ((made, ALL[:2]), (view, ALL)):
+            c.execute(ddl)
+            got = c.execute(sa.select(ddl.table).order_by(
+                ddl.table.c.id)).all()
+            assert [r.email for r in got] == want
+        c.rollback()
+
+
+def test_an_outer_aggregate_in_a_scalar_subquery(clinic: Clinic) -> None:
+    """SQL computes an aggregate of the outer row alone over the outer rows,
+    here the whole bucket; one of the subquery's own rows is its own."""
+    P, V = clinic.Patient, clinic.Visit
+    outer = sa.select(sa.func.count(P.id)).select_from(V).where(
+        V.id == 1).correlate(P).scalar_subquery()
+    also = sa.select(sa.func.max(P.id) + V.id).where(
+        V.id == 1).scalar_subquery()
+    own = sa.select(sa.func.count(V.id)).where(
+        V.patient_id == P.id).scalar_subquery()
+    with Session(clinic.engine) as s:
+        for q in (outer, also):
+            refused(lambda q=q: s.execute(  # type: ignore[misc]
+                sa.select(P.email, q).where(P.email == "ann@x.com")),
+                match="over the outer rows")
+        assert s.execute(sa.select(P.id, P.email, own).where(
+            P.email == "ann@x.com").order_by(P.id)).all() == [
+                (2, "ann@x.com", 2), (3, "ann@x.com", 0)]
 
 
 def test_a_column_of_no_table_that_reads_nothing_encrypted_is_served(

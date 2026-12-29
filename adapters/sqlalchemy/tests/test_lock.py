@@ -468,6 +468,112 @@ def test_a_table_renamed_and_left_undeclared(run: Any, path: Path) -> None:
     assert "patient.email, now client.email: its declaration changed" in err
 
 
+# -- an index removed and declared again (#579) ------------------------------------
+
+
+def _retired(path: Path) -> dict[str, list[str]]:
+    held = lock.read(path)
+    assert held is not None
+    return {t: list(tv.retired) for t, tv in held.tables.items()}
+
+
+@pytest.mark.parametrize("change", [
+    {}, {"index_id": "other"}, {"truncate_bits": 14}, {"building": True},
+    {"bidx": "email_bidx_2"}, {"name": "client"}, {"email": "mail"},
+], ids=["as it was", "another index_id", "another option", "building",
+        "another column", "table renamed", "source renamed"])
+def test_a_removed_index_declared_again_is_refused(
+        change: dict[str, Any], run: Any, path: Path, engine: Engine) -> None:
+    run(patients())
+    code, err = run(patients(indexed=False))
+    assert code == 0
+    assert 'added: tables["patient"].retired["email_bidx"]' in err
+    recorded = path.read_bytes()
+
+    md = patients(**change)
+    code, err = run(md)
+    assert code == 1
+    assert "the index changed from exact, removed earlier, to declared " \
+        "again" in err
+    assert 'delete tables["patient"].retired["email_bidx"] from' in err
+    assert "set it to NULL in every row" in err
+    assert "never the route" not in err  # there is no old index to sit beside
+    assert path.read_bytes() == recorded
+    assert any("no write derived the index while it was gone".capitalize()
+               in f for f in _refused(engine, md, path))
+
+
+def test_it_is_accepted_once_its_record_is_deleted(run: Any, path: Path,
+                                                   engine: Engine) -> None:
+    run(patients())
+    run(patients(indexed=False))
+    held = json.loads(path.read_text())
+    del held["tables"]["patient"]["retired"]
+    path.write_text(json.dumps(held))
+    assert run(patients(building=True))[0] == 0
+    assert "retired" not in path.read_text()
+    _install(engine, patients(building=True), path)
+
+
+def test_a_new_index_in_a_new_column_leaves_the_record(
+        run: Any, path: Path, engine: Engine) -> None:
+    run(patients())
+    run(patients(indexed=False))
+    fresh: dict[str, Any] = {"index_id": "v2", "bidx": "email_v2"}
+    assert run(patients(**fresh))[0] == 0
+    assert _retired(path) == {"patient": ["email_bidx"]}
+    _install(engine, patients(**fresh), path)
+    assert run(patients(**fresh), "--check")[0] == 0
+
+
+def test_the_record_follows_a_renamed_table(run: Any, path: Path) -> None:
+    run(patients())
+    run(patients(indexed=False, name="client"))  # both in one edit
+    assert _retired(path) == {"client": ["email_bidx"]}
+    run(patients(indexed=False, name="person"))
+    assert _retired(path) == {"person": ["email_bidx"]}
+    assert run(patients(name="person"))[0] == 1
+
+
+def test_the_record_goes_with_its_source(run: Any, path: Path) -> None:
+    run(patients(extra=(phone(),)))
+    run(patients(indexed=False, extra=(phone(),)))
+    md = sa.MetaData()
+    sa.Table("patient", md, sa.Column("id", sa.Integer, primary_key=True),
+             phone(), info=fieldseal_table(T_PATIENT))
+    assert run(md)[0] == 0
+    assert _retired(path) == {"patient": []}
+
+
+def test_a_renamed_index_column_is_not_a_removed_one(run: Any,
+                                                     path: Path) -> None:
+    run(patients())
+    run(patients(bidx="mail_bidx"))
+    assert _retired(path) == {"patient": []}
+
+
+def test_install_refuses_a_removal_the_lock_does_not_record(
+        run: Any, path: Path, engine: Engine) -> None:
+    """Otherwise the removal could ship, and the same index come back, with a
+    lock that never changed."""
+    run(patients())
+    findings = _refused(engine, patients(indexed=False), path)
+    assert "still holds the index patient.email_bidx" in findings[0]
+    assert "commit the result" in findings[0]
+    assert run(patients(indexed=False), "--check")[0] == 1
+    run(patients(indexed=False))
+    _install(engine, patients(indexed=False), path)
+
+
+def test_what_a_restored_index_would_have_missed(make_engine: Any) -> None:
+    """A row written while the index is gone, and one it had before: the
+    value reads, and the lookup returns nothing."""
+    assert _read_back(
+        make_engine, patients(indexed=False), patients(),
+        "ALTER TABLE patient ADD COLUMN email_bidx "
+        + ("BYTEA" if DB == "postgres" else "BLOB")) == ("Ann@x.com", [])
+
+
 # -- let through ---------------------------------------------------------------
 
 NAMED: dict[str, Any] = {"email": "email_enc", "email_key": "email"}
@@ -509,7 +615,11 @@ def test_a_removed_index_column_or_table(run: Any, path: Path,
     run(md)
     left = patients(indexed=False,
                     extra=(sa.Column("email_bidx", sa.LargeBinary),))
-    _install(engine, left, path)  # a stale entry is no reason to refuse
+    # a stale entry is no reason to refuse, except an index's over a source
+    # that is still there (#579)
+    *findings, _ = _refused(engine, left, path)
+    assert len(findings) == 1
+    assert "still holds the index patient.email_bidx" in findings[0]
     code, err = run(left, "--check")
     assert code == 1 and "out of date" in err
     code, err = run(left)
@@ -519,6 +629,7 @@ def test_a_removed_index_column_or_table(run: Any, path: Path,
                  'tables["patient"].columns["phone"]'):
         assert f"  dropped: {gone}\n" in err + "\n"
     assert list(json.loads(path.read_text())["tables"]) == ["patient"]
+    _install(engine, left, path)
 
 
 def test_a_renamed_source_is_no_change_to_its_index(
@@ -766,6 +877,13 @@ MALFORMED: dict[str, tuple[Callable[[str], str | bytes], str]] = {
                           "idf is not argon2id"),
     "no cost under argon2id": (_edit(*I, "idf", to="argon2id"),
                                "argon2 is not an object"),
+    "retired": (_edit("tables", "patient", "retired", to=[]),
+                "retired is not an object"),
+    "a retired column": (
+        _edit("tables", "patient", "retired", to={"email": {
+            "kind": "encrypted", "columnUuid": C_EMAIL, "valueType": "string",
+            "storage": "binary", "tenantBound": False}}),
+        '.retired["email"].kind is not "index"'),
     # json keeps the last of two: a merge that left both would drop one
     "a column twice": (lambda t: t.replace(
         '"columns": {', '"columns": {"email": {"kind": "encrypted"},'),

@@ -4,7 +4,8 @@
 The command is how a declaration enters the lockfile. It runs the startup
 checks that need no engine and no client, compares the declarations with the
 lock exactly as `install()` does, and only then rewrites it: entries added,
-entries whose column or table is gone dropped, and the file left alone when
+entries whose column or table is gone dropped (an index removed over a source
+that is still encrypted is kept apart, #579), and the file left alone when
 nothing changed. `--check` compares and writes nothing, for CI.
 
 It imports the application's module, as Alembic does, so whatever that module
@@ -120,7 +121,8 @@ def _lock(target: str, path: Path, check: bool) -> int:
                 "the baseline. Name a module that imports every table; if "
                 "they are really gone, delete the lockfile and run this "
                 "again.")
-    new = lock.Lock(metadata=target, tables=now.tables)
+    new = lock.Lock(metadata=target, tables=now.tables if held is None
+                    else lock.with_retired(held, now))
     if held == new:
         _say(f"{path} is up to date")
         return 0
