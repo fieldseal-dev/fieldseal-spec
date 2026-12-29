@@ -30,7 +30,9 @@ under the tenant bound now.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from sqlalchemy.sql import visitors
@@ -39,7 +41,16 @@ from sqlalchemy.sql.selectable import Select
 
 from .binding import IndexBinding
 from .errors import FieldsealNotSupported
-from .reads import Bucket, Term, bare, check_reads, cuts, executed, result_columns
+from .reads import (
+    Bucket,
+    Term,
+    adds,
+    bare,
+    check_reads,
+    cuts_as_built,
+    executed,
+    result_columns,
+)
 from .tenantlookup import naming_the_tenant_filter
 from .types import DERIVED, Lookup, LookupValue, _label_of
 
@@ -103,7 +114,7 @@ def _by_request(term: Term, why: str) -> FieldsealNotSupported:
 # -- the engine hook --------------------------------------------------------
 
 
-def approve(terms: list[Term], options: Mapping[str, Any]) -> None:
+def approve(terms: list[Term], options: Mapping[str, Any], stmt: Any) -> None:
     """Refuse the lookups that may not run as they stand, and derive the
     rest for this execution's bind processing."""
     if not terms:
@@ -122,11 +133,48 @@ def approve(terms: list[Term], options: Mapping[str, Any]) -> None:
             if term.lookups:
                 raise _by_request(term, "outside a Session's select(), as "
                                         "from a Core connection")
+        # Here and not in the listener: another listener may have added an
+        # option to the statement since.
+        added = adds(stmt)
+        if added is not None:
+            raise _by_request(terms[0], f"in a select() with {added}, which "
+                                        "the database applies to the whole "
+                                        "bucket")
     DERIVED.set({v: _binding(term).lookup(v.value)
                  for term in terms for v in term.lookups})
 
 
 # -- the session listener ---------------------------------------------------
+
+#: A lookup of the select being verified, while its rows are read.
+_READING: ContextVar[Term | None] = ContextVar(
+    "fieldseal_sqlalchemy_reading", default=None)
+
+
+@contextmanager
+def _reading(term: Term) -> Iterator[None]:
+    token = _READING.set(term)
+    try:
+        yield
+    finally:
+        _READING.reset(token)
+
+
+def _check_batch(state: Any) -> None:
+    """Refuse a `selectinload()` that computes over the rows it loads, while
+    a lookup's rows are read. It loads for every parent of the bucket in one
+    statement, before the wrong parents are dropped, so a window or an
+    aggregate there answers for their children too (#613)."""
+    term = _READING.get()
+    if term is None or not isinstance(state.parameters, Mapping) \
+            or "primary_keys" not in state.parameters:
+        return
+    added = adds(state.statement)
+    if added is not None:
+        raise _by_request(term, "beside a selectinload(), or another loader "
+                                "that reads for many rows at once, whose "
+                                f"select has {added}, which the database "
+                                "applies to the rows of the whole bucket")
 
 
 def _has_lookup(stmt: Any) -> bool:
@@ -139,6 +187,7 @@ def verify(state: Any) -> Any:
     return its verified rows, or None for any other statement."""
     stmt = state.statement
     if executed(stmt) is not stmt or not _has_lookup(stmt):
+        _check_batch(state)
         return None
     options = state.execution_options
     if options.get(CANDIDATES) is True:
@@ -165,7 +214,7 @@ def verify(state: Any) -> Any:
                        {binding.equality(v.value) for v in term.lookups}))
 
     single = _single_entity(state, stmt)
-    with naming_the_tenant_filter(any(
+    with _reading(terms[0]), naming_the_tenant_filter(any(
             binding.source.tenant_bound for _, binding, _ in checks)):
         result = state.invoke_statement(
             statement=stmt.add_columns(*columns),
@@ -184,7 +233,7 @@ def _source(term: Term) -> Any:
 def _check_shape(state: Any, stmt: Any, terms: list[Term],
                  options: Mapping[str, Any]) -> None:
     first = terms[0]
-    cut = cuts(stmt)
+    cut = cuts_as_built(stmt)
     if cut is not None:
         raise _by_request(first, f"in a select() with {cut}, which the "
                                  "database applies to the whole bucket")
