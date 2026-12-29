@@ -491,7 +491,23 @@ jobs:
           PGUSER: postgres
           PGPASSWORD: postgres
           PGDATABASE: fieldseal_test
-        run: python -m pytest tests -q
+        run: python -m pytest tests -q --junitxml=junit.xml
+
+      # Generated FROM the README's coverage matrix ("What is built"), not
+      # written to match it (docs/31 §6, #561): every row is scored against
+      # this run's results; a row naming a test that did not run or did not
+      # pass, or claiming behaviour with none, fails the step.
+      - name: Conformance report (docs/14 §4)
+        working-directory: adapters/sqlalchemy
+        env:
+          FIELDSEAL_TEST_DB: ${{ matrix.db }}
+        run: python scripts/coverage_report.py junit.xml > conformance-sqlalchemy-adapter.json
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: conformance-sqlalchemy-adapter-${{ matrix.db }}
+          path: adapters/sqlalchemy/conformance-sqlalchemy-adapter.json
 
       # AD-1 (spec §11.3): zero cryptography in an adapter, asserted. The
       # same patterns as Django's (tools/conformance/ad1_grep.py, #477); no
@@ -504,8 +520,8 @@ jobs:
         if: matrix.db == 'sqlite'
         working-directory: adapters/sqlalchemy
         run: |
-          python -m ruff check src tests
-          python -m mypy --strict src/fieldseal_sqlalchemy
+          python -m ruff check src tests scripts
+          python -m mypy --strict src/fieldseal_sqlalchemy scripts/coverage_report.py
 
   prisma-adapter:
     name: Prisma adapter (L1 + L2 + L4) on ${{ matrix.db }}
