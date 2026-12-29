@@ -10,8 +10,10 @@ and 3 hold ada's address, 2 and 4 share its index value.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import pickle
+import types
 
 import pytest
 from asgiref.sync import async_to_sync
@@ -28,11 +30,14 @@ from django.db.models import (
     When,
 )
 from django.db.models.functions import Coalesce
+from django.db.models.query import ModelIterable
 from django.db.models.signals import post_delete, post_init, pre_delete
-from django.db.models.sql.compiler import SQLCompiler
+from django.db.models.sql import DeleteQuery, InsertQuery, Query, UpdateQuery
+from django.db.models.sql.compiler import SQLCompiler, SQLUpdateCompiler
 from django.utils import timezone
 
 from fieldseal_django import FieldsealNotSupported, tenant_scope
+from fieldseal_django.query import compiles_for_a_write
 
 from . import test_tenant_lookup as tenants
 from .models import (
@@ -413,38 +418,206 @@ def test_a_receiver_may_ask_while_the_rows_are_fetched(rows, receivers):
     assert set(asked) <= {(False, 0)}
 
 
-@pytest.mark.parametrize("keeps_the_name", [True, False])
-def test_a_wrapped_method_is_stepped_over(rows, monkeypatch, keeps_the_name):
-    """A package can replace a method of Django's by one that calls it, a
-    tracer for example. The write is refused through it as without it."""
-    def wrap(owner, name):
-        method = getattr(owner, name)
+#: A read of candidates, each asking Django for its rows in another way.
+READS = {
+    "list": lambda qs: list(qs),
+    "len": lambda qs: len(qs),
+    "exists": lambda qs: qs.exists(),
+    "count": lambda qs: qs.count(),
+    "get": lambda qs: qs.get(pk=qs.order_by("pk").values("pk")[:1]),
+    "first": lambda qs: qs.first(),
+    "iterator": lambda qs: list(qs.iterator()),
+    "in_bulk": lambda qs: qs.in_bulk(),
+    "aggregate": lambda qs: qs.aggregate(n=Count("pk")),
+    "values_list": lambda qs: list(qs.values_list("pk", flat=True)),
+    "explain": lambda qs: qs.explain(),
+    "str": lambda qs: str(qs.query),
+    "a queryset around it": lambda qs: list(Visit.objects.filter(patient__in=qs)),
+    "count of one around it": lambda qs: Visit.objects.filter(
+        patient__in=qs).count(),
+    "str of one around it": lambda qs: str(
+        Visit.objects.filter(patient__in=qs).query),
+}
 
-        def wrapper(self, *args, **kwargs):
-            return method(self, *args, **kwargs)
 
-        if keeps_the_name:
-            wrapper = functools.wraps(method)(wrapper)
-            wrapper.__code__ = wrapper.__code__.replace(co_name=name)
-        monkeypatch.setattr(owner, name, wrapper)
+def _while_sending(ask):
+    """`ask` runs once, from below the cursor of the next write."""
+    def wrapper(execute, sql, *args):
+        if sql.startswith(("INSERT", "UPDATE", "DELETE")) and not asked:
+            asked.append(True)
+            asked.append(ask())
+        return execute(sql, *args)
 
-    wrap(QuerySet, "delete")
-    wrap(QuerySet, "_fetch_all")
-    for name in ("execute_sql", "execute_returning_sql"):
-        if hasattr(SQLCompiler, name):
-            wrap(SQLCompiler, name)
+    asked = []
+    return connection.execute_wrapper(wrapper), asked
 
-    def receiver(**kwargs):
-        pass
 
+CLEAN = {
+    "create": lambda r: Referral.objects.create(patient_id=r.pk(6)),
+    "update": lambda r: Referral.objects.filter(
+        patient=r.pk(6)).update(patient=r.pk(5)),
+    "delete": lambda r: Referral.objects.filter(patient=r.pk(6)).delete(),
+    "update_or_create": lambda r: Referral.objects.update_or_create(
+        pk=Referral.objects.get(patient=r.pk(6)).pk,
+        defaults={"patient_id": r.pk(5)}),
+}
+
+
+@pytest.mark.parametrize("read", READS.values(), ids=READS)
+@pytest.mark.parametrize("write", CLEAN.values(), ids=CLEAN)
+def test_a_read_made_while_a_write_is_sent_is_a_read(rows, read, write):
+    """An audit that reads from an `execute_wrapper`. Django asks for the
+    compiler of the read before the read has a statement, and the nearest one
+    is the write's."""
+    before = stored()
+    sending, asked = _while_sending(lambda: read(bucket()))
+    with sending:
+        write(rows)
+    assert len(asked) == 2 and stored() != before
+
+
+@pytest.mark.parametrize("read", READS.values(), ids=READS)
+@pytest.mark.parametrize("many", [False, True], ids=["create", "bulk_create"])
+def test_a_read_made_while_an_insert_is_built_is_a_read(
+        rows, monkeypatch, read, many):
+    """`Field.pre_save()` runs inside the `INSERT`'s own `as_sql()`."""
+    field = Referral._meta.get_field("patient")
+    asked = []
+
+    def pre_save(instance, add):
+        asked.append(read(bucket()))
+        return type(field).pre_save(field, instance, add)
+
+    monkeypatch.setattr(field, "pre_save", pre_save)
+    if many:
+        Referral.objects.bulk_create([Referral(patient_id=rows.pk(6))])
+    else:
+        Referral.objects.create(patient_id=rows.pk(6))
+    assert asked and Referral.objects.count() == 7
+
+
+def test_a_write_made_while_another_is_sent_is_refused(rows, receivers):
+    """The inner statement is asked about, and not the clean one around it."""
+    for act in (lambda qs: qs.delete(),
+                lambda qs: qs.update(patient=rows.pk(5))):
+        def ask(act=act):
+            refused(lambda: act(Referral.objects.filter(pk__in=sliced())))
+            refused(lambda: act(Referral.objects.filter(patient__in=bucket())))
+
+        sending, asked = _while_sending(ask)
+        with sending:
+            Referral.objects.create(patient_id=rows.pk(6))
+        assert len(asked) == 2
+
+
+class Compiles(SQLCompiler):
+    """Stands for one of Django's while it runs a statement: what it answers
+    is what a bucket compiled into that statement would be told."""
+
+    def __init__(self, query):
+        self.query = query
+
+    def execute_sql(self, *args, **kwargs):
+        return compiles_for_a_write()
+
+    execute_returning_sql = types.FunctionType(
+        execute_sql.__code__.replace(co_name="execute_returning_sql"), globals())
+
+
+class Updates(SQLUpdateCompiler):
+    def __init__(self, select):
+        self.select = select
+
+    def pre_sql_setup(self, *args, **kwargs):
+        return self.select.execute_sql()
+
+
+@pytest.mark.parametrize("runs", ["execute_sql", "execute_returning_sql"])
+def test_the_statement_says_whether_it_writes(runs):
+    """Every kind Django runs, whichever method it runs it with."""
+    for kind in (UpdateQuery, DeleteQuery, InsertQuery):
+        assert getattr(Compiles(kind(Referral)), runs)() == (
+            "An UPDATE, DELETE or INSERT")
+    assert getattr(Compiles(Query(Referral)), runs)() is None
+
+
+def test_a_select_run_to_build_an_update_is_part_of_it():
+    assert Updates(Compiles(Query(Referral))).pre_sql_setup() == (
+        "An UPDATE, DELETE or INSERT")
+
+
+def _simple(method):
+    def wrapper(self, *args, **kwargs):
+        return method(self, *args, **kwargs)
+    return wrapper
+
+
+def _same_name(method):
+    wrapper = functools.wraps(method)(_simple(method))
+    wrapper.__code__ = wrapper.__code__.replace(co_name=method.__name__)
+    return wrapper
+
+
+def _with_a_helper(method):
+    """What a tracer does: the frame that calls Django's method holds neither
+    the queryset nor its arguments."""
+    def span(call):
+        with contextlib.nullcontext():
+            return call()
+
+    def wrapper(*args, **kwargs):
+        return span(lambda: method(*args, **kwargs))
+    return wrapper
+
+
+WRAPPERS = {"simple": _simple, "the same name": _same_name,
+            "with a helper": _with_a_helper}
+
+
+@pytest.fixture(params=WRAPPERS.values(), ids=WRAPPERS)
+def wrap(request, monkeypatch):
+    def replace(owner, *names):
+        for name in names:
+            if hasattr(owner, name):
+                monkeypatch.setattr(owner, name,
+                                    request.param(getattr(owner, name)))
+    return replace
+
+
+@pytest.mark.parametrize("names", [
+    ("delete",), ("_fetch_all",), ("execute_sql", "execute_returning_sql"),
+    ("delete", "_fetch_all", "execute_sql", "execute_returning_sql")],
+    ids=["delete", "_fetch_all", "execute_sql", "all"])
+def test_a_wrapped_method_is_stepped_over(rows, receivers, wrap, names):
+    """A package can replace a method of Django's by one that calls it. The
+    write is refused through it as without it, and a clean one runs."""
+    wrap(QuerySet, *(name for name in names if hasattr(QuerySet, name)))
+    wrap(SQLCompiler, *(name for name in names if hasattr(SQLCompiler, name)))
     chosen = Referral.objects.filter(pk__in=sliced())
     refused(lambda: chosen.update(patient=rows.pk(6)))
-    pre_delete.connect(receiver, sender=Referral)
-    try:
-        refused(lambda: Referral.objects.filter(pk__in=sliced()).delete())
-        assert Referral.objects.filter(patient=rows.pk(6)).delete()[0] == 1
-    finally:
-        pre_delete.disconnect(receiver, sender=Referral)
+    refused(lambda: Referral.objects.filter(pk__in=sliced()).delete())
+    assert Referral.objects.filter(patient=rows.pk(6)).delete()[0] == 1
+
+
+class ACopy(ModelIterable):
+    def __iter__(self):
+        plain = self.queryset._chain()
+        plain._iterable_class = ModelIterable
+        yield from plain
+
+
+class ACopysIterable(ModelIterable):
+    def __iter__(self):
+        yield from ModelIterable(self.queryset._chain())
+
+
+@pytest.mark.parametrize("iterable", [ACopy, ACopysIterable])
+def test_rows_fetched_through_a_copy_are_still_the_deletes(
+        rows, receivers, iterable):
+    chosen = Referral.objects.filter(pk__in=sliced())
+    chosen._iterable_class = iterable
+    assert rows.numbers(r.patient_id for r in chosen._chain()) == {4}
+    refused(chosen.delete)
 
 
 class With:
