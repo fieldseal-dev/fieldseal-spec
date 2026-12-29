@@ -220,6 +220,24 @@ def test_a_legacy_value_that_cannot_be_read_is_a_failure(open_app: Open
         3, 2, 0, {"RENDERING_REFUSED": 1})
 
 
+def test_the_census_reads_no_legacy_value(open_app: Open) -> None:
+    """Only whether it is NULL: reading and converting every one would cost
+    a pass over the plaintext."""
+    converted(open_app, emails(3))
+    reader = open_app(mode="readonly")
+    seen: list[str] = []
+
+    @sa.event.listens_for(reader.engine, "before_cursor_execute")
+    def note(conn: Any, cur: Any, sql: str, *rest: Any) -> None:
+        if "email_old" in sql:
+            seen.append(sql)
+
+    reader.verify(sources=TWO)
+    census, *sample = seen
+    assert "email_old IS NULL" in census and "email_old AS" not in census
+    assert len(sample) == 3 and all("email_old AS" in s for s in sample)
+
+
 def test_a_legacy_value_the_codec_refuses_is_a_failure(open_app: Open
                                                        ) -> None:
     app = converted(open_app, emails(2))
