@@ -415,6 +415,12 @@ reindex APP.Model --target FIELD=INDEX_ID`
 Changing an index's declaration in place is refused by `migrate`, and the
 message names this route.
 
+A first index over a column that already holds rows takes the same route, and
+so does an index you removed and want back: rows written without it have no
+index value, so a lookup would miss them. `migrate` refuses to put either
+straight into `index=` when the column holds values. To bring an index back,
+drop its column too, so that it starts empty.
+
 ## Settings
 
 | Key | Required | Meaning |
