@@ -103,7 +103,7 @@ def legacy(make_engine: Callable[..., Engine]) -> Any:
         md = sa.MetaData()
         # Written under another name: a live installation from another test
         # would refuse a write to a second `fs_patient`.
-        before = sa.Table("fs_legacy", sa.MetaData(),
+        before = sa.Table("fs_was_plain", sa.MetaData(),
                           sa.Column("id", sa.Integer, primary_key=True),
                           sa.Column("email", kind))
         t = sa.Table("fs_patient", md,
@@ -117,12 +117,12 @@ def legacy(make_engine: Callable[..., Engine]) -> Any:
             before.create(c)
             c.execute(before.insert(), {"id": 1, "email": value})
             if shape == "left":
-                c.exec_driver_sql("ALTER TABLE fs_legacy RENAME TO fs_patient")
+                c.exec_driver_sql("ALTER TABLE fs_was_plain RENAME TO fs_patient")
             else:
                 c.exec_driver_sql("CREATE TABLE fs_patient "
                                   "(id INTEGER PRIMARY KEY, email BLOB)")
                 c.exec_driver_sql(
-                    "INSERT INTO fs_patient SELECT * FROM fs_legacy")
+                    "INSERT INTO fs_patient SELECT * FROM fs_was_plain")
                 assert c.exec_driver_sql(
                     "SELECT typeof(email) FROM fs_patient").scalar() != "blob"
         client = install(engine, metadata=md,
@@ -136,7 +136,7 @@ def legacy(make_engine: Callable[..., Engine]) -> Any:
 
 
 def _drop(c: sa.Connection) -> None:
-    for name in ("fs_legacy", "fs_patient"):
+    for name in ("fs_was_plain", "fs_patient"):
         c.exec_driver_sql(f"DROP TABLE IF EXISTS {name} "
                           + ("CASCADE" if DB == "postgres" else ""))
 
