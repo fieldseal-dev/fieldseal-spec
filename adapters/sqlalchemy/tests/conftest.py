@@ -209,3 +209,33 @@ def clinic(make_engine: Callable[..., Engine]) -> Iterator[Clinic]:
     md.drop_all(engine)
     Base.registry.dispose()
     gc.collect()
+
+
+@pytest.fixture
+def open_app(tmp_path: Path) -> Iterator[Callable[..., Any]]:
+    """`open_app(**declarations)`: an application over the backfill tests' one
+    database (`backfill_harness.App`)."""
+    from . import backfill_harness as h
+    engines: list[sa.Engine] = []
+
+    def make(*, engine: dict[str, Any] | None = None, **kw: Any) -> Any:
+        e = sa.create_engine(h.database_url(tmp_path), hide_parameters=True,
+                             **(engine or {}))
+        if not engines:
+            h.reset(e)
+        engines.append(e)
+        return h.App(e, **kw)
+
+    yield make
+    if engines:
+        with engines[0].begin() as c:
+            c.exec_driver_sql("DROP TABLE bf_person")
+        h.state.state_metadata.drop_all(engines[0])
+    for e in engines:
+        e.dispose()
+
+
+@pytest.fixture(params=["in_place", "two_columns"])
+def shape(request: Any) -> Any:
+    from .backfill_harness import Shape
+    return Shape(request.param)

@@ -1,0 +1,251 @@
+"""`fieldseal-sqlalchemy backfill` as an operator runs it (`docs/31` §12.2,
+§12.3; PROCEDURE §9)."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+import types
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+
+from fieldseal_sqlalchemy import cli
+from fieldseal_sqlalchemy.backfill import report, state, state_metadata
+
+from .backfill_harness import App, database_url, emails, leaks
+from .conftest import DB
+
+pytestmark = pytest.mark.filterwarnings(
+    "ignore::fieldseal.errors.FieldsealWarning")
+
+SQLITE = DB == "sqlite"
+SEEN = "--acknowledge-preexisting-backups"
+KEPT = "--acknowledge-in-place-conversion"
+PROCEDURE = (Path(__file__).parents[3] / "tools/backfill/PROCEDURE.md"
+             ).read_text(encoding="utf-8")
+
+
+class Tool:
+    """The command, with a setup module over the test's database."""
+
+    def __init__(self, open_app: Callable[..., App], capsys: Any,
+                 monkeypatch: Any) -> None:
+        self.app = open_app()
+        self.jobs: list[str] = []
+        self.capsys = capsys
+        self.output = ""
+
+        def setup(job: str) -> Any:
+            self.jobs.append(job)
+            return open_app().engine
+
+        module = types.ModuleType("bf_setup")
+        module.setup = setup  # type: ignore[attr-defined]
+        module.not_callable = 3  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "bf_setup", module)
+        self.module = module
+
+    def __call__(self, *args: str, setup: str = "bf_setup:setup"
+                 ) -> tuple[int, str, str]:
+        self.capsys.readouterr()
+        code = cli.main(["backfill", *args, "--setup", setup])
+        out, err = self.capsys.readouterr()
+        self.output += out + err
+        return code, out, err
+
+
+@pytest.fixture
+def tool(open_app: Any, capsys: Any, monkeypatch: Any) -> Tool:
+    return Tool(open_app, capsys, monkeypatch)
+
+
+def text(number: int) -> str:
+    """§9's text of that number, from the procedure itself."""
+    part = PROCEDURE.split(f"\n**{number}. ", 1)[1]
+    found = re.search(r"```\n(.*?)\n```", part, re.S)
+    assert found is not None
+    return found[1]
+
+
+def test_the_texts_are_the_procedures() -> None:
+    assert report.PREEXISTING_BACKUPS == text(1)
+    assert report.IN_PLACE_CONVERSION == text(6)
+
+
+def test_bf01_a_run_through_the_command(tool: Tool) -> None:
+    values = emails(12)
+    tool.app.seed("email_old", values)
+    code, out, err = tool("encrypt", "bf_person", "--columns", "email",
+                          "--source", "email=email_old", SEEN,
+                          "--rows-per-second", "100000",
+                          "--sqlite-yield", "0.1")
+    assert (code, err) == (0, "")
+    assert tool.jobs == ["encrypt"]
+    lines = out.splitlines()
+    assert "job encrypt, new, table bf_person" in lines[0]
+    assert lines[1].startswith('config: {"columns":')
+    assert "batch_seconds=1" in lines[2]
+    assert ("sqlite_yield=0.1" in lines[2]) == SQLITE
+    assert "lag throttling: not active" in lines[3]
+    doc = json.loads(lines[-1])
+    assert (doc["status"], doc["values_written"], doc["fully_converted"],
+            doc["failures_by_code"]) == ("complete", 12, True, {})
+    assert "NOT fully converted" not in out
+    assert list(tool.app.values("email").values()) == values
+    assert leaks(tool.output, tool.app, values) == []
+
+
+def test_bf10_a_table_with_rows_needs_the_acknowledgement(
+        tool: Tool) -> None:
+    args = ("encrypt", "bf_person", "--columns", "email", "--source",
+            "email=email_old")
+    assert tool(*args)[0] == 0  # an empty table needs none
+    tool.app.seed("email_old", ["a@x.com"])
+    before = tool.app.stored(), tool.app.runs()
+    code, out, err = tool(*args)
+    assert code == 1
+    assert out == text(1) + "\n"
+    assert SEEN in err and "Nothing was written" in err
+    assert (tool.app.stored(), tool.app.runs()) == before
+    assert tool(*args, SEEN)[0] == 0
+
+
+def test_bf27_an_in_place_run_on_postgres_needs_the_conversion_flag(
+        tool: Tool) -> None:
+    """None is named on SQLite, whose conversions keep the value or fail."""
+    tool.app.seed("email", [b"a@x.com"])
+    args = ("encrypt", "bf_person", "--columns", "email")
+    code, out, err = tool(*args, SEEN)
+    if SQLITE:
+        assert code == 0
+        return
+    assert code == 1
+    assert out == text(6) + "\n  bf_person.email\n"
+    assert KEPT in err and SEEN not in err
+    assert tool.app.runs() == []
+    code, out, err = tool(*args)
+    assert out == text(1) + "\n" + text(6) + "\n  bf_person.email\n"
+    assert SEEN in err and KEPT in err
+    assert tool(*args, SEEN, KEPT)[0] == 0
+    # nor for two columns, whose legacy column was not converted
+    tool.app.sql("UPDATE bf_person SET email_old = 'b@x.com'")
+    assert tool(*args, SEEN, "--source", "email=email_old")[0] == 0
+
+
+def test_a_stopped_run_is_resumed_without_acknowledging_again(
+        tool: Tool) -> None:
+    tool.app.seed("note_old", emails(20),
+                  tenant=lambda i: None if i < 7 else "acme")
+    code, out, err = tool(
+        "encrypt", "bf_person", "--columns", "note", "--source",
+        "note=note_old", "--tenant", "tenant", SEEN, "--max-failures", "3",
+        "--rows-per-second", "100000")
+    assert code == 1 and "stopped at --max-failures" in err
+    # the first line after the start's says so (PROCEDURE §9 item 4)
+    assert out.splitlines()[4] == report.NOT_CONVERTED
+    (run_id, _), = tool.app.runs()
+    code, out, _ = tool("resume", run_id, "--rows-per-second", "100000")
+    assert code == 0 and "resumed" in out.splitlines()[0]
+    doc = json.loads(out.splitlines()[-1])
+    assert doc["values_written"] == 13
+    assert doc["failures_by_code"] == {"CONTEXT_UNAVAILABLE": 7}
+    assert doc["fully_converted"] is False
+    assert tool.jobs == ["encrypt", "resume"]
+    code, _, err = tool("resume", run_id)
+    assert code == 1 and "`complete`, not `running`" in err
+    assert tool("resume", "nope")[0] == 1
+
+
+def test_abandon_and_what_it_says(tool: Tool) -> None:
+    tool.app.seed("email_old", emails(12))
+    kw: dict[str, Any] = {"sources": {"email": "email_old"}}
+    run_id = tool.app.killed(2, **kw)
+    code, _, err = tool("encrypt", "bf_person", "--columns", "email",
+                        "--source", "email=email_old", SEEN)
+    assert code == 1 and run_id in err and "backfill resume" in err
+    code, out, _ = tool("abandon", run_id)
+    assert code == 0 and "stay converted" in out
+    assert tool("abandon", run_id)[0] == 1
+    assert tool.app.runs() == [(run_id, "abandoned")]
+
+
+def test_init_and_a_database_without_the_tables(tool: Tool) -> None:
+    state_metadata.drop_all(tool.app.engine)
+    code, _, err = tool("encrypt", "bf_person", "--columns", "email")
+    assert code == 1 and "backfill init" in err
+    code, out, _ = tool("init")
+    assert code == 0
+    assert all(t.name in out for t in state._TABLES)
+    assert tool("init")[1] == "All three state tables already exist.\n"
+    assert tool.jobs[-1] == "init"
+
+
+def test_bf16_a_database_error_is_named_by_type_only(
+        tool: Tool, monkeypatch: Any) -> None:
+    def broken(*args: Any) -> None:
+        raise sa.exc.DataError("x", None, ValueError("a@secret.example"))
+
+    monkeypatch.setattr(state, "require_tables", broken)
+    code, out, err = tool("encrypt", "bf_person", "--columns", "email")
+    assert code == 1
+    assert "a ValueError" in err and "secret" not in out + err
+
+
+@pytest.mark.parametrize("setup, message", [
+    ("bf_setup", "is not <module>:<function>"),
+    ("bf_nowhere:setup", "no module named 'bf_nowhere'"),
+    ("bf_setup:nothing", "is not a function"),
+    ("bf_setup:not_callable", "is not a function")])
+def test_a_setup_that_cannot_be_used(
+        tool: Tool, setup: str, message: str) -> None:
+    code, _, err = tool("init", setup=setup)
+    assert code == 2 and message in err
+
+
+def test_what_the_setup_returns_is_checked(tool: Tool, tmp_path: Path) -> None:
+    returned: list[Any] = [None]
+    tool.module.setup = lambda job: returned[0]  # type: ignore[attr-defined]
+    assert "returned a NoneType" in tool("init")[2]
+    returned[0] = sa.create_engine(database_url(tmp_path))
+    code, _, err = tool("init")
+    assert code == 1 and "install() was never called" in err
+    if SQLITE:
+        from sqlalchemy.ext.asyncio import create_async_engine
+        returned[0] = create_async_engine("sqlite+aiosqlite://")
+        code, _, err = tool("init")
+        assert code == 2 and "async engine" in err
+
+
+@pytest.mark.parametrize("args, message", [
+    (("--source", "email"), "COLUMN=LEGACY_COLUMN"),
+    (("--source", "email=email_old", "--source", "email=note_old"), "twice"),
+    (("--batch-size", "0"), "--batch-size"),
+    (("--rows-per-second", "inf"), "--rows-per-second")])
+def test_bad_arguments_are_refused_before_anything_is_read(
+        tool: Tool, args: tuple[str, ...], message: str) -> None:
+    code, _, err = tool("encrypt", "bf_person", "--columns", "email", *args)
+    assert code == 1 and message in err
+
+
+def test_alembic_leaves_the_state_tables_alone(tool: Tool) -> None:
+    """docs/31 §12.7: with `state_metadata` beside the application's."""
+    from alembic.autogenerate import produce_migrations
+    from alembic.migration import MigrationContext
+
+    def proposed(target: Any) -> list[str]:
+        with tool.app.engine.connect() as c:
+            script = produce_migrations(MigrationContext.configure(c), target)
+        assert script.upgrade_ops is not None
+        return [type(op).__name__ + " " + str(getattr(op, "table_name", ""))
+                for op in script.upgrade_ops.ops]
+
+    ours = {t.name for t in state._TABLES}
+    alone = proposed(tool.app.md)
+    assert {f"DropTableOp {n}" for n in ours} <= set(alone)
+    both = proposed([tool.app.md, state_metadata])
+    assert not [op for op in both if op.split()[-1] in ours]
