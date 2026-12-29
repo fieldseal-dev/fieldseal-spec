@@ -25,6 +25,7 @@ import { buildContext, type ContextOptions } from "../context.ts";
 import { FieldsealConfigurationError } from "../errors.ts";
 import { relationTarget, type ResolvedMap, type ResolvedModel } from "../fieldmap.ts";
 import type { Journal } from "../journal.ts";
+import { namingTenantFilter } from "../tenantlookup.ts";
 
 export interface ReadCtx {
   readonly client: Fieldseal;
@@ -41,11 +42,17 @@ export interface ReadCtx {
    * hook never fails a read the core already counted.
    */
   readonly onPlaintextRead?: ((model: string, field: string) => void) | undefined;
+  /**
+   * The models whose rows a lookup on a `tenant_bound` field chose (#556). A
+   * decrypt that fails in such a row, or in a relation read under it, names the
+   * tenant filter.
+   */
+  readonly tenantLookups?: ReadonlySet<string> | undefined;
 }
 
 /** Decrypt in place, recursing through `include`d relations. */
 export function applyReads(model: ResolvedModel, result: unknown, ctx: ReadCtx): unknown {
-  return readNode(model, result, ctx, groupByKeys(ctx));
+  return readNode(model, result, ctx, groupByKeys(ctx), false);
 }
 
 /**
@@ -69,12 +76,14 @@ function readNode(
   result: unknown,
   ctx: ReadCtx,
   keep: ReadonlySet<string>,
+  underLookup: boolean,
 ): unknown {
   if (Array.isArray(result)) {
-    for (const row of result) readNode(model, row, ctx, keep);
+    for (const row of result) readNode(model, row, ctx, keep, underLookup);
     return result;
   }
   if (!isRecord(result)) return result;
+  const looked = underLookup || ctx.tenantLookups?.has(model.model) === true;
 
   for (const enc of model.encrypted) {
     if (!(enc.field in result)) continue;
@@ -109,7 +118,12 @@ function readNode(
     }
 
     const fieldCtx = buildContext(model, enc, ctx.rootArgs, ctx.operation, ctx.context);
-    const plain = ctx.client.decrypt(envelope, fieldCtx);
+    let plain: Uint8Array;
+    try {
+      plain = ctx.client.decrypt(envelope, fieldCtx);
+    } catch (e) {
+      throw looked && enc.tenantBound ? namingTenantFilter(e) : e;
+    }
 
     // The per-field form of the core's plaintext-read count (spec §10.3): model
     // and field, never the value. It fires at the core's own point, so the two
@@ -149,7 +163,7 @@ function readNode(
   for (const rel of model.relations) {
     const nested = result[rel.field];
     if (nested === null || nested === undefined) continue;
-    readNode(relationTarget(ctx.map, model, rel), nested, ctx, EMPTY);
+    readNode(relationTarget(ctx.map, model, rel), nested, ctx, EMPTY, looked);
   }
 
   return result;

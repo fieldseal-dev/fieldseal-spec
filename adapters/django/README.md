@@ -240,7 +240,9 @@ encrypted column, the adapter stores a short keyed hash of each value in the
 `_bidx` column. `filter(email=v)` hashes `v` the same way and looks for
 matching hashes. The hash is deliberately truncated, so unrelated values share
 hashes: the database returns a few extra rows, and the adapter decrypts every
-candidate and drops the ones that do not match before you see them.
+candidate and drops the ones that do not match before you see them. On a
+tenant-bound column, a lookup also needs your own tenant filter: see
+[*Filter every lookup by tenant*](#filter-every-lookup-by-tenant).
 
 The options decide what counts as a match, how hard the hashes are to attack,
 and how much the index reveals. Choose them before the first write: changing
@@ -459,19 +461,82 @@ warm in each worker instead, so the warmed keys are not copied into all of them.
 
 ## Tenant binding
 
-Set `FieldsealMeta(table_uuid=..., tenant_bound=True)`, then write and read
-inside a tenant scope:
+Set `FieldsealMeta(table_uuid=..., tenant_bound=True)`, and keep the tenant in
+a plaintext column of your own, which lookups filter on:
+
+```python
+class Patient(models.Model):
+    tenant_id = models.CharField(max_length=50, db_index=True)
+    ...                                                   # as in the Quickstart
+    fieldseal = FieldsealMeta(table_uuid="…", tenant_bound=True)
+```
+
+Then write and read inside a tenant scope:
 
 ```python
 from fieldseal_django import tenant_scope
 
-with tenant_scope(b"tenant-a"):
-    Patient.objects.create(name="Ada Lovelace", email="ada@example.com")
+tenant = "tenant-a"
+with tenant_scope(tenant):
+    Patient.objects.create(tenant_id=tenant, name="Ada Lovelace", email="ada@example.com")
 ```
 
 A write to a tenant-bound column with no tenant set is refused. A row written
 for one tenant fails to decrypt under another: the binding is cryptographic,
 not a filter.
+
+### Filter every lookup by tenant
+
+**When you look up a tenant-bound column, filter on your own tenant column in
+the same query.** Here it is the `tenant_id` above:
+
+```python
+with tenant_scope(tenant):
+    Patient.objects.get(email="ada@example.com", tenant_id=tenant)
+```
+
+Index values are short on purpose, so another tenant's row can have the same
+one by chance. The database returns that row too, it cannot be decrypted under
+the tenant in scope, and the whole query raises, even when the tenant's own row
+is there. It happens more often as the other tenants' rows grow: with 20,000 of
+them at `truncate_bits=15`, 132 of 300 lookups failed without the filter and
+none with it. A lookup for a value nobody has fails as often.
+
+A row loaded with the matched one, by `select_related` or `prefetch_related`,
+fails the same way when it is another tenant's. If its table has a tenant-bound
+column, filter that table too, as in `filter(patient__tenant_id=tenant)` or the
+queryset of a `Prefetch`.
+
+The error is `CommitmentInvalid`, or `KeyUnavailable` when the key provider has
+not loaded the other tenant's keys. Its message says to check for the filter
+first, and what else it can be when the filter is there: a damaged row, or a
+key of your own tenant that is not available. Two cases raise the same error
+without that hint:
+
+- A row loaded by `prefetch_related`, except under `iterator()`.
+- A lookup inside another query, as in
+  `filter(pk__in=Patient.objects.filter(email=v).candidates())`. The filter
+  belongs in the inner lookup.
+
+The adapter cannot add the filter, because it does not know which column holds
+your tenant. It does not skip the row either, because a damaged row can fail
+the same way, and would then read as "not found".
+
+**`.candidates()` needs the filter even more.** It returns every row whose index
+value matches, and without the filter that includes other tenants' rows.
+Reading the encrypted column of such a row raises, but `update()`, `delete()`,
+`count()`, `exists()` and a query that does not read the column have nothing to
+decrypt, so on `.candidates()` they can change, delete or count another
+tenant's rows with no error. (A `delete()` that has to load the rows first, for a
+cascading relation or a delete signal, does read the column unless `only()` left
+it out, so it raises and deletes nothing.) With the filter they still act on this
+tenant's rows that only share the index value, so prefer the verified rows:
+
+```python
+with tenant_scope(tenant):
+    found = Patient.objects.filter(email="ada@example.com", tenant_id=tenant)
+    Patient.objects.filter(pk__in=[p.pk for p in found]).delete()
+```
 
 For requests, subclass `TenantMiddleware` to return each request's tenant, and
 list it before any middleware that touches a tenant-bound column:
@@ -585,12 +650,46 @@ determinable for that column (`docs/12` §7).
 | | `update()` and `delete()` on a query filtered on the column |
 | | Lookup expressions passed positionally, such as `filter(Exact(F("field"), v))`; use `filter(field=v)` |
 | | Filtering, ordering or grouping through an `annotate()` or `alias()` name for the column |
+| | `distinct("other_field")` on a query filtered on the column |
+| `qs & other`: both sides' filters are re-checked | `qs \| other` and `qs ^ other` when either side filters on the column |
 
 Counts, `exists()` and `get()` answer for the verified rows, not the
 candidates. Slicing is refused because the database would apply `LIMIT` before
 the re-check; to paginate, fetch the verified rows and page through them in
 Python. If you need the unchecked candidates, `.candidates()` returns them and
 says so; it does not lift the refusals on negation or ordering.
+
+`qs | other` is refused because a row may be there only for the other side, so
+the re-check cannot decide it. For several values of one column use
+`filter(field__in=[a, b])`; otherwise fetch the verified rows and combine their
+primary keys, `other | Model.objects.filter(pk__in=[o.pk for o in qs])`.
+Starting from `Model.objects.none()` is fine. `.candidates()` on one side of
+`&` leaves the other side's re-check on.
+
+`qs.query = other.query`, the way Django documents restoring a pickled query,
+keeps the re-check when `qs` comes from the model's own manager. A plain Django
+`QuerySet`, such as `Model._base_manager.all()`, cannot re-check and raises
+instead. So does a condition on the column put straight on the `Query`
+(`qs.query.add_q(...)`). A query, unlike a queryset, that was pickled by
+version 0.4.0 or earlier with a filter on the column has to be built again.
+
+A query filtered on the column cannot go inside a common table expression
+(django-cte's `CTE(qs)`): the database would answer from the unchecked rows, so
+it raises. Filter the queryset around the CTE instead, or build the CTE from the
+verified primary keys, `CTE(Model.objects.filter(pk__in=[o.pk for o in qs]))`.
+
+Clear caches that hold pickled querysets or queries when you upgrade from 0.4.0
+or roll back to it. A queryset cached by 0.4.0 keeps the rows it was cached
+with, so one built with `&`, `|` or `^` still returns unchecked or missing rows.
+It raises if it runs again, unless one side was `.candidates()`: then it stays
+unchecked, also for `update()` and `delete()`. And 0.4.0 cannot load a query on
+the column that a later version pickled: it raises `AttributeError` naming
+`_VerifiedQuery`. Rows cached without `prefetch_related()` are not affected.
+
+On a model with an encrypted column, `exclude(pk__in=...)`, `difference()` and
+`Exists()` refuse a queryset that holds `.candidates()` rows at any depth, not
+only directly. On any other model nothing refuses them, and the answer can miss
+rows. Use the verified primary keys in both.
 
 Two more things do not go through the adapter:
 

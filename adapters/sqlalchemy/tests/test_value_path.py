@@ -21,12 +21,11 @@ from fieldseal_sqlalchemy import (
     FieldsealNotSupported,
     IndexColumn,
     fieldseal_table,
-    install,
     tenant_scope,
 )
 from fieldseal_sqlalchemy.types import IndexValue, Sealed
 
-from .conftest import C_EMAIL, T_PATIENT, client_kwargs, email_index
+from .conftest import C_EMAIL, T_PATIENT, client_kwargs, email_index, install
 
 Patients = tuple[Engine, sa.Table, Fieldseal]
 

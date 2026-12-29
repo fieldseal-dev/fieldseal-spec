@@ -10,7 +10,14 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.dialects import mysql, postgresql, sqlite
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, aliased, mapped_column
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    Session,
+    aliased,
+    mapped_column,
+    relationship,
+)
 from sqlalchemy.sql.elements import BindParameter
 
 from fieldseal_sqlalchemy import Encrypted, IndexColumn
@@ -327,3 +334,73 @@ def test_a_mapper_unmarked_in_mapper_configured_stays_unconfigurable() -> None:
     finally:
         event.remove(Mapper, "mapper_configured", refuse)
         reg.dispose()
+
+
+# -- what `reads.py` and `lookups.py` lean on (docs/31 §3) --------------------
+
+
+def test_a_select_holds_what_the_read_check_walks() -> None:
+    from sqlalchemy.dialects.postgresql import distinct_on
+    from sqlalchemy.orm import joinedload, with_loader_criteria
+
+    q = sa.select(t.c.id).where(t.c.x == "a").distinct()
+    assert q._raw_columns == [t.c.id] and len(q._where_criteria) == 1
+    assert q._distinct is True and q._distinct_on == ()
+    assert (q._having_criteria, q._order_by_clauses, q._group_by_clauses,
+            q._setup_joins, q._memoized_select_entities) == ((),) * 5
+    assert (q._limit_clause, q._offset_clause, q._fetch_clause,
+            q._pre_columns_clause) == (None,) * 4
+    ext = sa.select(t.c.id).ext(distinct_on(t.c.x))
+    assert ext._distinct is True and ext._pre_columns_clause is not None
+    o = sa.Table("o", sa.MetaData(), sa.Column("id", sa.Integer))
+    (target, on, left, flags), = sa.select(t.c.id).join(
+        o, o.c.id == t.c.id, isouter=True)._setup_joins
+    assert target is o and flags == {"isouter": True, "full": False}
+    assert [type(e).__name__ for e in sa.select(t.c.id).order_by(
+        "x")._order_by_clauses] == ["_textual_label_reference"]
+    assert t.c.email._tq_label == "t_email"
+
+    class Base(DeclarativeBase):
+        pass
+
+    class A(Base):
+        __tablename__ = "a"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        bs: Mapped[list["B"]] = relationship()
+
+    class B(Base):
+        __tablename__ = "b"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        a_id: Mapped[int] = mapped_column(sa.ForeignKey("a.id"))
+
+    crit = A.id == 1
+    assert with_loader_criteria(A, crit).where_criteria is not None
+    load, = joinedload(A.bs.and_(B.id == 1)).context
+    assert len(load._extra_criteria) == 1
+    Base.registry.dispose()
+
+
+def test_a_negated_comparison_turns_its_operator() -> None:
+    """`reads._term` reads a negated lookup off the operator."""
+    from sqlalchemy.sql import operators
+
+    assert (~(t.c.x == "a")).operator is operators.ne
+    assert (~t.c.x.in_(["a"])).operator is operators.not_in_op
+    assert (~sa.or_(t.c.x == "a", t.c.id == 1)).operator is operators.inv
+
+
+def test_a_result_is_rebuilt_from_checked_rows() -> None:
+    """`lookups._filtered`: a frozen result takes new rows and keeps its
+    keys, and the state behind `unique()` moves to it."""
+    e = sa.create_engine("sqlite://")
+    md.create_all(e)
+    with Session(e) as s:
+        s.execute(t.insert(), [{"id": 1, "x": "a"}, {"id": 2, "x": "b"}])
+        r = s.execute(sa.select(t.c.id, t.c.x, t.c.x.label("extra")))
+        assert not r._unique_filter_state
+        frozen = r.freeze()
+        assert len(frozen.metadata._keys) == 3
+        out = frozen.with_new_rows(frozen.data[1:])().columns(0, 1)
+        assert list(out.keys()) == ["id", "x"]
+        assert out._attributes.union({"k": 1})["k"] == 1
+        assert out.all() == [(2, "b")]

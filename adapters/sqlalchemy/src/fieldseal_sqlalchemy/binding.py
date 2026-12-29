@@ -12,12 +12,19 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from fieldseal import UNICODE_VERSION, FieldContext, Fieldseal, first_unassigned
-from fieldseal.errors import InvalidArgument
+from fieldseal import (
+    UNICODE_VERSION,
+    FieldContext,
+    Fieldseal,
+    first_unassigned,
+    normalize,
+)
+from fieldseal.errors import CommitmentInvalid, InvalidArgument, KeyUnavailable
 
 from . import codec
 from .context import require_tenant
 from .errors import FieldsealUnindexable
+from .tenantlookup import note_tenant_bound_read
 
 
 @dataclass(eq=False)
@@ -54,11 +61,14 @@ class ColumnBinding:
         """
         rendered = codec.render(self.kind, value)
         ctx = self.context()
-        operand: str | bytes = value if self.kind == "string" else rendered
+        operand = self._operand(value, rendered)
         derived: dict[IndexBinding, bytes] = {}
         for idx in self.indexes:
             derived[idx] = idx.derive(operand, ctx)
         return self.client.encrypt(rendered, ctx), derived
+
+    def _operand(self, value: Any, rendered: bytes) -> str | bytes:
+        return value if self.kind == "string" else rendered
 
     def decrypt(self, raw: bytes) -> Any:
         """Decrypt and parse a stored value (`docs/31` §2.1 item 4).
@@ -69,7 +79,12 @@ class ColumnBinding:
         """
         ctx = self.context()
         decrypted = self.client.is_ciphertext(raw)
-        plaintext = self.client.decrypt(raw, ctx)
+        try:
+            plaintext = self.client.decrypt(raw, ctx)
+        except (CommitmentInvalid, KeyUnavailable) as e:
+            if self.tenant_bound:
+                note_tenant_bound_read(e)
+            raise
         return codec.parse(self.kind, plaintext, label=self.label,
                            decrypted=decrypted)
 
@@ -82,7 +97,8 @@ class IndexBinding:
     building: bool
     label: str
 
-    def derive(self, operand: str | bytes, ctx: FieldContext) -> bytes:
+    def derive(self, operand: str | bytes, ctx: FieldContext, *,
+               lookup: bool = False) -> bytes:
         """The index value under the source's context retargeted to this
         index (spec §7.2), or `FieldsealUnindexable` under `refuse`."""
         try:
@@ -91,36 +107,68 @@ class IndexBinding:
         except InvalidArgument:
             pass
         # Raised outside the `except`, so the core's error is not chained.
-        raise unindexable(self.label, self.normalize, operand)
+        raise unindexable(self.label, self.normalize, operand, lookup=lookup)
+
+    def lookup(self, value: Any) -> bytes:
+        """The index value a query for `value` compares, under the source's
+        context and the tenant bound now (`docs/31` §3.1)."""
+        src = self.source
+        return self.derive(src._operand(value, codec.render(src.kind, value)),
+                           src.context(), lookup=True)
+
+    def equality(self, value: Any) -> tuple[bool, bytes]:
+        """What spec §7.5 compares `value` by: the declared normalizer's
+        output, or, where that normalizer refuses the value, the value's raw
+        plaintext bytes. Two refused values are therefore equal only byte for
+        byte, which is what tells rows sharing `on_unindexable="bucket"`'s
+        one marker apart. The flag keeps the two kinds from meeting."""
+        src = self.source
+        rendered = codec.render(src.kind, value)
+        try:
+            return True, normalize(self.normalize,
+                                   src._operand(value, rendered))
+        except InvalidArgument:
+            return False, rendered
 
 
-def unindexable(label: str, normalizer: str,
-                operand: str | bytes) -> FieldsealUnindexable:
+def unindexable(label: str, normalizer: str, operand: str | bytes, *,
+                lookup: bool = False) -> FieldsealUnindexable:
     """`docs/31` §10's refusal, in `docs/12` §10.2's message shape: the
     character and its position in code points for the person, the code point
     and the pinned Unicode version for the engineer. The position comes from
     the core's `first_unassigned`, never from a table of this package's own.
+    A lookup is refused in its own words: nothing was being saved.
     """
+    verb = "search for" if lookup else "save"
     found = first_unassigned(operand) if isinstance(operand, str) else None
     if found is None:
-        user = ("We can't save this value yet -- our systems don't recognise "
+        user = (f"We can't {verb} this value yet -- our systems don't recognise "
                 "part of it. This is a gap on our side, not a problem with "
-                "your value. Contact support and we can enter it manually.")
+                "your value." + ("" if lookup else " Contact support and we "
+                                 "can enter it manually."))
         detail = f"normalizer {normalizer!r} refused the value"
     else:
         n = found.offset + 1
         suffix = ("th" if 10 <= n % 100 <= 20
                   else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th"))
         user = (
-            "We can't save this value yet. Our systems don't recognise the "
+            f"We can't {verb} this value yet. Our systems don't recognise the "
             f"character {chr(found.code_point)} ({n}{suffix} character). This "
             "is a gap on our side, not a problem with your value -- it's a "
-            "character we haven't added support for yet. You can save with a "
-            "different spelling, or contact support and we can enter it "
-            "manually.")
+            "character we haven't added support for yet. You can "
+            + ("try a different spelling." if lookup else
+               "save with a different spelling, or contact support and we "
+               "can enter it manually."))
         detail = (f"U+{found.code_point:04X} at code point {found.offset} is "
                   f"not assigned in Unicode {UNICODE_VERSION}, which "
                   f"{normalizer!r} is pinned to")
+    if lookup:
+        return FieldsealUnindexable(
+            f"{label}: the value cannot be looked up ({detail}). The index "
+            "is declared on_unindexable='refuse', so the adapter wrote no row "
+            "with it; the "
+            "query was refused rather than answered with no rows (docs/31 "
+            "§10, docs/09 §7.2).", label=label, user_message=user)
     return FieldsealUnindexable(
         f"{label}: the value cannot be indexed ({detail}). The index is "
         "declared on_unindexable='refuse', so nothing was written; "

@@ -5,7 +5,7 @@
 The specification is a working draft and has not been independently reviewed. The highest-value contributions, in order:
 
 1. **Cryptographic review of [`docs/02-spec-v0.1.md`](docs/02-spec-v0.1.md)** — especially the open questions in §13 and the contested claims in §14. If a mandate is wrong, say so plainly; the spec is written to make its own reasoning attackable.
-2. **Answers to the open questions.** §13.1 (profile the AWS structured-encryption format or define fresh?) and §13.2 (which FIPS-approvable AEAD?) are blocking Phase 1 and should be settled before code is written.
+2. **Answers to the open questions.** §13.1 (profile the AWS structured-encryption format or define fresh?) and §13.2 (which FIPS-approvable AEAD?) were decided only provisionally so that implementation could start ([ADR-0001](docs/adr/0001-envelope-format-source.md), [ADR-0002](docs/adr/0002-suite-0x0001-aead.md)). Both stay open until independent review, and both must be settled before the format freezes.
 3. **Corrections to the ORM analysis** in [`docs/04-orm-adapter-notes.md`](docs/04-orm-adapter-notes.md). Several claims were verified against ORM source; some were not, and those are marked. If you maintain one of these ORMs and something is wrong, a correction is worth more than a feature.
 4. **Corrections to the compliance mapping.** §8 of that document lists what could not be verified. Closing any of those items is a real contribution.
 
@@ -44,7 +44,7 @@ Dependabot is enabled for **security updates only**: there is no `dependabot.yml
 A security-update PR arrives against the repository's **default branch**, `main`. This project merges it on the integration branch instead:
 
 1. **Retarget it to `dev`** — `gh pr edit <n> --base dev`.
-2. **Squash-merge** it once its checks are green, and delete the branch — `gh pr merge <n> --squash --delete-branch`. GitHub does not delete the branch for us.
+2. **Squash-merge** it once its checks are green — `gh pr merge <n> --squash`. GitHub deletes the branch on merge.
 3. The change reaches `main` with the next `dev → main` promotion PR.
 
 **Do not add `target-branch: dev` to a `dependabot.yml` to avoid step 1.** `target-branch` is a version-updates option; GitHub documents that with it defined, "options defined for this `package-ecosystem` no longer apply to security updates because security updates always use the default branch for the repository" ([Dependabot options reference](https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference#target-branch-)). It would leave security PRs on `main` anyway *and* stop the rest of that ecosystem's configuration from applying to them. Only changing the repository's default branch changes the branch Dependabot opens against.

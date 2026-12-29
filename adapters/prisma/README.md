@@ -217,7 +217,9 @@ stores a short keyed hash of the encrypted field's value. `findMany({ where:
 { email: v } })` is rewritten to look for `v`'s hash instead. The hash is
 deliberately truncated, so unrelated values share hashes: the database returns
 a few extra rows, and the extension decrypts every candidate and drops the
-ones that do not match before you see them.
+ones that do not match before you see them. On a `tenant_bound` field, a lookup
+also needs your own tenant filter: see
+[*Filter every lookup by tenant*](#filter-every-lookup-by-tenant).
 
 The index field must be `Bytes?` (optional), should have an `@@index`, and
 must not be `@unique` or `@id`: the generator refuses those. Its value is
@@ -501,20 +503,56 @@ it. Data with no tenant reads either way. With `warmOnKeyMiss: false`, call
 
 ## Tenant binding
 
-Mark a field `tenant_bound`, then write and read inside a tenant scope, or
-pass a `tenant` resolver:
+Mark a field `tenant_bound`, and keep the tenant in a plaintext field of your
+own, which lookups filter on (`tenantId String` here). Then write and read
+inside a tenant scope, or pass a `tenant` resolver:
 
 ```ts
 import { tenantScope } from "@fieldseal/prisma";
 
-await tenantScope("tenant-a", async () => {
-  await prisma.patient.create({ data: { name: "Ada Lovelace" as never, email: "ada@example.com" as never } });
+const tenant = "tenant-a";
+await tenantScope(tenant, async () => {
+  await prisma.patient.create({
+    data: { tenantId: tenant, name: "Ada Lovelace" as never, email: "ada@example.com" as never },
+  });
 });
 ```
 
 A write to a tenant-bound field with no tenant is refused. A row written for
 one tenant fails to decrypt under another: the binding is cryptographic, not a
 filter.
+
+### Filter every lookup by tenant
+
+**When you look up a tenant-bound field, filter on your own tenant field in the
+same `where`.** Here it is the `tenantId` above:
+
+```ts
+await tenantScope(tenant, () =>
+  prisma.patient.findMany({ where: { email: "ada@example.com" as never, tenantId: tenant } }),
+);
+```
+
+Index values are short on purpose, so another tenant's row can have the same
+one by chance. The database returns that row too, it cannot be decrypted under
+the tenant in scope, and the whole query throws, even when the tenant's own row
+is there. It happens more often as the other tenants' rows grow: with 20,000 of
+them at `truncate_bits: 15`, 143 of 300 lookups failed without the filter and
+none with it. A lookup for a value nobody has fails as often. The same goes for
+a relation `where` under `include` or in a fluent read, and a related row loaded
+with the matched one fails the same way when it is another tenant's: give that
+`include` a `where` on its own tenant field too.
+
+The error's code is `COMMITMENT_INVALID`, or `KEY_UNAVAILABLE` when the key
+provider has not loaded the other tenant's keys. Its message says to check for
+the filter first, and what else it can be when the filter is there: a damaged
+row, or a key of your own tenant that is not available. With `warmOnKeyMiss`,
+each such `KEY_UNAVAILABLE` also unwraps the current tenant's keys again before
+it is thrown.
+
+The extension cannot add the filter, because it does not know which field holds
+your tenant. It does not skip the row either, because a damaged row can fail the
+same way, and would then read as "not found".
 
 A query the callback returns without awaiting, `tenantScope("tenant-b", () =>
 prisma.patient.create(…))`, runs under that scope's tenant, also inside another
@@ -583,6 +621,24 @@ Inside it, `count` returns the bucket size, a `take`-limited page can hold rows
 that do not match, and **`deleteMany` deletes the whole bucket**. It does not
 lift the refusals on negation, ordering, grouping or aggregates. Construct the
 operation inside the callback.
+
+On a `tenant_bound` field the bucket can hold **other tenants' rows**. Inside
+`candidateScope`, `updateMany`, `deleteMany`, `count` and a `select` without the
+field decrypt nothing, so without your own tenant filter they can change, delete
+or count another tenant's rows with no error. `updateManyAndReturn` reads the
+field back unless `select` leaves it out, so it can raise **after** the rows are
+changed. Put your tenant field in the `where`, inside your `tenantScope`:
+
+```ts
+await candidateScope(() =>
+  prisma.patient.deleteMany({
+    where: { email: "ada@example.com" as never, tenantId: tenant },
+  }),
+);
+```
+
+That still deletes this tenant's rows that only share the index value. To delete
+the ones that match, read them with `findMany` first and delete by `id`.
 
 ### Raw SQL
 

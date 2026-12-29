@@ -145,9 +145,9 @@ def test_the_mark_still_survives_query_clone_and_the_chain_subclass_swap():
             "makes the check pass and serves unverified index candidates. "
             "Re-apply the mark on this path (see _mark_query)."
         )
-        assert getattr(query, "fieldseal_indexed", None) is True, (
-            f"{how} dropped Query.fieldseal_indexed; embedded-bucket "
-            "detection (_embedded_index_query) reads it."
+        assert query.fieldseal_obligations == qs._fieldseal_obligations, (
+            f"{how} dropped Query.fieldseal_obligations; a queryset handed "
+            "the query takes them from there (_adopt_query)."
         )
 
     # The watchdog for the assertions above: a Query that genuinely has no
@@ -327,3 +327,98 @@ def test_exact_none_is_still_rewritten_to_isnull():
         "The NULL-equality path in fieldseal_django.query._predicate "
         "leans on that rewrite; re-verify filter(field=None) end to end."
     )
+
+
+def test_queryset_operators_still_merge_only_the_right_sides_query():
+    """`&`, `|` and `^` are overridden (#558) because Django clones the left
+    queryset and calls `query.combine` with the right one's `Query`. If any
+    of them is built another way, re-check what the result carries: the
+    override copies both sides' obligations onto whatever comes back."""
+    for name in ("__and__", "__or__", "__xor__"):
+        source = inspect.getsource(getattr(QuerySet, name))
+        assert "._chain()" in source and "combined.query.combine(" in source, (
+            f"QuerySet.{name} no longer clones the left side and combines "
+            "the two queries. Re-read it against "
+            "FieldsealQuerySet._carry_operands."
+        )
+        assert "isinstance(other, EmptyQuerySet)" in source, (
+            f"QuerySet.{name} no longer answers none() by itself; "
+            "FieldsealQuerySet._is_djangos_to_answer relies on it."
+        )
+    for name in ("__or__", "__xor__"):
+        assert "_base_manager.filter(pk__in=" in inspect.getsource(
+            getattr(QuerySet, name)), (
+            f"QuerySet.{name} no longer re-roots a sliced side on "
+            "_base_manager. FieldsealQuerySet.__or__ does that itself, to "
+            "keep the marks; check whether it still has to."
+        )
+    assert not hasattr(QuerySet, "__rxor__"), (
+        "QuerySet now defines __rxor__; FieldsealQuerySet.__rxor__ hides it."
+    )
+
+
+def test_a_where_clause_still_exposes_its_lookups():
+    """`index_lookups` finds an encrypted comparison by walking
+    `query.where` through `children` and `get_source_expressions()`."""
+    from fieldseal_django.query import index_lookups
+
+    email = Patient._meta.get_field("email")
+    bucket = Patient.objects.filter(email="ada@example.com").candidates()
+    joined = Patient.objects.candidates().filter(
+        visit__patient__email="ada@example.com")
+    nested = Patient.objects.filter(pk__in=bucket)
+    union = Patient.objects.values("pk").union(bucket.values("pk"))
+
+    def fields(query, **kwargs):
+        return [node.lhs.output_field
+                for node in index_lookups(query, **kwargs)]
+
+    assert fields(bucket.query) == fields(joined.query) == [email]
+    assert index_lookups(nested.query) == index_lookups(union.query) == []
+    assert fields(nested.query, embedded=True) == [email]
+    assert fields(union.query, embedded=True) == [email]
+    assert not index_lookups(
+        Patient.objects.filter(nickname=None).query, embedded=True)
+
+
+def test_one_side_of_a_combined_statement_is_still_told_apart():
+    """`_VerifiedQuery.get_compiler` knows it by being given both a database
+    and a connection, by position."""
+    from django.db.models.sql.compiler import SQLCompiler
+
+    assert ("query.get_compiler(self.using, self.connection, self.elide_empty)"
+            in inspect.getsource(SQLCompiler.get_combinator_sql))
+
+
+def test_a_queryset_still_takes_its_query_in_two_places():
+    """`_adopt_query` runs from `__init__` and from the `query` setter. A
+    third way for Django to put a `Query` on a queryset would leave the
+    obligations behind again."""
+    source = inspect.getsource(QuerySet)
+    assert source.count("self._query = ") == 2, (
+        "QuerySet assigns self._query somewhere new. Call _adopt_query there."
+    )
+    assert isinstance(QuerySet.query, property) and QuerySet.query.fset
+
+
+def test_rows_and_statements_still_run_through_the_compiler():
+    """`_VerifiedQuery` refuses execution by replacing `execute_sql` on the
+    compiler `get_compiler` returns, and leaves `str(query)` alone."""
+    from django.db.models.query import ModelIterable
+    from django.db.models.sql import Query
+    from django.db.models.sql.compiler import SQLCompiler
+
+    assert "get_compiler(using=db)" in inspect.getsource(ModelIterable.__iter__)
+    assert "execute_sql(" in inspect.getsource(ModelIterable.__iter__)
+    for method in (SQLCompiler.has_results, SQLCompiler.results_iter,
+                   SQLCompiler.explain_query):
+        assert "self.execute_sql(" in inspect.getsource(method)
+    assert "execute_sql" not in inspect.getsource(Query.sql_with_params)
+    assert "explain_info" in inspect.getsource(Query.explain)
+
+
+def test_update_and_delete_still_swap_the_class_of_the_query():
+    """Which drops `_VerifiedQuery`, and is why the lookup refuses to compile
+    for those two classes."""
+    assert "sql.UpdateQuery" in inspect.getsource(QuerySet.update)
+    assert "sql.DeleteQuery" in inspect.getsource(QuerySet._raw_delete)

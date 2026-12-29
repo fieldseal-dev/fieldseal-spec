@@ -43,6 +43,7 @@ from typing import Any
 
 from sqlalchemy import Table
 from sqlalchemy.sql import visitors
+from sqlalchemy.sql.ddl import ExecutableDDLElement
 from sqlalchemy.sql.dml import Insert, Update, ValuesBase
 from sqlalchemy.sql.elements import ColumnClause
 from sqlalchemy.sql.lambdas import StatementLambdaElement
@@ -51,6 +52,8 @@ from sqlalchemy.sql.util import find_tables
 
 from .binding import ColumnBinding, IndexBinding
 from .errors import FieldsealNotSupported
+from .lookups import approve
+from .reads import check_reads
 from .types import IndexValue, Sealed
 
 _MISSING: Any = object()
@@ -268,14 +271,17 @@ class Installation:
         if logs_rows(conn.engine):
             raise FieldsealNotSupported(ROW_LOGGING)
         self._check_nested(clauseelement)
-        if not isinstance(clauseelement, (Insert, Update)):
-            return clauseelement, multiparams, params
-        state = self._target(clauseelement)
-        self._check_other_tables(clauseelement, state)
+        state = None
+        is_insert = isinstance(clauseelement, Insert)
+        if isinstance(clauseelement, (Insert, Update)):
+            state = self._target(clauseelement)
+            self._check_other_tables(clauseelement, state)
+            if state is not None:
+                self._check_statement(clauseelement, state, is_insert)
+        if not isinstance(clauseelement, ExecutableDDLElement):
+            approve(check_reads(clauseelement), execution_options)
         if state is None:
             return clauseelement, multiparams, params
-        is_insert = isinstance(clauseelement, Insert)
-        self._check_statement(clauseelement, state, is_insert)
         if multiparams:
             multiparams = [self._seal_row(state, row, is_insert)
                            for row in multiparams]

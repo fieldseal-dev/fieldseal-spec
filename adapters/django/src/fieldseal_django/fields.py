@@ -28,13 +28,14 @@ from django.db.models.expressions import Case
 from django.db.models.fields import NOT_PROVIDED
 from django.db.models.functions import Cast
 from django.db.models.sql.compiler import SQLInsertCompiler, SQLUpdateCompiler
-from fieldseal.errors import InvalidArgument
+from fieldseal.errors import CommitmentInvalid, InvalidArgument, KeyUnavailable
 
 from . import codec, unindexable
 from .context import build_context
 from .declarations import BlindIndex, parse_uuid
 from .errors import FieldsealConfigurationError, FieldsealNotSupported
 from .signals import record_plaintext_read
+from .tenantlookup import note_tenant_bound_read
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from fieldseal import FieldContext
@@ -783,7 +784,12 @@ class Encrypted(models.Field):
                     raise
         else:
             blob = _to_bytes_from_db(value)
-        plain = client.decrypt(blob, ctx)
+        try:
+            plain = client.decrypt(blob, ctx)
+        except (CommitmentInvalid, KeyUnavailable) as e:
+            if ctx.tenant_id is not None:
+                note_tenant_bound_read(e)
+            raise
         # Spec §10.3's pass-through, per model and field (`docs/12` §4,
         # #246): `decrypt` returned, and its operand was not an envelope, is
         # exactly the read the core just counted -- a reserved version
@@ -1150,6 +1156,7 @@ class _IndexedLookup(models.Lookup):
         self._refuse_cross_model(compiler)
         self._refuse_unlayered(compiler)
         self._refuse_across_subquery_boundary(compiler)
+        self._refuse_unrecorded(compiler)
         sibling = self.lhs.output_field.fieldseal_index_field
         col = sibling.get_col(self.lhs.alias, output_field=sibling)
         sql, params = compiler.compile(col)
@@ -1273,13 +1280,20 @@ class _IndexedLookup(models.Lookup):
         cannot do it from here whatever its index mark says. `.candidates()`
         (`verify = False`) is untouched -- `filter(...__in=qs.candidates())`
         is the shape three refusal messages recommend, and bucket semantics
-        embed fine in a positive position.
+        embed fine in a positive position. So is a combination that holds
+        such a bucket and no obligation (`plain | bucket`, #558): its `verify`
+        stands for the filters still to come.
         """
+        from .query import is_verifying
+
         query = compiler.query
+        field = self.lhs.output_field
         if not (getattr(query, "subquery", False)
                 and getattr(query, "fieldseal_verify", False)):
             return
-        field = self.lhs.output_field
+        if (field in getattr(query, "fieldseal_opted_out", ())
+                and not is_verifying(query)):
+            return
         owner = field.model._meta.concrete_model
         raise FieldsealNotSupported(
             f"`{owner.__name__}.{field.name}` is filtered inside a subquery "
@@ -1295,6 +1309,82 @@ class _IndexedLookup(models.Lookup):
             f"(Exists({owner.__name__}.objects.filter("
             "pk__in=[o.pk for o in qs]))), or embed `.candidates()` in a "
             "positive position and take spec §7.5 on yourself."
+        )
+
+    def _refuse_unrecorded(self, compiler: Any) -> None:
+        """Refuse a comparison its queryset has no obligation for, and any
+        `UPDATE` or `DELETE` by one that has to be re-verified.
+
+        The mark says a `FieldsealQuerySet` owns this `Query`; the obligations
+        on it say which comparisons that queryset walked. A `Query` can gain
+        one behind its back -- `qs.query.add_q(...)`, `query.combine(...)`,
+        `query.where = ...`, a query pickled before the obligations were on
+        it -- and it would be served as the answer, or, negated, drop rows.
+        So there must be as many obligations on the field as comparisons, and
+        this one must be in the WHERE, and under ANDs alone, since a row
+        that another branch matched is not the re-check's to drop:
+        `lookup & plain.order_by(Case(When(...)))` takes the right side's
+        ordering, which nothing walked.
+        `.candidates()`, and the fields a `.candidates()` side of `&` or `|`
+        filtered on, are a caller having opted out.
+
+        An `UPDATE` or `DELETE` has no rows to re-verify.
+        `FieldsealQuerySet` refuses both before this; a plain queryset that
+        was given the query (`QuerySet(Model, query=qs.query)`) does not.
+        """
+        from .query import (
+            _VerifiedQuery,
+            conjoined_lookups,
+            index_lookups,
+            is_verifying,
+        )
+
+        query = compiler.query
+        if not query.fieldseal_verify:
+            return
+        field = self.lhs.output_field
+        name = f"{field.model.__name__}.{field.name}"
+        # A verifying query is a `_VerifiedQuery`, or the private copy our
+        # queryset reads through. Django changes its class for an UPDATE and a
+        # DELETE, and to a bare `Query` to select the rows of an UPDATE that
+        # reaches a parent table, and on MySQL those of a joined DELETE. A
+        # `Query` subclass from elsewhere never becomes one.
+        if (is_verifying(query) and not isinstance(query, _VerifiedQuery)
+                and not getattr(query, "fieldseal_reading", False)):
+            raise FieldsealNotSupported(
+                "This UPDATE, DELETE or unverified read selects its rows by "
+                f"the encrypted column {name}, and the database answers it, "
+                "where spec §7.5 re-verification cannot run. It would return, "
+                "write to or delete rows whose value differs (spec §7.4 mandates "
+                "them), and on a tenant-bound column another tenant's. It "
+                "was reached through a queryset with no fieldseal layer that "
+                "was given another queryset's `query`, or as part of another "
+                "statement. Materialize the "
+                "verified rows first and act on their primary keys, or build "
+                "the query from .candidates() if bucket semantics are what "
+                "you want."
+            )
+        if field in getattr(query, "fieldseal_opted_out", ()):
+            return
+        recorded = sum(ob.field == field for ob in
+                       getattr(query, "fieldseal_obligations", ()))
+        compared = [node for node in index_lookups(query)
+                    if node.lhs.output_field == field]
+        if (len(compared) <= recorded
+                and any(node is self for node in conjoined_lookups(query))):
+            return
+        raise FieldsealNotSupported(
+            f"This query compares the encrypted column {name}, and the "
+            "queryset it belongs to never recorded that it has to re-verify "
+            "the result (spec §7.5), so the spec §7.4 bucket would be served "
+            "as the answer, or, in a negated position, removed from it. The "
+            "condition was put on the `Query` directly (`query.add_q`, "
+            "`query.combine`, `query.where`), was OR-ed or negated there, is "
+            "in the ordering of a plain "
+            "queryset on the right of `&`, or the query was pickled by an "
+            "earlier version of this package. Put the condition on the "
+            f"queryset, `{field.model.__name__}.objects"
+            f".filter({field.name}=...)`, or rebuild the pickled query."
         )
 
 

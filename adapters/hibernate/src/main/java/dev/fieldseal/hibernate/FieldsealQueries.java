@@ -1,5 +1,6 @@
 package dev.fieldseal.hibernate;
 
+import dev.fieldseal.core.errors.FieldsealError;
 import dev.fieldseal.core.errors.InvalidArgumentError;
 import jakarta.persistence.criteria.CriteriaBuilder;
 import jakarta.persistence.criteria.CriteriaQuery;
@@ -188,6 +189,12 @@ public final class FieldsealQueries<T> {
         query.setComment(scope.token());
         try {
             return query.getResultList();
+        } catch (FieldsealError e) {
+            if (scope.isFailedRead(e)
+                    && terms.stream().anyMatch(t -> t.index.source.tenantBound)) {
+                throw TenantLookup.named(e);
+            }
+            throw e;
         } finally {
             scope.close();
         }

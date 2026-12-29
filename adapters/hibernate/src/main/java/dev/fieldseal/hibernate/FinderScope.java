@@ -1,5 +1,6 @@
 package dev.fieldseal.hibernate;
 
+import dev.fieldseal.core.errors.FieldsealError;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.concurrent.atomic.AtomicLong;
@@ -22,18 +23,22 @@ import java.util.concurrent.atomic.AtomicLong;
  * would be the application bypassing its own adapter.
  */
 final class FinderScope implements AutoCloseable {
-    private static final ThreadLocal<Deque<String>> OPEN = ThreadLocal.withInitial(ArrayDeque::new);
+    private static final ThreadLocal<Deque<FinderScope>> OPEN =
+            ThreadLocal.withInitial(ArrayDeque::new);
     private static final AtomicLong NEXT = new AtomicLong();
 
     private final String token;
+    /** The last error a tenant-bound column's read raised while this scope was the innermost. */
+    private FieldsealError failedRead;
 
     private FinderScope() {
         this.token = "fieldseal-finder-" + NEXT.incrementAndGet();
-        OPEN.get().push(token);
     }
 
     static FinderScope enter() {
-        return new FinderScope();
+        FinderScope scope = new FinderScope();
+        OPEN.get().push(scope);
+        return scope;
     }
 
     /** The comment the finder puts on its query. */
@@ -43,13 +48,34 @@ final class FinderScope implements AutoCloseable {
 
     /** Whether a statement with this comment is a finder's own, open on this thread. */
     static boolean permits(String comment) {
-        return comment != null && OPEN.get().contains(comment);
+        return comment != null
+                && OPEN.get().stream().anyMatch(scope -> scope.token.equals(comment));
+    }
+
+    /**
+     * Tells the finder running on this thread, if any, that decrypting a stored value of a
+     * tenant-bound column raised {@code e}. Everything else {@code getResultList()} does can raise
+     * the same errors (it flushes first, which encrypts), and those are not about a row the lookup
+     * matched (#556).
+     */
+    static void readFailed(FieldsealError e) {
+        FinderScope scope = OPEN.get().peek();
+        if (scope == null) {
+            OPEN.remove();
+        } else {
+            scope.failedRead = e;
+        }
+    }
+
+    /** Whether {@code e} is the error {@link #readFailed} last recorded for this scope. */
+    boolean isFailedRead(FieldsealError e) {
+        return failedRead == e;
     }
 
     @Override
     public void close() {
-        Deque<String> open = OPEN.get();
-        open.remove(token);
+        Deque<FinderScope> open = OPEN.get();
+        open.remove(this);
         if (open.isEmpty()) {
             OPEN.remove();
         }

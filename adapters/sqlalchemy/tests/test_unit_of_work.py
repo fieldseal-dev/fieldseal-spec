@@ -25,11 +25,10 @@ from fieldseal_sqlalchemy import (
     FieldsealConfigurationError,
     FieldsealNotSupported,
     fieldseal_table,
-    install,
     tenant_scope,
 )
 
-from .conftest import C_NOTE, T_PATIENT, client_kwargs
+from .conftest import C_NOTE, T_PATIENT, client_kwargs, install
 
 
 @pytest.fixture

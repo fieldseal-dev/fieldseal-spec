@@ -65,6 +65,7 @@ import {
 } from "./fieldmap.ts";
 import { recordInternals } from "./internals.ts";
 import { Journal } from "./journal.ts";
+import { tenantLookups } from "./tenantlookup.ts";
 import { analyzeOperation } from "./visitor/reject.ts";
 import { applyReads } from "./visitor/read.ts";
 import { applyRewrites, type Obligation } from "./visitor/rewrite.ts";
@@ -421,6 +422,7 @@ export function fieldsealExtension(opts: FieldsealExtensionOptions): QueryExtens
                 exposeIndexColumns,
                 onPlaintextRead,
                 journal: resultJournal,
+                tenantLookups: tenantLookups(intents),
               });
               // 8. Discharge the obligations: a blind index is a filter, never
               //    an answer (spec §7.5). Nothing is recorded inside
