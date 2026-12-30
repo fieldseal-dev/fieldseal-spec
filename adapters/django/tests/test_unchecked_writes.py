@@ -512,7 +512,9 @@ def test_a_read_made_while_an_insert_is_built_is_a_read(
         asked.append(read(bucket()))
         return type(field).pre_save(field, instance, add)
 
-    monkeypatch.setattr(field, "pre_save", pre_save)
+    # On the instance's own dict: `setattr` would put the method back on the
+    # instance afterwards, where it hides a later patch of the class.
+    monkeypatch.setitem(vars(field), "pre_save", pre_save)
     if many:
         Referral.objects.bulk_create([Referral(patient_id=rows.pk(6))])
     else:
