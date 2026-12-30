@@ -1,7 +1,8 @@
 """`fieldseal-sqlalchemy lock <module>:<attribute> --lockfile <path>`
-(`docs/31` §2.4): record what the stored values are written under.
+(`docs/31` §2.4): record what the stored values are written under. The
+`backfill` command (§12) is in `backfill/command.py`.
 
-The command is how a declaration enters the lockfile. It runs the startup
+`lock` is how a declaration enters the lockfile. It runs the startup
 checks that need no engine and no client, compares the declarations with the
 lock exactly as `install()` does, and only then rewrites it: entries added,
 entries whose column or table is gone dropped (an index removed over a source
@@ -31,6 +32,7 @@ from sqlalchemy import MetaData
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import lock
+from .backfill import command as backfill
 from .errors import FieldsealConfigurationError
 from .install import _Findings, check_declarations
 
@@ -163,8 +165,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                    help="the lockfile, committed beside the application")
     p.add_argument("--check", action="store_true",
                    help="write nothing; exit 1 if the lock is out of date")
+    backfill.add_parser(commands)
     args = parser.parse_args(argv)
     try:
+        if args.command == "backfill":
+            return backfill.run(args, _say)
         return _lock(args.metadata, args.lockfile, args.check)
     except _Unusable as e:
         _say(str(e))

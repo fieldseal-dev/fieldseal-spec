@@ -22,10 +22,10 @@ into the [`fieldseal`](https://pypi.org/project/fieldseal/) core. In this page,
 "spec" is the [specification](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/02-spec-v0.1.md)
 and `docs/31` is this adapter's [design](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md).
 
-**There is no backfill tool yet.** The Django, Prisma and Hibernate adapters
-have one, for encrypting the rows a table already holds, rotating keys and
-filling a new index. Here you do it with a loop of your own: see
-[*Rows you already have*](#rows-you-already-have).
+**The backfill command encrypts the rows a table already holds,** and is not in
+0.5.0. It does not rotate keys or fill a new index yet, as the Django, Prisma
+and Hibernate adapters' tools do: for those, use a loop of your own. Both are
+in [*Rows you already have*](#rows-you-already-have).
 
 ## Requirements
 
@@ -372,10 +372,100 @@ primary keys.
 
 ## Rows you already have
 
-There is no backfill command in this package. Encrypting the rows a table
-already holds, moving them to a new data key and filling a new index all come
-down to writing each value again through the adapter, and this loop does that.
-The test suite runs it on PostgreSQL and SQLite.
+### Encrypt them
+
+`fieldseal-sqlalchemy backfill encrypt` encrypts a table's old plaintext and
+fills its indexes. It works in small batches, each its own transaction, so it
+can be stopped and resumed. It runs on SQLite and PostgreSQL, and needs a
+release after 0.5.0.
+
+**1. Add the encrypted column beside the old one,** with its index column, and
+deploy an application that writes both. A row an old process writes behind the
+command is missed.
+
+**2. Give it an engine.** The command calls a function of yours with the name of
+the job, and uses the engine it returns:
+
+```python
+# app/backfill.py
+from pathlib import Path
+from sqlalchemy import create_engine
+from fieldseal_sqlalchemy import install
+from app.keys import keys
+from app.models import Base   # neither module may call install()
+
+
+def setup(job):
+    engine = create_engine("sqlite:///app.db", hide_parameters=True)
+    install(engine, metadata=Base.metadata,
+            lockfile=Path(__file__).with_name("fieldseal.lock.json"),
+            client=dict(key_provider=keys, allowed_suites={0xFF01},
+                        write_suite=0xFF01, read_mode="permissive",
+                        arm_provisional_suites=True))
+    return engine
+```
+
+The engine is a synchronous one, also where your application uses an
+`AsyncEngine`, and has no `schema_translate_map`. With one schema for each
+tenant, run the job once for each, on an engine whose `search_path` is that
+schema alone, and run `backfill init` on it first. Each schema needs its own
+state tables: they know a table by its UUID, which every schema's copy shares, so
+in a shared set one schema's run counts as another's. Tables that declare a schema the map replaces cannot be converted
+yet ([#641](https://github.com/fieldseal-dev/fieldseal-spec/issues/641)).
+
+**3. Create its three state tables, once, and run it:**
+
+```sh
+fieldseal-sqlalchemy backfill init --setup app.backfill:setup
+fieldseal-sqlalchemy backfill encrypt patient --setup app.backfill:setup \
+    --source email=email_legacy --acknowledge-preexisting-backups
+```
+
+It prints a run id, then a report with the count of every outcome. If Alembic
+manages your schema, put `fieldseal_sqlalchemy.backfill.state_metadata` beside
+your own `MetaData` in `target_metadata`, or autogenerate proposes to drop the
+state tables.
+
+| Option | |
+|---|---|
+| `--columns a,b` | the encrypted columns to cover; all of them by default |
+| `--source COLUMN=OLD` | where each column's plaintext is; without it, the column is encrypted in place |
+| `--tenant COLUMN` | the column that holds each row's tenant, for a `tenant_bound` column. It has to store what your application binds |
+| `--batch-seconds`, `--batch-size` | how long a batch may hold its locks (1 s), and its most rows (200) |
+| `--rows-per-second` | the rate limit (200) |
+| `--max-failures` | stop after this many failed values (100) |
+
+`backfill resume RUN_ID` goes on with a run that stopped, and is refused if the
+declarations changed since. `backfill abandon RUN_ID` gives a run up, so another
+can start.
+
+- **Read the report before you use the new column.** `complete` means it reached
+  the end of the table. A value it could not convert is left as it was and
+  counted as failed, and `fieldseal_backfill_failures` names its row. Until every
+  row is done, a lookup misses the others with no error.
+- **The copies you already have keep the plaintext:** every backup, replica and
+  export made before. That is what `--acknowledge-preexisting-backups` is about.
+- **On SQLite a batch locks the whole database;** on PostgreSQL, its rows. A write
+  that waits longer than your timeout fails.
+- **A value has to be of the encrypted column's type.** Nothing turns text into
+  a number or gives a date-time a zone. Where the old column stores one as the
+  other, declare it with a `TypeDecorator` that converts it, and the command reads
+  through that.
+- **In place, only `str` and `bytes` columns, under `permissive`.** On PostgreSQL
+  it also asks for `--acknowledge-in-place-conversion`: a cast to `bytea` can
+  have changed text before the command sees it
+  ([*Migrations with Alembic*](#migrations-with-alembic)).
+- **It advances a mapper's `version_id_col`,** so an object loaded before the run
+  and flushed after it raises `StaleDataError` instead of undoing the write.
+  `onupdate` columns do not change.
+- **There is no `verify` job yet,** so nothing here proves that no plaintext is
+  left ([`docs/31`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md) §12).
+
+### Rotate keys, or fill an index
+
+The command does neither yet. Both come down to writing each value again through
+the adapter, and this loop does that. The test suite runs it on PostgreSQL and
+SQLite.
 
 ```python
 import time
@@ -413,26 +503,12 @@ def write_back(engine, table, columns, *, where=None, batch=100, after=None):
             time.sleep(0.25)  # lets a waiting writer in
 ```
 
-**Encrypt a plaintext column.** Add the encrypted column and its index column
-beside the old one, and deploy an application that writes both. Then fill the
-rows not done yet:
-
-```python
-E, L = patient.c.email, patient.c.email_legacy
-write_back(engine, patient, {"email": "email_legacy"}, where=E.is_(None) & L.is_not(None))
-```
-
-Move reads and lookups to the new column only when it has finished: a lookup
-does not find a row the loop has not reached, and nothing says so. Then drop
-the old column. Backups, replicas and exports made before that still hold the
-plaintext.
-
 **Fill an index declared `building=True`.** Then remove `building=True` once no
 row lacks it, that is, once
 `select(func.count()).where(E.is_not(None), B.is_(None))` returns 0:
 
 ```python
-B = patient.c.email_bidx_v2
+E, B = patient.c.email, patient.c.email_bidx_v2
 write_back(engine, patient, {"email": "email"}, where=B.is_(None) & E.is_not(None))
 ```
 
@@ -448,11 +524,9 @@ write_back(engine, patient, {"email": "email"})
 
 Know its limits before you use it on a table that matters:
 
-- **Every writer must already write the new form,** the new column, index or
-  key, before it starts. A row an old process writes behind it is missed.
-- **Keep the filter when you encrypt from a plaintext column.** Without
-  `E.is_(None)`, a second run writes the old plaintext over newer values.
-- **It keeps no record of progress.** With the filters above, running it again
+- **Every writer must already write the new form,** the new index or key,
+  before it starts. A row an old process writes behind it is missed.
+- **It keeps no record of progress.** With the filter above, running it again
   does what is left. Moving to a new key has no such filter: pass the last key
   it printed as `after=`.
 - **It proves nothing about old keys.** There is no `verify` job and no count of
@@ -489,8 +563,8 @@ serve is refused with an error; the few it cannot see are under Hazards.
 The full list of paths, each with the tests that prove its behaviour, is in
 [`REFERENCE.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/adapters/sqlalchemy/REFERENCE.md).
 
-Not built: the backfill frontend
-([`docs/31`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md) §9).
+The backfill command encrypts old rows. Not built: its other jobs, `verify`,
+`rotate`, `reindex` and `clear` ([`docs/31`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md) §12).
 
 ## Hazards
 
@@ -578,7 +652,8 @@ above has the ones that come from SQLAlchemy.
   access can swap encrypted values between rows of the same column.
 - **No async key lookup inside a query** (level L4): keys are loaded by warming
   the client, never while a statement runs.
-- **No backfill tool:** see [*Rows you already have*](#rows-you-already-have).
+- **The backfill command only encrypts:** no key rotation, no filling of a new
+  index and no `verify` ([*Rows you already have*](#rows-you-already-have)).
 
 ## Learn more
 

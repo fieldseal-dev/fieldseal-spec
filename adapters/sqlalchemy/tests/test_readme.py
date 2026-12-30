@@ -1,8 +1,8 @@
-"""The loop the README gives in place of a backfill tool, run as printed.
+"""The README's "Rows you already have", run as printed: the backfill
+command, and the loop that stands in for the jobs it does not have yet
+(`docs/31` §9, §12).
 
-There is no backfill frontend in this version (`docs/31` §9), so the README's
-"Rows you already have" is what an application runs over its stored rows. The
-code is taken from the README, so the text cannot drift from what is tested.
+The code is taken from the README, so the text cannot drift from what is tested.
 The quickstart is run from the built wheel by `tools/release/smoke.py`.
 """
 
@@ -10,7 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import os
 import re
+import shlex
+import sqlite3
+import subprocess
+import sys
 import threading
 import uuid
 from collections.abc import Callable
@@ -263,3 +268,48 @@ def test_the_loop_does_not_undo_a_write_made_meanwhile(
     assert waited == [True]
     with engine.connect() as c:
         assert c.scalar(sa.select(t.c.email_enc)) == "new@example.com"
+
+
+@pytest.mark.skipif(DB != "sqlite", reason="the README's engine is SQLite")
+def test_the_backfill_command_runs_as_printed(tmp_path: Path) -> None:
+    blocks = {b.splitlines()[0]: b for b in re.findall(
+        r"^```(?:python|sh)\n(.*?)^```$", README.read_text("utf-8"),
+        re.M | re.S)}
+    app = tmp_path / "app"
+    app.mkdir()
+    old = "    id: Mapped[int] = mapped_column(primary_key=True)\n"
+    models = blocks["# app/models.py"]
+    assert models.count(old) == 1
+    (app / "models.py").write_text(models.replace(
+        old, old + "    email_legacy: Mapped[str | None]\n"), "utf-8")
+    (app / "backfill.py").write_text(blocks["# app/backfill.py"], "utf-8")
+    db = blocks["# app/db.py"]
+    keys = db[db.index("keys = "):db.index("engine = ")]
+    (app / "keys.py").write_text(
+        "import os\nfrom fieldseal.keyprovider import StaticKeyProvider\n"
+        + keys, "utf-8")
+    with sqlite3.connect(tmp_path / "app.db") as c:
+        c.executescript(
+            "CREATE TABLE patient (id INTEGER PRIMARY KEY, email_legacy TEXT, "
+            "email BLOB, email_bidx BLOB); INSERT INTO patient "
+            "(email_legacy) VALUES ('ada@example.com'), (NULL)")
+    env = {**os.environ, "FIELDSEAL_KEY_ID": "00" * 16,
+           "FIELDSEAL_DEK": "11" * 32, "FIELDSEAL_INDEX_KEY": "22" * 32}
+    script = "\n".join(b for first, b in blocks.items()
+                       if first.startswith("fieldseal-sqlalchemy "))
+    lines = [shlex.split(line) for line in
+             script.replace("\\\n", " ").splitlines() if line]
+    assert [line[1:3] for line in lines] == [
+        ["lock", "app.models:Base"], ["backfill", "init"],
+        ["backfill", "encrypt"]]
+    for _, *args in lines:
+        done = subprocess.run(
+            [sys.executable, "-c", "import sys; from fieldseal_sqlalchemy"
+             ".cli import main; sys.exit(main())", *args],
+            cwd=tmp_path, env=env, capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+    assert '"values_written": 1' in done.stdout
+    with sqlite3.connect(tmp_path / "app.db") as c:
+        rows = c.execute("SELECT length(email), length(email_bidx) "
+                         "FROM patient ORDER BY id").fetchall()
+    assert rows == [(126, 2), (None, None)]
