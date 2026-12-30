@@ -15,7 +15,18 @@ import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { runBackfill } from "../src/backfill/index.ts";
 import { fromText, REFUSED } from "../src/backfill/legacytypes.ts";
-import { baseClient, capture, definition, dropStateTables, Kill, reportOf, resetFixture, runIdOf } from "./backfill-helpers.ts";
+import {
+  baseClient,
+  capture,
+  definition,
+  dropStateTables,
+  Kill,
+  reportOf,
+  resetFixture,
+  runIdOf,
+  withoutMeasured,
+  withoutUuids,
+} from "./backfill-helpers.ts";
 import { BACKEND, loose, makeClient } from "./helpers.ts";
 
 const { base, prisma } = makeClient({ readMode: "permissive" });
@@ -31,6 +42,12 @@ async function backfill(args: readonly string[], readonly = false): Promise<{ co
   return { code, o };
 }
 
+/**
+ * The output to search for a refused value (BF-16). The values here are short, and `1e1` turned up inside a random run
+ * id by chance, so what differs on every run is taken out first: the run id, and the times and rates measured.
+ */
+const searched = (o: ReturnType<typeof capture>): string => withoutMeasured(withoutUuids(o.all()));
+
 async function fresh(): Promise<void> {
   await dropStateTables(admin);
   const { code } = await backfill(["init"]);
@@ -41,6 +58,20 @@ afterAll(async () => {
   await resetFixture(admin);
   await base.$disconnect();
   await admin.$disconnect();
+});
+
+describe("the search for a refused value in the output", () => {
+  it("passes over a random run id and a measured rate, and still finds the value anywhere else", () => {
+    const o = capture();
+    o.stdout!("run 3dcc302d-59b6-4da2-9527-b91e11dce2c9: status complete, 3 batch(es)");
+    o.stdout!("process: 0.24 s, 12.5 rows/s measured");
+    o.stdout!("batches this process: 1 to 3 rows, longest hold 12.5 s");
+    o.stdout!('{"process": {"max_batch_seconds": 12.5, "rows_per_second": 12.5, "rows_scanned": 3, "seconds": 0.24}}');
+    for (const v of ["1e1", "12.5"]) expect(searched(o)).not.toContain(v);
+    expect(searched(o)).toContain('"rows_scanned": 3');
+    o.stderr!("row 3: cannot read 1e1 or 12.5 as a number");
+    for (const v of ["1e1", "12.5"]) expect(searched(o)).toContain(v);
+  });
 });
 
 describe("#456: the strict conversion of a String legacy value", () => {
@@ -145,7 +176,7 @@ describe("#456, BF-68: a String legacy field over a text column, through encrypt
     );
     expect(legacy.map((r) => [Number(r["id"]), r["legacy_num"], r["legacy_amount"], r["legacy_day"], r["legacy_at"]])).toEqual(ROWS);
     // BF-16: no refused text appears in any output.
-    for (const v of ["0x10", "1e1", "17/05/2031", "2025-02-29", "678123", "03:04:05"]) expect(o.all()).not.toContain(v);
+    for (const v of ["0x10", "1e1", "17/05/2031", "2025-02-29", "678123", "03:04:05"]) expect(searched(o)).not.toContain(v);
   });
 
   it("BF-68 (#456): verify's sample counts a refused text as a failure, never a comparison", async () => {
@@ -158,7 +189,7 @@ describe("#456, BF-68: a String legacy field over a text column, through encrypt
     const json = reportOf(o.out);
     const num = (json["columns"] as Record<string, any>[]).find((c) => c["column"] === "num")!;
     expect(num["sample"]).toMatchObject({ decrypted: 2, compared: 1, mismatched: 0, failed_by_code: { RENDERING_REFUSED: 1 } });
-    expect(o.all()).not.toContain("21.0");
+    expect(searched(o)).not.toContain("21.0");
   });
 });
 
@@ -370,7 +401,7 @@ describe.skipIf(BACKEND !== "postgres")("#456, BF-68 on Postgres: a legacy field
     expect(code).toBe(0);
     expect(o.out.filter((l) => l.startsWith("warning:"))).toHaveLength(2);
     expect(reportOf(o.out)).toMatchObject({ values_written: 0, values_failed: 6, failures_by_code: { RENDERING_REFUSED: 6 } });
-    for (const v of ["12.5", "0x10", "678123", "2020-02-30", "not-a-date-legacy-7c41"]) expect(o.all()).not.toContain(v);
+    for (const v of ["12.5", "0x10", "678123", "2020-02-30", "not-a-date-legacy-7c41"]) expect(searched(o)).not.toContain(v);
     const failures = await admin.$queryRawUnsafe<Record<string, unknown>[]>(`SELECT * FROM fieldseal_backfill_failures`);
     expect(JSON.stringify(failures, (_k, v: unknown) => (typeof v === "bigint" ? String(v) : v))).not.toContain("0x10");
   });
@@ -422,7 +453,7 @@ describe.skipIf(BACKEND !== "postgres")("#456, BF-68 on Postgres: a legacy field
     expect(notes[0]).toContain("its column legacy_at is timestamp(6) without time zone");
     expect(reportOf(o.out)).toMatchObject({ values_written: 1, values_failed: 3, values_null: 1, failures_by_code: { RENDERING_REFUSED: 3 } });
     expect((await pairs("at")).map(([s]) => s)).toEqual(["NULL", "2020-01-02T03:04:05.678Z", "NULL", "NULL", "NULL"]);
-    for (const v of ["678123", "6785", "901234"]) expect(o.all()).not.toContain(v);
+    for (const v of ["678123", "6785", "901234"]) expect(searched(o)).not.toContain(v);
   });
 
   it("BF-68 (#456): verify's sample counts a value of a mismatched column as a failure, never a comparison, and a value over its NULL as a mismatch", async () => {
