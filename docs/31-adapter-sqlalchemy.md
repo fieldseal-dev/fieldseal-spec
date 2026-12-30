@@ -425,9 +425,9 @@ The frontend is the fourth over `PROCEDURE.md`, after Django's (`docs/12` §7), 
 
 **Measured** in this section means run on 2026-12-28 against `dev` at `218439a`, with §12.4's writes and §9's loop run again at `198c1c2`: SQLAlchemy 2.1.10, Python 3.13.18, SQLite 3.45.1 (`sqlite3`) and Postgres 16.16 (psycopg 3.3.11), Alembic 1.20.1, on both databases unless one is named. The scripts are kept with the task notes, as §1's are. The rest is *design*, to be pinned by tests.
 
-**Built so far:** step 1 of §12.11 ([#618](https://github.com/fieldseal-dev/fieldseal-spec/issues/618), 2026-12-29), which is §12.4's private write path (`backfill/write.py`, and `private_write` in the engine hook) and §12.2's hash file. Two details differ from the prototype §12.4 describes: an approval is given for a block and ends with it, used or not; and an approved statement also clears the lookups derived for an earlier one, so none can bind in it.
+**All five steps of §12.11 are built (2026-12-29).** Step 1 ([#618](https://github.com/fieldseal-dev/fieldseal-spec/issues/618), 2026-12-29) is §12.4's private write path (`backfill/write.py`, and `private_write` in the engine hook) and §12.2's hash file. Two details differ from the prototype §12.4 describes: an approval is given for a block and ends with it, used or not; and an approved statement also clears the lookups derived for an earlier one, so none can bind in it.
 
-Step 2 is built too ([#619](https://github.com/fieldseal-dev/fieldseal-spec/issues/619), 2026-12-29): the command with `init`, `encrypt`, `resume` and `abandon`, over SQLite and Postgres. `tests/test_backfill_scenarios.py` holds the list of `PROCEDURE.md` §10's scenarios to the tests that cite them and names those that wait for a job not built (none, since step 5). Where the code settles what this section left open, or differs from it:
+Step 2 ([#619](https://github.com/fieldseal-dev/fieldseal-spec/issues/619), 2026-12-29): the command with `init`, `encrypt`, `resume` and `abandon`, over SQLite and Postgres. `tests/test_backfill_scenarios.py` holds the list of `PROCEDURE.md` §10's scenarios to the tests that cite them, and names the one that does not apply here. Where the code settles what this section left open, or differs from it:
 
 - **One statement per row.** A row's pending columns are sealed one at a time and written together, so its version advances once and a refused value leaves the row's others to be written (`PROCEDURE.md` §6.3 step 2 allows the one statement).
 - **A key value that its column's type would not have written stops the run,** with a message that says to correct the row: NULL (which SQLite allows in a key), another storage class, or a UUID with hyphens in an SQLite `CHAR(32)`. The database compares the cursor with the stored form, so the walk could pass rows by without a word.
@@ -435,19 +435,19 @@ Step 2 is built too ([#619](https://github.com/fieldseal-dev/fieldseal-spec/issu
 - **A warm-up that fails** is `KEY_UNAVAILABLE`, whatever the key service raised.
 - **A mapper whose version column is in another table** (joined inheritance) is not advanced: the statement writes one table. The run says so before it starts, and `Session.merge()` of an object loaded before it can then undo the write (§12.4).
 
-Step 3 is built too ([#620](https://github.com/fieldseal-dev/fieldseal-spec/issues/620), 2026-12-29): `reindex` and `reindex --check`. The lockfile's messages (§2.4) and `encrypt`'s refusals name the command. What the build settled:
+Step 3 ([#620](https://github.com/fieldseal-dev/fieldseal-spec/issues/620), 2026-12-29): `reindex` and `reindex --check`. The lockfile's messages (§2.4) and `encrypt`'s refusals name the command. What the build settled:
 
 - **An index value of another storage class,** which SQLite allows, is `current` to a run, since presence decides (`PROCEDURE.md` §13.2), and a mismatch to the check. It is not read.
 - **Of two runs that started in the same second, neither is known to be the later.** So §4's warning of an index declared again needs a run that started in a later second. Ordered by run id, as Django's frontend does, an `encrypt` run and the `reindex` run of a new index that started within one second can draw that warning with nothing wrong (a test here did).
 - **The setup function is called with `reindex` for the check too.** It can return a client of any read mode then.
 
-Step 4 is built too ([#621](https://github.com/fieldseal-dev/fieldseal-spec/issues/621), 2026-12-29): `verify`, with `--gate strict`. It classifies with the function `encrypt` uses. What the build settled:
+Step 4 ([#621](https://github.com/fieldseal-dev/fieldseal-spec/issues/621), 2026-12-29): `verify`, with `--gate strict`. It classifies with the function `encrypt` uses. What the build settled:
 
 - **Each sampled row is read in a statement and a transaction of its own.** So an application's write between two reads cannot show as a mismatch, except in a row with a value the driver cannot convert, which takes several statements, and no read transaction stays open to block a commit on SQLite. The cost is one select per sampled row.
 - **The census reads no legacy value,** only whether it is NULL, so a value the client cannot convert costs nothing there. In the sample it is a failure with its code.
 - **`verify` after `encrypt` finds no mismatch,** for every type of §2.2 the tests convert, on both databases.
 
-Step 5 is built too ([#622](https://github.com/fieldseal-dev/fieldseal-spec/issues/622), 2026-12-29): `rotate`, and `clear` with `clear --check`. Every scenario of `PROCEDURE.md` §10 is now a test here but BF-66, which does not apply (§12.9). What the build settled:
+Step 5 ([#622](https://github.com/fieldseal-dev/fieldseal-spec/issues/622), 2026-12-29): `rotate`, and `clear` with `clear --check`. Every scenario of `PROCEDURE.md` §10 is now a test here but BF-66, which does not apply (§12.9). What the build settled:
 
 - **A write-key probe that fails is not tried again in its batch.** Every value under that context fails with the probe's code, after one warm-up.
 - **`clear`'s select binds the tenant as text, bytes, a 64-bit integer or a UUID,** and not through the column's type, which could refuse or shorten it.
