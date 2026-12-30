@@ -10,27 +10,44 @@ and 3 hold ada's address, 2 and 4 share its index value.
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import pickle
+import types
 
 import pytest
 from asgiref.sync import async_to_sync
 from django.db import connection, transaction
 from django.db.models import (
+    CASCADE,
+    BooleanField,
     Case,
     Count,
     Exists,
     FilteredRelation,
+    Func,
     OuterRef,
+    Prefetch,
     Q,
     QuerySet,
     Subquery,
     When,
 )
 from django.db.models.functions import Coalesce
-from django.db.models.signals import post_delete, pre_delete
+from django.db.models.query import ModelIterable
+from django.db.models.signals import (
+    post_delete,
+    post_init,
+    pre_delete,
+    pre_init,
+)
+from django.db.models.sql import DeleteQuery, InsertQuery, Query, UpdateQuery
+from django.db.models.sql.compiler import SQLCompiler, SQLUpdateCompiler
+from django.dispatch import Signal
 from django.utils import timezone
 
 from fieldseal_django import FieldsealNotSupported, tenant_scope
+from fieldseal_django.query import compiles_for_a_write
 
 from . import test_tenant_lookup as tenants
 from .models import (
@@ -327,13 +344,13 @@ ORDERED_WRITES = {
 
 @pytest.mark.parametrize("write", ORDERED_WRITES.values(), ids=ORDERED_WRITES)
 @pytest.mark.parametrize("ordering", ORDERINGS.values(), ids=ORDERINGS)
-def test_a_write_ordered_by_the_bucket(rows, ordering, write):
-    """Review of #611. A queryset of ours walks the ordering of what it holds.
+def test_a_write_ordered_by_the_bucket(rows, receivers, ordering, write):
+    """Reviews of #611. A queryset of ours walks the ordering of what it holds.
     A model with no encrypted column has Django's own, and Django resolves an
-    ordering only when it compiles, so nothing marks the outer query: that
-    write is not seen, whatever expression reads the bucket, and the README
-    and REFERENCE say so. This pins both, and that an ordering given a name
-    first is seen, because Django resolves an annotation at once."""
+    ordering only when it compiles, so nothing marked the outer query, and the
+    write ran: row 4 changed. It is refused while its statement is built, or
+    while the rows of a delete are read. An ordering given a name first is
+    resolved at once."""
     def first(model):
         return model.objects.filter(pk__in=model.objects.order_by(
             ordering(), "-patient").values("pk")[:1])
@@ -342,13 +359,667 @@ def test_a_write_ordered_by_the_bucket(rows, ordering, write):
         return model.objects.filter(pk__in=model.objects.annotate(
             key=in_the_bucket()).order_by("-key", "-patient").values("pk")[:1])
 
+    assert rows.numbers(r.patient_id for r in first(Referral)) == {4}
     refused(lambda: write(first(Visit), rows.pk(6)))
     refused(lambda: write(named(Referral), rows.pk(6)))
-    before = dict(Referral.objects.values_list("pk", "patient"))
-    write(first(Referral), rows.pk(6))
-    after = dict(Referral.objects.values_list("pk", "patient"))
-    assert [rows.numbers([was]) for pk, was in before.items()
-            if after.get(pk) != was] == [{4}]
+    refused(lambda: write(first(Referral), rows.pk(6)))
+
+
+def sliced(model=Referral):
+    return model.objects.order_by(
+        in_the_bucket().desc(), "-patient").values("pk")[:1]
+
+
+SELECTED = {
+    "Subquery": lambda: Referral.objects.filter(pk=Subquery(sliced())),
+    "two deep": lambda: Referral.objects.filter(
+        pk__in=Referral.objects.filter(pk__in=sliced())),
+    "a union": lambda: Referral.objects.filter(
+        pk__in=Referral.objects.filter(pk=-1).values("pk").union(
+            Referral.objects.filter(pk__in=sliced()).values("pk"))),
+    "Exists": lambda: Referral.objects.filter(Exists(Referral.objects.filter(
+        pk=OuterRef("pk"), pk__in=sliced()))),
+    "groups": lambda: Referral.objects.filter(
+        patient__in=Referral.objects.values("patient").annotate(
+            n=Count("pk")).order_by(Case(When(
+                patient__in=bucket(), then=1), default=0).desc(), "-patient"
+            ).values("patient")[:1]),
+}
+
+
+@pytest.mark.parametrize("build", SELECTED.values(), ids=SELECTED)
+@pytest.mark.parametrize("act", PLAIN_ACTS.values(), ids=PLAIN_ACTS)
+def test_no_write_over_a_slice_the_bucket_orders(rows, receivers, act, build):
+    assert rows.numbers(r.patient_id for r in build()) == {4}
+    refused(lambda: act(build(), rows))
+
+
+def test_a_read_and_a_write_no_bucket_decides_still_run(rows, receivers):
+    """Django drops an ordering that keeps every row, and a statement that is
+    only read, or printed, is no write."""
+    key = in_the_bucket().desc()
+    chosen = Referral.objects.filter(pk__in=sliced())
+    assert len(chosen) == chosen.count() == 1 and chosen.exists()
+    assert "ORDER BY" in str(chosen.query) and chosen.explain()
+    all_of_them = Referral.objects.filter(
+        pk__in=Referral.objects.order_by(key).values("pk"))
+    assert all_of_them.update(patient=rows.pk(5)) == 6
+    assert Referral.objects.order_by(key).update(patient=rows.pk(6)) == 6
+    assert Referral.objects.order_by(key).delete()[0] == 6
+
+
+def test_a_receiver_may_read_while_checked_rows_are_deleted(rows):
+    """The read belongs to the receiver, and not to the delete around it."""
+    read = []
+
+    def receiver(**kwargs):
+        read.append(rows.numbers(r.patient_id for r in Referral.objects.filter(
+            pk__in=sliced())))
+
+    pre_delete.connect(receiver, sender=Referral)
+    try:
+        assert Referral.objects.filter(patient=rows.pk(6)).delete()[0] == 1
+    finally:
+        pre_delete.disconnect(receiver, sender=Referral)
+    assert read == [{4}]
+
+
+def test_a_receiver_may_ask_while_the_rows_are_fetched(rows, receivers):
+    """`exists()` and `count()` fetch nothing of their own, so the nearest
+    fetch on the stack is the delete's."""
+    asked = []
+
+    def receiver(sender, instance, **kwargs):
+        of = Referral.objects.filter(pk=instance.pk, patient__in=bucket())
+        asked.append((of.exists(), of.count()))
+
+    post_init.connect(receiver, sender=Referral)
+    try:
+        assert Referral.objects.filter(patient=rows.pk(6)).delete()[0] == 1
+    finally:
+        post_init.disconnect(receiver, sender=Referral)
+    assert set(asked) <= {(False, 0)}
+
+
+#: A read of candidates, each asking Django for its rows in another way.
+READS = {
+    "list": lambda qs: list(qs),
+    "len": lambda qs: len(qs),
+    "exists": lambda qs: qs.exists(),
+    "count": lambda qs: qs.count(),
+    "get": lambda qs: qs.get(pk=qs.order_by("pk").values("pk")[:1]),
+    "first": lambda qs: qs.first(),
+    "iterator": lambda qs: list(qs.iterator()),
+    "in_bulk": lambda qs: qs.in_bulk(),
+    "aggregate": lambda qs: qs.aggregate(n=Count("pk")),
+    "values_list": lambda qs: list(qs.values_list("pk", flat=True)),
+    "explain": lambda qs: qs.explain(),
+    "str": lambda qs: str(qs.query),
+    "a queryset around it": lambda qs: list(Visit.objects.filter(patient__in=qs)),
+    "count of one around it": lambda qs: Visit.objects.filter(
+        patient__in=qs).count(),
+    "str of one around it": lambda qs: str(
+        Visit.objects.filter(patient__in=qs).query),
+}
+
+
+def _while_sending(ask):
+    """`ask` runs once, from below the cursor of the next write."""
+    def wrapper(execute, sql, *args):
+        if sql.startswith(("INSERT", "UPDATE", "DELETE")) and not asked:
+            asked.append(True)
+            asked.append(ask())
+        return execute(sql, *args)
+
+    asked = []
+    return connection.execute_wrapper(wrapper), asked
+
+
+CLEAN = {
+    "create": lambda r: Referral.objects.create(patient_id=r.pk(6)),
+    "update": lambda r: Referral.objects.filter(
+        patient=r.pk(6)).update(patient=r.pk(5)),
+    "delete": lambda r: Referral.objects.filter(patient=r.pk(6)).delete(),
+    "update_or_create": lambda r: Referral.objects.update_or_create(
+        pk=Referral.objects.get(patient=r.pk(6)).pk,
+        defaults={"patient_id": r.pk(5)}),
+}
+
+
+@pytest.mark.parametrize("read", READS.values(), ids=READS)
+@pytest.mark.parametrize("write", CLEAN.values(), ids=CLEAN)
+def test_a_read_made_while_a_write_is_sent_is_a_read(rows, read, write):
+    """An audit that reads from an `execute_wrapper`. Django asks for the
+    compiler of the read before the read has a statement, and the nearest one
+    is the write's."""
+    before = stored()
+    sending, asked = _while_sending(lambda: read(bucket()))
+    with sending:
+        write(rows)
+    assert len(asked) == 2 and stored() != before
+
+
+@pytest.mark.parametrize("read", READS.values(), ids=READS)
+@pytest.mark.parametrize("many", [False, True], ids=["create", "bulk_create"])
+def test_a_read_made_while_an_insert_is_built_is_a_read(
+        rows, monkeypatch, read, many):
+    """`Field.pre_save()` runs inside the `INSERT`'s own `as_sql()`."""
+    field = Referral._meta.get_field("patient")
+    asked = []
+
+    def pre_save(instance, add):
+        asked.append(read(bucket()))
+        return type(field).pre_save(field, instance, add)
+
+    monkeypatch.setattr(field, "pre_save", pre_save)
+    if many:
+        Referral.objects.bulk_create([Referral(patient_id=rows.pk(6))])
+    else:
+        Referral.objects.create(patient_id=rows.pk(6))
+    assert asked and Referral.objects.count() == 7
+
+
+def test_a_write_made_while_another_is_sent_is_refused(rows, receivers):
+    """The inner statement is asked about, and not the clean one around it."""
+    for act in (lambda qs: qs.delete(),
+                lambda qs: qs.update(patient=rows.pk(5))):
+        def ask(act=act):
+            refused(lambda: act(Referral.objects.filter(pk__in=sliced())))
+            refused(lambda: act(Referral.objects.filter(patient__in=bucket())))
+
+        sending, asked = _while_sending(ask)
+        with sending:
+            Referral.objects.create(patient_id=rows.pk(6))
+        assert len(asked) == 2
+
+
+class Compiles(SQLCompiler):
+    """Stands for one of Django's while it runs a statement: what it answers
+    is what a bucket compiled into that statement would be told."""
+
+    def __init__(self, query):
+        self.query = query
+
+    def execute_sql(self, *args, **kwargs):
+        return compiles_for_a_write()
+
+    execute_returning_sql = types.FunctionType(
+        execute_sql.__code__.replace(co_name="execute_returning_sql"), globals())
+
+
+class Updates(SQLUpdateCompiler):
+    def __init__(self, select):
+        self.select = select
+
+    def pre_sql_setup(self, *args, **kwargs):
+        return self.select.execute_sql()
+
+
+@pytest.mark.parametrize("runs", ["execute_sql", "execute_returning_sql"])
+def test_the_statement_says_whether_it_writes(runs):
+    """Every kind Django runs, whichever method it runs it with."""
+    for kind in (UpdateQuery, DeleteQuery, InsertQuery):
+        assert getattr(Compiles(kind(Referral)), runs)() == (
+            "An UPDATE, DELETE or INSERT")
+    assert getattr(Compiles(Query(Referral)), runs)() is None
+
+
+def test_a_select_run_to_build_an_update_is_part_of_it():
+    assert Updates(Compiles(Query(Referral))).pre_sql_setup() == (
+        "An UPDATE, DELETE or INSERT")
+
+
+def _simple(method):
+    def wrapper(self, *args, **kwargs):
+        return method(self, *args, **kwargs)
+    return wrapper
+
+
+def _same_name(method):
+    wrapper = functools.wraps(method)(_simple(method))
+    wrapper.__code__ = wrapper.__code__.replace(co_name=method.__name__)
+    return wrapper
+
+
+def _with_a_helper(method):
+    """What a tracer does: the frame that calls Django's method holds neither
+    the queryset nor its arguments."""
+    def span(call):
+        with contextlib.nullcontext():
+            return call()
+
+    def wrapper(*args, **kwargs):
+        return span(lambda: method(*args, **kwargs))
+    return wrapper
+
+
+WRAPPERS = {"simple": _simple, "the same name": _same_name,
+            "with a helper": _with_a_helper}
+
+
+@pytest.fixture(params=WRAPPERS.values(), ids=WRAPPERS)
+def wrap(request, monkeypatch):
+    def replace(owner, *names):
+        for name in names:
+            if hasattr(owner, name):
+                monkeypatch.setattr(owner, name,
+                                    request.param(getattr(owner, name)))
+    return replace
+
+
+@pytest.mark.parametrize("names", [
+    ("delete",), ("_fetch_all",), ("execute_sql", "execute_returning_sql"),
+    ("delete", "_fetch_all", "execute_sql", "execute_returning_sql")],
+    ids=["delete", "_fetch_all", "execute_sql", "all"])
+def test_a_wrapped_method_is_stepped_over(rows, receivers, wrap, names):
+    """A package can replace a method of Django's by one that calls it. The
+    write is refused through it as without it, and a clean one runs."""
+    wrap(QuerySet, *(name for name in names if hasattr(QuerySet, name)))
+    wrap(SQLCompiler, *(name for name in names if hasattr(SQLCompiler, name)))
+    chosen = Referral.objects.filter(pk__in=sliced())
+    refused(lambda: chosen.update(patient=rows.pk(6)))
+    refused(lambda: Referral.objects.filter(pk__in=sliced()).delete())
+    assert Referral.objects.filter(patient=rows.pk(6)).delete()[0] == 1
+
+
+class ACopy(ModelIterable):
+    def __iter__(self):
+        plain = self.queryset._chain()
+        plain._iterable_class = ModelIterable
+        yield from plain
+
+
+class ACopysIterable(ModelIterable):
+    def __iter__(self):
+        yield from ModelIterable(self.queryset._chain())
+
+
+@pytest.mark.parametrize("iterable", [ACopy, ACopysIterable])
+def test_rows_fetched_through_a_copy_are_still_the_deletes(
+        rows, receivers, iterable):
+    chosen = Referral.objects.filter(pk__in=sliced())
+    chosen._iterable_class = iterable
+    assert rows.numbers(r.patient_id for r in chosen._chain()) == {4}
+    refused(chosen.delete)
+
+
+def _passed_on(rows):
+    yield from rows
+
+
+def _a_copy(qs):
+    plain = qs._chain()
+    plain._iterable_class = ModelIterable
+    return plain
+
+
+def _model_rows(qs, rows):
+    names = [field.attname for field in qs.model._meta.concrete_fields]
+    for row in rows:
+        yield qs.model.from_db(qs.db, names, row)
+
+
+def _by_its_sql(qs):
+    with connection.cursor() as cursor:
+        cursor.execute(*qs.query.sql_with_params())
+        yield from _model_rows(qs, cursor.fetchall())
+
+
+class HasQueryset:
+    """An iterable class need not be one of Django's."""
+
+    def __init__(self, queryset, **kwargs):
+        self.given = queryset
+
+    def __iter__(self):
+        return _passed_on(_a_copy(self.given))
+
+
+#: How the iterable class of an application can get at the rows (review of
+#: #631 found the first; each was tried on every write).
+ITERATES = {
+    "a helper": lambda it: _passed_on(ModelIterable.__iter__(it)),
+    "helpers": lambda it: _passed_on(_passed_on(ModelIterable.__iter__(it))),
+    "map": lambda it: map(lambda row: row, ModelIterable.__iter__(it)),
+    "a copy": lambda it: iter(_a_copy(it.queryset)),
+    "a copy, by a helper": lambda it: _passed_on(_a_copy(it.queryset)),
+    "a copy's iterator()": lambda it: _a_copy(it.queryset).iterator(),
+    "another queryset": lambda it: _passed_on(
+        it.queryset.model._base_manager.filter(
+            pk__in=_a_copy(it.queryset).values("pk"))),
+    "a list of keys": lambda it: iter(it.queryset.model._base_manager.filter(
+        pk__in=list(_a_copy(it.queryset).values_list("pk", flat=True)))),
+    "its SQL": lambda it: _by_its_sql(it.queryset),
+    "its compiler": lambda it: _model_rows(
+        it.queryset, it.queryset.query.clone().get_compiler(
+            it.queryset.db).results_iter()),
+    "another model": lambda it: (
+        referral for patient in Patient._base_manager.filter(
+            pk__in=_a_copy(it.queryset).values("patient"))
+        for referral in patient.referral_set.all()),
+}
+ITERABLES = {name: type("Iterates", (ModelIterable,), {"__iter__": iterate})
+             for name, iterate in ITERATES.items()}
+ITERABLES["a class of its own"] = HasQueryset
+ITERABLES["a function"] = lambda qs, **kwargs: _passed_on(ModelIterable(qs))
+
+
+def iterating(iterable):
+    qs = Referral.objects.all()
+    qs._iterable_class = iterable
+    return qs
+
+
+@pytest.mark.parametrize("iterable", ITERABLES.values(), ids=ITERABLES)
+def test_a_delete_reads_through_any_iterable(rows, receivers, iterable):
+    chosen = iterating(iterable).filter(pk__in=sliced())
+    assert rows.numbers(r.patient_id for r in chosen._chain()) == {4}
+    refused(chosen.delete)
+    refused(lambda: async_to_sync(chosen.adelete)())
+    assert iterating(iterable).filter(patient=rows.pk(6)).delete()[0] == 1
+
+
+class Again(QuerySet):
+    """Calls Django's method on another queryset than its own."""
+
+    def delete(self):
+        return super(Again, self.all()).delete()
+
+
+def test_a_delete_called_on_another_queryset_is_refused(rows, receivers):
+    refused(Again(Referral).filter(pk__in=sliced()).delete)
+    assert Again(Referral).filter(patient=rows.pk(6)).delete()[0] == 1
+
+
+class Flags(ModelIterable):
+    """Looks at a bucket on the way, and picks no row by it."""
+
+    def __iter__(self):
+        flagged = set(Referral.objects.filter(
+            patient__in=bucket()).values_list("pk", flat=True))
+        for row in super().__iter__():
+            row.flagged = row.pk in flagged
+            yield row
+
+
+def test_a_bucket_read_by_the_iterable_itself_is_refused(rows):
+    """Nothing tells it from "another queryset" above, which yields what it
+    reads. `docs/12` §3.2 says so, and what to do instead."""
+    assert [r.flagged for r in iterating(Flags).order_by("patient")] == [
+        True, True, True, True, False, False]
+    sixth = iterating(Flags).filter(patient=rows.pk(6))
+    assert sixth.update(patient=rows.pk(6)) == 1
+    pre_delete.connect(_nothing, sender=Referral)
+    try:
+        refused(sixth.delete)
+    finally:
+        pre_delete.disconnect(_nothing, sender=Referral)
+
+
+def _nothing(**kwargs):
+    pass
+
+
+@contextlib.contextmanager
+def _signalled(ask, signal):
+    def receiver(**kwargs):
+        ask()
+
+    signal.connect(receiver, sender=Referral)
+    try:
+        yield
+    finally:
+        signal.disconnect(receiver, sender=Referral)
+
+
+@contextlib.contextmanager
+def _patched(owner, name, value):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(owner, name, value, raising=False)
+        yield
+
+
+def _constructed(ask):
+    def __init__(self, *args, **kwargs):
+        Django(self, *args, **kwargs)
+        ask()
+
+    Django = Referral.__init__
+    return _patched(Referral, "__init__", __init__)
+
+
+def _loaded(ask):
+    def from_db(cls, *args, **kwargs):
+        ask()
+        return super(Referral, cls).from_db(*args, **kwargs)
+
+    return _patched(Referral, "from_db", classmethod(from_db))
+
+
+def _converted(ask):
+    def from_db_value(self, value, expression, connection):
+        ask()
+        return value
+
+    return _patched(type(Referral._meta.get_field("id")), "from_db_value",
+                    from_db_value)
+
+
+def _prepared(ask):
+    kind = type(Referral._meta.get_field("id"))
+
+    def get_db_prep_value(self, *args, **kwargs):
+        ask()
+        return super(kind, self).get_db_prep_value(*args, **kwargs)
+
+    return _patched(kind, "get_db_prep_value", get_db_prep_value)
+
+
+def _sent(ask):
+    def wrapper(execute, *args):
+        ask()
+        return execute(*args)
+
+    return connection.execute_wrapper(wrapper)
+
+
+#: Where Django calls other code while it reads the rows of a write.
+ASIDES = {
+    "pre_init": lambda ask: _signalled(ask, pre_init),
+    "post_init": lambda ask: _signalled(ask, post_init),
+    "__init__()": _constructed,
+    "from_db()": _loaded,
+    "a converter": _converted,
+    "a value's preparation": _prepared,
+    "an execute_wrapper": _sent,
+}
+
+#: As READS, on the model that is written, and compiled by hand.
+OTHER_READS = {
+    **READS,
+    "the same model": lambda qs: list(Referral.objects.filter(patient__in=qs)),
+    "sql_with_params()": lambda qs: qs.query.sql_with_params(),
+}
+
+
+def _once(read):
+    """`read`, not from inside itself, where it would never end."""
+    def ask():
+        if not reading:
+            reading.append(True)
+            try:
+                read(bucket())
+                done.append(True)
+            finally:
+                reading.clear()
+
+    reading, done = [], []
+    return ask, done
+
+
+@pytest.mark.parametrize("read", OTHER_READS.values(), ids=OTHER_READS)
+@pytest.mark.parametrize("aside", ASIDES.values(), ids=ASIDES)
+def test_a_read_made_aside_while_a_delete_reads_its_rows(rows, aside, read):
+    """And the write over the bucket is refused all the same."""
+    ask, done = _once(read)
+    with _signalled(_nothing, post_delete), aside(ask):
+        assert iterating(ITERABLES["a helper"]).filter(
+            patient=rows.pk(6)).delete()[0] == 1
+        assert done
+        refused(Referral.objects.filter(pk__in=sliced()).delete)
+
+
+audited = Signal()
+
+
+class Sends(ModelIterable):
+    """Builds its own rows, and tells who listens about each."""
+
+    def __iter__(self):
+        for row in _a_copy(self.queryset).values():
+            made = Referral(**row)
+            audited.send(Referral, instance=made)
+            yield made
+
+
+@pytest.mark.parametrize("read", OTHER_READS.values(), ids=OTHER_READS)
+def test_what_an_iterable_calls_through_django_is_aside(rows, read):
+    """A signal of the application's own, and `__init__()` without
+    `from_db()` around it."""
+    for aside in (lambda ask: _signalled(ask, audited), _constructed):
+        ask, done = _once(read)
+        with transaction.atomic(), _signalled(_nothing, pre_delete), aside(ask):
+            assert iterating(Sends).filter(
+                patient=rows.pk(6)).delete()[0] == 1
+            assert done
+            refused(iterating(Sends).filter(pk__in=sliced()).delete)
+            Referral.objects.create(patient_id=rows.pk(6))
+
+
+@pytest.mark.parametrize("read", OTHER_READS.values(), ids=OTHER_READS)
+def test_an_on_delete_callback_may_read(rows, monkeypatch, read):
+    """`delete()` has its rows by then, and is still running."""
+    asked = []
+
+    def on_delete(collector, field, sub_objs, using):
+        asked.append(read(bucket()))
+        CASCADE(collector, field, sub_objs, using)
+
+    monkeypatch.setattr(Referral._meta.get_field("patient").remote_field,
+                        "on_delete", on_delete)
+    assert Patient._base_manager.filter(pk=rows.pk(6)).delete()[0] == 3
+    assert asked
+
+
+@pytest.mark.parametrize("many", [False, True], ids=["create", "bulk_create"])
+def test_a_field_may_print_a_query_while_an_insert_is_built(
+        rows, monkeypatch, many):
+    """By `sql_with_params()`, with no queryset on the stack."""
+    kind = type(Referral._meta.get_field("patient"))
+    asked = []
+
+    def pre_save(self, instance, add):
+        asked.append(bucket().query.sql_with_params())
+        return super(kind, self).pre_save(instance, add)
+
+    monkeypatch.setattr(kind, "pre_save", pre_save, raising=False)
+    made = Referral(patient_id=rows.pk(6))
+    if many:
+        Referral.objects.bulk_create([made])
+    else:
+        made.save()
+    assert asked
+
+
+def test_a_prefetch_is_aside(rows):
+    """It reads for the rows, once the rows are there."""
+    sixth = Referral.objects.filter(patient=rows.pk(6)).prefetch_related(
+        Prefetch("patient", bucket()))
+    with _signalled(_nothing, pre_delete):
+        assert sixth.delete()[0] == 1
+
+
+class Inlined(Func):
+    """Puts the SQL of another query into the statement by hand."""
+
+    template = "EXISTS (%(inner)s)"
+
+    def as_sql(self, compiler, connection, **context):
+        sql, params = self.extra["query"].sql_with_params()
+        return f"EXISTS ({sql})", params
+
+
+def test_sql_with_params_in_an_expression_is_part_of_the_statement(rows):
+    """`str(query)` prints, and this is what it calls. In Django nothing else
+    does; an expression that does writes the SQL into the one around it."""
+    of = Referral.objects.filter(patient__in=bucket())
+    chosen = Referral.objects.filter(
+        Inlined(query=of.values("pk").query, output_field=BooleanField()))
+    assert chosen.count() == 6
+    refused(chosen.delete)
+    refused(lambda: chosen.update(patient=rows.pk(6)))
+    with _signalled(_nothing, pre_delete):
+        refused(chosen.delete)
+
+
+class With:
+    """What django-cte adds to a `Query`: the `WITH` before the statement, its
+    body compiled when the statement is. A stand-in, so that the suite needs no
+    third package; 5.0.1 was run by hand."""
+
+    def get_compiler(self, *args, **kwargs):
+        compiler = super().get_compiler(*args, **kwargs)
+        compiler.__class__ = type("", (WithCompiler, type(compiler)), {})
+        return compiler
+
+    def chain(self, klass=None):
+        clone = super().chain(klass)
+        if not isinstance(clone, With):
+            clone.__class__ = type("", (With, type(clone)), {})
+        return clone
+
+
+class WithCompiler:
+    def as_sql(self, *args, **kwargs):
+        body, first = self.query.body.get_compiler(
+            connection=self.connection).as_sql()
+        sql, params = super().as_sql(*args, **kwargs)
+        return f"WITH cte AS ({body}) {sql}", (*first, *params)
+
+
+@pytest.mark.parametrize("body", [
+    lambda: bucket().values("pk"),
+    lambda: Patient.objects.filter(pk__in=bucket()).values("pk"),
+    lambda: Referral.objects.filter(patient__in=bucket()).values("patient"),
+], ids=["the bucket", "over the bucket", "of a plain model"])
+def test_no_write_joined_to_a_cte_over_the_bucket(rows, body):
+    """Neither query learns of the other before the statement is compiled."""
+    def joined(inner):
+        qs = Referral.objects.extra(where=["patient_id IN (SELECT * FROM cte)"])
+        qs.query.__class__ = type("", (With, type(qs.query)), {})
+        qs.query.body = inner.query
+        return qs
+
+    def receiver(**kwargs):
+        pass
+
+    assert rows.numbers(r.patient_id for r in joined(body())) == {1, 2, 3, 4}
+    assert joined(body()).count() == 4
+    refused(lambda: joined(body()).update(patient=rows.pk(6)))
+    refused(lambda: joined(body()).bulk_update(
+        [Referral(pk=pk, patient_id=rows.pk(6)) for pk in
+         Referral.objects.values_list("pk", flat=True)], ["patient"]))
+    # In one statement Django builds the DELETE without the WITH, and the
+    # database refuses it.
+    pre_delete.connect(receiver, sender=Referral)
+    try:
+        refused(lambda: joined(body()).delete())
+        assert joined(rows.plain(5).values("pk")).delete()[0] == 1
+    finally:
+        pre_delete.disconnect(receiver, sender=Referral)
+    # SQLite counts no rows for an UPDATE that starts with WITH.
+    joined(rows.plain(1).values("pk")).update(patient=rows.pk(6))
+    assert Referral.objects.filter(patient=rows.pk(6)).count() == 2
 
 
 # -- the value written -----------------------------------------------------------

@@ -488,3 +488,50 @@ def test_update_or_create_still_picks_its_row_with_get():
     assert ("self.select_for_update().get_or_create("
             in inspect.getsource(QuerySet.update_or_create))
     assert "self.get(**kwargs)" in inspect.getsource(QuerySet.get_or_create)
+
+
+def test_a_write_still_compiles_below_the_method_that_runs_it():
+    """`compiles_for_a_write` finds these methods, and two locals, on the call
+    stack. If one goes, a write over a slice that a `.candidates()` queryset
+    orders, or over a CTE, runs again on a model with no encrypted column."""
+    from django.db.models.deletion import Collector
+    from django.db.models.sql import compiler
+
+    runs = {name for cls in vars(compiler).values() if inspect.isclass(cls)
+            and cls.__module__ == compiler.__name__
+            for name, method in vars(cls).items()
+            if inspect.isfunction(method)
+            and "cursor.execute(" in inspect.getsource(method)}
+    assert runs - {"execute_returning_sql"} == {"execute_sql"}, (
+        "A compiler runs its statement from somewhere else now."
+    )
+    source = inspect.getsource(compiler.SQLUpdateCompiler.pre_sql_setup)
+    assert "query.get_compiler(self.using).execute_sql(MULTI)" in source
+    assert "self.get_compiler(" in inspect.getsource(compiler.Query.as_sql)
+    source = inspect.getsource(QuerySet.delete)
+    assert "del_query = self._chain()" in source
+    assert "collector.collect(del_query)" in source
+    assert "if not objs:" in inspect.getsource(Collector.add)
+    assert "self._fetch_all()" in inspect.getsource(QuerySet.__bool__)
+
+
+def test_what_django_calls_aside_still_has_these_frames():
+    """`_aside` tells a read made for something else from the write around it.
+    If a name goes, such a read is refused; it lets no write through."""
+    from django.db.backends.utils import CursorWrapper
+    from django.db.models import Field, Model
+    from django.db.models.query import prefetch_related_objects
+    from django.db.models.sql import Query
+    from django.db.models.sql.compiler import SQLCompiler
+    from django.dispatch import Signal
+
+    for method in (Signal.send, Signal.send_robust, Signal.asend,
+                   Signal.asend_robust, Model.__init__,
+                   SQLCompiler.apply_converters, Field.pre_save,
+                   Field.get_db_prep_save, Field.get_db_prep_value,
+                   CursorWrapper._execute_with_wrappers):
+        assert method.__code__.co_varnames[0] == "self"
+    assert Model.from_db.__func__.__code__.co_varnames[0] == "cls"
+    assert "model_instances" in prefetch_related_objects.__code__.co_varnames
+    # `str(query)` prints it, and nothing else in Django asks for this SQL.
+    assert "self.sql_with_params()" in inspect.getsource(Query.__str__)
