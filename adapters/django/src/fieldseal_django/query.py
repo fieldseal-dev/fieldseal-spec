@@ -2387,12 +2387,25 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         `aggregate(b=Count("pk", filter=Q(pk__in=bucket)), c=Count("pk") -
         F("b"))` is the subtraction that is refused in one expression, spread
         over two. By itself the first is served, and the second holds only its
-        name. A positional one has none: Django asks for one where there is a
-        `filter=`.
+        name.
+
+        Only an aggregate that comes after `b` can hold it. Django resolves
+        them one by one and adds each name once its own is resolved, so before
+        that, and inside `b` itself, the name is a field or an annotation, as
+        in `aggregate(n=Count("pk"), pk=Count("pk", filter=...))`.
+
+        With both `b` and `b__x` given, `F("b__x")` is the second and
+        `Q(b__x=...)` a lookup on the first. The name alone does not say
+        which, so it is refused.
         """
-        over = [name for name, expr in kwargs.items()
-                if _embedded_index_query(expr, bucket_only=True) is not None]
-        for expr in (*args, *kwargs.values()):
+        exprs = dict(kwargs)
+        for expr in args:
+            try:
+                exprs[expr.default_alias] = expr
+            except (AttributeError, TypeError):
+                return  # Django raises: it asks for a name.
+        over: list[str] = []
+        for alias, expr in exprs.items():
             for name in _names(expr):
                 if any(name == held or name.startswith(f"{held}__")
                        for held in over):
@@ -2408,6 +2421,8 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
                         "their primary keys "
                         "(`filter=Q(pk__in=[row.pk for row in rows])`)."
                     )
+            if _embedded_index_query(expr, bucket_only=True) is not None:
+                over.append(alias)
 
     def _refuse_subtracted_index(self, exprs: Any, at: str) -> None:
         """Refuse a bucket that an expression negates, at any depth (#585).

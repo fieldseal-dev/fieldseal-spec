@@ -12,6 +12,7 @@ query below gave 5 and 6.
 from __future__ import annotations
 
 import pytest
+from django.core.exceptions import FieldError
 from django.db import connection
 from django.db.models import (
     BooleanField,
@@ -281,7 +282,7 @@ def test_an_aggregate_that_computes_with_one_over_a_bucket_is_refused(rows, more
                   Coalesce(Sum("pk", filter=plain()), 0)):
         with pytest.raises(FieldsealNotSupported, match="computes with `"):
             objects.aggregate(b=first, **built)
-        with pytest.raises(FieldsealNotSupported, match="computes with `"):
+        with pytest.raises(FieldError, match="Cannot resolve keyword 'b'"):
             objects.aggregate(**built, b=first)
 
 
@@ -291,6 +292,60 @@ def test_a_positional_aggregate_over_a_bucket_has_no_name(rows):
     with pytest.raises(FieldsealNotSupported, match="computes with `b`"):
         objects.aggregate(Count("pk"), b=Count("pk", filter=plain()),
                           c=F("pk__count") - F("b"))
+
+
+def test_a_name_used_before_the_aggregate_is_the_field(rows):
+    """Django resolves the aggregates in order, so `pk` in the first is the
+    column, whatever the second is called (review of #634)."""
+    over = {name: Count("pk", filter=plain())
+            for name in ("pk", "visit", "created")}
+    for first, second in (
+        ({"n": Count("pk")}, "pk"),
+        ({"n": Count("visit")}, "visit"),
+        ({"n": Count("visit__pk")}, "visit"),
+        ({"n": Count("pk", filter=Q(pk__gt=0))}, "pk"),
+        ({"n": Count("pk") - Count("visit"), "m": F("n") + 0}, "visit"),
+        ({}, "pk"),
+    ):
+        found = objects.aggregate(**first, **{second: over[second]})
+        assert found == {**objects.aggregate(**first), second: 4}
+    assert objects.aggregate(
+        n=Min("created__year"), created=over["created"])["created"] == 4
+
+
+@pytest.mark.parametrize("name", ["pk", "visit"])
+def test_a_name_used_after_the_aggregate_is_the_aggregate(rows, name):
+    """The same two the other way round, and a positional one, which comes
+    after every keyword."""
+    over = {name: Count("pk", filter=plain())}
+    for later in (Count("pk") - F(name), Count(name),
+                  Count("created", filter=Q(**{f"{name}__gt": 0}))):
+        with pytest.raises(FieldsealNotSupported, match=f"computes with `{name}"):
+            objects.aggregate(**over, n=later)
+        with pytest.raises(FieldsealNotSupported, match=f"computes with `{name}"):
+            objects.aggregate(first=Count("age"), **over, n=later)
+    with pytest.raises(FieldsealNotSupported, match=f"computes with `{name}`"):
+        objects.aggregate(Count(name), **over)
+
+
+def test_a_positional_aggregate_takes_the_place_of_its_keyword(rows):
+    """Django puts it where a keyword of its name stood, so it can come first,
+    and what the keyword held is not asked for."""
+    assert objects.aggregate(
+        Count("pk"), pk__count=Count("visit"), pk=Count("pk", filter=plain())
+    ) == {"pk__count": 6, "pk": 4}
+    assert objects.aggregate(
+        Count("pk"), pk__count=Count("pk", filter=plain()),
+        n=Count("visit") - F("pk__count")) == {"pk__count": 6, "n": 0}
+
+
+def test_a_name_that_two_aggregates_could_be_is_refused(rows):
+    """`F("b__gt")` is the second and `Q(b__gt=5)` compares the first, which
+    counts 4 for a match of 2."""
+    given = {"b": Count("pk", filter=plain()), "b__gt": Count("visit")}
+    for later in (Case(When(b__gt=5, then=1), default=0), F("b__gt") + 0):
+        with pytest.raises(FieldsealNotSupported, match="computes with `b__gt`"):
+            objects.aggregate(**given, n=later)
 
 
 def test_aggregates_beside_one_over_a_bucket_are_served(rows):
