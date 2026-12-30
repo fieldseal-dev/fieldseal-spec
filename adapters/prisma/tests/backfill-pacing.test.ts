@@ -122,18 +122,28 @@ describe("an application write waits about one batch, not the run (PROCEDURE §1
     const target = 0.2;
     const perRow = 0.04;
     let code: number;
-    // The longest a row actually took here (the sleep that stands for its cost, as the machine ran it): the bound on a
-    // hold is stated in it, so a loaded machine that stretches a row stretches the bound with it.
-    let slowestRow = perRow;
+    // For each batch, how long after its begin each row it took ended, on the runner's own clock. The begin is the
+    // reading the cutoff measures from: the first one after `beforeBatch`.
+    const ended: number[][] = [];
+    let begun: number | null = null;
+    const clock = (): number => {
+      const now = performance.now() / 1000;
+      begun ??= now;
+      return now;
+    };
     try {
       code = await runBackfill([...ARGS, "--batch-seconds", String(target)], {
         definition: definition(),
+        clock,
         hooks: {
+          beforeBatch: () => {
+            begun = null;
+            ended.push([]);
+          },
           afterSelect: (rows) => void asked.push(rows.length),
           afterRow: async () => {
-            const t0 = performance.now();
             await realSleep(perRow * 1000);
-            slowestRow = Math.max(slowestRow, (performance.now() - t0) / 1000);
+            ended.at(-1)!.push(clock() - begun!);
           },
         },
         ...o,
@@ -148,10 +158,17 @@ describe("an application write waits about one batch, not the run (PROCEDURE §1
     // The first batch has one row, and none selects more than twice the one before it.
     expect(asked[0]).toBe(1);
     for (let i = 1; i < asked.length; i += 1) expect(asked[i]!).toBeLessThanOrEqual(2 * Math.max(1, asked[i - 1]!));
-    // No hold is more than the target, a row's cost twice over and the transaction's own overhead: with the sizing
-    // gone a batch would run to the cap of 200 rows, or to the whole table (40 rows, 1.6 s here). The rows a batch
-    // takes are bounded by the target over a row's cost, and the cap of 200 was never the bound.
-    expect(report.process.max_batch_seconds).toBeLessThanOrEqual(target + 2 * slowestRow + 0.25);
+    // The cutoff (§5.2 step 6): a batch takes another row only while fewer than `batch_seconds` have passed since it
+    // began, so every row but its last ended within them. With the sizing and the cutoff gone a batch would run to the
+    // cap of 200 rows, or to the whole table (40 rows, 1.6 s here).
+    //
+    // This is stated per row, and not as a bound on the hold, because a shared machine can stall for a good part of a
+    // second in the claim, the select, the record or the commit, which the cutoff does not bound (#440). A stall can
+    // only end a batch sooner, so it cannot fail this. The fake-clock tests in `backfill-encrypt.test.ts` pin the hold.
+    expect(ended.flat().length).toBeGreaterThanOrEqual(ROWS);
+    expect(ended.flatMap((batch) => batch.slice(0, -1)).filter((since) => since >= target)).toEqual([]);
+    // What the hold must never reach is the writer's busy timeout, 5 s: that was #370's failure.
+    expect(report.process.max_batch_seconds).toBeLessThan(5);
     expect(report.process.batch_rows_max).toBeGreaterThan(1);
     expect(report.process.batch_rows_max).toBeLessThanOrEqual(Math.ceil((2 * target) / perRow));
     // The writer in the other connection never failed, and waited about one batch.
