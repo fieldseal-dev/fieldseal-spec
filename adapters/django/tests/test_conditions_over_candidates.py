@@ -21,6 +21,9 @@ from django.db.models import (
     ExpressionWrapper,
     F,
     FilteredRelation,
+    Func,
+    Max,
+    Min,
     OuterRef,
     Q,
     Subquery,
@@ -28,7 +31,7 @@ from django.db.models import (
     Value,
     When,
 )
-from django.db.models.functions import Coalesce
+from django.db.models.functions import Coalesce, NullIf
 from django.db.models.lookups import Exact, In
 
 from fieldseal_django import FieldsealNotSupported
@@ -180,11 +183,6 @@ def test_a_positive_condition_keeps_the_bucket(rows):
     assert rows.numbers(objects.filter(member())) == found
     assert rows.numbers(objects.filter(Q(pk=Subquery(bucket().filter(
         pk=OuterRef("pk")).values("pk")[:1])))) == found
-    assert rows.numbers(objects.filter(Case(
-        When(pk__in=bucket(), then=True), default=False,
-        output_field=BooleanField()))) == found
-    assert rows.numbers(objects.annotate(
-        has=flag(Q(pk__in=bucket()))).filter(has=1)) == found
     assert objects.aggregate(n=Count("pk", filter=Q(pk__in=bucket()))) == {"n": 4}
     assert objects.aggregate(n=Count("pk", filter=picked())) == {"n": 4}
 
@@ -208,21 +206,136 @@ def test_a_negation_with_no_bucket_is_served(rows):
         n=Count("pk", filter=~Q(pk__in=checked))) == {"n": 4}
 
 
+# -- an expression that does not say how it is used ----------------------------
+
+def plain():
+    return Q(pk__in=bucket())
+
+
+UNPLACED = {
+    "Case": lambda: objects.annotate(has=flag(plain())),
+    "Case, the other way round": lambda: objects.annotate(
+        has=Case(When(plain(), then=0), default=1)),
+    "Case, alias()": lambda: objects.alias(has=flag(plain())),
+    "Case, values()": lambda: objects.values("pk", has=flag(plain())),
+    "a Q": lambda: objects.annotate(has=plain()),
+    "a lookup": lambda: objects.annotate(has=member()),
+    "an aggregate": lambda: objects.annotate(n=Count("visit", filter=plain())),
+    "filter(Case)": lambda: objects.filter(Case(
+        When(plain(), then=False), default=True, output_field=BooleanField())),
+    "filter(col=Case)": lambda: objects.filter(
+        pk=Case(When(plain(), then=0), default=F("pk"))),
+    "filter(Q(col=Case))": lambda: objects.filter(
+        Q(pk=Case(When(plain(), then=0), default=F("pk")))),
+    "aggregate(Sum(Case))": lambda: objects.aggregate(n=Sum(flag(plain()))),
+    "filter(= False)": lambda: objects.filter(Exact(member(), False)),
+    "filter(a Q = False)": lambda: objects.filter(Exact(plain(), False)),
+    "filter(False =)": lambda: objects.filter(Exact(Value(False), plain())),
+    "filter(= False) in a Q": lambda: objects.filter(
+        Q(pk=0) | Q(Exact(member(), False))),
+    "filter(a function)": lambda: objects.filter(Func(
+        member(), template="NOT (%(expressions)s)",
+        output_field=BooleanField())),
+    "filter(a wrapped function)": lambda: objects.filter(ExpressionWrapper(
+        Coalesce(member(), False), output_field=BooleanField())),
+    "filter(col=a lookup)": lambda: objects.filter(pk=member()),
+    "filter(col=a Q)": lambda: objects.filter(pk=plain()),
+    "a count minus a count": lambda: objects.aggregate(
+        n=Count("pk") - Count("pk", filter=plain())),
+    "a count with = False": lambda: objects.aggregate(
+        n=Count("pk", filter=Exact(member(), False))),
+    "a count of a condition": lambda: objects.aggregate(
+        n=Count(NullIf(member(), Value(False)))),
+}
+
+
+@pytest.mark.parametrize("build", UNPLACED.values(), ids=UNPLACED)
+def test_a_condition_that_only_its_use_would_place_is_refused(rows, build):
+    """`filter(has=1)` was right and `filter(has=0)` gave 5 and 6."""
+    with pytest.raises(FieldsealNotSupported, match="does not say how it is"):
+        build()
+
+
+NAMED = {
+    "c = count - F(b)": {"c": lambda: Count("pk") - F("b")},
+    "c = F(a) - F(b)": {"a": lambda: Count("pk"), "c": lambda: F("a") - F("b")},
+    "by a function": {"c": lambda: Coalesce("b", 0)},
+    "by a Case": {"c": lambda: Case(When(b=0, then=1), default=0)},
+    "by a Case with a lookup": {
+        "c": lambda: Case(When(b__gt=0, then=0), default=1)},
+    "by a Case over a Q": {
+        "c": lambda: Case(When(Q(pk=0) | Q(b=0), then=1), default=0)},
+    "by a comparison": {"c": lambda: Exact(F("b"), 0)},
+    "by a comparison's right side": {"c": lambda: Exact(Value(0), F("b"))},
+    "in a Q's value": {"c": lambda: Case(When(Q(pk=F("b")), then=1), default=0)},
+    "two steps away": {"c": lambda: F("b") + 0, "d": lambda: Count("pk") - F("c")},
+}
+
+
+@pytest.mark.parametrize("more", NAMED.values(), ids=NAMED)
+def test_an_aggregate_that_computes_with_one_over_a_bucket_is_refused(rows, more):
+    """`c = Count("pk") - F("b")` gave 2 for 4: the subtraction refused in one
+    expression, spread over two (review of #634)."""
+    built = {name: build() for name, build in more.items()}
+    for first in (Count("pk", filter=plain()), Count("pk", filter=member()),
+                  Coalesce(Sum("pk", filter=plain()), 0)):
+        with pytest.raises(FieldsealNotSupported, match="computes with `"):
+            objects.aggregate(b=first, **built)
+        with pytest.raises(FieldsealNotSupported, match="computes with `"):
+            objects.aggregate(**built, b=first)
+
+
+def test_a_positional_aggregate_over_a_bucket_has_no_name(rows):
+    with pytest.raises(TypeError, match="require an alias"):
+        objects.aggregate(Count("pk", filter=plain()), c=Count("pk"))
+    with pytest.raises(FieldsealNotSupported, match="computes with `b`"):
+        objects.aggregate(Count("pk"), b=Count("pk", filter=plain()),
+                          c=F("pk__count") - F("b"))
+
+
+def test_aggregates_beside_one_over_a_bucket_are_served(rows):
+    """Asked for by name, and computing with each other but not with it."""
+    assert objects.aggregate(
+        b=Count("pk", filter=plain()), a=Count("pk"), v=Count("visit"),
+        d=F("a") - F("v"), top=Max("pk")) == {
+            "b": 4, "a": 6, "v": 6, "d": 0, "top": rows.pk(6)}
+    assert objects.annotate(b=F("pk")).aggregate(
+        n=Count("pk", filter=plain()), low=Min("b")) == {
+            "n": 4, "low": rows.pk(1)}
+    checked = [row.pk for row in ada()]
+    assert objects.aggregate(b=Count("pk", filter=Q(pk__in=checked)),
+                             c=Count("pk") - F("b")) == {"b": 2, "c": 4}
+
+
+def test_the_message_names_the_method_that_was_called(rows):
+    for name in ("values", "values_list"):
+        with pytest.raises(FieldsealNotSupported, match=rf"`{name}\(\)` holds"):
+            getattr(objects, name)(flag(plain()))
+
+
+def test_a_bucket_with_a_position_is_served(rows):
+    found = {1, 2, 3, 4}
+    wrapped = ExpressionWrapper(plain(), output_field=BooleanField())
+    for condition in (plain(), member(), wrapped, Q(member()),
+                      Q(pk=0) | plain(), Q(pk__gt=0) & Q(wrapped)):
+        assert rows.numbers(objects.filter(condition)) == found
+        assert objects.aggregate(n=Count("pk", filter=condition)) == {"n": 4}
+    assert objects.aggregate(n=Coalesce(Sum("pk", filter=plain()), 0)) == {
+        "n": sum(rows.pks[:4])}
+    assert objects.aggregate(all=Count("pk"), ada=Count("pk", filter=plain())
+                             ) == {"all": 6, "ada": 4}
+
+
+def test_the_ways_out_the_message_names(rows):
+    checked = [row.pk for row in ada()]
+    has = objects.annotate(has=flag(Q(pk__in=checked)))
+    assert rows.numbers(has.filter(has=1)) == {1, 3}
+    assert rows.numbers(has.filter(has=0)) == {2, 4, 5, 6}
+    assert rows.numbers(objects.filter(pk__in=bucket()).annotate(
+        has=flag(Q(pk__gt=0)))) == {1, 2, 3, 4}
+
+
 # -- what is still not read ----------------------------------------------------
-
-@pytest.mark.parametrize("build", [
-    lambda: objects.annotate(has=flag(Q(pk__in=bucket()))).filter(has=0),
-    lambda: objects.annotate(has=Q(pk__in=bucket())).filter(has=False),
-    lambda: objects.annotate(
-        n=Count("visit", filter=Q(pk__in=bucket()))).filter(n=0),
-    lambda: objects.filter(Case(When(pk__in=bucket(), then=False), default=True,
-                                output_field=BooleanField())),
-], ids=["Case", "annotate(Q)", "an aggregate", "filter(Case)"])
-def test_a_condition_that_only_its_use_negates_is_a_residue(rows, build):
-    """Right with `has=1` and short with `has=0`: the position is in what the
-    caller does with the name. `docs/12` §3.2 and the README say so."""
-    assert rows.numbers(build()) == {5, 6}
-
 
 def test_a_model_with_no_encrypted_column_is_a_residue(rows):
     """Django's own queryset builds it, and nobody reads the position."""
@@ -231,3 +344,10 @@ def test_a_model_with_no_encrypted_column_is_a_residue(rows):
     rest = Referral.objects.annotate(
         rest=flag(~Q(patient__in=bucket()))).filter(rest=1)
     assert rows.numbers(r.patient_id for r in rest) == {5, 6}
+
+
+def test_a_plain_manager_of_the_model_is_a_residue(rows):
+    """The same, on the model itself, and inside a queryset of ours too."""
+    rest = Patient._base_manager.annotate(has=flag(plain())).filter(has=0)
+    assert rows.numbers(rest) == {5, 6}
+    assert rows.numbers(objects.filter(pk__in=rest)) == {5, 6}
