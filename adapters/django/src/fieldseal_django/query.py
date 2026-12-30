@@ -569,17 +569,25 @@ def picks_a_row_to_write() -> bool:
     that yields the rows. What is `_aside` does not count.
 
     Django's own method is told from an override of the same name by its
-    locals; `tests/test_query_private_api.py` pins them.
+    locals; `tests/test_query_private_api.py` pins them. An override that is
+    reached before Django's method does not call it for this read: it picks
+    the row itself, or looks at the model before or after Django does. The
+    stack does not tell these apart, so a read of the model from there counts
+    for all of them.
     """
     frame: FrameType | None = sys._getframe(1)
     read: list[Any] = []
     while frame is not None and not _aside(frame):
-        if _running(frame, models.QuerySet, "update_or_create") and (
-                "update_defaults" in frame.f_code.co_varnames):
+        if _running(frame, models.QuerySet, "update_or_create"):
+            # Django's own has its row once `created` is set. One of the
+            # application's that got here without calling it does the picking
+            # itself, and nothing says when it is done.
+            if ("update_defaults" in frame.f_code.co_varnames
+                    and "created" in frame.f_locals):
+                return False
             model = frame.f_locals["self"].model
-            return "created" not in frame.f_locals and any(
-                issubclass(one, model) or issubclass(model, one)
-                for one in read)
+            return any(issubclass(one, model) or issubclass(model, one)
+                       for one in read)
         if _asks(frame) or _running(frame, Query, "sql_with_params"):
             by = frame.f_locals["self"]
             # The nearest one is what reads. Further out only a loop over rows
