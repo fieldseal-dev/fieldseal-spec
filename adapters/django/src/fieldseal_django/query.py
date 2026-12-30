@@ -68,6 +68,8 @@ from types import FrameType
 from typing import Any, NoReturn
 
 from django.db import models
+from django.db.backends.utils import CursorWrapper
+from django.db.models.base import ModelBase
 from django.db.models.expressions import NegatedExpression
 from django.db.models.query import BaseIterable, EmptyQuerySet, ValuesIterable
 from django.db.models.sql import (
@@ -79,6 +81,7 @@ from django.db.models.sql import (
 )
 from django.db.models.sql.compiler import SQLCompiler, SQLUpdateCompiler
 from django.db.models.sql.where import WhereNode
+from django.dispatch import Signal
 
 from .columnref import refuse_ciphertext_use, returned_column
 from .errors import FieldsealNotSupported
@@ -384,6 +387,29 @@ def _asks(frame: FrameType) -> bool:
                       (models.QuerySet, BaseIterable))
 
 
+def _aside(frame: FrameType) -> bool:
+    """Whether `frame` is one of the places where Django calls other code for
+    something else than the rows or the SQL it is working on.
+
+    What that code reads or prints is its own: a signal receiver, `__init__()`
+    or `from_db()` of a model, a converter or the preparation of a field's
+    value, an `execute_wrapper`, a prefetch. Only what is known to be aside is
+    listed, so that anything else counts as part of the work.
+    """
+    return (
+        _running(frame, Signal, "send", "send_robust", "asend", "asend_robust")
+        or _running(frame, models.Model, "__init__")
+        or (frame.f_code.co_name == "from_db"
+            and isinstance(frame.f_locals.get("cls"), ModelBase))
+        or _running(frame, SQLCompiler, "apply_converters")
+        or _running(frame, models.Field, "pre_save", "get_db_prep_save",
+                    "get_db_prep_value")
+        or isinstance(frame.f_locals.get("self"), CursorWrapper)
+        or (frame.f_code.co_name == "prefetch_related_objects"
+            and "model_instances" in frame.f_locals)
+    )
+
+
 def _statement(frame: FrameType | None) -> FrameType | None:
     """The `execute_sql()` that runs the statement `frame` is compiling for;
     None if that is a statement of its own that is not running yet.
@@ -392,32 +418,37 @@ def _statement(frame: FrameType | None) -> FrameType | None:
     queryset read in an `execute_wrapper` or a `Field.pre_save()`, while an
     `INSERT` is sent or built. The next `execute_sql()` up is then the
     `INSERT`'s, and the queryset's own frame comes before it. So does the one
-    of `str(query)`, which runs nothing.
+    of `str(query)`, which runs nothing. `sql_with_params()` alone says
+    nothing: an expression can put its SQL into the statement around it.
     """
     while frame is not None and not _running(
             frame, SQLCompiler, "execute_sql", "execute_returning_sql"):
-        if _asks(frame) or _running(frame, Query, "sql_with_params"):
+        if (_asks(frame) or _aside(frame)
+                or _running(frame, Query, "__str__")):
             return None
         frame = frame.f_back
     return frame
 
 
-def _read_by(frame: FrameType | None) -> list[Any]:
-    """The querysets whose rows are being fetched, the innermost first.
+def _read_for_a_delete(frame: FrameType | None) -> bool:
+    """Whether what is being read decides which rows `QuerySet.delete()`
+    deletes.
 
-    One, as a rule: the nearest one on the stack. Its own iterable class may
-    read through a copy, and then the frames of both follow each other. A
-    signal receiver that reads something else has its own frame, and Django's,
-    in between.
+    It does if `delete()` is fetching its rows at that moment: the queryset it
+    holds as `del_query` is on the stack. What an application's own iterable
+    class then reads counts, whether it is that queryset, a copy of it or
+    another one, and whatever helpers it goes through, because nothing tells
+    the rows it yields from those it only looks at. What is `_aside` does not.
     """
-    while frame is not None and not _asks(frame):
+    asking: list[Any] = []
+    while frame is not None and not _aside(frame):
+        if _asks(frame):
+            asking.append(frame.f_locals["self"])
+        if _running(frame, models.QuerySet, "delete") and any(
+                frame.f_locals.get("del_query") is one for one in asking):
+            return True
         frame = frame.f_back
-    found: list[Any] = []
-    while frame is not None and _asks(frame):
-        if isinstance(frame.f_locals["self"], models.QuerySet):
-            found.append(frame.f_locals["self"])
-        frame = frame.f_back
-    return found
+    return False
 
 
 def compiles_for_a_write() -> str | None:
@@ -434,35 +465,29 @@ def compiles_for_a_write() -> str | None:
     - an `UPDATE`, a `DELETE` or an `INSERT`; or a `SELECT` that Django runs
       to find the rows of an `UPDATE` that reaches a parent table;
     - or the read `QuerySet.delete()` starts with, where the model has a
-      cascade or a signal receiver. It is told by the queryset it reads
-      (`_read_by`), so a read that a receiver makes meanwhile, an `exists()`
-      included, is not taken for it.
+      cascade or a signal receiver (`_read_for_a_delete`).
 
     The methods are found by name and by what they run for, not by the code
     object Django defines, so a wrapper another package puts around one, a
     tracer for example, is stepped over.
     `tests/test_query_private_api.py` pins the names.
     """
-    frame = _statement(sys._getframe(1))
-    if frame is None:
-        return None
-    compiler = frame.f_locals["self"]
-    if isinstance(compiler.query, (UpdateQuery, DeleteQuery, InsertQuery)):
-        return "An UPDATE, DELETE or INSERT"
-    read = _read_by(frame)
-    caller = frame.f_back
-    while caller is not None and not _asks(caller) and not (
-            _running(caller, SQLCompiler, "execute_sql", "execute_returning_sql")
-            and caller.f_locals["self"] is not compiler):
-        if _running(caller, SQLUpdateCompiler, "pre_sql_setup"):
+    here = sys._getframe(1)
+    frame = _statement(here)
+    if frame is not None:
+        compiler = frame.f_locals["self"]
+        if isinstance(compiler.query,
+                      (UpdateQuery, DeleteQuery, InsertQuery)):
             return "An UPDATE, DELETE or INSERT"
-        caller = caller.f_back
-    while caller is not None:
-        if _running(caller, models.QuerySet, "delete") and any(
-                caller.f_locals.get("del_query") is one for one in read):
-            return "`delete()`"
-        caller = caller.f_back
-    return None
+        frame = frame.f_back
+        while frame is not None and not _asks(frame) and not (
+                _running(frame, SQLCompiler,
+                         "execute_sql", "execute_returning_sql")
+                and frame.f_locals["self"] is not compiler):
+            if _running(frame, SQLUpdateCompiler, "pre_sql_setup"):
+                return "An UPDATE, DELETE or INSERT"
+            frame = frame.f_back
+    return "`delete()`" if _read_for_a_delete(here) else None
 
 
 def mark_unchecked(query: Any) -> None:
