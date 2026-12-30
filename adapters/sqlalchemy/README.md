@@ -399,8 +399,8 @@ def setup(job):
     install(engine, metadata=Base.metadata,
             lockfile=Path(__file__).with_name("fieldseal.lock.json"),
             client=dict(key_provider=keys, allowed_suites={0xFF01},
-                        write_suite=0xFF01, read_mode="permissive",
-                        arm_provisional_suites=True))
+                        write_suite=0xFF01, arm_provisional_suites=True,
+                        read_mode="readonly" if job == "verify" else "permissive"))
     return engine
 ```
 
@@ -457,8 +457,33 @@ can start.
 - **It advances a mapper's `version_id_col`,** so an object loaded before the run
   and flushed after it raises `StaleDataError` instead of undoing the write.
   `onupdate` columns do not change.
-- **There is no `verify` job yet,** so nothing here proves that no plaintext is
-  left ([`docs/31`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md) §12).
+
+### Check what is left
+
+`backfill verify` reads every row and changes nothing. It counts the values that
+are encrypted, by key, and those that are not, then decrypts a random sample and
+compares it with the old column. Its client has to be `readonly`, as `setup`
+above makes it:
+
+```sh
+fieldseal-sqlalchemy backfill verify patient --setup app.backfill:setup \
+    --source email=email_legacy --gate strict
+```
+
+With `--gate strict` it exits 1 unless nothing is left to encrypt and the sample
+found no difference. Before you change `read_mode` to `strict`, you need that
+result for every encrypted column of every table the client reads, and
+`client.plaintext_reads` at zero in every process over a period you choose.
+
+- **Say where each column came from:** `--source COLUMN=OLD`, or
+  `--in-place COLUMN` for one encrypted in place or that never held plaintext.
+  Without either, a row that was never converted can look like an empty one, and
+  the gate does not pass.
+- **Without `--gate`,** it exits 1 only when a sampled value does not decrypt or
+  differs from the old column. `--sample N` sets how many rows it takes (1,000).
+- **To retire an old key,** its count has to be zero in every table and column the
+  key covers. Backups can still hold values under it.
+- `--columns` and `--tenant` are `encrypt`'s.
 
 ### Fill a new index
 
@@ -548,8 +573,8 @@ Know its limits before you use it on a table that matters:
   process writes behind it is missed.
 - **It keeps no record of progress.** To go on where it stopped, pass the last
   key it printed as `after=`.
-- **It proves nothing about old keys.** There is no `verify` job and no count of
-  the rows still under a key, so do not destroy a key because this loop ran.
+- **It proves nothing about old keys.** Before you destroy one, count what is still
+  under it ([*Check what is left*](#check-what-is-left)).
 - **Keep the lock.** Without it, a write that lands between the read and the
   write is overwritten with the old value, with no error. The rows of a batch
   (on SQLite, the whole database) stay locked until it commits, and an Argon2id
@@ -582,8 +607,8 @@ serve is refused with an error; the few it cannot see are under Hazards.
 The full list of paths, each with the tests that prove its behaviour, is in
 [`REFERENCE.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/adapters/sqlalchemy/REFERENCE.md).
 
-The backfill command encrypts old rows and fills new indexes. Not built: its other
-jobs, `verify`, `rotate` and `clear` ([`docs/31`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md) §12).
+The backfill command encrypts old rows, fills new indexes and verifies the result.
+Not built: its `rotate` and `clear` jobs ([`docs/31`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md) §12).
 
 ## Hazards
 
@@ -671,8 +696,7 @@ above has the ones that come from SQLAlchemy.
   access can swap encrypted values between rows of the same column.
 - **No async key lookup inside a query** (level L4): keys are loaded by warming
   the client, never while a statement runs.
-- **The backfill command encrypts rows and fills indexes, and no more:** it has no
-  key rotation and no `verify` ([*Rows you already have*](#rows-you-already-have)).
+- **The backfill command does not rotate keys yet** ([*Rows you already have*](#rows-you-already-have)).
 
 ## Learn more
 

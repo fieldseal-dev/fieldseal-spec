@@ -15,6 +15,7 @@ import random
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Generic, TypeVar
 
 from .base import BackfillError
 from .plan import Limits, Plan, Target
@@ -22,12 +23,31 @@ from .ratelimit import TokenBucket
 from .rows import Reader, Row
 from .values import Refused, derive, work_on
 
-#: PROCEDURE §13.5's default `N`.
+_T = TypeVar("_T")
+
+#: PROCEDURE §8's and §13.5's default `N`.
 DEFAULT_N = 1000
 
 METHOD = ("reservoir sampling (Algorithm R) over one keyset pass of the "
           "table, uniform among the rows whose value is an envelope and "
           "whose target index value is not NULL")
+
+
+class Reservoir(Generic[_T]):
+    """`n` of the items added, or all if there are fewer, each set of `n`
+    equally likely (Algorithm R)."""
+
+    def __init__(self, n: int, rng: random.Random) -> None:
+        self._n, self._rng = n, rng
+        self.items: list[_T] = []
+        self.seen = 0
+
+    def add(self, item: _T) -> None:
+        self.seen += 1
+        if len(self.items) < self._n:
+            self.items.append(item)
+        elif (j := self._rng.randrange(self.seen)) < self._n:
+            self.items[j] = item
 
 
 @dataclass
@@ -79,7 +99,7 @@ def run(p: Plan, n: int = DEFAULT_N, limits: Limits | None = None, *,
                     sqlite=p.site.db.sqlite)
     results = [TargetResult(t.column.key, t.fill[1].index_id)
                for t in p.targets if t.fill is not None]
-    kept: list[list[Row]] = [[] for _ in results]
+    kept = [Reservoir[Row](n, rng) for _ in results]
     is_ciphertext = p.site.client.is_ciphertext
     scanned = 0
     after = None
@@ -95,18 +115,15 @@ def run(p: Plan, n: int = DEFAULT_N, limits: Limits | None = None, *,
                 result.envelopes += 1
                 if row.index_stored[i] is None:
                     continue
-                result.eligible += 1
-                if len(kept[i]) < n:
-                    kept[i].append(row)
-                elif (j := rng.randrange(result.eligible)) < n:
-                    kept[i][j] = row
+                kept[i].add(row)
         scanned += len(rows)
         if len(rows) < size:
             break
         after = rows[-1].key
 
     for i, (target, result) in enumerate(zip(p.targets, results, strict=True)):
-        for row in kept[i]:
+        result.eligible = kept[i].seen
+        for row in kept[i].items:
             bucket.take(1)
             result.sampled += 1
             try:

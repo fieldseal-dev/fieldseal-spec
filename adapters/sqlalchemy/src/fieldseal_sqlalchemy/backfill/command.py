@@ -1,12 +1,14 @@
 """`fieldseal-sqlalchemy backfill` (`docs/31` §12.2, §12.3).
 
 The procedure is `tools/backfill/PROCEDURE.md`, version 5. Built so far:
-`init`, `encrypt`, `reindex` with its sample check, `resume` and `abandon`.
+`init`, `encrypt`, `reindex` with its sample check, `verify`, `resume` and
+`abandon`.
 
 `--setup <module>:<function>` names a function of the application's that takes
 the job's name and returns an engine `install()` was called on. It is a
 function of the job because the client's read mode has to be: `encrypt` in
-place needs `permissive`, and one process holds one client.
+place needs `permissive`, `verify` needs `readonly`, and one process holds one
+client.
 
 **What it does not do for you.** Encrypting a table that already held
 plaintext does nothing about the copies that already exist, which is why a new
@@ -31,7 +33,7 @@ from typing import Any
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
 
-from . import report, sample, state
+from . import report, sample, state, verify
 from .base import BackfillError
 from .earlier import new_run
 from .plan import Limits, Plan, Site, encrypt_plan, plan_for, reindex_plan, site
@@ -103,6 +105,39 @@ def add_parser(commands: Any) -> None:
         f"{sample.DEFAULT_N})")
     _add_limits(reindex)
 
+    check = jobs.add_parser(
+        "verify", help="count every value by kind and by key, and decrypt a "
+        "sample; writes nothing")
+    check.add_argument("table", metavar="TABLE",
+                       help="the table, as Table.fullname gives it")
+    _add_setup(check)
+    check.add_argument(
+        "--columns", metavar="COLUMN[,COLUMN...]",
+        help="the encrypted columns to cover, by key (default: all)")
+    check.add_argument(
+        "--source", action="append", default=[],
+        metavar="COLUMN=LEGACY_COLUMN",
+        help="COLUMN was encrypted from LEGACY_COLUMN: compare the sample "
+        "with it; repeatable")
+    check.add_argument(
+        "--in-place", action="append", default=[],
+        metavar="COLUMN[,COLUMN...]",
+        help="COLUMN was encrypted in place, or never held plaintext; "
+        "repeatable. A column with neither this nor --source is read as in "
+        "place, and the strict gate does not hold for it")
+    check.add_argument(
+        "--tenant", metavar="COLUMN",
+        help="the column that holds each row's tenant; required when a "
+        "covered column is tenant_bound, refused otherwise")
+    check.add_argument(
+        "--sample", type=int, metavar="N", default=sample.DEFAULT_N,
+        help=f"how many rows to decrypt (default {sample.DEFAULT_N})")
+    check.add_argument(
+        "--gate", choices=["strict"],
+        help="exit 1 unless everything `strict` reads need, as far as this "
+        "can see it, holds for every covered column")
+    _add_pace(check)
+
     resume = jobs.add_parser(
         "resume", help="continue a run from where it stopped")
     resume.add_argument("run_id", metavar="RUN_ID")
@@ -122,17 +157,21 @@ def _add_setup(parser: Any) -> None:
         "returns the engine")
 
 
-def _add_limits(parser: Any) -> None:
+def _add_pace(parser: Any) -> None:
     parser.add_argument(
         "--batch-size", type=int, default=200, metavar="ROWS",
         help="the most rows in one batch (default 200)")
     parser.add_argument(
+        "--rows-per-second", type=float, default=200.0, metavar="N",
+        help="the rate limit; there is always one (default 200)")
+
+
+def _add_limits(parser: Any) -> None:
+    _add_pace(parser)
+    parser.add_argument(
         "--batch-seconds", type=float, default=1.0, metavar="SECONDS",
         help="how long a batch should hold its locks; sizes each batch, up "
         "to --batch-size (default 1)")
-    parser.add_argument(
-        "--rows-per-second", type=float, default=200.0, metavar="N",
-        help="the rate limit; there is always one (default 200)")
     parser.add_argument(
         "--max-failures", type=int, default=100, metavar="N",
         help="stop, leaving the run to resume, once this process has "
@@ -231,9 +270,7 @@ def _init(at: Site, args: argparse.Namespace) -> int:
 
 def _encrypt(at: Site, args: argparse.Namespace) -> int:
     limits = _limits(args)
-    columns = None if args.columns is None else [
-        c for c in args.columns.split(",") if c]
-    p = encrypt_plan(at, args.table, columns, _sources(args.source),
+    p = encrypt_plan(at, args.table, _columns(args), _sources(args.source),
                      args.tenant)
     with at.db.reading() as conn:
         state.require_tables(conn)
@@ -243,6 +280,14 @@ def _encrypt(at: Site, args: argparse.Namespace) -> int:
         _out(line)
     started = new_run(p, warn=_out)
     return _run(Runner(p, started, limits), started)
+
+
+def _columns(args: argparse.Namespace) -> list[str] | None:
+    return None if args.columns is None else _split([args.columns])
+
+
+def _split(items: list[str]) -> list[str]:
+    return [c for item in items for c in item.split(",") if c]
 
 
 def _acknowledged(p: Plan, args: argparse.Namespace) -> None:
@@ -300,6 +345,30 @@ def _sample(p: Plan, args: argparse.Namespace, limits: Limits) -> int:
             "the sample check found envelopes with no value in the target "
             "index, so it compared nothing for it and proves nothing. Run "
             "reindex first, and do not switch to the index on this check.")
+    return 0
+
+
+def _verify(at: Site, args: argparse.Namespace) -> int:
+    v = verify.plan(at, args.table, _columns(args), _sources(args.source),
+                    args.tenant, _split(args.in_place))
+    result = verify.run(v, args.sample, Limits(
+        batch_size=args.batch_size, rows_per_second=args.rows_per_second))
+    for line in report.verify_lines(result):
+        _out(line)
+    if args.gate == "strict":
+        if not result.strict_gate:
+            raise BackfillError(
+                "verify --gate strict: what the switch to `strict` needs, as "
+                "far as verify can see it, does not hold (PROCEDURE §8).")
+        return 0
+    if not result.sample_clean:
+        # The census never sets the exit status: which of its counts matter
+        # depends on the decision (§8).
+        raise BackfillError(
+            "verify's sample found "
+            f"{sum(c.mismatched for c in result.columns)} mismatch(es) and "
+            f"{sum(sum(c.failed.values()) for c in result.columns)} "
+            "failure(s).")
     return 0
 
 
@@ -372,5 +441,5 @@ def _run(runner: Runner, started: state.Run) -> int:
 
 
 _JOBS: dict[str, Callable[[Site, argparse.Namespace], int]] = {
-    "init": _init, "encrypt": _encrypt, "reindex": _reindex, "resume": _resume,
-    "abandon": _abandon}
+    "init": _init, "encrypt": _encrypt, "reindex": _reindex, "verify": _verify,
+    "resume": _resume, "abandon": _abandon}

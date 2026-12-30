@@ -23,11 +23,10 @@ def _ids(*spans: str) -> set[str]:
 #: again.
 NOT_APPLICABLE = {"BF-66"}
 
-#: The jobs not built yet (#562): `verify`, `rotate`, `clear` and its check.
-VERIFY = _ids("15", "59", "61-63") | {"BF-15k"}
+#: The jobs not built yet (#562): `rotate`, `clear` and its check.
 ROTATE = _ids("11-13")
 CLEAR = _ids("46-56")
-NOT_BUILT = VERIFY | ROTATE | CLEAR
+NOT_BUILT = ROTATE | CLEAR
 
 
 def test_every_scenario_is_a_test_or_is_named_here() -> None:

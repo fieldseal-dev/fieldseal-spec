@@ -303,7 +303,8 @@ def test_the_backfill_command_runs_as_printed(tmp_path: Path) -> None:
              script.replace("\\\n", " ").splitlines() if line]
     assert [line[1:3] for line in lines] == [
         ["lock", "app.models:Base"], ["backfill", "init"],
-        ["backfill", "encrypt"], ["backfill", "reindex"],
+        ["backfill", "encrypt"], ["backfill", "verify"],
+        ["backfill", "reindex"],
         ["backfill", "reindex"]]
 
     def tool(args: list[str]) -> str:
@@ -314,10 +315,11 @@ def test_the_backfill_command_runs_as_printed(tmp_path: Path) -> None:
         assert done.returncode == 0, done.stderr
         return done.stdout
 
-    lock, init, encrypt, fill, check = (args for _, *args in lines)
+    lock, init, encrypt, verify, fill, check = (args for _, *args in lines)
     for args in (lock, init):
         tool(args)
     assert '"values_written": 1' in tool(encrypt)
+    assert '"strict_gate": true' in tool(verify)
     with sqlite3.connect(tmp_path / "app.db") as c:
         rows = c.execute("SELECT length(email), length(email_bidx) "
                          "FROM patient ORDER BY id").fetchall()

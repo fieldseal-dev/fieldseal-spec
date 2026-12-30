@@ -337,3 +337,80 @@ def test_a_run_left_running_blocks_another_job(
     tool = Tool(lambda: open_app(email_new={}), capsys, monkeypatch)
     code, _, err = tool("reindex", "bf_person", "--target", "email=v2")
     assert code == 1 and run_id in err
+
+
+# -- verify ----------------------------------------------------------------
+
+def test_bf62_verifys_exit_status(
+        open_app: Any, capsys: Any, monkeypatch: Any) -> None:
+    app = open_app()
+    values = emails(5)
+    app.seed("email_old", values)
+    tool = Tool(lambda: open_app(mode="readonly"), capsys, monkeypatch)
+    check = ("verify", "bf_person", "--columns", "email",
+             "--rows-per-second", "100000")
+    named = (*check, "--source", "email=email_old")
+    ready = "The strict switch's requirements verify can see hold"
+
+    def status(*args: str) -> tuple[int, str]:
+        code, out, err = tool(*args)
+        # the positive line and the gate's answer never disagree
+        doc = json.loads(out.splitlines()[-1])
+        assert (ready in out) == doc["strict_gate"]
+        assert ("NOT ready to switch" in out) != doc["strict_gate"]
+        assert (err == "") == (code == 0)
+        assert report.VERIFY_PLAINTEXT_READS in out
+        return code, out
+
+    # rows no run has reached: the census does not set the default status
+    assert status(*named)[0] == 0
+    assert status(*named, "--gate", "strict")[0] == 1
+    app.go(sources={"email": "email_old"})
+    assert status(*named)[0] == 0
+    code, out = status(*named, "--gate", "strict")
+    assert code == 0
+    assert "for bf_person (email): no pending" in out
+    # a shape that is not stated, and one a recorded run contradicts
+    code, out = status(*check, "--gate", "strict")
+    assert code == 1 and "NOT DETERMINABLE for email" in out
+    code, out = status(*check, "--in-place", "email", "--gate", "strict")
+    assert code == 1 and "recorded the legacy column email_old" in out
+    # a planted mismatch
+    app.sql("UPDATE bf_person SET email_old = 'other@x.com' WHERE id = 1")
+    code, out = status(*named)
+    assert code == 1 and "A mismatch is a value" in out
+    assert status(*named, "--gate", "strict")[0] == 1
+    app.sql("UPDATE bf_person SET email_old = :v WHERE id = 1",
+            {"v": values[1]})
+    # an envelope that does not decrypt, with nothing else wrong
+    whole = app.raw("email")[2]
+    app.sql("UPDATE bf_person SET email = :v WHERE id = 2",
+            {"v": whole[:-1] + bytes([whole[-1] ^ 1])})
+    assert status(*named)[0] == 1
+    assert status(*named, "--gate", "strict")[0] == 1
+    app.sql("UPDATE bf_person SET email = :v WHERE id = 2", {"v": whole})
+    assert status(*named, "--gate", "strict")[0] == 0
+    # a planted plaintext
+    app.sql("UPDATE bf_person SET email = :v WHERE id = 2",
+            {"v": b"plain@x.com"})
+    assert status(*named)[0] == 0
+    assert status(*named, "--gate", "strict")[0] == 1
+    assert set(tool.jobs) == {"verify"}
+    assert leaks(tool.output, app, [*values, "plain@x.com", "other@x.com"]
+                 ) == []
+
+
+def test_verify_says_when_there_are_no_state_tables_and_which_mode(
+        open_app: Any, capsys: Any, monkeypatch: Any) -> None:
+    app = open_app()
+    state_metadata.drop_all(app.engine)
+    tool = Tool(lambda: open_app(mode="readonly"), capsys, monkeypatch)
+    code, out, _ = tool("verify", "bf_person", "--in-place", "email,note",
+                        "--tenant", "tenant", "--gate", "strict")
+    assert code == 0 and report.VERIFY_NO_STATE_TABLES in out
+    assert json.loads(out.splitlines()[-1])["state_tables"] is False
+    tool = Tool(open_app, capsys, monkeypatch)
+    code, out, err = tool("verify", "bf_person", "--columns", "email")
+    assert code == 1 and out == "" and "read_mode='readonly'" in err
+    assert tool("verify", "bf_person", "--columns", "email", "--sample", "0"
+                )[0] == 1

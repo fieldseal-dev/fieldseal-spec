@@ -66,8 +66,8 @@ adapters/
                           checks and equality lookups (L2, re-verified), on SQLite and
                           Postgres in CI, and the committed declaration lockfile with its
                           command; released from 0.5.0; its backfill frontend (docs/31
-                          §12) has init, encrypt, reindex, resume and abandon, not released;
-                          zero cryptographic code, asserted by a CI grep
+                          §12) has init, encrypt, reindex, verify, resume and abandon, not
+                          released; zero cryptographic code, asserted by a CI grep
   efcore/  gorm/  typeorm/   README placeholders (efcore and gorm are Phase 2; typeorm is deferred)
 tools/
   vector-gen/             the vector generator (standalone; imports no core)

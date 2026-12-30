@@ -73,6 +73,13 @@ def convert(open_app: Open) -> Any:
         outcome = app.go(columns=["v"], sources={"v": "v_old"})
         assert outcome.run.status == "complete"
         assert app.sql(kept) == before
+        # and `verify` reads both sides alike: no value the run converted is
+        # a mismatch, whatever its type
+        v, = open_app(table=table, mode="readonly").verify(
+            ["v"], {"v": "v_old"}).columns
+        assert (v.mismatched, v.failed) == (0, {})
+        assert v.compared == v.current == outcome.run.values_written
+        assert v.pending == outcome.run.values_failed
         failed = {int(k): code for k, _, code in app.failures()}
         app.sql("DELETE FROM fieldseal_backfill_failures")
         app.sql("DELETE FROM fieldseal_backfill_runs")
