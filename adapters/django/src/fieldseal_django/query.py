@@ -1063,6 +1063,8 @@ class FieldsealQuerySet(models.QuerySet):  # type: ignore[misc]
         if _computes_over_rows(self.query):
             # The query came with both, or the caller added the window to it.
             self._refuse_window()
+        if self.query.distinct_fields:
+            self._refuse_distinct_on()  # The query came with both.
         query = self.query.clone()
         if query.is_sliced:
             raise FieldsealNotSupported(

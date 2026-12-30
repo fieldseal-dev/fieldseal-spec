@@ -452,6 +452,13 @@ def test_a_lookup_ored_or_negated_on_its_query_is_refused(rows, change):
     assert rows.numbers(alone) == {1, 3}
 
 
+READS = {
+    "list": list, "len": len, "count": lambda qs: qs.count(),
+    "exists": lambda qs: qs.exists(), "iterator": lambda qs: list(qs.iterator()),
+    "explain": lambda qs: qs.explain(),
+}
+
+
 def _sliced(order, *limits):
     """A lookup's query, sliced by a queryset that refuses nothing."""
     plain = given(Patient._base_manager.all(), ada().query).order_by(order)
@@ -459,10 +466,7 @@ def _sliced(order, *limits):
 
 
 @pytest.mark.parametrize("to", TO.values(), ids=TO)
-@pytest.mark.parametrize("read", [
-    list, len, lambda qs: qs.count(), lambda qs: qs.exists(),
-    lambda qs: list(qs.iterator()), lambda qs: qs.explain(),
-], ids=["list", "len", "count", "exists", "iterator", "explain"])
+@pytest.mark.parametrize("read", READS.values(), ids=READS)
 def test_a_query_sliced_before_the_handover_is_refused(rows, read, to):
     """The last row is a collision: it took the only place, was dropped, and
     the answer was empty beside two matches."""
@@ -470,6 +474,36 @@ def test_a_query_sliced_before_the_handover_is_refused(rows, read, to):
                   pickle.loads(pickle.dumps(_sliced("-pk", 1)))):
         with pytest.raises(FieldsealNotSupported, match="sliced before"):
             read(to(query))
+
+
+def _distinct_on(order, base=None):
+    """A lookup's query, which a queryset that refuses nothing gave a
+    `DISTINCT ON`. The bucket shares its index value, so it is one group."""
+    plain = given(Patient._base_manager.all(), (base or ada()).query)
+    return plain.order_by("email_bidx", order).distinct("email_bidx").query
+
+
+@pytest.mark.parametrize("to", TO.values(), ids=TO)
+@pytest.mark.parametrize("read", READS.values(), ids=READS)
+def test_a_distinct_on_added_before_the_handover_is_refused(rows, read, to):
+    """With `-pk` the row the database kept was a collision, was dropped, and
+    the answer was empty beside two matches. The database has to know
+    `DISTINCT ON` only where it is served."""
+    for query in (_distinct_on("-pk"), _distinct_on("pk"),
+                  pickle.loads(pickle.dumps(_distinct_on("-pk")))):
+        with pytest.raises(FieldsealNotSupported, match=r"`distinct\(\*fields"):
+            read(to(query))
+
+
+@pytest.mark.skipif(not connection.features.can_distinct_on_fields,
+                    reason="DISTINCT ON is PostgreSQL's")
+def test_a_distinct_on_that_no_lookup_is_behind_is_served(rows):
+    kept = given(Patient.objects.all(), _distinct_on("-pk", ada().candidates()))
+    assert rows.numbers(kept) == {4}
+    every = Patient._base_manager.order_by("nickname_bidx", "pk").distinct(
+        "nickname_bidx").query
+    assert len(given(Patient.objects.all(), every)) == len(
+        set(Patient._base_manager.values_list("nickname_bidx")))
 
 
 def test_a_slice_that_no_lookup_is_behind_is_served(rows):
