@@ -755,6 +755,7 @@ def test_the_route_for_a_changed_index() -> None:
     assert ROUTE in text and SWITCH in text
     assert "beside the old one, under a new index_id and declared " \
         "building=True" in text
+    assert "with `fieldseal-sqlalchemy backfill reindex`. Only once" in text
     assert "and delete the old one or mark it building=True." in text
     assert STALE not in text and IDENTITY not in text
 

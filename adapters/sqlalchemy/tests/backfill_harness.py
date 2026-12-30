@@ -23,7 +23,7 @@ from fieldseal_sqlalchemy import (
     fieldseal_table,
     tenant_scope,
 )
-from fieldseal_sqlalchemy.backfill import earlier, plan, runner, state
+from fieldseal_sqlalchemy.backfill import earlier, plan, runner, sample, state
 from fieldseal_sqlalchemy.backfill.plan import Limits
 
 from .conftest import client_kwargs, email_index, install, url
@@ -46,6 +46,7 @@ class Kill(BaseException):
 
 def person(md: sa.MetaData, *, index: dict[str, Any] | None = None,
            email_new: dict[str, Any] | None = None, has_index: bool = True,
+           note_index: dict[str, Any] | None = None,
            note_bound: bool = True, tenant_type: Any = None,
            extra: Iterable[Any] = ()) -> sa.Table:
     """`email` is not tenant-bound and `note` is; each has a legacy column.
@@ -60,7 +61,8 @@ def person(md: sa.MetaData, *, index: dict[str, Any] | None = None,
         sa.Column("email_old", sa.Text),
         sa.Column("note", Encrypted(str, column=U_NOTE,
                                     tenant_bound=note_bound)),
-        sa.Column("note_bidx", IndexColumn(email_index(source="note"))),
+        sa.Column("note_bidx", IndexColumn(email_index(
+            source="note", **(note_index or {})))),
         sa.Column("note_old", sa.Text),
         sa.Column("tenant", tenant_type or sa.String(50)),
         sa.Column("region", sa.String(50)),
@@ -154,6 +156,27 @@ class App:
            **kw: Any) -> runner.Outcome:
         p, run = self.begin(**kw)
         return drive(p, run, limits=limits, hooks=hooks)
+
+    def reindex(self, *targets: tuple[str, str], tenant: str | None = None,
+                limits: Limits = FAST, hooks: runner.Hooks | None = None
+                ) -> runner.Outcome:
+        p, run = self.begin_reindex(*targets, tenant=tenant)
+        return drive(p, run, limits=limits, hooks=hooks)
+
+    def begin_reindex(self, *targets: tuple[str, str],
+                      tenant: str | None = None
+                      ) -> tuple[plan.Plan, state.Run]:
+        """By default of `email`'s index `v2`, which is `email_new`."""
+        p = plan.reindex_plan(self.site, self.t.fullname,
+                              targets or [("email", "v2")], tenant)
+        return p, earlier.new_run(p, warn=self.said.append)
+
+    def check(self, *targets: tuple[str, str], tenant: str | None = None,
+              n: int = sample.DEFAULT_N, **kw: Any) -> sample.SampleResult:
+        p = plan.reindex_plan(self.site, self.t.fullname,
+                              targets or [("email", "v2")], tenant,
+                              check=True)
+        return sample.run(p, n, FAST, **kw)
 
     def resume(self, run_id: str, *, limits: Limits = FAST,
                hooks: runner.Hooks | None = None) -> runner.Outcome:

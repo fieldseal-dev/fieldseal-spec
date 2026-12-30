@@ -42,8 +42,8 @@ class Unreadable:
         return f"Unreadable({self.code!r})"
 
 
-#: A stored value of an encrypted column that is not bytes, and so is no
-#: envelope: on SQLite a column keeps any storage class.
+#: A stored value of an encrypted or index column that is not bytes, and so is
+#: no envelope and no index value: on SQLite a column keeps any storage class.
 NOT_BYTES = Unreadable("RENDERING_REFUSED")
 
 
@@ -62,6 +62,9 @@ class Row:
     tenant: Any = None
     #: per version column, its value or an `Unreadable`
     versions: tuple[Any, ...] = ()
+    #: the stored value of each index column asked for: bytes, `NOT_BYTES` or
+    #: None
+    index_stored: tuple[bytes | Unreadable | None, ...] = ()
 
 
 def client_side(e: DBAPIError) -> bool:
@@ -91,15 +94,18 @@ class Reader:
                  targets: Sequence[tuple[sa.Column[Any], sa.Column[Any] | None]],
                  *, tenant: sa.Column[Any] | None = None,
                  versions: Sequence[sa.Column[Any]] = (),
+                 indexes: Sequence[sa.Column[Any]] = (),
                  sqlite: bool) -> None:
         self._key = tuple(key)
         self._targets = tuple(targets)
         self._tenant = tenant
         self._versions = tuple(versions)
+        self._indexes = tuple(indexes)
         self._sqlite = sqlite
         named = [k.column for k in key]
         named += [c for pair in targets for c in pair if c is not None]
-        named += [c for c in (tenant, *versions) if c is not None]
+        named += [c for c in (tenant, *versions, *indexes)
+                  if c is not None]
         #: untyped, so nothing decrypts and nothing converts
         self._twin = sa.table(
             table.name, *(sa.column(n) for n in dict.fromkeys(
@@ -163,6 +169,7 @@ class Reader:
             out.append(self._stored(target))
             if source is not None:
                 out.append(self._raw(source).is_(None))
+        out += [self._stored(c) for c in self._indexes]
         if whole:
             if self._tenant is not None:
                 out.append(self._raw(self._tenant))
@@ -182,8 +189,9 @@ class Reader:
                 for r in conn.execute(stmt).all()]
 
     def _stored(self, target: sa.Column[Any]) -> Any:
-        """The stored bytes. On SQLite, any other storage class is told by a
-        1 and not fetched: the driver raises on text that is not UTF-8."""
+        """An encrypted or index column's bytes. On SQLite, any other storage
+        class is told by a 1 and not fetched: the driver raises on text that
+        is not UTF-8."""
         col = self._raw(target)
         if not self._sqlite:
             return col
@@ -196,11 +204,9 @@ class Reader:
         nulls: list[bool | None] = []
         for _, source in self._targets:
             v = next(values)
-            stored.append(
-                None if v is None else bytes(v)
-                if isinstance(v, bytes | bytearray | memoryview)
-                else NOT_BYTES)
+            stored.append(_bytes(v))
             nulls.append(None if source is None else bool(next(values)))
+        indexes = tuple(_bytes(next(values)) for _ in self._indexes)
         if whole:
             tenant = None if self._tenant is None else next(values)
             versions = tuple(next(values) for _ in self._versions)
@@ -222,7 +228,7 @@ class Reader:
                 for (_, source), null in zip(self._targets, nulls,
                                              strict=True))
         return Row(key, encode_key(self._key, key), tuple(stored),
-                   tuple(nulls), legacy, tenant, versions)
+                   tuple(nulls), legacy, tenant, versions, indexes)
 
     def _one(self, conn: Connection, key: tuple[Any, ...],
              column: sa.Column[Any], terms: list[Any],
@@ -253,6 +259,14 @@ class Reader:
         if _same_type_misreads(source, conn):
             out.append(self._raw(source))
         return out
+
+
+def _bytes(value: Any) -> bytes | Unreadable | None:
+    if value is None:
+        return None
+    if isinstance(value, bytes | bytearray | memoryview):
+        return bytes(value)
+    return NOT_BYTES
 
 
 def _same_type_misreads(source: sa.Column[Any], conn: Connection) -> bool:

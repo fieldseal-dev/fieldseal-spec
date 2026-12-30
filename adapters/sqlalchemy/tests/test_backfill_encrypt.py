@@ -540,7 +540,8 @@ class Versioned:
     """A mapped `bf_person` with a `version_id_col`."""
 
     def __init__(self, engine: sa.Engine, server: bool = False,
-                 generator: Any = None, version_type: Any = None) -> None:
+                 generator: Any = None, version_type: Any = None,
+                 **index: Any) -> None:
         class Base(DeclarativeBase):
             pass
 
@@ -552,7 +553,7 @@ class Versioned:
             email: Mapped[str | None] = mapped_column(
                 Encrypted(str, column=U_EMAIL))
             email_bidx: Mapped[bytes | None] = mapped_column(
-                IndexColumn(email_index()))
+                IndexColumn(email_index(**index)))
             email_old: Mapped[str | None]
             region: Mapped[str | None]
             touched: Mapped[int] = mapped_column(version_type or sa.Integer)
@@ -605,6 +606,25 @@ def test_encrypt_advances_the_version_column(
     finally:
         v.registry.dispose()
         v.engine.dispose()
+
+
+def test_reindex_does_not_advance_the_version_column(
+        open_app: Callable[..., App], tmp_path: Path) -> None:
+    """It changes no value the application reads (`docs/31` §12.4)."""
+    from fieldseal_sqlalchemy.backfill import earlier
+    raw = open_app(has_index=False)
+    raw.seed("email_old", ["a@x.com"])
+    raw.go(sources={"email": "email_old"})
+    raw.sql("UPDATE bf_person SET touched = 1")
+    v = Versioned(sa.create_engine(database_url(tmp_path),
+                                   hide_parameters=True), building=True)
+    try:
+        p = plan.reindex_plan(v.site, "bf_person", [("email", "exact")])
+        assert drive(p, earlier.new_run(p)).run.values_written == 1
+    finally:
+        v.registry.dispose()
+        v.engine.dispose()
+    assert raw.raw("touched") == {0: 1}
 
 
 def test_a_version_the_database_makes_is_left_to_it(

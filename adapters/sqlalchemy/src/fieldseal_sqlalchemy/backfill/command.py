@@ -1,7 +1,7 @@
 """`fieldseal-sqlalchemy backfill` (`docs/31` §12.2, §12.3).
 
 The procedure is `tools/backfill/PROCEDURE.md`, version 5. Built so far:
-`init`, `encrypt`, `resume` and `abandon`.
+`init`, `encrypt`, `reindex` with its sample check, `resume` and `abandon`.
 
 `--setup <module>:<function>` names a function of the application's that takes
 the job's name and returns an engine `install()` was called on. It is a
@@ -31,10 +31,10 @@ from typing import Any
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
 
-from . import report, state
+from . import report, sample, state
 from .base import BackfillError
 from .earlier import new_run
-from .plan import Limits, Plan, Site, encrypt_plan, plan_for, site
+from .plan import Limits, Plan, Site, encrypt_plan, plan_for, reindex_plan, site
 from .runner import Runner, error_name, table_has_rows
 
 
@@ -77,6 +77,31 @@ def add_parser(commands: Any) -> None:
         help="required to start an in-place run on PostgreSQL, on a table "
         "that holds rows")
     _add_limits(encrypt)
+
+    reindex = jobs.add_parser(
+        "reindex", help="start a new reindex run: fill a new blind index "
+        "for the rows written before it")
+    reindex.add_argument("table", metavar="TABLE",
+                         help="the table, as Table.fullname gives it")
+    _add_setup(reindex)
+    reindex.add_argument(
+        "--target", action="append", required=True, default=[],
+        metavar="COLUMN=INDEX_ID",
+        help="the encrypted column, by key, and the index of it to fill, "
+        "declared building=True; repeatable, one index per column")
+    reindex.add_argument(
+        "--tenant", metavar="COLUMN",
+        help="the column that holds each row's tenant; required when a "
+        "column of the run is tenant_bound, refused otherwise")
+    reindex.add_argument(
+        "--check", action="store_true",
+        help="run the sample check instead: derive the index again for a "
+        "random sample of rows, compare, and write nothing")
+    reindex.add_argument(
+        "--sample", type=int, metavar="N",
+        help="with --check, how many rows to sample per target (default "
+        f"{sample.DEFAULT_N})")
+    _add_limits(reindex)
 
     resume = jobs.add_parser(
         "resume", help="continue a run from where it stopped")
@@ -240,13 +265,58 @@ def _acknowledged(p: Plan, args: argparse.Namespace) -> None:
             "was written.")
 
 
+def _reindex(at: Site, args: argparse.Namespace) -> int:
+    if args.sample is not None and not args.check:
+        raise BackfillError(  # this would be a writing run
+            "--sample is an option of the sample check: add --check to run "
+            "it, or drop --sample to run reindex. Nothing was written.")
+    limits = _limits(args)
+    p = reindex_plan(at, args.table, _pairs(
+        "--target", "COLUMN=INDEX_ID", args.target), args.tenant,
+        check=args.check)
+    if args.check:
+        return _sample(p, args, limits)
+    with at.db.reading() as conn:
+        state.require_tables(conn)
+    started = new_run(p, warn=_out)
+    return _run(Runner(p, started, limits), started)
+
+
+def _sample(p: Plan, args: argparse.Namespace, limits: Limits) -> int:
+    """PROCEDURE §13.5. The exit status is not zero where a script that gates
+    the switch on it has to stop."""
+    result = sample.run(
+        p, sample.DEFAULT_N if args.sample is None else args.sample, limits)
+    for line in report.sample_lines(result):
+        _out(line)
+    mismatched = sum(t.mismatched for t in result.targets)
+    failed = sum(sum(t.failed.values()) for t in result.targets)
+    if mismatched or failed:
+        raise BackfillError(
+            f"the sample check found {mismatched} mismatch(es) and {failed} "
+            "failure(s). Do not switch to the index.")
+    if any(t.compared_nothing for t in result.targets):
+        raise BackfillError(
+            "the sample check found envelopes with no value in the target "
+            "index, so it compared nothing for it and proves nothing. Run "
+            "reindex first, and do not switch to the index on this check.")
+    return 0
+
+
+def _pairs(option: str, shape: str, items: list[str]
+           ) -> list[tuple[str, str]]:
+    out = []
+    for item in items:
+        name, equals, value = item.partition("=")
+        if not (name and equals and value):
+            raise BackfillError(f"{option} takes {shape}, not {item!r}.")
+        out.append((name, value))
+    return out
+
+
 def _sources(items: list[str]) -> dict[str, str]:
     out: dict[str, str] = {}
-    for item in items:
-        target, equals, legacy = item.partition("=")
-        if not (target and equals and legacy):
-            raise BackfillError(
-                f"--source takes COLUMN=LEGACY_COLUMN, not {item!r}.")
+    for target, legacy in _pairs("--source", "COLUMN=LEGACY_COLUMN", items):
         if target in out:
             raise BackfillError(
                 f"--source names {target} twice. A column has one legacy "
@@ -302,5 +372,5 @@ def _run(runner: Runner, started: state.Run) -> int:
 
 
 _JOBS: dict[str, Callable[[Site, argparse.Namespace], int]] = {
-    "init": _init, "encrypt": _encrypt, "resume": _resume,
+    "init": _init, "encrypt": _encrypt, "reindex": _reindex, "resume": _resume,
     "abandon": _abandon}
