@@ -1379,7 +1379,9 @@ def test_a_row_reached_from_its_parent_model_is_the_one_picked():
 @pytest.mark.parametrize("read", OTHER_READS.values(), ids=OTHER_READS)
 def test_a_read_once_the_row_is_there_runs(rows, monkeypatch, read):
     """In an override after Django's method, in a setter that Django gives a
-    default to, and in `save()`."""
+    default to, and in `save()`. A read of the same model in the override
+    itself is the exception: one that picks the row there, without Django's
+    method, looks no different (`test_an_update_or_create_of_its_own`)."""
     asked = []
 
     def ask():
@@ -1387,7 +1389,12 @@ def test_a_read_once_the_row_is_there_runs(rows, monkeypatch, read):
 
     def after(self, **kwargs):
         result = QuerySet.update_or_create(self, **kwargs)
-        ask()
+        if read is OTHER_READS["the same model"]:
+            with pytest.raises(FieldsealNotSupported):
+                ask()
+            asked.append(None)
+        else:
+            ask()
         return result
 
     def save(self, *args, **kwargs):
@@ -1405,6 +1412,47 @@ def test_a_read_once_the_row_is_there_runs(rows, monkeypatch, read):
     assert Referral.objects.update_or_create(
         pk=sixth + 1000, defaults={"patient_id": rows.pk(5)})[1]
     assert len(asked) == 4
+
+
+class Own(QuerySet):
+    """What Django's method does, without calling it."""
+
+    def update_or_create(self, defaults=None, **kwargs):
+        obj, created = self.select_for_update().get_or_create(
+            defaults, **kwargs)
+        if not created:
+            for name, value in defaults.items():
+                setattr(obj, name, value)
+            obj.save()
+        return obj, created
+
+
+class OwnByFirst(QuerySet):
+    def update_or_create(self, defaults=None, **kwargs):
+        obj = self.filter(**kwargs).first()
+        for name, value in defaults.items():
+            setattr(obj, name, value)
+        obj.save()
+        return obj, False
+
+
+@pytest.mark.parametrize("cls", [Own, OwnByFirst],
+                         ids=["get_or_create()", "first()"])
+def test_an_update_or_create_of_its_own(rows, cls):
+    """An application's method of that name which never calls Django's picks
+    the row itself. It was refused by its name, then written when Django's
+    method came to be known by its locals (review of #646 after the merge).
+    Under another name it is the residue `docs/12` §3.2 states."""
+    second = the_second(rows)
+    for unchecked in (cls(Referral).filter(patient__in=bucket()),
+                      cls(Referral).filter(pk__in=sliced())):
+        refused(lambda unchecked=unchecked: unchecked.update_or_create(
+            pk=second, defaults={"patient_id": rows.pk(6)}),
+            "update_or_create()")
+    sixth = Referral.objects.get(patient=rows.pk(6)).pk
+    assert cls(Referral).update_or_create(
+        pk=sixth, defaults={"patient_id": rows.pk(5)})[1] is False
+    assert Referral.objects.get(pk=sixth).patient_id == rows.pk(5)
 
 
 @pytest.mark.parametrize("read", OTHER_READS.values(), ids=OTHER_READS)
