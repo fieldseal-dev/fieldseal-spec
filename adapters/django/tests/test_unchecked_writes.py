@@ -512,7 +512,9 @@ def test_a_read_made_while_an_insert_is_built_is_a_read(
         asked.append(read(bucket()))
         return type(field).pre_save(field, instance, add)
 
-    monkeypatch.setattr(field, "pre_save", pre_save)
+    # Into the instance's own dict: undoing a `setattr()` there leaves the
+    # method behind in some pytest versions, and it hides the class's.
+    monkeypatch.setitem(vars(field), "pre_save", pre_save)
     if many:
         Referral.objects.bulk_create([Referral(patient_id=rows.pk(6))])
     else:
