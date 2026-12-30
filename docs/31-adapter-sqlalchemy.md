@@ -4,7 +4,7 @@
 
 **Conformance target (spec §10.1):** L0 (the core's) · L1 ✅ · L2 (a) ✅ and (b) ✅, both with mandatory re-verification · L3 ⚠️ tenant through a contextvar, spec §10's documented side channel · L3-row ❌ not in v0 (§4) · L4 ❌ (§7).
 
-**Hard rule (spec §11.3, AD-1):** zero cryptography in this package. It builds the core's `Fieldseal` client (§4.1) and calls `encrypt`, `decrypt` and `blind_index` on it, and `warm` or `warm_blocking` (§7); the client's configuration reflection, `client.indexes`, `client.read_mode` and `client.write_suite` (`docs/09` §2); `validate_index_declaration` and `index_registry_key` (`docs/09` §7) for the startup checks (§5); `normalize` for spec §7.5's comparison; and `first_unassigned` with `UNICODE_VERSION` for §10's message. Each is a call spec §11.3 permits. CI greps `src/` for crypto imports, as it does for every adapter.
+**Hard rule (spec §11.3, AD-1):** zero cryptography in this package. It builds the core's `Fieldseal` client (§4.1) and calls `encrypt`, `decrypt` and `blind_index` on it, and `warm` or `warm_blocking` (§7); the client's configuration reflection, `client.indexes`, `client.read_mode` and `client.write_suite` (`docs/09` §2); `validate_index_declaration` and `index_registry_key` (`docs/09` §7) for the startup checks (§5); `normalize` for spec §7.5's comparison; and `first_unassigned` with `UNICODE_VERSION` for §10's message. The backfill frontend (§12) adds `rotate` and `read_header`. Each is a call spec §11.3 permits. CI greps `src/` for crypto imports, as it does for every adapter; the one file it excludes is the backfill's configuration hash (§12.2).
 
 **The backfill frontend** `docs/26` §5 item 4 requires of every Phase 2 adapter is designed in §12 and not built. §9 says what exists meanwhile.
 
@@ -433,6 +433,8 @@ The frontend would be the fourth over `PROCEDURE.md`, after Django's (`docs/12` 
 
 **Measured** in this section means run on 2026-12-28 against `dev` at `218439a`, with §12.4's writes and §9's loop run again at `198c1c2`: SQLAlchemy 2.1.10, Python 3.13.18, SQLite 3.45.1 (`sqlite3`) and Postgres 16.16 (psycopg 3.3.11), Alembic 1.20.1, on both databases unless one is named. The scripts are kept with the task notes, as §1's are. The rest is *design*, to be pinned by tests.
 
+**Built so far:** step 1 of §12.11 ([#618](https://github.com/fieldseal-dev/fieldseal-spec/issues/618), 2026-12-29), which is §12.4's private write path (`backfill/write.py`, and `private_write` in the engine hook) and §12.2's hash file. No command uses them yet. Two details differ from the prototype §12.4 describes: an approval is given for a block and ends with it, used or not; and an approved statement also clears the lookups derived for an earlier one, so none can bind in it.
+
 ### 12.1 What SQLAlchemy makes particular
 
 - **The hook refuses three of the four writing jobs, and the public path cannot write a column alone.** Measured: an envelope from `rotate`, an index value alone (`reindex`) and an index set to NULL alone (`clear`) are each refused (§2.1). `encrypt` can go through the hook (`update(t)` by key, with a list of rows), and it writes the encrypted column and its indexes, but a Core `update()` also fires every `onupdate` of the table: an `updated_at` changed on every row.
@@ -491,7 +493,7 @@ def setup(job: str):
 
 1. The frontend builds `sa.table(name, …, schema=…)` with the key columns, the target columns and their index columns. Each encrypted or index column is given **the type object of the installed column**, so it binds through the same guard.
 2. It wraps what it writes as the hook does: `Sealed(envelope, binding)`, `IndexValue(value, binding)` or `None`.
-3. It registers the `Update` object with the installation, and the hook skips its checks for that object once. This is the shape `lookups.approve` already has: by identity, for one execution. A statement another listener replaces is a different object, and is refused.
+3. It registers the `Update` object with the installation, and the hook skips its checks for that object once. This is the shape `lookups.approve` already has: by identity, for one execution. A statement another listener replaces is a different object, and is refused. So is one executed under a `schema_translate_map`: SQLAlchemy applies the map to a `Table` and not to a stand-in, so the write would reach the untranslated table.
 
 Measured with a prototype of item 3: envelopes with their index, an index alone, an index to NULL and the output of `rotate` were each written, alone or as a list of rows; **no `onupdate` fired**; `rowcount` counted the rows of a list, so a missing row shows. The guards still refused a plaintext, bare envelope bytes, and an index value made for another index. A second execution of a spent statement was refused.
 
