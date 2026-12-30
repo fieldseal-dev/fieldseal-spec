@@ -35,7 +35,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
-from sqlalchemy.sql import visitors
 from sqlalchemy.sql.elements import BindParameter, ColumnClause, Label
 from sqlalchemy.sql.selectable import Select
 
@@ -48,6 +47,7 @@ from .reads import (
     bare,
     check_reads,
     cuts_as_built,
+    elements,
     executed,
     result_columns,
 )
@@ -126,10 +126,12 @@ def approve(terms: list[Term], options: Mapping[str, Any], stmt: Any) -> None:
     if options.get(CANDIDATES) is not True:
         verifying = options.get(_VERIFYING) or ()
         for term in terms:
-            if all(v in verifying for v in term.lookups) and term.lookups:
-                continue
+            # A loader runs its own statement under the options of the one it
+            # loads for, so a verified lookup repeated in it is no proof.
             if term.bucket is Bucket.BY_REQUEST:
                 raise _by_request(term, term.why)
+            if all(v in verifying for v in term.lookups) and term.lookups:
+                continue
             if term.lookups:
                 raise _by_request(term, "outside a Session's select(), as "
                                         "from a Core connection")
@@ -179,7 +181,7 @@ def _check_batch(state: Any) -> None:
 
 def _has_lookup(stmt: Any) -> bool:
     return any(isinstance(el, BindParameter) and isinstance(el.type, Lookup)
-               for el in visitors.iterate(stmt))
+               for el in elements(stmt))
 
 
 def verify(state: Any) -> Any:

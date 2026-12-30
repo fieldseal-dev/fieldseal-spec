@@ -32,7 +32,7 @@ All seven are at the same version and release together from one tag (`tools/rele
 |---|---|---|
 | [`fieldseal`](https://pypi.org/project/fieldseal/) | PyPI | Python core: envelope, key hierarchy, blind indexes, key providers. Python ≥ 3.10. |
 | [`fieldseal-django`](https://pypi.org/project/fieldseal-django/) | PyPI | Django adapter: `Encrypted(...)` model fields, `BlindIndex`, query rewriting and refusals. Python ≥ 3.12, Django ≥ 5.2. |
-| [`fieldseal-sqlalchemy`](https://pypi.org/project/fieldseal-sqlalchemy/) | PyPI | SQLAlchemy adapter: `Encrypted(...)` and `BlindIndex` columns for the ORM and Core, sync and async, with a declaration lockfile. First release: 0.5.0. No backfill tool yet. Python ≥ 3.12, SQLAlchemy 2.1. |
+| [`fieldseal-sqlalchemy`](https://pypi.org/project/fieldseal-sqlalchemy/) | PyPI | SQLAlchemy adapter: `Encrypted(...)` and `BlindIndex` columns for the ORM and Core, sync and async, with a declaration lockfile. First release: 0.5.0. Its backfill command is not in that release. Python ≥ 3.12, SQLAlchemy 2.1. |
 | [`@fieldseal/core`](https://www.npmjs.com/package/@fieldseal/core) | npm | TypeScript core, zero runtime dependencies, `node:crypto` only. Node ≥ 24.7, server-side. |
 | [`@fieldseal/prisma`](https://www.npmjs.com/package/@fieldseal/prisma) | npm | Prisma Client extension plus a generator that reads `/// @fieldseal(...)` schema comments. Prisma ≥ 7.10, < 8. |
 | [`dev.fieldseal:fieldseal-core`](https://central.sonatype.com/artifact/dev.fieldseal/fieldseal-core) | Maven Central | Java core. BouncyCastle for Argon2id only; the rest is the JDK's own cryptography. JDK ≥ 21. |
@@ -56,7 +56,7 @@ implementation("dev.fieldseal:fieldseal-hibernate:VERSION")   // Hibernate adapt
 
 Each package README carries an install, a quickstart and the limitations: [`core/python/`](core/python/README.md), [`core/typescript/`](core/typescript/README.md), [`core/java/`](core/java/README.md), [`adapters/django/`](adapters/django/README.md), [`adapters/prisma/`](adapters/prisma/README.md), [`adapters/hibernate/`](adapters/hibernate/README.md), [`adapters/sqlalchemy/`](adapters/sqlalchemy/README.md).
 
-The SQLAlchemy adapter is the one without a backfill tool: encrypting existing rows, rotating keys and filling a new index are a loop its README gives ([`docs/31`](docs/31-adapter-sqlalchemy.md) §9).
+Every adapter has a backfill tool, which encrypts existing rows, rotates keys and fills a new index. The SQLAlchemy adapter's is on `dev` and comes with the next release: 0.5.0 does not have it ([`docs/31`](docs/31-adapter-sqlalchemy.md) §12).
 
 ## Sixty seconds of the API
 
@@ -248,7 +248,7 @@ Everything under `docs/` is published at [fieldseal.dev/docs](https://fieldseal.
 
 ## Status
 
-Phase 1 ("prove the format") is done: two cores, two adapters, one demo, all gated in CI. Phase 2 ("prove the breadth", [`docs/26`](docs/26-phase-2-plan.md)) is under way: the Java core and the Hibernate adapter are released, the SQLAlchemy adapter has its first release in 0.5.0, without a backfill tool, and .NET, EF Core, Go and GORM follow in that order.
+Phase 1 ("prove the format") is done: two cores, two adapters, one demo, all gated in CI. Phase 2 ("prove the breadth", [`docs/26`](docs/26-phase-2-plan.md)) is under way: the Java core and the Hibernate adapter are released, the SQLAlchemy adapter has its first release in 0.5.0, with its backfill tool to follow in the next, and .NET, EF Core, Go and GORM follow in that order.
 
 **Gate 0b is open.** The format freezes only after review by at least two people with cryptographic credentials. Until then no suite identifier is final, no stable vector suite is published, nothing reaches 1.0, and no production adoption is invited. The five review-gated spec gaps ([#1](https://github.com/fieldseal-dev/fieldseal-spec/issues/1), [#2](https://github.com/fieldseal-dev/fieldseal-spec/issues/2), [#4](https://github.com/fieldseal-dev/fieldseal-spec/issues/4), [#5](https://github.com/fieldseal-dev/fieldseal-spec/issues/5), [#7](https://github.com/fieldseal-dev/fieldseal-spec/issues/7)) are provisionally adopted and marked `[PROVISIONAL]` in the spec.
 

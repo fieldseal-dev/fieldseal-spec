@@ -22,9 +22,8 @@ into the [`fieldseal`](https://pypi.org/project/fieldseal/) core. In this page,
 "spec" is the [specification](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/02-spec-v0.1.md)
 and `docs/31` is this adapter's [design](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md).
 
-**There is no backfill tool yet.** The Django, Prisma and Hibernate adapters
-have one, for encrypting the rows a table already holds, rotating keys and
-filling a new index. Here you do it with a loop of your own: see
+**The backfill command is not in 0.5.0.** It encrypts the rows a table already
+holds, verifies them, rotates keys and fills a new index:
 [*Rows you already have*](#rows-you-already-have).
 
 ## Requirements
@@ -372,106 +371,92 @@ primary keys.
 
 ## Rows you already have
 
-There is no backfill command in this package. Encrypting the rows a table
-already holds, moving them to a new data key and filling a new index all come
-down to writing each value again through the adapter, and this loop does that.
-The test suite runs it on PostgreSQL and SQLite.
+### Encrypt them
+
+`fieldseal-sqlalchemy backfill encrypt` encrypts a table's old plaintext and
+fills its indexes. It works in small batches, each its own transaction, so it
+can be stopped and resumed. It runs on SQLite and PostgreSQL, and needs a
+release after 0.5.0.
+
+**1. Add the encrypted column beside the old one,** with its index column, and
+deploy an application that writes both. A row an old process writes behind the
+command is missed.
+
+**2. Give it an engine.** The command calls a function of yours with the name of
+the job, and uses the engine it returns:
 
 ```python
-import time
-from sqlalchemy import bindparam, select, update
+# app/backfill.py
+from pathlib import Path
+from sqlalchemy import create_engine
+from fieldseal_sqlalchemy import install
+from app.keys import keys
+from app.models import Base   # neither module may call install()
 
 
-def write_back(engine, table, columns, *, where=None, batch=100, after=None):
-    """Read each row's values and write them back through the adapter.
-
-    `columns` maps each encrypted column to the column its value comes from:
-    itself, or a plaintext column. Returns the number of rows written.
-    """
-    key = table.c.id                       # a single-column primary key
-    write = update(table).where(key == bindparam("pk"))
-    done = 0
-    while True:
-        read = (select(key.label("pk"), *[table.c[source].label(target)
-                                          for target, source in columns.items()])
-                .order_by(key).limit(batch).with_for_update())
-        if after is not None:
-            read = read.where(key > after)
-        if where is not None:
-            read = read.where(where)
-        with engine.connect() as conn:
-            if engine.dialect.name == "sqlite":
-                conn.exec_driver_sql("BEGIN IMMEDIATE")  # FOR UPDATE does nothing here
-            rows = [dict(row) for row in conn.execute(read).mappings()]
-            if not rows:
-                return done
-            conn.execute(write, rows)
-            conn.commit()
-        after, done = rows[-1]["pk"], done + len(rows)
-        print(f"{done} rows written, last key {after}")
-        if engine.dialect.name == "sqlite":
-            time.sleep(0.25)  # lets a waiting writer in
+def setup(job):
+    engine = create_engine("sqlite:///app.db", hide_parameters=True)
+    install(engine, metadata=Base.metadata,
+            lockfile=Path(__file__).with_name("fieldseal.lock.json"),
+            client=dict(key_provider=keys, allowed_suites={0xFF01},
+                        write_suite=0xFF01, arm_provisional_suites=True,
+                        read_mode="readonly" if job == "verify" else "permissive"))
+    return engine
 ```
 
-**Encrypt a plaintext column.** Add the encrypted column and its index column
-beside the old one, and deploy an application that writes both. Then fill the
-rows not done yet:
+The engine is a synchronous one, also where your application uses an
+`AsyncEngine`, and has no `schema_translate_map`. With one schema for each
+tenant, run the job once for each, on an engine whose `search_path` is that
+schema alone, and run `backfill init` on it first. Each schema needs its own
+state tables: they know a table by its UUID, which every schema's copy shares, so
+in a shared set one schema's run counts as another's. Tables that declare a schema the map replaces cannot be converted
+yet ([#641](https://github.com/fieldseal-dev/fieldseal-spec/issues/641)).
 
-```python
-E, L = patient.c.email, patient.c.email_legacy
-write_back(engine, patient, {"email": "email_legacy"}, where=E.is_(None) & L.is_not(None))
+**3. Create its three state tables, once, and run it:**
+
+```sh
+fieldseal-sqlalchemy backfill init --setup app.backfill:setup
+fieldseal-sqlalchemy backfill encrypt patient --setup app.backfill:setup \
+    --source email=email_legacy --acknowledge-preexisting-backups
 ```
 
-Move reads and lookups to the new column only when it has finished: a lookup
-does not find a row the loop has not reached, and nothing says so. Then drop
-the old column. Backups, replicas and exports made before that still hold the
-plaintext.
+It prints a run id, then a report with the count of every outcome. If Alembic
+manages your schema, put `fieldseal_sqlalchemy.backfill.state_metadata` beside
+your own `MetaData` in `target_metadata`, or autogenerate proposes to drop the
+state tables.
 
-**Fill an index declared `building=True`.** Then remove `building=True` once no
-row lacks it, that is, once
-`select(func.count()).where(E.is_not(None), B.is_(None))` returns 0:
+| Option | |
+|---|---|
+| `--columns a,b` | the encrypted columns to cover; all of them by default |
+| `--source COLUMN=OLD` | where each column's plaintext is; without it, the column is encrypted in place |
+| `--tenant COLUMN` | the column that holds each row's tenant, for a `tenant_bound` column. It has to store what your application binds |
+| `--batch-seconds`, `--batch-size` | how long a batch may hold its locks (1 s), and its most rows (200) |
+| `--rows-per-second` | the rate limit (200) |
+| `--max-failures` | stop after this many failed values (100) |
 
-```python
-B = patient.c.email_bidx_v2
-write_back(engine, patient, {"email": "email"}, where=B.is_(None) & E.is_not(None))
-```
+`backfill resume RUN_ID` goes on with a run that stopped, and is refused if the
+declarations changed since. `backfill abandon RUN_ID` gives a run up, so another
+can start.
 
-An index that was removed and is declared again needs its column emptied first
-(see [*The lockfile*](#the-lockfile)): this filter and this count both pass over
-a row that still holds an old index value.
-
-**Move every row to the current data key:**
-
-```python
-write_back(engine, patient, {"email": "email"})
-```
-
-Know its limits before you use it on a table that matters:
-
-- **Every writer must already write the new form,** the new column, index or
-  key, before it starts. A row an old process writes behind it is missed.
-- **Keep the filter when you encrypt from a plaintext column.** Without
-  `E.is_(None)`, a second run writes the old plaintext over newer values.
-- **It keeps no record of progress.** With the filters above, running it again
-  does what is left. Moving to a new key has no such filter: pass the last key
-  it printed as `after=`.
-- **It proves nothing about old keys.** There is no `verify` job and no count of
-  the rows still under a key, so do not destroy a key because this loop ran.
-- **Keep the lock.** Without it, a write that lands between the read and the
-  write is overwritten with the old value, with no error. The rows of a batch
-  (on SQLite, the whole database) stay locked until it commits, and an Argon2id
-  index costs 10 to 100 ms for each value, so use a smaller `batch` there.
-  `BEGIN IMMEDIATE` needs SQLAlchemy's default SQLite transaction settings.
-- **One bad value stops it.** A value that does not decrypt, or that the index
-  refuses, raises, and its batch is rolled back; the batches before it stay.
-- **A `tenant_bound` column is done one tenant at a time,** with the scope and
-  the filter together: `with tenant_scope(tenant):` around the call, and
-  `patient.c.tenant_id == tenant` in `where=`.
-- **With an envelope key provider, warm first** (see [*Warm the keys*](#warm-the-keys)). A key can
-  leave the cache during a long run, which then stops with `KeyUnavailable`:
-  warm again, and run it again.
-- **It is a Core update.** Columns with `onupdate` change on every row, no ORM
-  event runs, and a mapper's `version_id_col` does not advance.
+- **Read the report before you use the new column.** `complete` means it reached
+  the end of the table. A value it could not convert is left as it was and
+  counted as failed, and `fieldseal_backfill_failures` names its row. Until every
+  row is done, a lookup misses the others with no error.
+- **The copies you already have keep the plaintext:** every backup, replica and
+  export made before. That is what `--acknowledge-preexisting-backups` is about.
+- **On SQLite a batch locks the whole database;** on PostgreSQL, its rows. A write
+  that waits longer than your timeout fails.
+- **A value has to be of the encrypted column's type.** Nothing turns text into
+  a number or gives a date-time a zone. Where the old column stores one as the
+  other, declare it with a `TypeDecorator` that converts it, and the command reads
+  through that.
+- **In place, only `str` and `bytes` columns, under `permissive`.** On PostgreSQL
+  it also asks for `--acknowledge-in-place-conversion`: a cast to `bytea` can
+  have changed text before the command sees it
+  ([*Migrations with Alembic*](#migrations-with-alembic)).
+- **It advances a mapper's `version_id_col`,** so an object loaded before the run
+  and flushed after it raises `StaleDataError` instead of undoing the write.
+  `onupdate` columns do not change.
 
 Prefer a new column to changing the type of the old one.
 [*Migrations with Alembic*](#migrations-with-alembic) says what a changed type
@@ -481,6 +466,106 @@ column's type, so text in a `str` column and an integer in an `int` one, and
 refuses the rest by name. What a `Numeric` or a `DateTime` stored on SQLite is
 always refused: give those a new column.
 
+### Check what is left
+
+`backfill verify` reads every row and changes nothing. It counts the values that
+are encrypted, by key, and those that are not, then decrypts a random sample and
+compares it with the old column. Its client has to be `readonly`, as `setup`
+above makes it:
+
+```sh
+fieldseal-sqlalchemy backfill verify patient --setup app.backfill:setup \
+    --source email=email_legacy --gate strict
+```
+
+With `--gate strict` it exits 1 unless nothing is left to encrypt and the sample
+found no difference. Before you change `read_mode` to `strict`, you need that
+result for every encrypted column of every table the client reads, and
+`client.plaintext_reads` at zero in every process over a period you choose.
+
+- **Say where each column came from:** `--source COLUMN=OLD`, or
+  `--in-place COLUMN` for one encrypted in place or that never held plaintext.
+  Without either, a row that was never converted can look like an empty one, and
+  the gate does not pass.
+- **Without `--gate`,** it exits 1 only when a sampled value does not decrypt or
+  differs from the old column. `--sample N` sets how many rows it takes (1,000).
+- **To retire an old key,** its count has to be zero in every table and column the
+  key covers. Backups can still hold values under it.
+- `--columns` and `--tenant` are `encrypt`'s.
+
+### Fill a new index
+
+A new index, or one that replaces another, starts empty for the rows you already
+have. `backfill reindex` fills it from the encrypted values and changes nothing
+else. For a second index on `patient.email`:
+
+1. Declare it beside the old one, in its own column, under a new `index_id` and
+   with `building=True`: every write fills it, and lookups still use the old one.
+   Add its column, update the lockfile, and deploy to every process that writes.
+2. Fill the rows written before, then check a random sample of them:
+
+   ```sh
+   fieldseal-sqlalchemy backfill reindex patient --setup app.backfill:setup \
+       --target email=v2
+   fieldseal-sqlalchemy backfill reindex patient --setup app.backfill:setup \
+       --target email=v2 --check
+   ```
+
+3. Run the first command again. When the first run failed no value, the second
+   wrote and failed none, and the check found no mismatch, remove
+   `building=True` from the new index, delete the old one or mark it
+   `building=True`, and deploy.
+
+- **Switch only then.** A row without the new value is missed by a lookup, with no
+  error.
+- **It fills what is missing and never corrects what is there.** An index that was
+  removed and is declared again needs its column emptied first (see
+  [*The lockfile*](#the-lockfile)).
+- **`--check` looks only at rows that have the new value.** It exits 1 on a
+  mismatch, a failure, or when rows are encrypted and none has it yet. A pass
+  says nothing about rows not filled, which is what step 3's second run is for.
+  `--sample N` sets how many rows it takes (1,000).
+- `--tenant`, the limits, `resume` and `abandon` are `encrypt`'s.
+
+### Rotate keys
+
+`backfill rotate` moves every value to the key and suite your provider writes with
+now. It replaces the envelope and nothing else: indexes keep their values, and
+the plaintext is not converted on the way.
+
+```sh
+fieldseal-sqlalchemy backfill rotate patient --setup app.backfill:setup
+```
+
+Activate the new key in every process that writes before you start. It takes
+`encrypt`'s `--columns`, `--tenant` and limits, and `resume` and `abandon` work as
+they do there. Then count what is still under the old key, in every table it
+covers, before you destroy it ([*Check what is left*](#check-what-is-left)).
+
+### Erase a tenant
+
+Destroying a tenant's keys makes its values unreadable, but its index values stay
+in your tables and still show which rows hold the same value. `backfill clear`
+sets them to `NULL`:
+
+```sh
+fieldseal-sqlalchemy backfill clear visit --setup app.backfill:setup \
+    --tenant tenant_id --scope acme --acknowledge-lookups-end
+```
+
+- **Every lookup for that tenant finds nothing from then on,** with no error. No
+  command fills a serving index again, so run it only once the application has
+  stopped reading and writing that tenant.
+- **`--check`** in place of `--acknowledge-lookups-end` changes nothing, counts
+  what the tenant's rows still hold, and exits 1 if an index value or a plaintext
+  is left. Run it after the keys are destroyed.
+- **It clears the indexes you declare now.** The column of an index you removed,
+  and every backup, replica and export, keep theirs.
+- **The envelopes stay.** Once the keys are gone, delete those rows or set their
+  values to `NULL`: `reindex`, `rotate` and `verify` fail on them.
+- `--columns` takes only `tenant_bound` columns together, or only others. For the
+  others, one key covers the whole column: give `--all-rows` and no tenant.
+
 ## What is built
 
 Encrypted writes and reads through the ORM and Core, equality lookups on a
@@ -489,8 +574,8 @@ serve is refused with an error; the few it cannot see are under Hazards.
 The full list of paths, each with the tests that prove its behaviour, is in
 [`REFERENCE.md`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/adapters/sqlalchemy/REFERENCE.md).
 
-Not built: the backfill frontend
-([`docs/31`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md) §9).
+The backfill command encrypts old rows, fills new indexes, rotates keys, erases a
+tenant's index values and verifies the result ([`docs/31`](https://github.com/fieldseal-dev/fieldseal-spec/blob/main/docs/31-adapter-sqlalchemy.md) §12).
 
 ## Hazards
 
@@ -578,7 +663,6 @@ above has the ones that come from SQLAlchemy.
   access can swap encrypted values between rows of the same column.
 - **No async key lookup inside a query** (level L4): keys are loaded by warming
   the client, never while a statement runs.
-- **No backfill tool:** see [*Rows you already have*](#rows-you-already-have).
 
 ## Learn more
 
