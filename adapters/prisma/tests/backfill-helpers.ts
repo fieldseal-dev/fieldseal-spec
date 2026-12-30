@@ -107,6 +107,16 @@ export function withoutUuids(text: string): string {
   return text.replace(UUID, "<uuid>");
 }
 
+/**
+ * `text` with every time and rate a run measured taken out, in the lines and in the JSON report. They differ on every
+ * run, so a search for a short number (`12.5`) can meet one by chance: three rows in 0.24 s are 12.5 rows a second.
+ */
+export function withoutMeasured(text: string): string {
+  return text
+    .replace(/"(\w*seconds|rows_per_second)": \d[\d.e+-]*/g, '"$1": <measured>')
+    .replace(/\b\d[\d.e+-]* (s|rows\/s)\b/g, "<measured> $1");
+}
+
 export function runIdOf(out: readonly string[]): string {
   const m = /^run ([0-9a-f-]{36}): job /.exec(out.find((l) => l.startsWith("run ") && l.includes(": job ")) ?? "");
   if (m?.[1] === undefined) throw new Error(`no run id in:\n${out.join("\n")}`);
