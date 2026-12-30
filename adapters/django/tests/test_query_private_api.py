@@ -535,3 +535,23 @@ def test_what_django_calls_aside_still_has_these_frames():
     assert "model_instances" in prefetch_related_objects.__code__.co_varnames
     # `str(query)` prints it, and nothing else in Django asks for this SQL.
     assert "self.sql_with_params()" in inspect.getsource(Query.__str__)
+
+
+def test_update_or_create_still_has_no_row_until_created_is_set():
+    """`picks_a_row_to_write` tells Django's method, and whether it has its
+    row, by these locals. If one goes, `update_or_create()` of a plain queryset
+    writes over `.candidates()` rows again."""
+    from django.db.models import Model
+    from django.db.models.query import resolve_callables
+
+    method = QuerySet.update_or_create
+    assert {"self", "update_defaults", "created"} <= set(
+        method.__code__.co_varnames)
+    assert method.__code__.co_name == "update_or_create"
+    assert ("obj, created = self.select_for_update().get_or_create("
+            in inspect.getsource(method))
+    assert "self._iterable_class(self)" in inspect.getsource(QuerySet._fetch_all)
+    assert "self._iterable_class(" in inspect.getsource(QuerySet._iterator)
+    assert resolve_callables.__name__ == "resolve_callables"
+    for save in (Model.save, Model.save_base):
+        assert save.__code__.co_varnames[0] == "self"

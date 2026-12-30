@@ -40,6 +40,7 @@ from django.db.models.signals import (
     post_init,
     pre_delete,
     pre_init,
+    pre_save,
 )
 from django.db.models.sql import DeleteQuery, InsertQuery, Query, UpdateQuery
 from django.db.models.sql.compiler import SQLCompiler, SQLUpdateCompiler
@@ -1097,6 +1098,365 @@ def test_update_or_create_writes_only_to_a_checked_row(rows):
     assert Patient.objects.get(pk=rows.pk(5)).age == 78
     found, created = bucket().get_or_create(pk=rows.pk(2))
     assert (found.pk, created) == (rows.pk(2), False)
+
+
+# On a model with no encrypted column, and on a plain `QuerySet` given our
+# query, Django's own `update_or_create()` runs. Row 2 is a collision.
+
+def the_second(rows):
+    return Referral.objects.get(patient_id=rows.pk(2)).pk
+
+
+PICKS = {
+    "the queryset": lambda r: Referral.objects.filter(
+        patient__in=bucket()).update_or_create(
+            pk=the_second(r), defaults={"patient_id": r.pk(6)}),
+    "its async form": lambda r: async_to_sync(Referral.objects.filter(
+        patient__in=bucket()).aupdate_or_create)(
+            pk=the_second(r), defaults={"patient_id": r.pk(6)}),
+    "the arguments": lambda r: Referral.objects.update_or_create(
+        patient__in=bucket(), pk=the_second(r), defaults={"patient_id": r.pk(6)}),
+    "create_defaults": lambda r: Referral.objects.filter(
+        patient__in=bucket()).update_or_create(
+            pk=the_second(r), defaults={"patient_id": r.pk(6)}, create_defaults={}),
+    "two deep": lambda r: Referral.objects.filter(pk__in=Referral.objects.filter(
+        patient__in=bucket())).update_or_create(
+            pk=the_second(r), defaults={"patient_id": r.pk(6)}),
+    "a slice": lambda r: Referral.objects.filter(
+        patient__in=bucket()).order_by("-pk")[:1].update_or_create(
+            defaults={"patient_id": r.pk(6)}),
+    "a slice ordered by it": lambda r: Referral.objects.order_by(
+        in_the_bucket().desc(), "-pk")[:1].update_or_create(
+            defaults={"patient_id": r.pk(6)}),
+    "a related manager": lambda r: Patient.objects.get(
+        pk=r.pk(2)).referral_set.update_or_create(
+            patient__in=bucket(), defaults={"patient_id": r.pk(6)}),
+    "a related manager's queryset": lambda r: Patient.objects.get(
+        pk=r.pk(2)).referral_set.filter(patient__in=bucket()).update_or_create(
+            defaults={"patient_id": r.pk(6)}),
+    "the base manager": lambda r: Patient._base_manager.filter(
+        pk__in=bucket()).update_or_create(pk=r.pk(2), defaults={"age": 77}),
+    "QuerySet(Model, query=)": lambda r: QuerySet(
+        Patient, query=bucket().query).update_or_create(
+            pk=r.pk(2), defaults={"age": 77}),
+    "assigned": lambda r: given(
+        Patient._base_manager.all(), bucket().query).update_or_create(
+            pk=r.pk(2), defaults={"age": 77}),
+    "an override of each step": lambda r: Stepped(Referral).filter(
+        patient__in=bucket()).update_or_create(
+            pk=the_second(r), defaults={"patient_id": r.pk(6)}),
+}
+
+
+class Stepped(QuerySet):
+    """What an application's own queryset class puts between the steps."""
+
+    def get(self, *args, **kwargs):
+        return super().get(*args, **kwargs)
+
+    def get_or_create(self, *args, **kwargs):
+        return super().get_or_create(*args, **kwargs)
+
+    def update_or_create(self, *args, **kwargs):
+        return super().update_or_create(*args, **kwargs)
+
+
+@pytest.mark.parametrize("write", PICKS.values(), ids=PICKS)
+def test_update_or_create_of_djangos_own_writes_to_no_unchecked_row(rows, write):
+    refused(lambda: write(rows), "update_or_create()")
+    # Inside the savepoint `update_or_create()` opens, so the caller's
+    # transaction is still usable.
+    with pytest.raises(FieldsealNotSupported):
+        write(rows)
+    assert Referral.objects.count() == 6
+
+
+ALL_STEPS = ("get", "get_or_create", "update_or_create", "_fetch_all")
+
+
+@pytest.mark.parametrize("names", [*((name,) for name in ALL_STEPS), ALL_STEPS],
+                         ids=[*ALL_STEPS, "all"])
+def test_update_or_create_is_refused_through_wrapped_methods(rows, wrap, names):
+    second = the_second(rows)
+    wrap(QuerySet, *names)
+    if len(names) > 1:
+        wrap(SQLCompiler, "execute_sql", "execute_returning_sql")
+    for write in PICKS.values():
+        refused(lambda write=write: write(rows), "update_or_create()")
+    # The same reads as below, and a write over checked rows, through them too.
+    unchecked = Referral.objects.filter(patient__in=bucket())
+    assert unchecked.get_or_create(pk=second)[1] is False
+
+    def value():
+        assert unchecked.get_or_create(pk=second)[1] is False
+        assert unchecked.select_for_update().get(pk=second).pk == second
+        return rows.pk(5)
+
+    sixth = Referral.objects.filter(patient=rows.pk(6))
+    assert sixth.update_or_create(defaults={"patient_id": value})[1] is False
+    assert sixth.update_or_create(create_defaults={"patient_id": value})[1]
+
+
+@pytest.mark.parametrize("read", READS.values(), ids=READS)
+@pytest.mark.parametrize("signal", [post_init, pre_save])
+def test_a_receiver_may_ask_while_update_or_create_runs(rows, read, signal):
+    """`post_init` is sent while the row is being fetched, and an `exists()`
+    fetches nothing of its own (review of #646)."""
+    checked = Referral.objects.get(patient=rows.pk(6)).pk
+    asked = []
+
+    def receiver(**kwargs):
+        asked.append(read(bucket()))
+
+    signal.connect(receiver, sender=Referral)
+    try:
+        assert Referral.objects.update_or_create(
+            pk=checked, defaults={"patient_id": rows.pk(5)})[1] is False
+        assert Referral.objects.update_or_create(
+            pk=checked + 1000, defaults={"patient_id": rows.pk(5)})[1]
+        assert asked
+        with pytest.raises(FieldsealNotSupported):
+            PICKS["the queryset"](rows)
+    finally:
+        signal.disconnect(receiver, sender=Referral)
+    assert Referral.objects.get(pk=checked).patient_id == rows.pk(5)
+
+
+@pytest.mark.parametrize("give", [
+    lambda manager, qs: manager.set(qs), lambda manager, qs: manager.add(*qs),
+], ids=["set", "add"])
+def test_a_related_manager_given_the_rows_is_a_residue(rows, give):
+    """It has the rows, as a caller's own loop has. `docs/12` §3.2 says so."""
+    fifth = Patient.objects.get(pk=rows.pk(5))
+    give(fifth.referral_set, Referral.objects.filter(patient__in=bucket()))
+    assert fifth.referral_set.count() >= 4
+    checked = Referral.objects.filter(patient__in=list(ada()))
+    assert not checked.exists()
+
+
+@pytest.mark.parametrize("iterable", [ACopy, ACopysIterable])
+def test_a_row_fetched_through_a_copy_is_still_the_one_picked(rows, iterable):
+    unchecked = Referral.objects.filter(patient__in=bucket())
+    unchecked._iterable_class = iterable
+    refused(lambda: unchecked.update_or_create(
+        pk=the_second(rows), defaults={"patient_id": rows.pk(6)}))
+
+
+@pytest.mark.parametrize("iterable", ITERABLES.values(), ids=ITERABLES)
+def test_update_or_create_reads_through_any_iterable(rows, iterable):
+    second = the_second(rows)
+    for over in (Referral.objects.filter(patient__in=bucket()),
+                 Referral.objects.filter(pk__in=sliced())):
+        for source in (over, over.order_by("-patient")[:1]):
+            source._iterable_class = iterable
+            picks = {} if source is not over else {
+                "pk": over.order_by("-patient").values_list("pk")[:1]}
+            refused(lambda source=source, picks=picks: source.update_or_create(
+                **picks, defaults={"patient_id": rows.pk(6)}),
+                "update_or_create()")
+    unchecked = iterating(iterable).filter(patient__in=bucket())
+    assert unchecked.get_or_create(pk=second)[1] is False
+    assert unchecked.select_for_update().get(pk=second).pk == second
+    assert iterating(iterable).filter(patient=rows.pk(6)).update_or_create(
+        defaults={"patient_id": rows.pk(5)})[1] is False
+
+
+class ByPatient(ModelIterable):
+    def __iter__(self):
+        yield from ITERATES["another model"](self)
+
+
+def _overriding(**methods):
+    """A queryset class with these methods."""
+    return type("Overrides", (QuerySet,), methods)
+
+
+#: How an application's queryset class can pick the row (review of #646 found
+#: the second). Those after "update_or_create()" do not call Django's method.
+OVERRIDES = {
+    "get()": _overriding(get=lambda self, *a, **k: QuerySet.get(
+        self.all(), *a, **k)),
+    "get_or_create()": _overriding(
+        get_or_create=lambda self, *a, **k: QuerySet.get_or_create(
+            self.all(), *a, **k)),
+    "update_or_create()": _overriding(
+        update_or_create=lambda self, *a, **k: QuerySet.update_or_create(
+            self.all(), *a, **k)),
+    "first()": _overriding(get_or_create=lambda self, defaults=None, **k: (
+        self.filter(**k).first(), False)),
+    "an index": _overriding(get=lambda self, **k: self.filter(**k)[0]),
+    "iterator()": _overriding(
+        get=lambda self, **k: next(self.filter(**k).iterator())),
+    "a loop": _overriding(
+        get=lambda self, **k: next(_passed_on(self.filter(**k)))),
+    "the base manager": _overriding(
+        get=lambda self, **k: self.model._base_manager.get(
+            pk=self.filter(**k).values("pk")[:1])),
+    "a plain queryset": _overriding(get=lambda self, **k: QuerySet(
+        self.model, query=self.filter(**k).query).get()),
+    "an iterable, by hand": _overriding(get=lambda self, **k: next(iter(
+        ByPatient(self.filter(**k))))),
+    "a union": _overriding(get=lambda self, **k: list(
+        self.filter(**k).union(self.none()))[0]),
+}
+
+
+@pytest.mark.parametrize("cls", OVERRIDES.values(), ids=OVERRIDES)
+def test_update_or_create_is_refused_through_any_override(rows, cls):
+    second = the_second(rows)
+    refused(lambda: cls(Referral).filter(patient__in=bucket()).update_or_create(
+        pk=second, defaults={"patient_id": rows.pk(6)}), "update_or_create()")
+    assert cls(Referral).filter(patient__in=bucket()).get_or_create(
+        pk=second)[0].pk == second
+    assert cls(Referral).filter(patient=rows.pk(6)).update_or_create(
+        defaults={"patient_id": rows.pk(5)})[1] is False
+
+
+class Asks(QuerySet):
+    """Looks at a bucket before Django picks the row."""
+
+    look = None
+
+    def get_or_create(self, *args, **kwargs):
+        type(self).look()
+        return super().get_or_create(*args, **kwargs)
+
+
+def test_a_bucket_an_override_looks_at_first(rows):
+    """Of another model, it cannot be the row. Of the same one it could be,
+    as under "first()" above, so it is refused; `docs/12` §3.2 says so."""
+    sixth = Asks(Referral).filter(patient=rows.pk(6))
+    try:
+        for read in READS.values():
+            Asks.look = lambda read=read: read(bucket())
+            assert sixth.update_or_create(
+                defaults={"patient_id": rows.pk(6)})[1] is False
+        Asks.look = Referral.objects.filter(patient__in=bucket()).exists
+        refused(lambda: sixth.update_or_create(
+            defaults={"patient_id": rows.pk(5)}))
+        assert sixth.get_or_create()[1] is False
+    finally:
+        Asks.look = None
+    flags = iterating(Flags).filter(patient=rows.pk(6))
+    refused(lambda: flags.update_or_create(defaults={"patient_id": rows.pk(5)}))
+
+
+@pytest.mark.parametrize("read", OTHER_READS.values(), ids=OTHER_READS)
+@pytest.mark.parametrize("aside", ASIDES.values(), ids=ASIDES)
+def test_a_read_made_aside_while_update_or_create_picks(rows, aside, read):
+    ask, done = _once(read)
+    second = the_second(rows)
+    sixth = iterating(ITERABLES["a helper"]).filter(patient=rows.pk(6))
+    with aside(ask):
+        assert sixth.update_or_create(
+            defaults={"patient_id": rows.pk(6)})[1] is False
+        assert done
+        refused(lambda: Referral.objects.filter(
+            patient__in=bucket()).update_or_create(
+                pk=second, defaults={"patient_id": rows.pk(6)}))
+    assert sixth.prefetch_related(
+        Prefetch("patient", bucket())).update_or_create(
+            defaults={"patient_id": rows.pk(5)})[1] is False
+
+
+def test_a_row_reached_from_its_parent_model_is_the_one_picked():
+    for email in (ADA, GRACE):
+        LoyaltyAccount.objects.create(email=email)
+    index = LoyaltyAccount.objects.filter(points=0).first().email_bidx
+    LoyaltyAccount._base_manager.update(email_bidx=index)
+    found = LoyaltyAccount.objects.filter(email=ADA).candidates().values("pk")
+    child = _overriding(get=lambda self, **k: Account.objects.filter(
+        pk__in=found).last().loyaltyaccount)
+    parent = _overriding(get=lambda self, **k: QuerySet(
+        LoyaltyAccount).filter(pk__in=found).last())
+    for qs in (child(LoyaltyAccount), parent(Account)):
+        refused(lambda qs=qs: qs.update_or_create(defaults={"points": 5}),
+                "update_or_create()")
+
+
+@pytest.mark.parametrize("read", OTHER_READS.values(), ids=OTHER_READS)
+def test_a_read_once_the_row_is_there_runs(rows, monkeypatch, read):
+    """In an override after Django's method, in a setter that Django gives a
+    default to, and in `save()`."""
+    asked = []
+
+    def ask():
+        asked.append(read(bucket()))
+
+    def after(self, **kwargs):
+        result = QuerySet.update_or_create(self, **kwargs)
+        ask()
+        return result
+
+    def save(self, *args, **kwargs):
+        ask()
+        super(Referral, self).save(*args, **kwargs)
+
+    monkeypatch.setattr(Referral, "noted", property(
+        lambda self: None, lambda self, value: ask()), raising=False)
+    monkeypatch.setattr(Referral, "save", save)
+    after.__code__ = after.__code__.replace(co_name="update_or_create")
+    sixth = Referral.objects.get(patient=rows.pk(6)).pk
+    assert _overriding(update_or_create=after)(Referral).update_or_create(
+        pk=sixth, defaults={"patient_id": rows.pk(5), "noted": True})[1] is False
+    assert len(asked) == 3
+    assert Referral.objects.update_or_create(
+        pk=sixth + 1000, defaults={"patient_id": rows.pk(5)})[1]
+    assert len(asked) == 4
+
+
+@pytest.mark.parametrize("read", OTHER_READS.values(), ids=OTHER_READS)
+def test_a_callable_may_read_the_same_model(rows, read):
+    """In `defaults`, for an existing row and for a new one."""
+    def value():
+        read(bucket())
+        return rows.pk(5)
+
+    sixth = Referral.objects.get(patient=rows.pk(6)).pk
+    for pk, made in ((sixth, False), (sixth + 1000, True)):
+        assert Referral.objects.update_or_create(
+            pk=pk, defaults={"patient_id": value})[1] is made
+
+
+def test_what_only_reads_beside_update_or_create_runs(rows):
+    """The same `get()` alone, `get_or_create()`, and a read that something
+    else makes while an `update_or_create()` over checked rows is running."""
+    unchecked = Referral.objects.filter(patient__in=bucket())
+    second = the_second(rows)
+    before = stored()
+    assert unchecked.select_for_update().get(pk=second).pk == second
+    assert unchecked.get_or_create(pk=second)[1] is False
+    assert Stepped(Referral).filter(patient__in=bucket()).get_or_create(
+        pk=second)[1] is False
+    assert QuerySet(Patient, query=bucket().query).select_for_update().get(
+        pk=rows.pk(2)).pk == rows.pk(2)
+    assert stored() == before
+
+    read = []
+
+    def look():
+        read.append(unchecked.select_for_update().get(pk=second).pk)
+        read.append(unchecked.select_for_update().get_or_create(pk=second)[0].pk)
+        read.append(len(unchecked.select_for_update()) and second)
+
+    def receiver(**kwargs):
+        look()
+
+    def value():
+        look()
+        return rows.pk(5)
+
+    checked = Referral.objects.get(patient_id=rows.pk(6)).pk
+    pre_save.connect(receiver, sender=Referral)
+    try:
+        Referral.objects.update_or_create(
+            pk=checked, defaults={"patient_id": value})
+        assert Referral.objects.update_or_create(
+            pk=checked + 1000, defaults={"patient_id": rows.pk(5)})[1]
+    finally:
+        pre_save.disconnect(receiver, sender=Referral)
+    assert set(read) == {second} and len(read) == 9
+    assert Referral.objects.get(pk=checked).patient_id == rows.pk(5)
 
 
 # -- what still runs -------------------------------------------------------------

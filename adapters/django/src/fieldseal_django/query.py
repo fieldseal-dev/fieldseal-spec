@@ -454,8 +454,9 @@ def _aside(frame: FrameType) -> bool:
 
     What that code reads or prints is its own: a signal receiver, `__init__()`
     or `from_db()` of a model, a converter or the preparation of a field's
-    value, an `execute_wrapper`, a prefetch. Only what is known to be aside is
-    listed, so that anything else counts as part of the work.
+    value, an `execute_wrapper`, a prefetch, `save()`, a callable in
+    `defaults`. Only what is known to be aside is listed, so that anything
+    else counts as part of the work.
     """
     return (
         _running(frame, Signal, "send", "send_robust", "asend", "asend_robust")
@@ -466,6 +467,8 @@ def _aside(frame: FrameType) -> bool:
         or _running(frame, models.Field, "pre_save", "get_db_prep_save",
                     "get_db_prep_value")
         or isinstance(frame.f_locals.get("self"), CursorWrapper)
+        or _running(frame, models.Model, "save", "save_base")
+        or frame.f_code.co_name == "resolve_callables"
         or (frame.f_code.co_name == "prefetch_related_objects"
             and "model_instances" in frame.f_locals)
     )
@@ -551,6 +554,46 @@ def compiles_for_a_write() -> str | None:
     return "`delete()`" if _read_for_a_delete(here) else None
 
 
+def picks_a_row_to_write() -> bool:
+    """Whether what is being read can be the row that
+    `QuerySet.update_or_create()` saves into.
+
+    On a queryset of Django's own it is an ordinary locked `get()`, and then a
+    `save()` by primary key: neither the query nor the statement differs from
+    `qs.select_for_update().get()`, which is a read and stays served. So this
+    asks the call stack whether an `update_or_create()` has no row yet. Until
+    it has, every read of its model counts, by whatever way the read is
+    reached: `get()` and `get_or_create()`, an override that calls neither or
+    calls them on another queryset, a wrapper, a helper of the application's
+    own iterable class. A read of another model counts only inside the loop
+    that yields the rows. What is `_aside` does not count.
+
+    Django's own method is told from an override of the same name by its
+    locals; `tests/test_query_private_api.py` pins them.
+    """
+    frame: FrameType | None = sys._getframe(1)
+    read: list[Any] = []
+    while frame is not None and not _aside(frame):
+        if _running(frame, models.QuerySet, "update_or_create") and (
+                "update_defaults" in frame.f_code.co_varnames):
+            model = frame.f_locals["self"].model
+            return "created" not in frame.f_locals and any(
+                issubclass(one, model) or issubclass(model, one)
+                for one in read)
+        if _asks(frame) or _running(frame, Query, "sql_with_params"):
+            by = frame.f_locals["self"]
+            # The nearest one is what reads. Further out only a loop over rows
+            # matters, not a method that asks in passing.
+            if isinstance(by, BaseIterable):
+                by = getattr(by, "queryset", None)
+                if by is not None:
+                    read.append(by.model)
+            elif not read or frame.f_code.co_name in ("_fetch_all", "_iterator"):
+                read.append(by.model)
+        frame = frame.f_back
+    return False
+
+
 def mark_unchecked(query: Any) -> None:
     """Give `query` the class that no write runs over.
 
@@ -618,7 +661,9 @@ class _UncheckedQuery(Query):  # type: ignore[misc]
         # and the body of a CTE. The two checks above come first where the
         # mark was there in time, and leave the caller's transaction usable.
         if self._refuses_writes:
-            method = compiles_for_a_write()
+            method = (compiles_for_a_write()
+                      or ("`update_or_create()`" if picks_a_row_to_write()
+                          else None))
             if method is not None:
                 refuse_unchecked_write(method)
         return super().get_compiler(using, connection, elide_empty)

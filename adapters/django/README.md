@@ -682,8 +682,10 @@ the re-check; to paginate, fetch the verified rows and page through them in
 Python. If you need the unchecked candidates, `.candidates()` returns them and
 says so; it does not lift the refusals on negation, ordering, `update()` or
 `delete()`. With no filter on an encrypted column it changes nothing, so a write
-runs as usual. Primary keys you read from `.candidates()` are not checked
-either, so do not write by them.
+runs as usual. Rows and primary keys you read from `.candidates()` are not
+checked either, and a write by them runs: `obj.save()`, `obj.delete()`, and a
+related manager's `set(qs.candidates())` and `add(*qs.candidates())`. Read the
+checked rows for those.
 
 On a model that has no encrypted column, `update()`, `bulk_update()` and
 `delete()` still ran in two places in 0.5.0, and are refused since. One is a
@@ -697,6 +699,11 @@ other is a sliced or grouped subquery of such a model with an expression over
 while the statement is built, so inside an `atomic()` block the error can leave
 the block unusable, as a database error does. Build the CTE from the verified
 primary keys, and order by the verified rows.
+
+`update_or_create()` on such a model, as in
+`Referral.objects.filter(patient__in=qs.candidates()).update_or_create(...)`, and
+on a plain Django `QuerySet` given the `query`, also ran in 0.5.0 and is refused
+since. That one leaves the block usable.
 
 `qs | other` is refused because a row may be there only for the other side, so
 the re-check cannot decide it. For several values of one column use
