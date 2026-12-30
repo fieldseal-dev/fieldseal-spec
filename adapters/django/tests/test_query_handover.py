@@ -830,11 +830,7 @@ def test_a_bucket_over_a_joined_row_does_group(rows):
         noted ^ Patient.objects.all()
 
 
-def test_a_condition_in_an_expression_is_still_served(rows):
-    """`docs/12` §3.2: a bucket in a `Q` inside an expression is not read."""
-    noted = Patient.objects.annotate(
-        has=Case(When(pk__in=_bucket(), then=1), default=0))
-    assert rows.numbers(noted.filter(has=1)) == {1, 2, 3, 4}
+def test_an_expression_with_a_place_of_its_own_is_still_served(rows):
     one = Subquery(_bucket().order_by("pk").values("pk")[:1])
     assert rows.numbers(Patient.objects.filter(Q(pk=one))) == {1}
 

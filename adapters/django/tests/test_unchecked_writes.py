@@ -165,9 +165,10 @@ OURS = {
         Q(pk__in=bucket()) | Q(pk=r.pk(5))),
     "through a relation": lambda r: Patient.objects.filter(
         visit__in=Visit.objects.filter(patient__in=bucket())),
-    "through a condition": lambda r: Patient.objects.annotate(
-        found=Case(When(pk__in=bucket(), then=1), default=0)).filter(found=1),
-    # Annotated by Django's own: ours refuses the condition (#585).
+    # These two annotated by Django's own: ours refuses the condition (#585).
+    "through a condition": lambda r: given(
+        Patient.objects.all(), Patient._base_manager.annotate(found=Case(
+            When(pk__in=bucket(), then=1), default=0)).filter(found=1).query),
     "through a FilteredRelation": lambda r: given(
         Patient.objects.all(), Patient._base_manager.annotate(
             seen=FilteredRelation("visit", condition=Q(Exists(
