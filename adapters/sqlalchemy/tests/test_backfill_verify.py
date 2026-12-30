@@ -10,13 +10,12 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from fieldseal import read_header
-from fieldseal.keyprovider import StaticKeyProvider
 
 from fieldseal_sqlalchemy.backfill import BackfillError, plan, state, verify
 from fieldseal_sqlalchemy.backfill.plan import Limits
 
-from .backfill_harness import U_EMAIL, App, emails
-from .conftest import DB, DEK, INDEX_KEY, KEY_ID
+from .backfill_harness import NEW_KEY, U_EMAIL, App, TwoVersions, emails
+from .conftest import DB, KEY_ID
 
 pytestmark = pytest.mark.filterwarnings(
     "ignore::fieldseal.errors.FieldsealWarning")
@@ -24,7 +23,6 @@ pytestmark = pytest.mark.filterwarnings(
 SQLITE = DB == "sqlite"
 Open = Callable[..., App]
 TWO = {"email": "email_old"}
-NEW_KEY = bytes(range(16, 32))
 
 
 def converted(open_app: Open, values: Iterable[Any]) -> App:
@@ -85,28 +83,6 @@ def test_something_else_in_the_target_is_anomalous(open_app: Open) -> None:
     c, = open_app(mode="readonly").verify(sources=TWO).columns
     assert (c.current, c.anomalous, c.sampled_not_current, c.mismatched) == (
         2, 1, 1, 0)
-
-
-class TwoVersions:
-    """A key provider that holds two data keys, one of them active."""
-
-    def __init__(self, active: bytes = KEY_ID) -> None:
-        self.deks = {KEY_ID: DEK, NEW_KEY: bytes(range(64, 96))}
-        self.active = active
-        self._static = StaticKeyProvider(
-            key_id=KEY_ID, tenant_dek=DEK, tenant_index_key=INDEX_KEY)
-
-    def encryption_key(self, ctx: Any) -> Any:
-        if ctx.purpose != "encrypt":
-            return self._static.encryption_key(ctx)
-        return self.deks[self.active], self.active
-
-    def decryption_keys(self, header: Any) -> Any:
-        dek = self.deks.get(bytes(header.key_id))
-        return [] if dek is None else [dek]
-
-    def index_key(self, ctx: Any, version: int) -> Any:
-        return self._static.index_key(ctx, version)
 
 
 @pytest.mark.parametrize("in_place", [True, False])

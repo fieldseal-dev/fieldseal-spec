@@ -20,6 +20,88 @@ _COMPARABLE = (1, 2, 3, 4, PROCEDURE_VERSION)
 _REINDEX_VERSIONS = (4, PROCEDURE_VERSION)
 
 
+def compare(conn: Connection, p: Plan) -> list[str]:
+    """What a new run of `p`'s job is held to (§4, §7, §14.6). Returns the
+    lines to print."""
+    if p.job in ("encrypt", "reindex"):
+        return check_earlier_runs(conn, p)
+    if p.job == "clear":
+        check_clear_tenant(conn, p)
+    return []  # `rotate` derives nothing and binds what the envelope binds
+
+
+def check_clear_tenant(conn: Connection, p: Plan) -> None:
+    """PROCEDURE §14.6: refuse a `clear` scope read through a tenant column
+    other than the one an earlier `encrypt` or `reindex` run recorded for a
+    column it wrote. A wrong one names other rows: `--tenant region --scope
+    7` would clear every row whose region is 7, whatever its tenant. Index
+    declarations are not compared, since `clear` writes no index value."""
+    live = {c["column_uuid"]: c["tenant"] for c in p.config["columns"]}
+    for run in state.converting_runs(conn, p.config["table_uuid"]):
+        _comparable(run)
+        if run.procedure_version == 1:
+            continue  # it recorded no tenant
+        columns = _columns(run)
+        written, _ = _written(conn, run)
+        members: list[str] = []
+        for column in columns:
+            uuid_hex = column["column_uuid"]
+            if uuid_hex not in live or (
+                    written is not None and not written.get(uuid_hex)):
+                continue
+            members += config.differences(
+                {k: column[k] for k in ("tenant",) if k in column},
+                {"tenant": live[uuid_hex]}, f"columns[{uuid_hex}]")
+        if members:
+            raise BackfillError(
+                f"refused: run {run.run_id} ({run.status}), a {run.job} run, "
+                f"wrote {run.values_written} values of this table bound to a "
+                "tenant column other than the one named here. The scope is "
+                "read through that column, so it would name rows that are "
+                "not the tenant's, and leave out the tenant's own (PROCEDURE "
+                "§14.6). Name the tenant column that run recorded. Differs: "
+                f"{', '.join(members)}. Nothing was written.")
+
+
+def _comparable(run: state.Run) -> None:
+    if run.procedure_version not in _COMPARABLE:
+        raise BackfillError(
+            f"refused: run {run.run_id} ({run.status}) wrote "
+            f"{run.values_written} values of this table under procedure "
+            f"version {run.procedure_version}. This frontend implements "
+            f"version {PROCEDURE_VERSION} and compares earlier runs of "
+            f"versions {', '.join(map(str, _COMPARABLE))}, so it cannot tell "
+            "which index declarations and tenant column that run wrote under "
+            "(PROCEDURE §4, §12). Nothing was written.")
+
+
+def _columns(run: state.Run) -> list[dict[str, Any]]:
+    try:
+        columns: list[dict[str, Any]] = json.loads(run.config)["columns"]
+        for c in columns:
+            c["column_uuid"], [i["index_id"] for i in c.get("indexes", [])]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise BackfillError(
+            f"refused: run {run.run_id} wrote values of this table and its "
+            "recorded configuration cannot be read, so what this run would "
+            "do cannot be compared with it (PROCEDURE §4). Nothing was "
+            "written.") from None
+    return columns
+
+
+def _written(conn: Connection, run: state.Run
+             ) -> tuple[dict[str, int] | None, int]:
+    """The values `run` wrote in each column, or None where that cannot be
+    told: it recorded no such counts (before version 3), or they do not add
+    up to its own. And what they add up to."""
+    if run.procedure_version < 3:
+        return None, run.values_written
+    counts = {u: c["values_written"] for u, c in
+              state.load_column_counts(conn, run.run_id).items()}
+    total = sum(counts.values())
+    return counts if total == run.values_written else None, total
+
+
 def check_earlier_runs(conn: Connection, p: Plan) -> list[str]:
     """PROCEDURE §4, *On a new `encrypt` or `reindex` run*: refuse a new run
     whose index declarations or tenant columns differ from those of an
@@ -78,48 +160,24 @@ def check_earlier_runs(conn: Connection, p: Plan) -> list[str]:
     #: recorded there, oldest first: for the declared-again warning.
     history: dict[str, list[tuple[state.Run, set[str]]]] = {}
     for run in state.converting_runs(conn, table):
-        if run.procedure_version not in _COMPARABLE:
-            raise BackfillError(
-                f"refused: run {run.run_id} ({run.status}) wrote "
-                f"{run.values_written} values of this table under procedure "
-                f"version {run.procedure_version}. This frontend implements "
-                f"version {PROCEDURE_VERSION} and compares earlier runs of "
-                f"versions {', '.join(map(str, _COMPARABLE))}, so it cannot "
-                "tell whether this run would write the index values and the "
-                "tenant contexts that run did (PROCEDURE §4, §12). Nothing "
-                "was written.")
+        _comparable(run)
         compare_tenant = run.procedure_version != 1
-        try:
-            stored = json.loads(run.config)
-            columns = stored["columns"]
-            covered = {c.get("column_uuid") for c in columns}
-            recorded = {c.get("column_uuid"):
-                        {i["index_id"]: _as_version_5_index(run, i)
-                         for i in c.get("indexes", [])}
-                        for c in columns}
-        except (ValueError, TypeError, KeyError, AttributeError):
-            raise BackfillError(
-                f"refused: run {run.run_id} wrote values of this table and "
-                "its recorded configuration cannot be read, so whether this "
-                "run would write what it did cannot be checked "
-                "(PROCEDURE §4). Nothing was written.") from None
-        written: dict[str, int] | None = None
-        if run.procedure_version >= 3:
-            per_column = state.load_column_counts(conn, run.run_id)
-            total = sum(c["values_written"] for c in per_column.values())
-            if total != run.values_written:
-                # Damage (a re-created columns table, a partial restore, a
-                # bug): which columns it wrote cannot be told, so it is
-                # compared per run, as a version-2 run is (§4).
-                lines.append(
-                    f"warning: run {run.run_id} ({run.status}) recorded "
-                    f"{run.values_written} values written, but its "
-                    f"per-column counts add up to {total}. Which columns it "
-                    "wrote cannot be told, so it was compared per run, as a "
-                    "version 2 run is (PROCEDURE §4).")
-            else:
-                written = {u: c["values_written"]
-                           for u, c in per_column.items()}
+        columns = _columns(run)
+        covered = {c["column_uuid"] for c in columns}
+        recorded = {c["column_uuid"]:
+                    {i["index_id"]: _as_version_5_index(run, i)
+                     for i in c.get("indexes", [])}
+                    for c in columns}
+        written, total = _written(conn, run)
+        if total != run.values_written:
+            # Damage (a re-created columns table, a partial restore, a bug).
+            # It is compared per run, as a version-2 run is (§4).
+            lines.append(
+                f"warning: run {run.run_id} ({run.status}) recorded "
+                f"{run.values_written} values written, but its per-column "
+                f"counts add up to {total}. Which columns it wrote cannot be "
+                "told, so it was compared per run, as a version 2 run is "
+                "(PROCEDURE §4).")
         # Only the tenant-bound columns that run covered: one it never
         # covered, it cannot have written.
         named = [t.column.key for t in bound if t.uuid in covered]
@@ -135,7 +193,7 @@ def check_earlier_runs(conn: Connection, p: Plan) -> list[str]:
                 "and this run does not rewrite them (PROCEDURE §12).")
         members: list[str] = []
         for column in columns:
-            uuid_hex = column.get("column_uuid")
+            uuid_hex = column["column_uuid"]
             if written is not None and written.get(uuid_hex, 0) == 0:
                 continue  # covered, never written: it fixes nothing (§4)
             if uuid_hex not in live:
@@ -329,7 +387,7 @@ def new_run(p: Plan, warn: Callable[[str], None] | None = None) -> state.Run:
         with db.transaction() as conn:
             state.insert_run(conn, run,
                              [c["column_uuid"] for c in p.config["columns"]])
-            lines = check_earlier_runs(conn, p)
+            lines = compare(conn, p)
     except state.RunRowRefused:
         with db.reading() as conn:
             holder = state.running_run(conn, run.table_uuid)

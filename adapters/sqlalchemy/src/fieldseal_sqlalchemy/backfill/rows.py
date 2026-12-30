@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import decimal
 import enum
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -108,7 +109,11 @@ class Reader:
                  *, tenant: sa.Column[Any] | None = None,
                  versions: Sequence[sa.Column[Any]] = (),
                  indexes: Sequence[sa.Column[Any]] = (),
-                 sqlite: bool) -> None:
+                 only: Any = None, sqlite: bool) -> None:
+        """`only` is `clear`'s tenant, a value of the tenant column's type:
+        a condition that spares the select other tenants' rows. It is the
+        database's comparison, so it can let some of them through and miss a
+        row of the tenant's (PROCEDURE §14.2)."""
         self._key = tuple(key)
         self._targets = tuple(targets)
         self._tenant = tenant
@@ -124,6 +129,10 @@ class Reader:
             table.name, *(sa.column(n) for n in dict.fromkeys(
                 c.name for c in named)), schema=table.schema)
 
+        self._only = None if only is None or tenant is None else (
+            self._tenant_text(tenant, only).in_(
+                _spellings(tenant, only, sqlite)))
+
     # -- the select ---------------------------------------------------------
 
     def select(self, conn: Connection, *, after: tuple[Any, ...] | None,
@@ -136,6 +145,8 @@ class Reader:
         what tells a value's class: no legacy value, tenant or version.
         """
         where = None if after is None else self._where(after, ">")
+        if self._only is not None:
+            where = self._only if where is None else sa.and_(where, self._only)
         if classes:
             return self._select(conn, where, limit, lock, _Read.CLASSES)
         return self._whole(conn, where, limit, lock)
@@ -169,6 +180,14 @@ class Reader:
 
     def _raw(self, column: sa.Column[Any]) -> Any:
         return self._twin.c[column.name]
+
+    def _tenant_text(self, tenant: sa.Column[Any], value: Any) -> Any:
+        """The tenant column, in lower case where it holds a UUID as text:
+        one in upper case is the same tenant (PROCEDURE §5.5)."""
+        raw = self._raw(tenant)
+        if not _uuid_as_text(tenant, value, self._sqlite):
+            return raw
+        return sa.func.lower(raw if self._sqlite else sa.cast(raw, sa.Text()))
 
     def _typed(self, column: sa.Column[Any]) -> Any:
         # the type's own SQL around a selected column (`column_expression`)
@@ -285,6 +304,23 @@ class Reader:
         if _same_type_misreads(source, conn):
             out.append(self._raw(source))
         return out
+
+
+def _uuid_as_text(column: sa.Column[Any], value: Any, sqlite: bool) -> bool:
+    return isinstance(value, uuid.UUID) and (
+        sqlite or not getattr(column.type, "native_uuid", True))
+
+
+def _spellings(column: sa.Column[Any], value: Any, sqlite: bool) -> list[Any]:
+    """How a tenant can be stored: a UUID as text has two forms."""
+    if _uuid_as_text(column, value, sqlite):
+        return [sa.literal(v, sa.Text()) for v in (value.hex, str(value))]
+    if isinstance(value, uuid.UUID):
+        return [sa.literal(value, sa.Uuid(as_uuid=True))]
+    if isinstance(value, int):
+        return [sa.literal(value, sa.BigInteger())]
+    return [sa.literal(value, sa.LargeBinary() if isinstance(value, bytes)
+                       else sa.Text())]
 
 
 def _bytes(value: Any) -> bytes | Unreadable | None:

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -15,9 +16,22 @@ import pytest
 import sqlalchemy as sa
 
 from fieldseal_sqlalchemy import cli
-from fieldseal_sqlalchemy.backfill import report, state, state_metadata
+from fieldseal_sqlalchemy.backfill import (
+    earlier,
+    report,
+    state,
+    state_metadata,
+)
 
-from .backfill_harness import App, database_url, emails, leaks
+from .backfill_harness import (
+    NEW_KEY,
+    NEWER_KEY,
+    App,
+    TwoVersions,
+    database_url,
+    emails,
+    leaks,
+)
 from .conftest import DB
 
 pytestmark = pytest.mark.filterwarnings(
@@ -169,7 +183,7 @@ def test_abandon_and_what_it_says(tool: Tool) -> None:
                         "--source", "email=email_old", SEEN)
     assert code == 1 and run_id in err and "backfill resume" in err
     code, out, _ = tool("abandon", run_id)
-    assert code == 0 and "stay converted" in out
+    assert code == 0 and "What it wrote stays written" in out
     assert tool("abandon", run_id)[0] == 1
     assert tool.app.runs() == [(run_id, "abandoned")]
 
@@ -414,3 +428,107 @@ def test_verify_says_when_there_are_no_state_tables_and_which_mode(
     assert code == 1 and out == "" and "read_mode='readonly'" in err
     assert tool("verify", "bf_person", "--columns", "email", "--sample", "0"
                 )[0] == 1
+
+
+# -- rotate, and clear with its check --------------------------------------
+
+def test_bf13_rotate_through_the_command(
+        open_app: Any, capsys: Any, monkeypatch: Any) -> None:
+    keys = {"key_provider": TwoVersions()}
+    values = emails(12)
+    app = open_app(client=keys)
+    app.seed("email_old", values)
+    app.go(sources={"email": "email_old"})
+    keys["key_provider"].active = NEW_KEY
+    tool = Tool(lambda: open_app(client=keys), capsys, monkeypatch)
+    assert report.ROTATE_END == text(2)
+    turn = ("rotate", "bf_person", "--columns", "email",
+            "--rows-per-second", "100000")
+    code, out, err = tool(*turn)
+    assert (code, err) == (0, "")
+    assert report.ROTATE_END in out and report.NOT_ROTATED not in out
+    doc = json.loads(out.splitlines()[-1])
+    assert (doc["job"], doc["values_written"], doc["fully_converted"]) == (
+        "rotate", 12, True)
+    # an envelope that does not decrypt: the report's first line says so
+    app.sql("UPDATE bf_person SET email = :v WHERE id = 1",
+            {"v": app.raw("email")[1][:-1] + b"\x00\x00"})
+    keys["key_provider"].active = NEWER_KEY
+    code, out, _ = tool(*turn)
+    assert code == 0 and out.splitlines()[4] == report.NOT_ROTATED
+    assert "failed with" in out and "11, current 0" in out
+    assert leaks(tool.output, app, values) == []
+
+
+def test_bf46_clear_through_the_command(
+        open_app: Any, capsys: Any, monkeypatch: Any) -> None:
+    app = open_app()
+    app.seed("note_old", ["secret note"] * 6,
+             tenant=lambda i: ("tenant-one", "tenant-two")[i % 2])
+    app.go(columns=["note"], sources={"note": "note_old"}, tenant="tenant")
+    before = app.runs()
+    tool = Tool(open_app, capsys, monkeypatch)
+    assert (report.CLEAR_START, report.CLEAR_END) == (text(8), text(9))
+    scope = ("clear", "bf_person", "--columns", "note", "--tenant", "tenant",
+             "--scope", "tenant-one", "--rows-per-second", "100000")
+    code, out, err = tool(*scope)
+    assert code == 1 and out.strip() == report.CLEAR_START
+    assert "--acknowledge-lookups-end was not given" in err
+    assert app.runs() == before
+    code, out, err = tool(*scope, "--check")
+    assert code == 1 and "NOT at the gate" in out and "not at the gate" in err
+    code, out, err = tool(*scope, "--acknowledge-lookups-end")
+    assert (code, err) == (0, "")
+    assert out.splitlines()[4].startswith("prefilter: an equality on tenant")
+    assert report.CLEAR_END in out
+    doc = json.loads(out.splitlines()[-1])
+    assert (doc["values_written"], doc["scope_cleared"]) == (3, True)
+    assert "fully_converted" not in doc
+    code, out, err = tool(*scope, "--check")
+    assert (code, err) == (0, "")
+    doc = json.loads(out.splitlines()[-1])
+    assert (doc["at_gate"], doc["rows_in_scope"], doc["all_rows"]) == (
+        True, 3, False)
+    digest = hashlib.sha256(b"tenant-one").hexdigest()
+    assert doc["scope"] == digest and out.count(digest) == 2
+    assert leaks(tool.output, app, ["secret note", "tenant-one",
+                                    "tenant-two"]) == []
+
+
+def test_bf56_a_scope_no_row_is_in_is_said_apart(
+        open_app: Any, capsys: Any, monkeypatch: Any) -> None:
+    tool = Tool(open_app, capsys, monkeypatch)
+    tool.app.seed("email_old", emails(2), tenant="acme")
+    scope = ("clear", "bf_person", "--columns", "note", "--tenant", "tenant",
+             "--scope", "acne")
+    said = "No row of the table is in this scope."
+    code, out, _ = tool(*scope, "--check")
+    assert code == 0 and "At the gate" in out
+    assert any(line.startswith(said) and "the digest above" in line
+               for line in out.splitlines())
+    code, out, _ = tool(*scope, "--acknowledge-lookups-end")
+    assert code == 0 and said in out
+    state_metadata.drop_all(tool.app.engine)
+    code, out, _ = tool(*scope, "--check")
+    assert code == 0 and report.NO_STATE_TABLE in out
+    assert json.loads(out.splitlines()[-1])["earlier_runs_compared"] is False
+
+
+def test_bf47_clear_of_every_row_and_a_resume_by_the_command(
+        open_app: Any, capsys: Any, monkeypatch: Any) -> None:
+    app = open_app()
+    app.seed("email_old", emails(5))
+    app.go(sources={"email": "email_old"})
+    tool = Tool(open_app, capsys, monkeypatch)
+    base = ("clear", "bf_person", "--columns", "email")
+    code, _, err = tool(*base, "--acknowledge-lookups-end")
+    assert code == 1 and "--all-rows" in err
+    code, out, _ = tool(*base, "--all-rows", "--acknowledge-lookups-end")
+    assert code == 0 and "prefilter: none" in out
+    # a clear run is resumed by naming its tenant again
+    p = app.clear_plan(scope="acme")
+    run = earlier.new_run(p)
+    code, _, err = tool("resume", run.run_id)
+    assert code == 1 and "Name the tenant again" in err
+    code, out, _ = tool("resume", run.run_id, "--scope", "acme")
+    assert code == 0 and "job clear, resumed" in out
