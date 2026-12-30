@@ -515,18 +515,43 @@ def test_a_write_still_compiles_below_the_method_that_runs_it():
     assert "self._fetch_all()" in inspect.getsource(QuerySet.__bool__)
 
 
-def test_update_or_create_still_reads_through_these_frames():
-    """`picks_a_row_to_write` follows a read up to the call it is for, by these
-    methods and by the names of three locals. If one goes, `update_or_create()`
-    of a plain queryset writes over `.candidates()` rows again."""
-    get = QuerySet.get.__code__
-    assert "self" in get.co_varnames and "clone" in get.co_varnames
-    assert "num = len(clone)" in inspect.getsource(QuerySet.get)
-    # `created` is missing from the frame until the row is picked.
-    assert ("obj, created = self.select_for_update().get_or_create("
-            in inspect.getsource(QuerySet.update_or_create))
-    assert "self._fetch_all()" in inspect.getsource(QuerySet.__len__)
-    assert "self._iterable_class(self)" in inspect.getsource(QuerySet._fetch_all)
-    for method in (QuerySet._fetch_all, QuerySet.get_or_create):
+def test_what_django_calls_aside_still_has_these_frames():
+    """`_aside` tells a read made for something else from the write around it.
+    If a name goes, such a read is refused; it lets no write through."""
+    from django.db.backends.utils import CursorWrapper
+    from django.db.models import Field, Model
+    from django.db.models.query import prefetch_related_objects
+    from django.db.models.sql import Query
+    from django.db.models.sql.compiler import SQLCompiler
+    from django.dispatch import Signal
+
+    for method in (Signal.send, Signal.send_robust, Signal.asend,
+                   Signal.asend_robust, Model.__init__,
+                   SQLCompiler.apply_converters, Field.pre_save,
+                   Field.get_db_prep_save, Field.get_db_prep_value,
+                   CursorWrapper._execute_with_wrappers):
         assert method.__code__.co_varnames[0] == "self"
-        assert method.__code__.co_name == method.__name__
+    assert Model.from_db.__func__.__code__.co_varnames[0] == "cls"
+    assert "model_instances" in prefetch_related_objects.__code__.co_varnames
+    # `str(query)` prints it, and nothing else in Django asks for this SQL.
+    assert "self.sql_with_params()" in inspect.getsource(Query.__str__)
+
+
+def test_update_or_create_still_has_no_row_until_created_is_set():
+    """`picks_a_row_to_write` tells Django's method, and whether it has its
+    row, by these locals. If one goes, `update_or_create()` of a plain queryset
+    writes over `.candidates()` rows again."""
+    from django.db.models import Model
+    from django.db.models.query import resolve_callables
+
+    method = QuerySet.update_or_create
+    assert {"self", "update_defaults", "created"} <= set(
+        method.__code__.co_varnames)
+    assert method.__code__.co_name == "update_or_create"
+    assert ("obj, created = self.select_for_update().get_or_create("
+            in inspect.getsource(method))
+    assert "self._iterable_class(self)" in inspect.getsource(QuerySet._fetch_all)
+    assert "self._iterable_class(" in inspect.getsource(QuerySet._iterator)
+    assert resolve_callables.__name__ == "resolve_callables"
+    for save in (Model.save, Model.save_base):
+        assert save.__code__.co_varnames[0] == "self"
